@@ -71,6 +71,14 @@ is where work lands first (`muffin update` reads either channel).
   notes*. Notes are grouped by PR label through `.github/release.yml`
   (features/slices, fixes, security, docs/research/decisions, dependencies).
   Tags are protected by a ruleset, so a wrong tag is fixed by a new one.
+- **Promotion runbook** (the open issue titled "Promote dev → main + first
+  pre-release" in the OSS milestone carries the current one; find it with the
+  command in [`STATO.md`](STATO.md)). Preconditions: queue drained, a batched
+  deploy to the test bot verified live, a PASS/FAIL report. Then: PR `dev` to
+  `main` with generated notes; the owner approves and merges; the tag and the
+  pre-release go on the merged commit on `main`; confirm the Scorecard and
+  CodeQL runs on the default branch; triage the open Dependabot alerts on
+  `main` into issues (critical first).
 - **Changelog:** the generated release notes are the changelog; no separate file.
 - **Promotion to `main`:** owner only, after an independent review of the whole
   boundary ([`BRANCHING.md`](BRANCHING.md)); a tag is not a promotion.

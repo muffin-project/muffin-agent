@@ -77,7 +77,11 @@ The test bot runs on the owner's Mac. If your session has no access to it (a clo
 4. Run the L3 scenario each slice names in [`PLAN.md`](PLAN.md) from Telegram (for the activity work: `/stato`, silent progress notifications, the background-completion notice). Record PASS/FAIL/BLOCKED/NOT_RUN with evidence (turn trace, log line, message) in the slice issue.
 5. Feature flags that are off by default (for example `judgment.eventSignals`) are switched on **only on the test bot**, in its config.
 6. Close the slice issue only then. The serious bot is touched only at L4, by the owner. Batch deploys are fine: merge several, deploy once, verify each.
-7. After a verified deploy the owner may ask for an alpha tag ([`MAINTAINING.md`](MAINTAINING.md), Releases).
+7. After a verified deploy the owner may ask to promote `dev` to `main` and tag a pre-release. The runbook is in [`MAINTAINING.md`](MAINTAINING.md) (Releases) and in the open issue "Promote dev → main + first pre-release" (`gh issue list -R muffin-project/muffin-agent -m "OSS and maintenance" --search "Promote dev in:title"`). Never start it unasked.
+
+## CI
+
+How CI is built, what it costs, caches and runners: [`CI.md`](CI.md). It is not repeated here.
 
 ## Pitfalls that cost time
 

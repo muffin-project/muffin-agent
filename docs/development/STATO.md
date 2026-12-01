@@ -33,6 +33,7 @@ Run these; do not trust a document for them. `R=muffin-project/muffin-agent`.
 | Decisions already taken | ADRs in [`docs/decisions/`](../decisions/) and `gh issue list -R $R -l decisione --state closed` |
 | The board | [Muffin roadmap project](https://github.com/orgs/muffin-project/projects/2) |
 | Rulesets, settings, Actions allowlist | `gh api repos/$R/rulesets`, `gh api repos/$R`, `gh api repos/$R/actions/permissions/selected-actions` |
+| The release / promotion runbook | `gh issue list -R $R -m "OSS and maintenance" --search "Promote dev in:title"` (steps in `MAINTAINING.md`, Releases) |
 | What a version includes | `docs/product/ROADMAP.md` and the version milestones (v0…v5, MVP, DAY-1) |
 
 If a document and these disagree, they win and the document is fixed in the same PR.
