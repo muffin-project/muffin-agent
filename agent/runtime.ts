@@ -342,6 +342,7 @@ export function baseToolOrder(input: {
     'fs_search',
     'fs_write',
     'fs_edit',
+    'apply_patch',
     'memory_search',
     'memory_why',
     'memory_forget',
