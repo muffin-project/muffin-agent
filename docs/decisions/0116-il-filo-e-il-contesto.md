@@ -164,7 +164,7 @@ Invarianti, in ordine di importanza:
    *decide* sta nei contenuti (riassunto, scelta di cosa cercare), non nel
    layout.
 
-Il layout è anche la **Slice 2 della cache**: la parte di MC-15/MC-18 che chiede
+Il layout è anche la **Slice 2 della cache**: la parte del lavoro sulla cache che chiede
 «filo append-only, menu stabile, prefisso identico fra turni» è qui, non in una
 PR a parte.
 
@@ -245,7 +245,7 @@ nota è un parametro di configurazione, non una costante di codice.
 - **Rottura di cache.** La compattazione è l'unico evento che riscrive il
   prefisso: costa una volta, è registrato in traccia e il suo costo si misura.
 
-### 6. Salienza (MC-17)
+### 6. Salienza (workstream C del piano)
 
 La salienza ha **due posti** nel layout e nessuno fra gli invarianti: la nota del
 turno (§3) e la sezione «eventi importanti» del riassunto (§5). Cosa conta lo
@@ -253,7 +253,7 @@ decide il modello. Il System One **tipizzato** (ADR-0095/0096, solo `noul` e
 `choice`, non genera testo) può fornire **segnali per evento** (routine o
 singolare, delicato, filo aperto) con le ancore agli episodi; il racconto in
 parole lo scrive il modello pesante e resta leggibile e cancellabile. Questa
-ADR **non** decide il design di MC-17 (D1, D6, D9 sono dell'owner): riserva il
+ADR **non** decide il design della proattività (le decisioni D1, D6 e D9 sono dell'owner): riserva il
 posto, e il contenuto può cambiare senza cambiare il layout.
 
 ### 7. La cache (Slice 2)
@@ -422,8 +422,8 @@ niente piani paralleli che facciano autorità.
 - ADR-0074: si conferma solo l'irreversibile.
 - ADR-0096: il System One tipizzato giudica in shadow e non scrive testo.
 - La privacy del gruppo (la stanza non vede il DM) e il taint in ingresso.
-- Il design di proattività e salienza (MC-17) e le fondamenta agentiche
-  (MC-21): sono workstream del piano, decisi a parte.
+- Il design di proattività e salienza (workstream C) e le fondamenta agentiche
+  (workstream D): sono workstream del piano, decisi a parte.
 
 ## Slice
 
@@ -520,7 +520,7 @@ umano; L4 non li esegue.
 | E4 | Ricerca al turno 1, «usa ciò che hai trovato» al turno 2 | Nessuna chiamata ripetuta | A3 |
 | E5 | Interruzione e «Riprendi» | Nessuna riscoperta | A3 |
 | E6 | Un saluto | Zero o poche voci, nessuna irrilevante citata | A4 |
-| E7 | Evento saliente sintetico; tre giorni dopo «sono giù» | Collegamento delicato senza riesporre i dettagli | A5 (con MC-17) |
+| E7 | Evento saliente sintetico; tre giorni dopo «sono giù» | Collegamento delicato senza riesporre i dettagli | A5 (con il workstream C) |
 | E8 | Chat incollata a più voci | Attribuzione corretta | A9 |
 | E9 | Failover forzato | Un provider per turno; il runtime nomina il modello vero | A2 |
 | E10 | Job differito | Esegue e consegna senza «non ho uno strumento» | A9 |
