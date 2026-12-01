@@ -12,6 +12,7 @@ import {
   realpathSync,
   type Stats,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
@@ -24,6 +25,9 @@ import type { ScopeRoot } from '../../core/projects/registry.js';
 import { isSensitivePath } from '../../core/projects/sensitive.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
+import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
+import { applyHunks, PatchError, type PatchOp, parsePatch, suppliedLines } from './fs-patch.js';
+import { findRipgrep, ripgrepSearch } from './fs-ripgrep.js';
 
 /**
  * The three filesystem primitives of M1.
@@ -296,6 +300,28 @@ export const fsCapabilities: CapabilityDecl[] = [
     policyArgs: ['path'],
     hostOnly: true,
   },
+  /**
+   * La modifica multi-file (S5, agentic-foundations §3.6). Stessa riga di
+   * `fs.edit` — `host`, `medium`, `undoable`, non rieseguibile — perché è la
+   * stessa cosa su più file: ogni file toccato (creato, cambiato, spostato o
+   * tolto) è fotografato dal journal prima, tramite `resolveEffectPaths`.
+   *
+   * `resourceKind: 'none'`: non c'è un singolo percorso da dare al kernel, e il
+   * kernel non decide mai sul valore di un percorso (decide sulla riga di
+   * effetto e sul taint); i percorsi veri vanno nel registro d'intento.
+   * Nessuna capability nuova allarga niente: spostare e togliere un file
+   * restano dentro `FsScope`, con la stessa deny-list di `fs_write`.
+   */
+  {
+    id: 'fs.patch',
+    effect: 'host',
+    risk: 'medium',
+    reversible: 'undoable',
+    rerunnable: false,
+    resourceKind: 'none',
+    policyArgs: [],
+    hostOnly: true,
+  },
 ];
 
 export const fsToolSpecs: ToolSpec[] = [
@@ -346,13 +372,25 @@ export const fsToolSpecs: ToolSpec[] = [
       'searched by a substring of their path. At least one of the two is required — with `name` alone you get the ' +
       'matching paths, which is how you find a file whose exact location you do not know. Not for reading a whole ' +
       'file once you have its path — use fs_read for that. Returns matching `path:line: text` lines (or bare paths ' +
-      'with `name` alone), capped so a broad query does not flood the turn. e.g. fs_search({query: "maxToolsExposed"}).',
+      'with `name` alone), capped so a broad query does not flood the turn, most recently modified files first when ripgrep is available. ' +
+      'e.g. fs_search({query: "maxToolsExposed"}).',
     inputSchema: {
       type: 'object',
       properties: {
         query: {
           type: 'string',
-          description: 'Literal text to find inside files (case-insensitive). Not a regex.',
+          description:
+            'Text to find inside files (case-insensitive). Literal by default; a regex only with `regex: true`.',
+        },
+        regex: {
+          type: 'boolean',
+          description:
+            'Treat `query` as a regular expression (ripgrep syntax). Needs ripgrep on the host; says so if it is missing.',
+        },
+        glob: {
+          type: 'string',
+          description:
+            'Only search files matching this glob, e.g. "*.ts" or "src/**/*.md". Needs ripgrep.',
         },
         name: {
           type: 'string',
@@ -393,13 +431,15 @@ export const fsToolSpecs: ToolSpec[] = [
   {
     name: 'fs_edit',
     description:
-      'Replace one exact block of text inside a UTF-8 file, without rewriting the file. Use it when you need to change ' +
+      'Replace exact blocks of text inside a UTF-8 file, without rewriting the file. Use it when you need to change ' +
       'a few lines of a file you have (partly) read — a fix, a rename, a config value — instead of fs_write, which ' +
-      'would make you reproduce the whole file and risk dropping the parts you meant to keep. oldText must occur ' +
-      'exactly once in the file: zero matches means the text is not there (paths and line numbers from fs_read ' +
-      'windows go WITHOUT their numbers), two or more means you must narrow oldText until it is unique — in both ' +
-      'cases nothing is written. Not for creating a file (use fs_write), not for binary files, and not for ' +
-      'multi-spot replacements: one call, one block. Returns the replaced line span, or an error naming what blocked it.',
+      'would make you reproduce the whole file and risk dropping the parts you meant to keep. One block: oldText + ' +
+      'newText. Several spots in the same file: `edits`, a list of {oldText, newText} applied in order, all or none. ' +
+      'Each oldText must occur exactly once in the file at that point: zero matches means the text is not there ' +
+      '(paths and line numbers from fs_read windows go WITHOUT their numbers), two or more means you must narrow ' +
+      'oldText until it is unique — in both cases nothing is written. Not for creating a file (use fs_write), not ' +
+      'for binary files, not for several files (use apply_patch). Returns the replaced span and the diff, or an ' +
+      'error naming what blocked it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -412,8 +452,41 @@ export const fsToolSpecs: ToolSpec[] = [
           type: 'string',
           description: 'What it becomes. May be empty to delete the block.',
         },
+        edits: {
+          type: 'array',
+          description:
+            'Instead of oldText/newText: several blocks of the same file, applied in order, atomically.',
+          items: {
+            type: 'object',
+            properties: { oldText: { type: 'string' }, newText: { type: 'string' } },
+            required: ['oldText', 'newText'],
+          },
+        },
       },
-      required: ['path', 'oldText', 'newText'],
+      required: ['path'],
+    },
+  },
+  {
+    name: 'apply_patch',
+    description:
+      'Use it when one change spans several files, or you need to create, move or delete files: create, update, move ' +
+      'or delete in one call, in the apply_patch format. Not for a single block in one file (fs_edit is shorter) or ' +
+      'a whole-file rewrite (fs_write). All or none: if ' +
+      'any hunk does not apply, no file is touched. Every touched file is snapshotted first, so the whole call is ' +
+      'undoable. Format: "*** Begin Patch", then per file "*** Add File: p" (every line prefixed "+"), ' +
+      '"*** Update File: p" (optional "*** Move to: q", then hunks: optional "@@ anchor line", then lines prefixed ' +
+      '" " context, "-" removed, "+" added) or "*** Delete File: p", and "*** End Patch". Paths are relative to ' +
+      'the working directory. The old text of a hunk must match in exactly one place: add context lines or an ' +
+      '"@@" anchor if it does not. Files only (not directories). Returns one line per file and the diff.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        patch: {
+          type: 'string',
+          description: 'The whole patch, from "*** Begin Patch" to "*** End Patch".',
+        },
+      },
+      required: ['patch'],
     },
   },
 ];
@@ -1740,7 +1813,14 @@ function sembraBinario(bytes: Buffer): boolean {
  */
 export function fsSearch(
   scope: FsScope,
-  args: { query?: string | undefined; name?: string | undefined; path?: string | undefined },
+  args: {
+    query?: string | undefined;
+    name?: string | undefined;
+    path?: string | undefined;
+    regex?: boolean | undefined;
+    glob?: string | undefined;
+  },
+  deps: { rg?: string | null } = {},
 ): string {
   const query = args.query?.trim() ?? '';
   const name = args.name?.trim().toLowerCase() ?? '';
@@ -1752,6 +1832,33 @@ export function fsSearch(
   const start = resolveInScope(scope, args.path ?? '.', false);
   if (!existsSync(start) || !statSync(start).isDirectory()) {
     throw new PathDenied(`non è una directory: ${args.path ?? '.'}`);
+  }
+
+  // ripgrep, quando c'è e c'è una `query`: nomina i candidati, e ogni percorso
+  // passa comunque da `resolveInScope` (vedi `fs-ripgrep.ts`). Senza `rg` si
+  // cade sul camminatore letterale qui sotto — e se la richiesta ha bisogno di
+  // `rg` (regex, glob) lo si dice invece di rispondere a un'altra domanda.
+  if (query !== '') {
+    const rg = deps.rg === undefined ? findRipgrep() : deps.rg;
+    const outcome = ripgrepSearch(rg, {
+      cwd: start,
+      query,
+      regex: args.regex === true,
+      glob: args.glob,
+      skipDirs: [...SEARCH_SKIP],
+      maxFileBytes: SEARCH_LIMITS.bytes,
+      perFile: 50,
+    });
+    if (outcome.ok) return renderRipgrepHits(scope, start, name, outcome);
+    const needsRg = args.regex === true || (args.glob ?? '') !== '';
+    if (needsRg) {
+      throw new PathDenied(
+        outcome.reason === 'unavailable'
+          ? '`regex` e `glob` richiedono ripgrep (rg), che non è installato su questa macchina: cerca con testo letterale, o installa ripgrep'
+          : `ricerca con ripgrep non riuscita: ${outcome.detail}`,
+      );
+    }
+    // Letterale senza `regex`/`glob`: il camminatore risponde alla stessa domanda.
   }
 
   const ago = query.toLowerCase();
@@ -1877,6 +1984,114 @@ export function fsSearch(
   return note.length === 0 ? testa : `${testa}\n\n[${note.join(' · ')}]`;
 }
 
+/**
+ * I riscontri di ripgrep, filtrati e ordinati.
+ *
+ * Il filtro è il punto: ogni file nominato da `rg` passa da `resolveInScope`
+ * (stessa deny-list e stessi rifiuti di `fs_read`), e un file che `fs_read`
+ * rifiuterebbe sparisce come se non fosse mai stato cercato. Poi, i file più
+ * recenti per primi (mtime): in un albero grande è quello che il modello
+ * cerca di solito, e il tetto sulle righe taglia il resto.
+ */
+function renderRipgrepHits(
+  scope: FsScope,
+  start: string,
+  name: string,
+  outcome: { hits: { file: string; line: number; text: string }[]; truncated: boolean },
+): string {
+  const root = realpathSync(resolve(scope.root));
+  const byFile = new Map<string, { line: number; text: string }[]>();
+  const mtime = new Map<string, number>();
+  const refused = new Map<string, boolean>();
+  let illeggibili = 0;
+  for (const hit of outcome.hits) {
+    const rel = relative(root, join(start, hit.file));
+    if (name !== '' && !rel.toLowerCase().includes(name)) continue;
+    let ok = refused.get(rel);
+    if (ok === undefined) {
+      try {
+        const full = resolveInScope(scope, rel, false);
+        mtime.set(rel, statSync(full).mtimeMs);
+        ok = true;
+      } catch (error) {
+        if (!(error instanceof PathDenied)) illeggibili += 1;
+        ok = false;
+      }
+      refused.set(rel, ok);
+    }
+    if (!ok) continue;
+    const list = byFile.get(rel) ?? [];
+    list.push({ line: hit.line, text: hit.text });
+    byFile.set(rel, list);
+  }
+  const files = [...byFile.keys()].sort(
+    (a, b) => (mtime.get(b) ?? 0) - (mtime.get(a) ?? 0) || (a < b ? -1 : 1),
+  );
+  const righe: string[] = [];
+  let troncato = outcome.truncated;
+  for (const file of files) {
+    for (const m of byFile.get(file)!.sort((x, y) => x.line - y.line)) {
+      if (righe.length >= SEARCH_LIMITS.matches) {
+        troncato = true;
+        break;
+      }
+      righe.push(`${file}:${String(m.line)}: ${m.text.trim().slice(0, 300)}`);
+    }
+    if (righe.length >= SEARCH_LIMITS.matches) break;
+  }
+  const note: string[] = [];
+  if (troncato)
+    note.push(
+      `fermata al tetto: ${String(SEARCH_LIMITS.matches)} riscontri — restringi con \`name\`, \`glob\` o \`path\``,
+    );
+  if (illeggibili > 0) note.push(`${String(illeggibili)} percorsi illeggibili, saltati`);
+  const testa = righe.length === 0 ? 'nessun riscontro' : righe.join('\n');
+  return note.length === 0 ? testa : `${testa}\n\n[${note.join(' · ')}]`;
+}
+
+/**
+ * Il testo UTF-8 di un file che esiste già, o `null`: per il diff di una
+ * sovrascrittura. Mai un lancio — il diff è un contorno, non la scrittura.
+ */
+function readTextIfAny(full: string): string | null {
+  try {
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (st === undefined || !st.isFile() || st.size > MAX_READ_BYTES) return null;
+    const bytes = readFileSync(full);
+    return sembraBinario(bytes) ? null : bytes.toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * L'unica scrittura di un file intero di questo modulo: `O_NOFOLLOW`, così il
+ * solo race rimasto dopo `resolveInScope` — un symlink messo lì fra il
+ * controllo e la `open` — diventa una `open` fallita invece di una scrittura
+ * attraverso di lui (il P28).
+ */
+function writeFileNoFollow(full: string, content: string, shown: string): void {
+  mkdirSync(dirname(full), { recursive: true });
+  let fd: number;
+  try {
+    fd = openSync(
+      full,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
+      0o666,
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new PathDenied(`a symlink appeared at ${shown} between the check and the write`);
+    }
+    throw error;
+  }
+  try {
+    writeFileSync(fd, content, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function fsWrite(scope: FsScope, path: string, content: string, resolved?: string): string {
   const full = resolved ?? resolveInScope(scope, path, true);
   if (norm(basename(full)) === norm('.gitattributes')) {
@@ -1888,32 +2103,17 @@ export function fsWrite(scope: FsScope, path: string, content: string, resolved?
       existingAttributesText(full),
     );
   }
-  mkdirSync(dirname(full), { recursive: true });
-  // Same `O_NOFOLLOW` hardening as `fsRead`, and it closes the write half of
-  // the TOCTOU window that matters more here: `resolveInScope` already
-  // refuses an *existing* terminal symlink outright, so the only race left is
-  // something creating one at this exact path between that check and this
-  // open. `O_NOFOLLOW` turns that into a failed open instead of a write
-  // through it — the P28 escape, at the syscall that would have done it.
-  let fd: number;
-  try {
-    fd = openSync(
-      full,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
-      0o666,
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
-      throw new PathDenied(`a symlink appeared at ${path} between the check and the write`);
-    }
-    throw error;
-  }
-  try {
-    writeFileSync(fd, content, 'utf8');
-  } finally {
-    closeSync(fd);
-  }
-  return `wrote ${content.length} bytes to ${path}`;
+  const before = readTextIfAny(full);
+  writeFileNoFollow(full, content, path);
+  const head = `wrote ${content.length} bytes to ${path}`;
+  if (before === null) return head;
+  // Il diff di una sovrascrittura contiene le righe **vecchie**, che il modello
+  // può non aver mai letto (scrittura alla cieca): quelle sono byte del disco, e
+  // questa risposta è a tier 0. Quindi il diff si mostra solo se è tutto roba
+  // sua (un append, un file di righe nuove); altrimenti i conteggi.
+  const diff = unifiedDiff(path, before, content);
+  if (diffIsModelAuthored(diff, [content])) return `${head}\n${diff.text}`;
+  return `${head} (sovrascritto: ${diff.removed.length} righe tolte, ${diff.added.length} aggiunte)`;
 }
 
 /**
@@ -1931,13 +2131,32 @@ export function fsWrite(scope: FsScope, path: string, content: string, resolved?
  * direzione di `fsRead` sui lanci: solo `PathDenied` costruiti qui, mai byte
  * del disco in un messaggio d'errore.
  */
-export function fsEdit(
+export type EditResult = {
+  /** Una frase nostra: righe sostituite, conteggi. Mai byte del disco. */
+  summary: string;
+  diff: string;
+  /** Il diff è fatto solo di righe che il modello ha fornito: tier 0, altrimenti disco. */
+  modelAuthored: boolean;
+};
+
+export type EditBlock = { oldText: string; newText: string };
+
+/** Quanti blocchi per chiamata: un tetto che impedisce a una chiamata sola di riscrivere un file a pezzi. */
+export const MAX_EDIT_BLOCKS = 50;
+
+/**
+ * Uno o più blocchi nello stesso file, **tutti o nessuno**: i blocchi si
+ * applicano in ordine sul testo che resta dopo i precedenti, ognuno deve
+ * comparire esattamente una volta *in quel momento*, e la scrittura avviene
+ * una volta sola, alla fine. Il primo blocco che non si applica lancia con il
+ * suo numero e il disco è com'era.
+ */
+export function fsEditBlocks(
   scope: FsScope,
   path: string,
-  oldText: string,
-  newText: string,
+  blocks: readonly EditBlock[],
   resolved?: string,
-): string {
+): EditResult {
   const full = resolved ?? resolveInScope(scope, path, true);
   // Lo stesso tetto di `fsRead`, per la stessa ragione: senza, un file da 2 GB
   // qui ucciderebbe il processo invece di rispondere con un rifiuto.
@@ -1955,42 +2174,236 @@ export function fsEdit(
       throw new PathDenied(`no such file: ${path}`);
     throw error;
   }
-  // Conteggio senza regex: `oldText` è testo letterale, e una regex costruita
-  // da input del modello è una seconda grammatica dove non serve.
-  const occurrences = current.split(oldText).length - 1;
-  if (occurrences === 0) {
-    throw new PathDenied(
-      `"${oldText.slice(0, 120)}" non trovato in ${path} — se lo hai copiato da una finestra di fs_read, togli i numeri di riga`,
-    );
-  }
-  if (occurrences > 1) {
-    throw new PathDenied(
-      `"${oldText.slice(0, 120)}" compare ${occurrences} volte in ${path}: restringi il blocco finché non è unico, niente è stato scritto`,
-    );
-  }
-  const updated = current.replace(oldText, newText);
-  assertGitAttributesDriverActivation(scope.root, full, path, updated, current);
-  let fd: number;
-  try {
-    fd = openSync(
-      full,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_TRUNC | fsConstants.O_NOFOLLOW,
-      0o666,
-    );
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ELOOP') {
-      throw new PathDenied(`a symlink appeared at ${path} between the check and the write`);
+  let updated = current;
+  const spans: string[] = [];
+  blocks.forEach((block, n) => {
+    const tag = blocks.length === 1 ? '' : ` (blocco ${n + 1} di ${blocks.length})`;
+    // Conteggio senza regex: `oldText` è testo letterale, e una regex costruita
+    // da input del modello è una seconda grammatica dove non serve.
+    const occurrences = updated.split(block.oldText).length - 1;
+    if (occurrences === 0) {
+      throw new PathDenied(
+        `"${block.oldText.slice(0, 120)}" non trovato in ${path}${tag} — se lo hai copiato da una finestra di fs_read, togli i numeri di riga${blocks.length === 1 ? '' : '; niente è stato scritto'}`,
+      );
     }
+    if (occurrences > 1) {
+      throw new PathDenied(
+        `"${block.oldText.slice(0, 120)}" compare ${occurrences} volte in ${path}${tag}: restringi il blocco finché non è unico, niente è stato scritto`,
+      );
+    }
+    const at = updated.indexOf(block.oldText);
+    const startLine = updated.slice(0, at).split('\n').length;
+    spans.push(`${startLine}–${startLine + block.oldText.split('\n').length - 1}`);
+    // Mai `String.replace(string, string)`: interpreta `$&`, `$1`… in `newText`.
+    updated = updated.slice(0, at) + block.newText + updated.slice(at + block.oldText.length);
+  });
+  assertGitAttributesDriverActivation(scope.root, full, path, updated, current);
+  writeFileNoFollow(full, updated, path);
+  const diff = unifiedDiff(path, current, updated);
+  const summary =
+    blocks.length === 1
+      ? `sostituito 1 blocco (righe ${spans[0]}) in ${path}`
+      : `sostituiti ${blocks.length} blocchi (righe ${spans.join(', ')}) in ${path}`;
+  return {
+    summary,
+    diff: diff.text,
+    modelAuthored: diffIsModelAuthored(
+      diff,
+      blocks.flatMap((b) => [b.oldText, b.newText]),
+    ),
+  };
+}
+
+/** Un blocco, la forma storica: ritorna la sola frase, come ha sempre fatto. */
+export function fsEdit(
+  scope: FsScope,
+  path: string,
+  oldText: string,
+  newText: string,
+  resolved?: string,
+): string {
+  return fsEditBlocks(scope, path, [{ oldText, newText }], resolved).summary;
+}
+
+export type PatchResult = {
+  summary: string;
+  diff: string;
+  modelAuthored: boolean;
+};
+
+type PatchStep = {
+  op: PatchOp;
+  full: string;
+  /** Dove finisce il contenuto (diverso da `full` solo per `Move to`). */
+  target: string;
+  before: string | null;
+  after: string | null;
+};
+
+/**
+ * Ogni percorso che la patch toccherà, risolto in questo scope **per
+ * scrittura**: gli stessi percorsi che il journal deve fotografare prima e che
+ * `fsPatch` userà dopo. Lancia `PatchError`/`PathDenied` come lancerebbe la
+ * scrittura, e il loop legge il lancio come «non eseguire».
+ */
+export function patchEffectPaths(scope: FsScope, patchText: string): string[] {
+  const out: string[] = [];
+  for (const op of parsePatchOrDeny(patchText)) {
+    out.push(resolveInScope(scope, op.path, true));
+    if (op.kind === 'update' && op.moveTo !== null)
+      out.push(resolveInScope(scope, op.moveTo, true));
+  }
+  return out;
+}
+
+function parsePatchOrDeny(patchText: string): PatchOp[] {
+  try {
+    return parsePatch(patchText);
+  } catch (error) {
+    if (error instanceof PatchError) throw new PathDenied(error.message);
     throw error;
   }
-  try {
-    writeFileSync(fd, updated, 'utf8');
-  } finally {
-    closeSync(fd);
+}
+
+/**
+ * La patch intera: piano in memoria, poi scrittura.
+ *
+ * **Tutti o nessuno in due modi.** (1) Il piano — ogni contenuto nuovo di ogni
+ * file — si calcola prima di scrivere: un hunk che non si applica, un file che
+ * manca, una destinazione che esiste già, due operazioni sullo stesso file,
+ * lanciano con il disco intatto. (2) Se un'operazione I/O fallisce a metà
+ * (disco pieno, permessi), le scritture già fatte si ripristinano dalla copia
+ * in memoria dell'originale, e se anche quello fallisce lo dice. Il journal di
+ * undo, preso dal loop prima di arrivare qui, copre il resto.
+ *
+ * `resolvedPaths` sono quelli che il loop ha fotografato: se la risoluzione di
+ * adesso non coincide con la loro, si rifiuta — la copia e la scrittura devono
+ * parlare degli stessi file.
+ */
+export function fsPatch(
+  scope: FsScope,
+  patchText: string,
+  resolvedPaths?: readonly string[],
+): PatchResult {
+  const ops = parsePatchOrDeny(patchText);
+  const steps: PatchStep[] = [];
+  const seen = new Set<string>();
+  const claim = (full: string, shown: string): void => {
+    const key = norm(full);
+    if (seen.has(key))
+      throw new PathDenied(`${shown} compare due volte nella patch: un file, un'operazione`);
+    seen.add(key);
+  };
+  for (const op of ops) {
+    const full = resolveInScope(scope, op.path, true);
+    claim(full, op.path);
+    const st = lstatSync(full, { throwIfNoEntry: false });
+    if (op.kind === 'add') {
+      if (st !== undefined)
+        throw new PathDenied(`${op.path} esiste già: per cambiarlo usa "*** Update File"`);
+      if (norm(basename(full)) === norm('.gitattributes'))
+        assertGitAttributesDriverActivation(scope.root, full, op.path, op.content, '');
+      steps.push({ op, full, target: full, before: null, after: op.content });
+      continue;
+    }
+    if (st === undefined) throw new PathDenied(`no such file: ${op.path}`);
+    if (!st.isFile())
+      throw new PathDenied(`${op.path} non è un file regolare (solo file, non cartelle)`);
+    if (st.size > MAX_READ_BYTES)
+      throw new PathDenied(
+        `${op.path} is ${(st.size / 1e6).toFixed(1)}MB, over the ${MAX_READ_BYTES / 1e6}MB read limit`,
+      );
+    const bytes = readFileSync(full);
+    if (sembraBinario(bytes))
+      throw new PathDenied(`${op.path} è binario: non si modifica con una patch`);
+    const before = bytes.toString('utf8');
+    if (op.kind === 'delete') {
+      steps.push({ op, full, target: full, before, after: null });
+      continue;
+    }
+    let after: string;
+    try {
+      after = applyHunks(before, op.hunks, op.path);
+    } catch (error) {
+      if (error instanceof PatchError) throw new PathDenied(error.message);
+      throw error;
+    }
+    let target = full;
+    if (op.moveTo !== null) {
+      target = resolveInScope(scope, op.moveTo, true);
+      claim(target, op.moveTo);
+      if (lstatSync(target, { throwIfNoEntry: false }) !== undefined)
+        throw new PathDenied(`${op.moveTo} esiste già: non lo sovrascrivo con uno spostamento`);
+    }
+    if (norm(basename(target)) === norm('.gitattributes'))
+      assertGitAttributesDriverActivation(scope.root, target, op.moveTo ?? op.path, after, before);
+    steps.push({ op, full, target, before, after });
   }
-  const startLine = current.slice(0, current.indexOf(oldText)).split('\n').length;
-  const spanLines = oldText.split('\n').length;
-  return `sostituito 1 blocco (righe ${startLine}–${startLine + spanLines - 1}) in ${path}`;
+
+  if (resolvedPaths !== undefined) {
+    const planned = steps.flatMap((s) => (s.target === s.full ? [s.full] : [s.full, s.target]));
+    const same =
+      planned.length === resolvedPaths.length &&
+      planned.every((p) => resolvedPaths.some((r) => norm(r) === norm(p)));
+    if (!same)
+      throw new PathDenied('i file della patch non sono più quelli fotografati prima: riprova');
+  }
+
+  // Scrittura, con ripristino in memoria se un'operazione I/O fallisce.
+  const done: PatchStep[] = [];
+  try {
+    for (const step of steps) {
+      if (step.after === null) unlinkSync(step.full);
+      else {
+        writeFileNoFollow(step.target, step.after, step.op.path);
+        if (step.target !== step.full) unlinkSync(step.full);
+      }
+      done.push(step);
+    }
+  } catch (error) {
+    const failed: string[] = [];
+    for (const step of done.reverse()) {
+      try {
+        if (step.before === null) unlinkSync(step.target);
+        else {
+          writeFileNoFollow(step.full, step.before, step.op.path);
+          if (step.target !== step.full) unlinkSync(step.target);
+        }
+      } catch {
+        failed.push(step.op.path);
+      }
+    }
+    throw new PathDenied(
+      `scrittura interrotta (${(error as NodeJS.ErrnoException).code ?? 'errore I/O'}): ` +
+        (failed.length === 0
+          ? "i file già scritti sono stati rimessi com'erano"
+          : `NON sono riuscito a rimettere ${failed.join(', ')}: usa muffin undo`),
+    );
+  }
+
+  const lines: string[] = [];
+  const diffs: string[] = [];
+  let authored = true;
+  const supplied = suppliedLines(ops);
+  for (const step of steps) {
+    const { op } = step;
+    if (op.kind === 'delete') {
+      lines.push(`eliminato ${op.path} (${(step.before ?? '').split('\n').length - 1} righe)`);
+      continue;
+    }
+    const label = op.kind === 'update' && op.moveTo !== null ? op.moveTo : op.path;
+    const diff = unifiedDiff(label, step.before ?? '', step.after ?? '');
+    if (!diffIsModelAuthored(diff, supplied)) authored = false;
+    diffs.push(diff.text);
+    lines.push(
+      op.kind === 'add'
+        ? `creato ${op.path} (${diff.added.length} righe)`
+        : op.moveTo !== null
+          ? `spostato ${op.path} → ${op.moveTo} (${diff.removed.length} tolte, ${diff.added.length} aggiunte)`
+          : `aggiornato ${op.path} (${diff.removed.length} tolte, ${diff.added.length} aggiunte)`,
+    );
+  }
+  return { summary: lines.join('\n'), diff: diffs.join('\n'), modelAuthored: authored };
 }
 
 /**
@@ -2030,11 +2443,28 @@ const readArgs = z.object({
   offset: z.number().int().min(1).optional(),
   limit: z.number().int().min(1).optional(),
 });
-const editArgs = z.object({
-  path: z.string().min(1),
-  oldText: z.string().min(1),
-  newText: z.string(),
-});
+const editBlock = z.object({ oldText: z.string().min(1), newText: z.string() });
+const editArgs = z
+  .object({
+    path: z.string().min(1),
+    oldText: z.string().min(1).optional(),
+    newText: z.string().optional(),
+    edits: z.array(editBlock).min(1).max(MAX_EDIT_BLOCKS).optional(),
+  })
+  .transform((a, c) => {
+    const single = a.oldText !== undefined || a.newText !== undefined;
+    if (a.edits !== undefined && single) {
+      c.addIssue({ code: 'custom', message: 'usa `edits` oppure oldText+newText, non entrambi' });
+      return z.NEVER;
+    }
+    if (a.edits !== undefined) return { path: a.path, blocks: a.edits };
+    if (a.oldText === undefined || a.newText === undefined) {
+      c.addIssue({ code: 'custom', message: 'servono oldText e newText (o `edits`)' });
+      return z.NEVER;
+    }
+    return { path: a.path, blocks: [{ oldText: a.oldText, newText: a.newText }] };
+  });
+const patchArgs = z.object({ patch: z.string().min(1) });
 const writeArgs = z.object({ path: z.string().min(1), content: z.string() });
 /**
  * Tutto opzionale, e il rifiuto di «né l'uno né l'altro» sta dentro `fsSearch`
@@ -2046,6 +2476,8 @@ const searchArgs = z.object({
   query: z.string().optional(),
   name: z.string().optional(),
   path: z.string().optional(),
+  regex: z.boolean().optional(),
+  glob: z.string().optional(),
 });
 
 /**
@@ -2063,7 +2495,37 @@ function spec(name: string): ToolSpec {
   return trovata;
 }
 
-export function makeFsTools(scope: FsScope): RegisteredTool[] {
+/**
+ * La risposta di una scrittura con il suo diff, e il suo tier.
+ *
+ * Se ogni riga del diff l'ha scritta il modello, il risultato resta nostro
+ * (tier 0, come ha sempre risposto `fs_edit`). Se c'è anche una sola riga che
+ * viene dal disco — il resto di una riga modificata a metà, un match tollerante
+ * — il diff va sotto il fence del disco e il turno prende `DISK_TIER`: la
+ * stessa regola di `fs_read`, senza una porta attorno ad essa.
+ */
+function diffOutcome(
+  summary: string,
+  diff: string,
+  modelAuthored: boolean,
+  what: string,
+): { content: string; tier: TrustTier } {
+  if (diff === '') return { content: summary, tier: 0 };
+  if (modelAuthored) return { content: `${summary}\n${diff}`, tier: 0 };
+  return {
+    content: `${summary}\n${fenceDisk(diff, `diff di ${what}`)}`,
+    tier: DISK_TIER,
+  };
+}
+
+export function makeFsTools(
+  scope: FsScope,
+  opts: {
+    /** `null` forza il camminatore letterale (test); assente = cerca `rg` nel PATH. */ ripgrep?:
+      | string
+      | null;
+  } = {},
+): RegisteredTool[] {
   return [
     {
       capability: 'fs.read',
@@ -2156,7 +2618,7 @@ export function makeFsTools(scope: FsScope): RegisteredTool[] {
           // not. And the truncation sentences land *inside* the body, so a cut
           // result still ends with the closing marker.
           content: fenceDisk(
-            fsSearch(scope, a),
+            fsSearch(scope, a, opts.ripgrep === undefined ? {} : { rg: opts.ripgrep }),
             `ricerca su disco (${a.query ?? a.name ?? a.path ?? ''})`,
           ),
           tier: DISK_TIER,
@@ -2199,7 +2661,23 @@ export function makeFsTools(scope: FsScope): RegisteredTool[] {
       resolveEffectPath: (args) => resolveInScope(scope, editArgs.parse(args).path, true),
       handler: (args, ctx) => {
         const a = editArgs.parse(args);
-        return { content: fsEdit(scope, a.path, a.oldText, a.newText, ctx.effectPath), tier: 0 };
+        const r = fsEditBlocks(scope, a.path, a.blocks, ctx.effectPath);
+        return diffOutcome(r.summary, r.diff, r.modelAuthored, a.path);
+      },
+    },
+    {
+      capability: 'fs.patch',
+      spec: spec('apply_patch'),
+      // Come `fs_edit`: le frasi d'errore sono nostre più testo che il modello
+      // ha scritto nella patch, mai byte letti dal disco.
+      throwTier: 0,
+      // Ogni file che la patch toccherà — creato, cambiato, spostato (da e a),
+      // tolto — fotografato dal loop prima di eseguire.
+      resolveEffectPaths: (args) => patchEffectPaths(scope, patchArgs.parse(args).patch),
+      handler: (args, ctx) => {
+        const a = patchArgs.parse(args);
+        const r = fsPatch(scope, a.patch, ctx.effectPaths);
+        return diffOutcome(r.summary, r.diff, r.modelAuthored, 'patch');
       },
     },
   ];

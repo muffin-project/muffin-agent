@@ -49,6 +49,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   fs_search: 'cerco nei file',
   fs_write: 'scrivo un file',
   fs_edit: 'modifico un pezzo di file',
+  apply_patch: 'modifico più file',
   vault_save: 'salvo nel vault della stanza',
   document_read: 'leggo un documento',
   http_get: 'apro una pagina',
