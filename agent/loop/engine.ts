@@ -749,7 +749,8 @@ async function runClaimedTurn(
       undoneTraceIds,
       turnClass === 'owner' &&
         deps.memory !== undefined &&
-        !deps.memory.store.hasActiveFacts(input.tenant),
+        !deps.memory.store.hasActiveFacts(input.tenant) &&
+        spoken.kept.length === 0,
     );
 
     if (initialProjection.pressured) {

@@ -119,23 +119,30 @@ sveglia) e D9 (chi decide) sono **sue**. Richiede ADR-0028 emendata.
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
 coding su un progetto, poi pubblicazione. Supera ADR-0027 e aggiorna ADR-0091
-(serve un ADR). Il design è in revisione dell'owner.
+(serve un ADR). L'owner ha deciso il 01/12/2026 (D-1…D-7, nell'ADR «Muffin vive
+nel computer», #1064): coding loop proprio con delega dei lavori grossi;
+lettura della home senza segreti, scrittura solo nei progetti concessi;
+auto-allow dei comandi nei progetti concessi, in sandbox, con checkpoint;
+worktree di default; rete per progetto e card per push e PR, con il suo account
+GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
+Le righe `deciso` non hanno ancora codice su `dev` (F4, F7, F10, F12 non sono
+iniziate; F1, F2, F3, F5 hanno una PR aperta).
 
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
-| F0 | ADR «Muffin vive nel computer» con threat model | — | proposta | — |
-| F1 | Progetti e grant | F0 | proposta | — |
-| F2 | Checkpoint git ombra e annulla | F1 | proposta | — |
-| F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1; #1014 | proposta | — |
-| F4 | Rete per progetto | F3 | proposta | — |
-| F5 | Tool file v2 | F1 | proposta | — |
+| F0 | ADR «Muffin vive nel computer» con threat model | — | deciso | #1064 |
+| F1 | Progetti e grant | F0 | deciso | #1065 |
+| F2 | Checkpoint git ombra e annulla | F1 | deciso | #1056 |
+| F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1; #1014 | deciso | #1068 |
+| F4 | Rete per progetto | F3 | deciso | — |
+| F5 | Tool file v2 | F1 | deciso | #1055 |
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
-| F7 | Git host e worktree | F1 | proposta | — |
+| F7 | Git host e worktree | F1 | deciso | — |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |
-| F10 | Pubblica: push e PR (#665) | F7 | proposta | — |
+| F10 | Pubblica: push e PR (#665) | F7 | deciso | — |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
-| F12 | Subagent e harness esterno | F11 | proposta | — |
+| F12 | Subagent e harness esterno | F11 | deciso | — |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
 
 Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → F9 → F8 → F4
