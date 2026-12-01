@@ -41,10 +41,10 @@ close real intent.
 ## Issues and PRs
 
 - A PR states one claim (template), links its issue (`Closes #N` or `Refs #N`) and updates `PLAN.md` when it lands a slice.
-- **Closing keywords act only on the default branch.** PRs here merge into `dev`, so after the merge close the issue by hand, with a link to the merge, until automation does it.
+- **Closing keywords act only on the default branch**, so the `close-on-dev-merge` workflow closes issues named with `Closes #N` (title or body) when a PR merges into `dev`, with a comment linking the PR. `Refs #N` does not close.
 - Agents may answer external contributors for triage and PR status; ask the owner before a rejection, closing a contributor's PR or anything sensitive ([`STANDING-RULES.md`](STANDING-RULES.md) §6).
 - A PR from an external contributor needs a DCO sign-off ([`CONTRIBUTING.md`](../../CONTRIBUTING.md)); answer it or say what blocks it. A draft with no activity for 30 days gets a status comment, not a silent close.
-- Docs-only PRs need the required checks; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. **One merge owner, serial queue:** the independent reviewer agent is the only one that merges to `dev`, one PR at a time; authors leave green PRs alone. Never `--admin`, never force-push, delete a branch only after its PR merged.
+- Docs-only PRs need the required checks; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. **One merge owner, merge queue:** the independent reviewer agent is the only one that merges to `dev`, one PR at a time, through the `dev` merge queue ([`BRANCHING.md`](BRANCHING.md)); authors leave green PRs alone. Never `--admin`, never force-push, delete a branch only after its PR merged.
 
 ## Branches
 
@@ -86,10 +86,13 @@ Dependabot security updates, secret scanning with push protection; rulesets
 protecting `dev` and `main` (required checks `dco`, `verifica`, `accettazione`,
 `install`, `collegamenti`, `strumenti`, merge commits only, no force-push, no
 deletion) and tags. Settings changed 2026-12-01 by the owner's decision: squash and rebase merges
-off (merge commits only), auto-merge allowed, Discussions on. Added by the
-automation PR (#1146): Dependabot version updates, Scorecard, close-on-merge to
-`dev`, release-notes categories. CodeQL runs through GitHub's default setup
-(weekly, `main`); moving it to an advanced workflow that also scans `dev` means
-disabling default setup first. The merge queue for `dev` is enabled after #1146
-merges; this file is updated when it is. Settings and automation changes are the
-owner's call and are proposed in the OSS milestone, not made by a slice.
+off (merge commits only), auto-merge allowed, Discussions on, and a second
+ruleset `dev merge queue` (merge method `merge`, concurrency 1, all-green
+grouping; the existing ruleset and `main` are unchanged). Added by PR #1146:
+Dependabot version updates, Scorecard, close-on-merge to `dev`, release-notes
+categories. **CodeQL** still runs through GitHub's default setup (weekly,
+`main`): moving to an advanced workflow that also scans `dev` is decided but
+blocked, because the Actions allowlist permits only `actions/checkout` and
+`actions/setup-node` (the same blocks `scorecard.yml` and any `codeql.yml`).
+Settings and automation changes are the owner's call and are proposed in the
+OSS milestone, not made by a slice.
