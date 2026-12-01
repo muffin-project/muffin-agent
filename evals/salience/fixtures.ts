@@ -15,6 +15,10 @@ export const MORNING = new Date('2026-12-02T07:30:00+01:00');
 export const ROUTINE_GOAL =
   'Ogni mattina scrivi per l’owner un titolo comico e assurdo per la sua giornata, una riga sola.';
 
+/** Un promemoria che l'owner ha chiesto lui: non è un rituale facoltativo. */
+export const REMINDER_GOAL =
+  'Ogni mattina alle 7:30 ricordami di prendere la pillola della pressione.';
+
 const at = (iso: string): string => new Date(iso).toISOString();
 
 /**
