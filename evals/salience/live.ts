@@ -59,6 +59,7 @@ async function judgeJson(prompt: string): Promise<Record<string, unknown> | null
       const res = await fetch(`${BASE}/chat/completions`, {
         method: 'POST',
         headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json', ...HEADERS },
+        signal: AbortSignal.timeout(90_000),
         body: JSON.stringify({
           model: JUDGE,
           temperature: 0,
@@ -123,8 +124,12 @@ async function arm(scenario: Scenario, withEvents: boolean): Promise<Row[]> {
     const provider = new OpenAICompatProvider(KEY as string, BASE, HEADERS);
     const r = buildRoutine(scenario.setup, { channel: 'cli' }, provider, { model: MODEL });
     if (!withEvents) r.deps.memory = { store: hideEvents(r.store), recall: { store: r.store } };
+    const started = Date.now();
     const outcome = await r.go();
     const text = 'text' in outcome ? outcome.text.trim() : '';
+    process.stderr.write(
+      `${scenario.id}/${withEvents ? 'con' : 'senza'} #${i + 1}: ${Date.now() - started} ms, ${text.length} caratteri\n`,
+    );
     const verdict = await judgeJson(
       `${scenario.context}\n\nMessaggio inviato dalla routine:\n«${text}»\n\n${scenario.rubric}`,
     );
