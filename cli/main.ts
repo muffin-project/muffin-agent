@@ -79,6 +79,7 @@ import {
   probeLocalRuntime,
 } from './onboarding.js';
 import { cmdOrientamento } from './orientamento.js';
+import { cmdProgetto } from './progetto.js';
 import { promptLine, promptSecret, resolveSecretInput, secretStoreHint } from './prompt.js';
 import { cmdPromptShow, cmdPromptVersion, PROMPT_USAGE } from './prompt-show.js';
 import { runRepl } from './repl.js';
@@ -207,6 +208,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdConfig(paths().home, rest);
     case 'workspace':
       return cmdWorkspace(paths().home, rest);
+    case 'progetto':
+      return cmdProgetto(paths().home, rest);
     case 'chatgpt':
       return cmdChatGPT(paths().home, rest, { out: (line) => process.stdout.write(`${line}\n`) });
     case 'model': {

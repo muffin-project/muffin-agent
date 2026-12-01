@@ -41,6 +41,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     subcommands: ['set', 'clear'],
   },
   {
+    name: 'progetto',
+    summary: 'concede a Muffin cartelle da leggere o modificare',
+    audience: 'owner',
+    primary: true,
+    subcommands: ['aggiungi', 'home', 'revoca'],
+  },
+  {
     name: 'surface',
     summary: 'collega e gestisce Telegram e le altre superfici',
     audience: 'owner',
