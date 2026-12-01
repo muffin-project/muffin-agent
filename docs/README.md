@@ -6,6 +6,7 @@ Start here when you do not already know Muffin:
 - [Install](user/INSTALL.md) — install, update and rollback.
 - [Providers](user/PROVIDERS.md) — connect providers and select main/light models.
 - [Workspace](user/WORKSPACE.md) — declare the project a turn may read and write.
+- [Routines and recent events](user/ROUTINES-AND-RECENT-EVENTS.md) — what a routine knows about what happened lately, its size and the opt-in typed signals.
 - [Architecture](architecture/ARCHITECTURE.md) — present semantic shape.
 - [Security](architecture/SECURITY.md) — current trust and authority boundaries.
 - [Contributing](../CONTRIBUTING.md) — contribution rules and inbound agreement.

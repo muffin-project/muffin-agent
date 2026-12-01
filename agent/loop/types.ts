@@ -1,6 +1,7 @@
 import type { ApprovalStore } from '../../core/approvals/store.js';
 import type { ShadowJudge } from '../../core/judgment/shadow.js';
 import type { RecallDeps } from '../../core/memory/recall.js';
+import type { RecentEventsLimits, SignalAnnotator } from '../../core/memory/recent-events.js';
 import type { MemoryStore } from '../../core/memory/store.js';
 import type {
   CapabilityDecl,
@@ -671,6 +672,14 @@ export type LoopDeps = {
    * verso del degrado è perdere dati di calibrazione, non sicurezza.
    */
   judgment?: ShadowJudge | undefined;
+  /**
+   * Segnali tipizzati sugli eventi recenti importanti, per le routine che
+   * parlano all'owner (`agent/loop/routine-context.ts`). Opzionale e spento
+   * per assenza: senza, il blocco degli eventi esce comunque, senza stime.
+   */
+  eventSignals?: SignalAnnotator | undefined;
+  /** Dimensione del blocco degli eventi recenti (`recentEvents` della configurazione). */
+  recentEvents?: RecentEventsLimits | undefined;
   /**
    * Bills a model call and returns what it cost. Absent in tests; absent in
    * production means the caps are decorative, which is why `doctor` reports it.

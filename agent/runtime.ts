@@ -33,6 +33,7 @@ import { makeEmbedder } from '../core/memory/embed.js';
 import { ingestPending } from '../core/memory/ingest.js';
 import { sweepDuplicates } from '../core/memory/maintenance.js';
 import type { RecallDeps } from '../core/memory/recall.js';
+import { makeSignalAnnotator, type SignalAnnotator } from '../core/memory/recent-events.js';
 import { LlmReranker } from '../core/memory/rerank.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
@@ -1172,6 +1173,7 @@ export function buildRuntime(
    */
   const judgmentNotes: string[] = [];
   let judgment: ShadowJudge | undefined;
+  let eventSignals: SignalAnnotator | undefined;
   if (config.judgment !== undefined) {
     const chiave = (() => {
       try {
@@ -1185,22 +1187,36 @@ export function buildRuntime(
         '! system one: config presente ma il segreto manca — nessun giudizio shadow',
       );
     } else {
+      const port = new TypeSafePort({
+        apiKey: chiave,
+        ...(config.judgment.baseUrl === undefined ? {} : { baseUrl: config.judgment.baseUrl }),
+        ...(config.judgment.model === undefined ? {} : { model: config.judgment.model }),
+        ...(config.judgment.timeoutMs === undefined
+          ? {}
+          : { timeoutMs: config.judgment.timeoutMs }),
+        ...(config.judgment.maxRetries === undefined
+          ? {}
+          : { maxRetries: config.judgment.maxRetries }),
+      });
       judgment = makeShadowJudge({
-        port: new TypeSafePort({
-          apiKey: chiave,
-          ...(config.judgment.baseUrl === undefined ? {} : { baseUrl: config.judgment.baseUrl }),
-          ...(config.judgment.model === undefined ? {} : { model: config.judgment.model }),
-          ...(config.judgment.timeoutMs === undefined
-            ? {}
-            : { timeoutMs: config.judgment.timeoutMs }),
-          ...(config.judgment.maxRetries === undefined
-            ? {}
-            : { maxRetries: config.judgment.maxRetries }),
-        }),
+        port,
         store: new JudgmentStore(db),
         tracer,
         log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
       });
+      // Acceso a parte (`judgment.eventSignals`): manda frasi della memoria, non
+      // comandi di shell. Stesso provider, stessa chiave, stesso confine.
+      if (config.judgment.eventSignals === true) {
+        eventSignals = makeSignalAnnotator({
+          store: memoryStore,
+          port,
+          limits: config.recentEvents,
+          onFailure: (detail) =>
+            (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+              `system one: segnali degli eventi non disponibili (${detail}) — la routine procede senza stime`,
+            ),
+        });
+      }
     }
   }
 
@@ -1629,6 +1645,8 @@ export function buildRuntime(
       // System One in shadow (issue #740 fase 1): presente solo quando la
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
+      ...(eventSignals === undefined ? {} : { eventSignals }),
+      ...(config.recentEvents === undefined ? {} : { recentEvents: config.recentEvents }),
       /**
        * L'instradatore, e il fatto che sia qui e non su una superficie è la
        * proprietà: chi chiede è **la superficie da cui il turno è arrivato**,
