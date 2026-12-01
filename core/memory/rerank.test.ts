@@ -1,13 +1,13 @@
 import { describe, expect, it } from 'vitest';
+import { DEFAULT_COOLDOWN_MS, failoverReason } from '../../agent/providers/chain.js';
 import {
   type ChatCall,
   type ChatResult,
   type Provider,
   ProviderError,
 } from '../../agent/providers/types.js';
-import type { RecallItem } from './recall.js';
-import { DEFAULT_COOLDOWN_MS, failoverReason } from '../../agent/providers/chain.js';
 import { AuxiliaryHealth } from '../config/auxiliary.js';
+import type { RecallItem } from './recall.js';
 import { GuardedReranker, LlmReranker, RERANK_MIN_CANDIDATES } from './rerank.js';
 
 class Scripted implements Provider {

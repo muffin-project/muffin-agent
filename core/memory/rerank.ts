@@ -1,7 +1,7 @@
-import type { FailoverReason } from '../config/provider-chain.js';
 import type { Provider } from '../../agent/providers/types.js';
 import { REASONING_HEADROOM } from '../../agent/providers/types.js';
 import type { AuxiliaryHealth } from '../config/auxiliary.js';
+import type { FailoverReason } from '../config/provider-chain.js';
 import type { RecallItem } from './recall.js';
 import { fence } from './spotlight.js';
 
