@@ -42,6 +42,7 @@ import { createDecide } from '../core/policy/decide.js';
 import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
@@ -821,10 +822,18 @@ export function buildRuntime(
   const checkpointer = openCheckpointer(p.checkpoints, workspace);
   const guards = mandatoryGuards(home, workspace);
   const denyRead = [...guards.denyRead, ...(opts.extraDenyRead ?? [])];
+  // I progetti concessi dall'owner (ADR-0117, F1): un registro nella casa che
+  // nessun turno può scrivere, riletto a ogni chiamata dal confine dei tool
+  // file — una revoca vale dal comando successivo, senza riavviare il gateway.
+  const projects = ProjectRegistry.forHome(home);
   const scope: FsScope = {
     root: workspace,
     denyWrite: guards.denyWrite,
     denyRead,
+    rootsDeny: projects.hardDeny(),
+    get roots() {
+      return projects.scopeRoots();
+    },
   };
   /**
    * Ogni capacità spenta o tagliata a questo assemblaggio, riempito via `push`
