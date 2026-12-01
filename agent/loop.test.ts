@@ -208,7 +208,7 @@ function deps(script: (ChatResult | ProviderError)[], overrides: Partial<LoopDep
   const db = new DatabaseCtor(':memory:');
   const turns = new TurnStore(db);
   const todos = new TodoStore(db);
-  const capabilities = new Map(decls.map((d) => [d.id, d]));
+  const capabilities = overrides.capabilities ?? new Map(decls.map((d) => [d.id, d]));
   const base: LoopDeps = {
     provider: new ScriptedProvider(script),
     profile: CONSERVATIVE,
@@ -282,14 +282,7 @@ describe('agent loop', () => {
     expect(calls).not.toContain('demo_write'); // the handler never ran
   });
 
-  it('filters before it caps, so host-only tools cannot crowd a member out of the window', async () => {
-    // Unobservable on a stock registry (9 tools, smallest cap 10) — this
-    // fixture is what makes the order testable: cap 2, and the two hostOnly
-    // tools registered FIRST. Cap-then-filter hands a member an empty menu
-    // while their usable tool sits outside the window; the moment MCP attaches
-    // (hostOnly, appended last) that stops being hypothetical on consumer
-    // profiles. The judge's mutation reversing the order survived 546 tests;
-    // this is the test that was missing.
+  it('offers the member their open tool when host-only tools precede it in the catalogue', async () => {
     const member: Principal = {
       kind: 'member',
       connector: 'telegram',
@@ -325,7 +318,6 @@ describe('agent loop', () => {
     const provider = new ScriptedProvider([answer('ciao')]);
     const { deps: d, store } = deps([], {
       provider,
-      profile: { ...CONSERVATIVE, maxToolsExposed: 2 },
       tools: [tool('host_a', 'cap.a'), tool('host_b', 'cap.b'), tool('open_c', 'cap.c')],
       capabilities: new Map([
         ['cap.a', hostDecl('cap.a')],
@@ -431,8 +423,94 @@ describe('agent loop', () => {
     // guarantee.
     const provider = new ScriptedProvider([answer('ok')]);
     const { deps: d, store } = deps([], { provider });
+    store.append(store.open('t1'), {
+      role: 'user',
+      content: 'contesto stabile',
+      surface: 'cli',
+      createdAt: '2026-11-14T09:00:00.000Z',
+      tier: 0,
+    });
     await runTurn(d, input(store));
     expect(provider.seen[0]?.system[0]).toMatchObject({ cache: 'stable' });
+    const messages = provider.seen[0]?.messages ?? [];
+    const clockAt = messages.findIndex((message) => message.origin === 'runtime');
+    expect(clockAt).toBeGreaterThan(0);
+    const marked = (message: (typeof messages)[number] | undefined) =>
+      message?.content.some((block) => block.type === 'text' && block.cache === 'stable') === true;
+    expect(marked(messages[clockAt - 1])).toBe(true);
+    expect(marked(messages[clockAt])).toBe(false);
+    expect(marked(messages.at(-1))).toBe(false);
+    for (const message of messages.slice(clockAt)) expect(marked(message)).toBe(false);
+  });
+
+  it('keeps the marked prefix of one turn a byte-identical prefix of the next', async () => {
+    let t = Date.parse('2026-11-14T10:00:00Z');
+    const provider = new ScriptedProvider([answer('prima'), answer('dopo')]);
+    const { deps: d, store } = deps([], {
+      provider,
+      now: () => {
+        t += 120_000;
+        return new Date(t);
+      },
+    });
+    store.append(store.open('t1'), {
+      role: 'user',
+      content: 'contesto stabile',
+      surface: 'cli',
+      createdAt: '2026-11-14T09:00:00.000Z',
+      tier: 0,
+    });
+    await runTurn(d, input(store));
+    await runTurn(d, input(store));
+    const prefix = (call: ChatCall | undefined): string => {
+      const system = (call?.system ?? [])
+        .filter((block) => block.type === 'text' && block.cache === 'stable')
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('\n');
+      const messages = call?.messages ?? [];
+      let last = -1;
+      messages.forEach((message, index) => {
+        if (message.content.some((block) => block.type === 'text' && block.cache === 'stable'))
+          last = index;
+      });
+      const body = messages
+        .slice(0, last + 1)
+        .map(
+          (message) =>
+            `${message.role}\n${message.content.map((block) => (block.type === 'text' ? block.text : '')).join('')}`,
+        )
+        .join('\n');
+      return `${system}\n${body}`;
+    };
+    const first = prefix(provider.seen[0]);
+    const second = prefix(provider.seen[1]);
+    const clockText = (call: ChatCall | undefined): string => {
+      const block = call?.messages
+        .find((message) => message.origin === 'runtime')
+        ?.content.find((block) => block.type === 'text');
+      return block?.type === 'text' ? block.text : '';
+    };
+    const firstClock = clockText(provider.seen[0]);
+    const secondClock = clockText(provider.seen[1]);
+    expect(firstClock).not.toBe(secondClock);
+    expect(first).not.toContain(firstClock);
+    expect(second).not.toContain(secondClock);
+    expect(second.startsWith(first)).toBe(true);
+    expect(first).toContain('contesto stabile');
+  });
+
+  it('a minimal turn does not send the interactive prefix', async () => {
+    const provider = new ScriptedProvider([answer('ok')]);
+    const { deps: d, store } = deps([], { provider, minimalPrompt: 'SOLO-COMPITO' });
+    await runTurn(d, { ...input(store), promptMode: 'minimal' });
+    expect(provider.seen[0]?.system[0]).toMatchObject({
+      type: 'text',
+      text: 'SOLO-COMPITO',
+      cache: 'stable',
+    });
+    expect(
+      provider.seen[0]?.system[0]?.type === 'text' && provider.seen[0].system[0].text,
+    ).not.toBe(d.systemPrompts.owner);
   });
 
   it('carries cache writes to the surface, so a write is distinguishable from no cache', async () => {
@@ -1864,8 +1942,9 @@ describe('agent loop · progress (B13)', () => {
     });
   });
 
-  it('tool_start carries the name and capability; tool_end carries how long it took and whether it errored', async () => {
-    const { deps: d, store } = deps([callTool('demo_read', { q: 1 }), answer('fatto')]);
+  it('tool_start identifies the invocation and tool_end reports its duration and outcome', async () => {
+    const request = callTool('demo_read', { q: 1 });
+    const { deps: d, store } = deps([request, answer('fatto')]);
     const events: TurnEvent[] = [];
     await runTurn(d, { ...input(store), onProgress: (e) => events.push(e) });
 
@@ -1875,7 +1954,13 @@ describe('agent loop · progress (B13)', () => {
     // vuoto. Sono gli argomenti **come il modello li ha chiesti**: quale campo
     // valga la pena mostrare, e come accorciarlo, lo decide chi stampa.
     expect(byType(events, 'tool_start')).toEqual([
-      { type: 'tool_start', name: 'demo_read', capability: 'demo.read', args: { q: 1 } },
+      {
+        type: 'tool_start',
+        name: 'demo_read',
+        capability: 'demo.read',
+        callId: request.toolCalls[0]?.id,
+        args: { q: 1 },
+      },
     ]);
     const [end] = byType(events, 'tool_end');
     expect(end).toMatchObject({

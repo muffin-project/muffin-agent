@@ -80,6 +80,15 @@ for, what it will do to your machine, and how to undo it.
 runtime data home and changes nothing on the machine — useful before an install
 and for scripts that need to know where things will land.
 
+## Receiving the result of background work
+
+A result of background work goes back to the conversation that asked. A request
+from the terminal (`muffin`, or `muffin run` forwarded to the gateway) cannot
+receive messages after it exits, so its result goes to your primary messaging
+surface (`surfaces.default`, set with `muffin surface default`), in your own
+paired chat there and nowhere else. If the primary surface is the terminal or
+none is connected, Muffin reports that no job was created.
+
 ## What it does, in order
 
 | Step | What ends up where |
@@ -90,7 +99,7 @@ and for scripts that need to know where things will land.
 | Source | `~/.local/share/muffin/src` — a real git checkout, cloned from the channel you asked for |
 | Build | `npm ci` in that checkout, producing `dist/` |
 | Command | `~/.local/bin/muffin` → a symlink into that build |
-| Setup | `muffin init` — creates `~/.muffin`, stores your key `0600`, seals the root of trust |
+| Setup | `muffin init` — creates `~/.muffin`, connects OpenRouter (OAuth or a key) or another API key `0600`, seals the root of trust |
 | Supervisor | `muffin gateway install --write --start` — writes the user unit, loads it, enables linger where applicable |
 
 For a personal install, Muffin's files stay in your home except for optional
@@ -99,6 +108,11 @@ packages and the command shim in `/usr/local/bin`; the service account and
 program are under `/var/lib/muffin`. If passwordless `sudo` is not available on
 Linux the personal installer prints the one package-manager line it cannot
 perform and continues where it safely can.
+
+Text setup for Telegram and Discord can finish before the local voice model is
+present. Muffin prepares that model on the first attachment that needs local
+transcription. That attachment may take longer while the model downloads. Run
+`muffin doctor` to see whether the local transcription tools are available.
 
 ## Linux shell containment
 
@@ -205,12 +219,14 @@ So code lives under `~/.local/share/muffin` and data under `~/.muffin`. See
 
 ## Your API key never travels through argv or the environment
 
-`muffin init` reads the key from **stdin** and refuses both `--api-key <value>`
+`muffin init` reads a pasted key from **stdin** and refuses both `--api-key <value>`
 and `MUFFIN_API_KEY` by name: a value in `argv` is in your shell history and in
 every `ps` on the box, and one in the environment is readable from `/proc` and
 inherited by every child process. On a terminal the bootstrap restores the
-controlling terminal to `install.sh`, which lets `init` ask you with a masked
-prompt. Scripted/headless, point the canonical installer at a file:
+controlling terminal to `install.sh`. Init then recommends OpenRouter OAuth
+(browser, or a pasted code on SSH). Pasting a key is the fallback, and an
+empty Enter must be confirmed. Anthropic stays a Console API key. Scripted/headless,
+point the canonical installer at a file:
 
 ```bash
 MUFFIN_API_KEY_FILE=/run/secrets/muffin-key sh install.sh
@@ -318,6 +334,29 @@ New values entered through an owner-facing capability setup are stored in the
 persistent secret location; the old `--persist` spelling remains a compatibility
 no-op. `muffin uninstall` names a persistent key it leaves behind so it is never
 surprising.
+
+## When a lock is dated in the future
+
+A clock that steps forward and then back can leave a lock stamp ahead of the
+wall clock. `heldBy` does not treat that stamp as expired, and there is no
+tolerance on it. While the holder still reads as alive, the claim does not
+time out.
+
+`muffin doctor` warns when that happens on the gateway lock, the send lock,
+the memory-ingest lock, or a running turn. The line names the holder, how far
+ahead the stamp is, that a clock step is the likely cause, and what to do.
+
+`muffin gateway unlock` prints the gateway claim it would release and writes
+nothing. `muffin gateway unlock --confirm` releases that claim only when the
+holder's incarnation is not locked by a live process. It refuses a live
+holder. Stop that process with `muffin gateway stop`. The command logs the
+pid, holder id and stamp it removed. It does not clear a turn or a send lock;
+those are reclaimed once the holder is no longer alive.
+
+A `gateway_lock` that has no `holder_id` column is not cleared, not even from
+the pid. Unlock refuses and names the reason. Starting a current build adds
+the column when the gateway opens the database; the clear then matches that
+holder id, so a claim taken between the check and the write is left in place.
 
 ## How this page stays true
 

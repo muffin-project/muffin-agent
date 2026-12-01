@@ -260,14 +260,14 @@ things until 2026-09-06:
   budget gate, and the fail-safe that *queues* a high-risk request from an
   autonomous `system`/`agent` principal instead of auto-approving it.
 - **`hardened` no longer skips one.** The `hardened && owner && taint === 0`
-  auto-allow is gone: `muffin rot harden` answers "who may rewrite the rules",
-  not "can this command be undone".
+  auto-allow is gone. OS hardening and effect approval are separate questions.
 
-Egress is a separate authority and is untouched by this: model-composed bytes
-riding out in a URL's query or fragment still ask the owner and refuse every
-other principal (ADR-0071), and a search's text answers to its own ceiling
-(ADR-0072). Both remain sources of an `ask` that has nothing to do with the
-rule above.
+Egress has its own checks. Above the parameter ceiling, a web-read URL with
+a path, userinfo, query or fragment needs approval unless the whole URL came
+from the sender's own words or an open-web read or search result (ADR-0090).
+The loop applies this rule to the authored portion of the current message,
+including a non-forwarded caption. Forwarded and quoted material stays
+available as context. Search text follows its own ceiling (ADR-0072).
 
 ### What the ceiling does above it (ADR-0075)
 
@@ -690,7 +690,11 @@ Three properties of this split are load-bearing:
   runs (`doctor`, which verifies, prints the reason). The gateway control
   socket and pointer file (#638) remain deny-listed as defence in depth and
   because the deny is what covers macOS, where Seatbelt blocks Unix sockets
-  by default. The gateway socket path and long-home fallback path (hashed
+  by default. ADR-0106 does not add a second socket or a second authority.
+  When an ephemeral `muffin run` holds the same claim, it binds this same
+  path under the same filesystem ACL; `mode` is not a capability, and the
+  deny-list does not grow a path for it. That holder is not implemented yet.
+  The gateway socket path and long-home fallback path (hashed
   socket under Node's configured temp root plus `gateway.sock.path`) are
   deny-listed. The
   fallback resolves that root and fails closed unless each ancestor is owned
@@ -814,10 +818,13 @@ hook-path deny remains in force.
 Before shell execution, `SandboxExecutor` tests the real `SandboxManager` path
 with ordinary writes, nested `git init`/`git add`, every active hook name in
 a newly-created `nested/.git/hooks`, a hardlink install, a write through a
-pre-existing hooks symlink, and a rename into place. Linux uses Git's default
-templates, so `*.sample` files must remain writable; macOS uses an empty
-template because Seatbelt denies writes anywhere under the hook directory. If
-any gated hook install succeeds, the sandbox reports `git_hooks_unprotected`
+pre-existing hooks symlink, and a rename into place. The custom template's
+`pre-commit.sample` and the nested index must remain writable. If macOS
+finds Apple's `/usr/bin/git` shim on PATH, the witness resolves the selected
+Git executable before entering Seatbelt. This keeps the developer-directory
+selector outside the contained command's read scope; the same hook and file
+checks still run inside Seatbelt. If any gated hook install succeeds, the
+sandbox reports `git_hooks_unprotected`
 and refuses the caller's command. The production `shell_run_write` wiring test
 also checks `fsmonitor-watchmanv2` and the existing top-level hook deny.
 Ubuntu hosts without the matching profile therefore lose shell execution
@@ -836,12 +843,43 @@ and direct installs have no such carve-out.
 This claim covers direct active hook filenames under a real `.git/hooks`
 directory, hardlink installs, writes through pre-existing symlinks, and
 renames into place. Git's `core.hooksPath` or a Git directory outside the
-worktree remain owned by #657. The mid-command symlink replacement is the
+worktree are outside this claim. The mid-command symlink replacement is the
 remaining #865 residual: attempted and recorded by the self-test and the
 wiring test on every platform, denied on none, tracked openly rather than
 claimed. The
 decision and test scope are recorded in
 `docs/evidence/shell-nested-git-hook-protection-2026-10-07.md`.
+
+### 9.4 Command-bearing Git attributes (#657)
+
+A workspace `.gitattributes` write must not turn pre-existing trusted-host
+Git configuration into an execution channel. Ordinary attributes stay
+writable: `text`, `eol`, boolean `diff`/`merge`, comments, and any
+`filter`/`diff`/`merge` name that does not resolve to a command.
+`fs_write`/`fs_edit` deny a **new** assignment only when that name already
+has a command (`filter.*.clean`/`smudge`/`process`, `diff.*.command`/`textconv`,
+`merge.*.driver`) in local, global, or system config, including includes.
+An existing line that names such a driver can stay while other attributes
+change, so a repository that already uses LFS is not frozen.
+
+Sandbox Git does not inherit global or system config
+(`GIT_CONFIG_GLOBAL`/`GIT_CONFIG_SYSTEM` = `/dev/null` in
+`SandboxExecutor.childEnv`). Repo-local config still applies there. A later
+`git add` under that env does not run a global or system clean filter,
+including a re-add after an earlier command that did. `git config --get`
+and that `git add` agree. A `git rm --cached` that still sees the global
+config does run the clean filter; that execution is the non-sterile
+command, not the re-add.
+
+Still open: `shell_run_write` can plant `filter=`/`diff=`/`merge=` lines the
+filesystem gate never sees; a later Git command outside the sandbox, using
+the owner's global and system config, will run them. `core.attributesFile`
+can name another workspace file, and a write to that path is not gated.
+Attribute macros whose definition is not in the written file
+(`[attr]evil filter=…` in another attributes file, then `*.txt evil`) are
+not classified. A driver configured only after the write is not visible at
+the gate. Repo-local drivers still run for sandbox Git when the activating
+line was planted outside `fs_write` / `fs_edit`.
 
 Process inspection should expose only the information required by the declared
 capability; command-line arguments are particularly sensitive because they may
@@ -898,29 +936,39 @@ execution.
 Delivery is an effect with its own uncertainty: completed computation and
 definitely delivered output are different facts.
 
+New deferred shell approvals whose argument payload survives checkpoint redaction
+bind the original invocation to the canonical workspace and working directory. On wake, the current kernel rules
+on that call, and one transaction consumes the consent and records the effect
+intent under the active turn claim. Only then can the existing contained
+executor run it. The original tool result is recovered from the journal when
+available. A consumed approval with an unfinished intent yields an uncertain
+result instead of invoking the shell again.
+[ADR-0109](../decisions/0109-resume-the-exact-approved-shell-call.md).
+
 For remote Nodes the same effect semantics cross the protocol. Lost connection
 after `started` but before outcome must remain uncertain; it must not become
 "never happened" merely because the Home did not receive the final frame.
 
 ## 12. Root of Trust
 
-**In two questions, before the formal prose** — because "root of trust",
-"seal", "safe mode" and "harden" are really the answer to only two questions,
-and `muffin doctor` (`cli/doctor.ts`) has to say it in these terms, not the
-four below, before it says anything else:
+**In two questions:**
 
 1. *Has anything touched these files?* If yes, and nobody confirmed it, Muffin
    restricts itself rather than trust a file it cannot vouch for — that is
    "safe mode". `reseal` is the owner saying "I changed that file on purpose;
    take the new version as true" — only he can say it, because that is exactly
    what distinguishes his edit from an intrusion.
-2. *Can anything touch these files?* Today, in `single-user`, Muffin
-   *detects* tampering but cannot *prevent* it, because a process running as
-   the owner can undo the read-only bits by itself. `rot harden` prints the OS
-   commands that make prevention real — it needs `sudo`, which is why it
-   prints them instead of running them. The consequence the owner feels every
-   day: without real prevention, no capability that cannot be undone can ever
-   become a silent allow — `sys.shell` always asks.
+2. *Can anything touch these files?* In `single-user`, another process running
+   as the same user can replace both rules and seal. For an existing `hardened`
+   deployment, `muffin doctor` reports the OS ownership and write-permission
+   checks separately from seal integrity. The manual `rot harden` recipe was
+   retired: it did not verify that the service could still read the seal or
+   boot after transferring ownership. The supported diagnostics are `muffin
+   doctor` and `muffin rot verify`. OS hardening does not reduce approvals.
+   Personal setup uses `muffin init` in single-user mode. The retired
+   `--hardened` flag only declared a mode and could leave an ordinary
+   installation refusing to start after an edit. Existing installations keep
+   their configured mode on rerunning setup.
 
 **A capability-setup verb (`muffin search <provider>`, `muffin mcp add
 --host`) may widen `rot/egress.json` and reseal, and that is the same act as
@@ -983,8 +1031,9 @@ the unsealed copy, so a fallback would make the seal a suggestion.
 The seal is a detection boundary, not a prevention one: in `single-user` mode
 the sealed files share the owner's OS user and permissions, so a process that
 can rewrite `config.json` can also reseal a consistent chain, and that state is
-indistinguishable from a legitimate pairing. Only `hardened` mode (`muffin rot
-harden`) puts the seal out of that process's reach.
+indistinguishable from a legitimate pairing. A `hardened` deployment needs OS
+permissions that let its runtime identity read the seal without being able to
+replace it. A config flag alone cannot provide those permissions.
 
 A detected divergence moves the runtime toward conservative behaviour until the
 owner deliberately reseals/restarts as required by the implementation.

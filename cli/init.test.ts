@@ -12,9 +12,10 @@ import {
   saveConfig,
   writeSecret,
 } from '../core/config/config.js';
-import { readDefaultsRegistry } from '../core/config/defaults-drift.js';
+import { diagnoseDefaultsDrift, readDefaultsRegistry } from '../core/config/defaults-drift.js';
 import { muffinWorkspace } from '../core/config/workspace.js';
-import { sha256 } from '../core/rot/verify.js';
+import { loadSealedBudgets } from '../core/rot/budgets.js';
+import { sha256, verify } from '../core/rot/verify.js';
 import { isSameOrNestedPath, resolveLocalHome, runInit } from './init.js';
 
 /**
@@ -105,14 +106,15 @@ describe('runInit — the defaults registry it hands `muffin doctor` (core/confi
 
   it('records the hash of every file it actually copies, matching the bytes on disk', () => {
     const dir = freshHome();
-    runInit({ home: dir, apiKey: 'sk-never-called' });
+    // `UTC` esplicito: con un fuso rilevato `budgets.json` viene personalizzato
+    // dopo la copia, e il registro tiene apposta l'hash spedito (test sotto).
+    runInit({ home: dir, apiKey: 'sk-never-called', timeZone: 'UTC' });
 
     const reg = readDefaultsRegistry(dir);
     expect(reg).not.toBeNull();
     const byPath = new Map((reg?.files ?? []).map((f) => [f.path, f.sha256]));
     for (const relPath of [
-      'persona.md',
-      'voice.md',
+      'skills/voce/SKILL.md',
       'rot/identity.md',
       'rot/policy.json',
       'rot/egress.json',
@@ -129,33 +131,109 @@ describe('runInit — the defaults registry it hands `muffin doctor` (core/confi
     const dir = freshHome();
     runInit({ home: dir, apiKey: 'sk-never-called' });
     const original = readDefaultsRegistry(dir);
-    const originalPersonaHash = original?.files.find((f) => f.path === 'persona.md')?.sha256;
-    expect(originalPersonaHash).toBeTruthy();
+    const skillPath = join(dir, 'skills', 'voce', 'SKILL.md');
+    const originalSkillHash = original?.files.find(
+      (f) => f.path === 'skills/voce/SKILL.md',
+    )?.sha256;
+    expect(originalSkillHash).toBeTruthy();
 
-    // The owner edits persona.md by hand, then runs `muffin init` again
-    // (e.g. to pick up a config fix) — WITHOUT --force. `installFile` leaves
-    // an existing file alone, so the registry must leave its entry alone too.
-    writeFileSync(paths(dir).persona, 'la mia versione, scritta a mano\n');
+    // The owner edits the voice skill by hand, then runs `muffin init` again
+    // WITHOUT --force. installTree leaves an existing file alone, so the
+    // registry must leave its entry alone too.
+    writeFileSync(skillPath, 'la mia versione, scritta a mano\n');
     runInit({ home: dir, apiKey: 'sk-never-called' });
 
     const after = readDefaultsRegistry(dir);
-    const afterPersonaHash = after?.files.find((f) => f.path === 'persona.md')?.sha256;
-    expect(afterPersonaHash).toBe(originalPersonaHash);
-    expect(afterPersonaHash).not.toBe(sha256(readFileSync(paths(dir).persona)));
+    const afterSkillHash = after?.files.find((f) => f.path === 'skills/voce/SKILL.md')?.sha256;
+    expect(afterSkillHash).toBe(originalSkillHash);
+    expect(afterSkillHash).not.toBe(sha256(readFileSync(skillPath)));
   });
 
   it('does re-stamp on `--force`, which really did overwrite the file', () => {
     const dir = freshHome();
     runInit({ home: dir, apiKey: 'sk-never-called' });
-    writeFileSync(paths(dir).persona, 'la mia versione, scritta a mano\n');
+    const skillPath = join(dir, 'skills', 'voce', 'SKILL.md');
+    writeFileSync(skillPath, 'la mia versione, scritta a mano\n');
     runInit({ home: dir, apiKey: 'sk-never-called', force: true });
 
     const reg = readDefaultsRegistry(dir);
-    const personaHash = reg?.files.find((f) => f.path === 'persona.md')?.sha256;
-    // --force overwrote persona.md back to the shipped default, and the
+    const skillHash = reg?.files.find((f) => f.path === 'skills/voce/SKILL.md')?.sha256;
+    // --force overwrote the skill back to the shipped default, and the
     // registry now records THAT content, not the hand-written one.
-    expect(personaHash).toBe(sha256(readFileSync(paths(dir).persona)));
-    expect(readFileSync(paths(dir).persona, 'utf8')).not.toContain('scritta a mano');
+    expect(skillHash).toBe(sha256(readFileSync(skillPath)));
+    expect(readFileSync(skillPath, 'utf8')).not.toContain('scritta a mano');
+  });
+});
+
+describe("runInit scrive il fuso dell'owner in rot/budgets.json (il compito che il default assegna a first-run)", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  function freshHome(): string {
+    const dir = scratchDir('muffin-init-tz-');
+    vi.stubEnv('XDG_CONFIG_HOME', join(dir, 'xdg'));
+    return dir;
+  }
+
+  const shipped = join(
+    dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'defaults',
+    'rot',
+    'budgets.json',
+  );
+  const quiet = (dir: string): { timezone?: string } =>
+    (
+      JSON.parse(readFileSync(join(paths(dir).rot, 'budgets.json'), 'utf8')) as {
+        quietHours: { timezone?: string };
+      }
+    ).quietHours;
+
+  it("una Home nuova a Roma nasce con Europe/Rome, sigillata, e il registro tiene l'hash spedito", () => {
+    const dir = freshHome();
+    // Rilevato dal processo, non passato come opzione: è il percorso di init.
+    vi.stubEnv('TZ', 'Europe/Rome');
+    const steps = runInit({ home: dir, apiKey: 'sk-never-called' });
+
+    expect(quiet(dir).timezone).toBe('Europe/Rome');
+    expect(steps.find((s) => s.name === 'timezone')?.detail).toContain('Europe/Rome');
+    // Registro = file spedito, non quello personalizzato: così `doctor` dice
+    // «modificato dall'owner» invece di proporre un `cp` che riporta UTC.
+    const reg = readDefaultsRegistry(dir);
+    expect(reg?.files.find((f) => f.path === 'rot/budgets.json')?.sha256).toBe(
+      sha256(readFileSync(shipped)),
+    );
+    // Il sigillo descrive il file com'è finito, non com'era copiato.
+    expect(verify(dir, 'single-user').ok).toBe(true);
+    // E il runtime lo legge davvero da lì.
+    expect(loadSealedBudgets(dir).quietHours.timezone).toBe('Europe/Rome');
+  });
+
+  it("subito dopo init doctor non dice «modificato dall'owner» per il fuso che ha scritto init (regressione)", () => {
+    const dir = freshHome();
+    runInit({ home: dir, apiKey: 'sk-never-called', timeZone: 'Europe/Rome' });
+    const checkout = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+    const budgets = diagnoseDefaultsDrift(dir, checkout).find((d) => d.path === 'rot/budgets.json');
+    expect(budgets?.detail).toContain('personalizzato da `muffin init` (fuso orario)');
+    expect(budgets?.detail).not.toContain("modificato dall'owner");
+    // E resta non adottabile: un `cp` riporterebbe UTC.
+    expect(budgets?.status).not.toBe('adoptable');
+    expect(budgets?.adoptCommand).toBeUndefined();
+    const entry = readDefaultsRegistry(dir)?.files.find((f) => f.path === 'rot/budgets.json');
+    expect(entry?.seededSha256).toBe(sha256(readFileSync(join(paths(dir).rot, 'budgets.json'))));
+  });
+
+  it('senza un fuso migliore del fallback resta UTC e non scrive nessun passo', () => {
+    const dir = freshHome();
+    const steps = runInit({ home: dir, apiKey: 'sk-never-called', timeZone: 'Etc/UTC' });
+    expect(quiet(dir).timezone).toBe('UTC');
+    expect(steps.some((s) => s.name === 'timezone')).toBe(false);
+  });
+
+  it("su una Home esistente non tocca il fuso che c'è già", () => {
+    const dir = freshHome();
+    runInit({ home: dir, apiKey: 'sk-never-called', timeZone: 'UTC' });
+    runInit({ home: dir, apiKey: 'sk-never-called', timeZone: 'Europe/Rome' });
+    expect(quiet(dir).timezone).toBe('UTC');
   });
 });
 
