@@ -74,6 +74,24 @@ describe('git ombra', () => {
     expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('1\n');
   });
 
+  it('un file ignorato da .gitignore (.env, dist/) si ripristina come gli altri; node_modules no', async () => {
+    const { work, store } = setup();
+    writeFileSync(join(work, '.gitignore'), '.env\ndist/\nnode_modules/\n');
+    writeFileSync(join(work, '.env'), 'CHIAVE=1\n');
+    mkdirSync(join(work, 'dist'));
+    writeFileSync(join(work, 'dist', 'out.js'), 'out\n');
+    mkdirSync(join(work, 'node_modules'));
+    writeFileSync(join(work, 'node_modules', 'd.js'), 'dep\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec' });
+    rmSync(join(work, '.env'));
+    rmSync(join(work, 'dist'), { recursive: true });
+    rmSync(join(work, 'node_modules'), { recursive: true });
+    await store.restore('t', 'annulla-t');
+    expect(readFileSync(join(work, '.env'), 'utf8')).toBe('CHIAVE=1\n');
+    expect(readFileSync(join(work, 'dist', 'out.js'), 'utf8')).toBe('out\n');
+    expect(existsSync(join(work, 'node_modules'))).toBe(false);
+  });
+
   it('non tocca il repo dell’owner e nessun suo hook gira', async () => {
     const { work, store } = setup();
     mkdirSync(join(work, '.git', 'hooks'), { recursive: true });

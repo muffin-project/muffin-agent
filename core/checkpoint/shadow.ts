@@ -34,7 +34,8 @@ import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
  * non girano mai da qui, e il `.git` dell'owner non viene letto né scritto.
  *
  * **Limiti dichiarati, mai silenziosi.** Un file oltre `maxFileBytes` non entra
- * nel checkpoint (e il risultato lo dice); un workspace oltre `maxTotalBytes` o
+ * nel checkpoint (e il risultato lo dice); il `.gitignore` del workspace **non**
+ * conta (un comando che cancella `.env` si disfa come uno che cancella `src/`); un workspace oltre `maxTotalBytes` o
  * `maxFiles` non si fotografa affatto (`ok: false`, `too_large`) invece di
  * riempire il disco. Fuori restano `.git`, `node_modules`, e i repo annidati
  * sono un gitlink (il loro contenuto non è coperto: è il lavoro di S7).
@@ -93,10 +94,6 @@ function projectId(realRoot: string): string {
 /** Un nome di turno diventa un componente di ref sicuro. */
 function refName(turnId: string): string {
   return turnId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
-}
-
-function escapeGitignore(path: string): string {
-  return `/${path.replace(/[\\*?[\]]/g, (c) => `\\${c}`).replace(/^([#!])/, '\\$1')}`;
 }
 
 export type GitRunner = (
@@ -317,16 +314,40 @@ export class CheckpointStore {
         reason: 'too_large',
         detail: `workspace oltre ${Math.round(this.limits.maxTotalBytes / 1024 / 1024)} MB`,
       };
-    writeFileSync(
-      join(this.gitDir, 'info', 'exclude'),
-      `${[...ALWAYS_EXCLUDED.map((n) => n), ...scan.big.map(escapeGitignore)].join('\n')}\n`,
-    );
+    // Né il `.gitignore` del workspace né altro decide cosa entra: un comando
+    // che cancella `.env` o `dist/` (ignorati) deve poter essere disfatto come
+    // uno che cancella `src/`. Quindi `add -f`, e i soli esclusi sono quelli
+    // nominati qui — per pathspec, che `-f` non scavalca, e non per
+    // `info/exclude`, che `-f` scavalcherebbe.
+    const bigSpecs = scan.big.map((f) => `:(exclude,literal)${f}`);
+    const pathspecs = [
+      '.',
+      ...ALWAYS_EXCLUDED.map((n) => `:(exclude,glob)**/${n}/**`),
+      ...bigSpecs,
+    ];
+    const specFile = join(this.dir, 'pathspec');
+    writeFileSync(specFile, `${pathspecs.join('\0')}\0`);
     // Un file già tracciato che ha superato il tetto esce dall'indice.
     if (scan.big.length > 0) {
-      const rm = await this.git(['rm', '--cached', '-q', '--ignore-unmatch', '--', ...scan.big]);
+      const bigFile = join(this.dir, 'pathspec-big');
+      writeFileSync(bigFile, `${scan.big.map((f) => `:(literal)${f}`).join('\0')}\0`);
+      const rm = await this.git([
+        'rm',
+        '--cached',
+        '-q',
+        '--ignore-unmatch',
+        `--pathspec-from-file=${bigFile}`,
+        '--pathspec-file-nul',
+      ]);
       if (rm.code !== 0) return failed(rm.stderr, rm.code);
     }
-    const add = await this.git(['add', '-A', '--', '.']);
+    const add = await this.git([
+      'add',
+      '-A',
+      '-f',
+      `--pathspec-from-file=${specFile}`,
+      '--pathspec-file-nul',
+    ]);
     if (add.code !== 0) return failed(add.stderr, add.code);
     const tree = await this.git(['write-tree']);
     if (tree.code !== 0) return failed(tree.stderr, tree.code);
