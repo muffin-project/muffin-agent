@@ -1,0 +1,39 @@
+# Version updates (security updates are a repository setting and keep working).
+# PRs go to `dev`, the integration branch (docs/development/BRANCHING.md); one
+# grouped PR per ecosystem per week keeps the review load small.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+      - javascript
+    commit-message:
+      prefix: "build(deps)"
+    groups:
+      npm-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+      npm-major:
+        update-types:
+          - major
+
+  - package-ecosystem: github-actions
+    directory: /
+    target-branch: dev
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    commit-message:
+      prefix: "build(ci)"
+    groups:
+      github-actions:
+        patterns:
+          - "*"
