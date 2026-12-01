@@ -24,3 +24,12 @@ describe('/stato è cablato su ogni superficie che esegue comandi', () => {
     });
   }
 });
+
+describe('il contatore sul bordo del prompt (ADR-0118 U4)', () => {
+  it("repl.ts mette footerCounter(collectActivity(...)) nell'etichetta della textzone", () => {
+    const src = readFileSync(join(CLI, 'repl.ts'), 'utf8');
+    expect(src).toMatch(
+      /etichetta: style\.dim\([\s\S]*footerCounter\(collectActivity\(runtime\.db/,
+    );
+  });
+});
