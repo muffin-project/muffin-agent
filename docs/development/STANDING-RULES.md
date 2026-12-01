@@ -80,6 +80,13 @@ or bypass a gate; if one fails, fix the cause.
   up-to-date rule. GitHub's merge queue is the long-term mechanism (a proposal,
   not enabled).
 
+- **External contributors (owner decision 2026-12-01).** Agents may reply to
+  external contributors on GitHub for triage and PR status (what blocks a PR,
+  how to update a branch, whether a claim is still live). They ask the owner
+  first before any rejection, closing a contributor's PR or issue, or anything
+  sensitive (security, licensing or DCO questions, conduct, money, a promise
+  about direction). Replies are polite, in English, and say what happens next.
+
 ## 7. Git hygiene
 
 - Work from a fresh standalone clone, not a shared or reused worktree; unset

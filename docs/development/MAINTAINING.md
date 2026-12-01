@@ -42,6 +42,7 @@ close real intent.
 
 - A PR states one claim (template), links its issue (`Closes #N` or `Refs #N`) and updates `PLAN.md` when it lands a slice.
 - **Closing keywords act only on the default branch.** PRs here merge into `dev`, so after the merge close the issue by hand, with a link to the merge, until automation does it.
+- Agents may answer external contributors for triage and PR status; ask the owner before a rejection, closing a contributor's PR or anything sensitive ([`STANDING-RULES.md`](STANDING-RULES.md) §6).
 - A PR from an external contributor needs a DCO sign-off ([`CONTRIBUTING.md`](../../CONTRIBUTING.md)); answer it or say what blocks it. A draft with no activity for 30 days gets a status comment, not a silent close.
 - Docs-only PRs need the required checks; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. **One merge owner, serial queue:** the independent reviewer agent is the only one that merges to `dev`, one PR at a time; authors leave green PRs alone. Never `--admin`, never force-push, delete a branch only after its PR merged.
 
@@ -54,12 +55,27 @@ branch with unmerged commits is listed and asked about, never deleted.
 
 ## Releases
 
-`main` is the promoted line and belongs to the owner; `dev` is where work lands
-first (`muffin update` reads either channel). There are no tags or GitHub
-releases yet and `package.json` is `0.0.0`, which matches the pre-alpha status in
-[`docs/STATUS.md`](../STATUS.md). A release process (tagging, notes generated
-from PR labels via `.github/release.yml`, a changelog) is an open proposal in the
-OSS milestone; do not invent one in a slice.
+`main` is the promoted line; **only the owner promotes `dev` to `main`**. `dev`
+is where work lands first (`muffin update` reads either channel).
+
+- **Scheme:** pre-release tags on `dev` named `v0.x.y-alpha.N` (SemVer
+  pre-release; the product is pre-alpha, see [`docs/STATUS.md`](../STATUS.md)).
+  `package.json` carries the version of the **last tag** (baseline
+  `0.1.0-alpha.0`, so the first tag is `v0.1.0-alpha.1`); `muffin --version`
+  prints it with the commit.
+- **When:** the owner asks for a tag after a deploy has been verified live on the
+  test bot ([`STATO.md`](STATO.md)). Agents never tag on their own.
+- **How:** a small PR bumps `package.json` and the lockfile root to the new
+  version; after the reviewer agent merges it, the owner creates the tag on that
+  merge commit and a **pre-release** GitHub release with *Generate release
+  notes*. Notes are grouped by PR label through `.github/release.yml`
+  (features/slices, fixes, security, docs/research/decisions, dependencies).
+  Tags are protected by a ruleset, so a wrong tag is fixed by a new one.
+- **Changelog:** the generated release notes are the changelog; no separate file.
+- **Promotion to `main`:** owner only, after an independent review of the whole
+  boundary ([`BRANCHING.md`](BRANCHING.md)); a tag is not a promotion.
+
+Source: GitHub's automatic release notes and `release.yml` categories.
 
 ## Repository health
 

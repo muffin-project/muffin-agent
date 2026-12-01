@@ -119,12 +119,22 @@ ADR (a reversal is a new ADR). Open decisions are issues labeled
 | 2026-12-01 | Auxiliary (light) models are a product-level choice: configurable per task, `auto` default from the user's providers, no model names in code | [#1133](https://github.com/muffin-project/muffin-agent/issues/1133), PR #1067 |
 | 2026-12-01 | The owner's Mac runs no local embedders or LLMs; a local System One may be tried | [#1108](https://github.com/muffin-project/muffin-agent/issues/1108) |
 | 2026-12-01 | ADR numbering clash: the activity-state ADR keeps 0118 (PR #1070); the auxiliary-models ADR becomes 0119 (PR #1067) | PRs #1067, #1070 |
+| 2026-12-01 | Agents may reply to external contributors for triage and PR status; ask the owner before a rejection, closing a contributor's PR or anything sensitive | `STANDING-RULES.md` §6 |
+| 2026-12-01 | Releases: pre-release tags `v0.x.y-alpha.N` on `dev` with generated notes; only the owner promotes `dev` to `main`; first tag only when the owner asks, after a verified deploy to the test bot; `package.json` baseline `0.1.0-alpha.0` | `MAINTAINING.md` Releases, #1136 |
 | 2026-12-01 | Free OpenRouter models may do mechanical work (tests, refactors, docs) under review; never sandbox, permissions or security | this file |
+
+## Releases in one paragraph
+
+Tags are pre-releases on `dev`, `v0.x.y-alpha.N`, created by the owner after a
+deploy is verified live on the test bot, with generated notes grouped by label.
+`package.json` holds the last tag's version. `main` is promoted by the owner
+alone. Details: [`MAINTAINING.md`](MAINTAINING.md#releases).
 
 ## Known pitfalls
 
 - **Closing keywords do not fire on `dev`.** `Closes #N` only acts on merges into the default branch (`main`). Close the issue by hand with a link to the merge until the proposal in the OSS milestone lands.
 - **ADR numbers:** take the next number by looking at every remote branch (`node docs/decisions/prossimo-numero.mjs`). Two open PRs once both claimed 0118; the owner decided (2026-12-01) that the activity-state ADR (PR #1070) keeps 0118 and the auxiliary-models ADR (PR #1067) is 0119.
+- **Actions allowlist:** the repository allows only `actions/checkout` and `actions/setup-node` (selected actions, SHA pinning required). A workflow that uses any other action ends in `startup_failure` with no jobs. Adding an action means an owner-approved allowlist change first.
 - `AGENTS.md` has a word budget enforced by a test; put detail in the files it routes to.
 - Never commit personal data, tokens or owner state; fixtures are synthetic.
 
