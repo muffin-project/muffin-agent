@@ -21,6 +21,7 @@ import { formatIdentityLine } from '../core/config/status.js';
 import { requestedWorkspace, resolveWorkspace } from '../core/config/workspace.js';
 import { migrate } from '../core/db/migrate.js';
 import { openDb } from '../core/db/open.js';
+import { HarnessRegistry } from '../core/harness/index.js';
 import { makeShadowJudge, type ShadowJudge } from '../core/judgment/shadow.js';
 import { JudgmentStore } from '../core/judgment/store.js';
 import { TypeSafePort } from '../core/judgment/typesafe.js';
@@ -93,6 +94,7 @@ import { documentCapability, makeDocumentTool } from './tools/document.js';
 import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
 import { makeGitPublishTool, publishCapability } from './tools/git-publish.js';
+import { harnessCapability, makeHarnessRunTool } from './tools/harness-run.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
 import { buildMcpTools } from './tools/mcp.js';
@@ -111,8 +113,6 @@ import {
   proposeMemory,
 } from './tools/memory-propose.js';
 import { makeProcessTools, processCapabilities } from './tools/process.js';
-import { HarnessRegistry } from '../core/harness/index.js';
-import { harnessCapability, makeHarnessRunTool } from './tools/harness-run.js';
 import { makeProjectRunTool, projectExecCapability } from './tools/project-exec.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
 import { makeSearchTool, searchCapability } from './tools/search.js';
