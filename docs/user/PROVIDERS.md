@@ -133,6 +133,8 @@ Spending on a fallback counts against the same budget caps.
 
 ## Side jobs: `auxiliary`
 
+Decision record: [ADR-0119](../decisions/0119-modelli-ausiliari-per-compito.md).
+
 Rerank, compaction, extraction and the contradiction judge are side jobs, and
 each one can have its own model. You do not have to configure anything.
 

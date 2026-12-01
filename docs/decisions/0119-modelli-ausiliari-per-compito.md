@@ -1,4 +1,4 @@
-# ADR-0118 — Un modello ausiliario per compito, `auto` dalla configurazione dell'utente
+# ADR-0119 — Un modello ausiliario per compito, `auto` dalla configurazione dell'utente
 
 **Stato: proposto il 2026-12-01** su richiesta dell'owner («Muffin è open source
 e lo usano tutti: ogni scelta deve avere una governance a basso attrito, con

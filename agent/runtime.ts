@@ -788,7 +788,7 @@ export function buildRuntime(
       vectors = undefined;
     }
   }
-  // `auxiliary.rerank` (docs/decisions: modelli ausiliari per compito): the routes
+  // `auxiliary.rerank` (ADR-0119, modelli ausiliari per compito): the routes
   // come from the user's own chains and the latency guard lives per route, so
   // it outlives a refresh of the light model.
   const auxiliaryHealth = new AuxiliaryHealth(RERANK_COOLDOWN_MS);

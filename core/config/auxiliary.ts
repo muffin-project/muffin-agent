@@ -9,7 +9,7 @@
  * Hermes `auxiliary.<task>.provider: auto` (main model, then the configured
  * fallbacks, never an unconfigured provider), OpenClaw `utilityModel`, Codex
  * `review_model` (unset = the session model), Claude Code
- * `ANTHROPIC_DEFAULT_HAIKU_MODEL`. See docs/decisions/ (ADR on auxiliary models).
+ * `ANTHROPIC_DEFAULT_HAIKU_MODEL`. See ADR-0119 (docs/decisions/0119-modelli-ausiliari-per-compito.md).
  */
 import {
   AUXILIARY_TASKS,
