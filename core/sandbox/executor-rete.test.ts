@@ -113,21 +113,23 @@ describe.runIf(sandboxCap.ok)(
           return `ERR ${String((e as { message?: string }).message).slice(0, 300)}`;
         }
       };
-      const probe = [
-        `PORT=${port}`,
-        sh(
-          `printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' | socat -T3 - TCP:localhost:${port} 2>&1 | head -3`,
-        ),
-        sh(
-          `printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' | socat -T3 - TCP:127.0.0.1:${port} 2>&1 | head -3`,
-        ),
-        sh(
-          'ls -la /tmp/claude-http-*.sock /tmp/srt-mux-*.sock 2>&1; ps aux | grep -c "[s]ocat"; ps aux | grep "[s]ocat" | cut -c1-200 | head -5; socat -V | head -2; getent ahosts localhost | head -2',
-        ),
-        sh(
-          `for f in /tmp/claude-http-*.sock; do printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' | socat -T3 - UNIX-CONNECT:$f 2>&1 | head -3; done`,
-        ),
-      ].join('\n--\n');
+      const probe = (
+        await Promise.all([
+          `PORT=${port}`,
+          sh(
+            `printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' | socat -T3 - TCP:localhost:${port} 2>&1 | head -3`,
+          ),
+          sh(
+            `printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' | socat -T3 - TCP:127.0.0.1:${port} 2>&1 | head -3`,
+          ),
+          sh(
+            'ls -la /tmp/claude-http-*.sock /tmp/srt-mux-*.sock 2>&1; ps aux | grep -c "[s]ocat"; ps aux | grep "[s]ocat" | cut -c1-200 | head -5; socat -V | head -2; getent ahosts localhost | head -2',
+          ),
+          sh(
+            `for f in /tmp/claude-http-*.sock; do printf 'CONNECT example.com:443 HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' | socat -T3 - UNIX-CONNECT:$f 2>&1 | head -3; done`,
+          ),
+        ])
+      ).join('\n--\n');
       if (!con.stdout.includes('200'))
         throw new Error(
           `DBGOUT PROBE=${JSON.stringify(probe)} ${JSON.stringify(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`)} LOGS=${JSON.stringify(logs.filter((l) => !l.includes('Sandbox Linux')).slice(-40))}`,
