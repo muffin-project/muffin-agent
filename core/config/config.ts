@@ -57,6 +57,27 @@ export function promptVersion(config: Pick<Config, 'prompt'>): PromptVersion {
 export type ProviderKind = 'anthropic' | 'openai-compat' | 'openai-chatgpt';
 
 /**
+ * The `apiKeyRef` a connection with `auth: 'none'` carries after parsing.
+ *
+ * It is not a secret and nothing resolves it: it exists so that the rest of the
+ * code keeps one non-optional `apiKeyRef` (a link's identity, a label, the
+ * chain-state key) instead of growing a second shape. Anything that would read a
+ * secret asks `usesNoAuth` first. The precedent is `XAI_OAUTH_REF` and
+ * `secret://chatgpt`: a connection whose credential is not a key file.
+ */
+export const NO_AUTH_REF = 'auth:none';
+
+/**
+ * A connection that needs no credential: a local server (Ollama, LM Studio,
+ * llama.cpp, vLLM) or a LAN proxy. Declared by the owner (`auth: 'none'`), never
+ * inferred from the URL: a wrong guess on a remote endpoint would send prompts
+ * with no account to bill and no way to notice.
+ */
+export function usesNoAuth(provider: { auth?: 'none' | undefined }): boolean {
+  return provider.auth === 'none';
+}
+
+/**
  * The schema is the type, not a copy of it.
  *
  * Parsing was a cast — `JSON.parse(...) as Config` — which meant a config missing
@@ -72,7 +93,14 @@ export const InferenceProviderSchema = z
     kind: z.enum(['anthropic', 'openai-compat', 'openai-chatgpt']),
     baseUrl: z.string().url().optional(),
     /** `secret://name` — resolved through the secret store, never inlined here. */
-    apiKeyRef: z.string().min(1),
+    apiKeyRef: z.string().min(1).optional(),
+    /**
+     * `none` = the endpoint takes no credential (a local inference server).
+     * Then `apiKeyRef` must be absent (or the `NO_AUTH_REF` a parsed config
+     * carries): one connection, one way to authenticate.
+     * Only for `openai-compat`; Anthropic and ChatGPT always authenticate.
+     */
+    auth: z.literal('none').optional(),
     /**
      * Come dire a un endpoint che **non** è OpenRouter di ragionare meno o
      * niente (#789). Dichiarato dall'owner, mai dedotto dall'URL: la deduzione
@@ -142,6 +170,27 @@ export const InferenceProviderSchema = z
     routingForFamily: z.string().min(1).optional(),
   })
   .superRefine((provider, ctx) => {
+    if (provider.auth === 'none') {
+      // `NO_AUTH_REF` is what a parsed config carries, so a saved config reloads.
+      if (provider.apiKeyRef !== undefined && provider.apiKeyRef !== NO_AUTH_REF)
+        ctx.addIssue({
+          code: 'custom',
+          message: "`auth: 'none'` and `apiKeyRef` are mutually exclusive",
+          path: ['auth'],
+        });
+      if (provider.kind !== 'openai-compat')
+        ctx.addIssue({
+          code: 'custom',
+          message: "`auth: 'none'` is only valid for an openai-compat endpoint",
+          path: ['auth'],
+        });
+    } else if (provider.apiKeyRef === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message: "`apiKeyRef` is required unless `auth` is 'none'",
+        path: ['apiKeyRef'],
+      });
+    }
     if (provider.kind !== 'openai-chatgpt') return;
     if (
       provider.baseUrl !== 'https://api.openai.com/v1' ||
@@ -164,7 +213,8 @@ export const InferenceProviderSchema = z
         path: ['kind'],
       });
     }
-  });
+  })
+  .transform((provider) => ({ ...provider, apiKeyRef: provider.apiKeyRef ?? NO_AUTH_REF }));
 
 /**
  * One extra link of a lane's provider chain (ADR-0110): a connection and the
@@ -177,7 +227,7 @@ export const FallbackLinkSchema = z.object({
 });
 
 /** At most a handful of links: each failed link costs one round trip. */
-const FALLBACK_CHAIN_MAX = 4;
+export const FALLBACK_CHAIN_MAX = 4;
 
 export const ConfigSchema = z.object({
   schemaVersion: z.number().int().positive(),

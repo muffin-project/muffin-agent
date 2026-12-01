@@ -36,6 +36,7 @@ import {
   locateSecretAll,
   paths,
   readSecret,
+  usesNoAuth,
 } from '../core/config/config.js';
 import { type DefaultDrift, diagnoseDefaultsDrift } from '../core/config/defaults-drift.js';
 import { diagnoseRoutingStaleness } from '../core/config/model-resolve.js';
@@ -831,6 +832,8 @@ export async function runDoctor(
       } catch {
         credentialFail('ChatGPT', 'Saved connection is unavailable', 'muffin chatgpt login');
       }
+    } else if (usesNoAuth(connection)) {
+      credentialOk('credential', 'auth: none — the endpoint takes no key (local inference server)');
     } else if (connection.apiKeyRef === XAI_OAUTH_REF) {
       try {
         const status = new XaiOAuthConnection(home).status();

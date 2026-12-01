@@ -4,6 +4,7 @@ import {
   type InferenceLane,
   inferenceChain,
   locateSecret,
+  usesNoAuth,
 } from './config.js';
 import { type FailoverReason, linkId, linkLabel, readChainState } from './provider-chain.js';
 import { PROVIDERS, providerFor } from './providers.js';
@@ -60,6 +61,7 @@ export function xaiLoginUsable(home: string): boolean {
 
 export function credentialPresent(link: FallbackLink, home: string): boolean {
   try {
+    if (usesNoAuth(link.provider)) return true;
     if (link.provider.apiKeyRef === XAI_OAUTH_REF) return xaiLoginUsable(home);
     return locateSecret(link.provider.apiKeyRef, home) !== null;
   } catch {

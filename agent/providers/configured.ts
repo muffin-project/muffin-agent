@@ -6,6 +6,7 @@ import {
   type InferenceProviderConfig,
   inferenceChain,
   readSecret,
+  usesNoAuth,
 } from '../../core/config/config.js';
 import {
   chainStateWatcher,
@@ -26,6 +27,13 @@ import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
 import { OpenAICompatProvider } from './openai-compat.js';
 import { type Provider, ProviderError } from './types.js';
 
+/**
+ * What the OpenAI SDK is handed for a connection with `auth: 'none'`: the client
+ * refuses to be built without a key, and every local server (Ollama, LM Studio,
+ * llama.cpp, vLLM) ignores it. It is a constant, not a secret.
+ */
+const NO_AUTH_PLACEHOLDER_KEY = 'none';
+
 /** One authenticated adapter for one connection — the only place adapters are chosen. */
 export function connectionProvider(
   selected: InferenceProviderConfig,
@@ -38,9 +46,11 @@ export function connectionProvider(
       fetch ? { fetch } : {},
     );
   }
-  const key = isXaiLogin(selected)
-    ? xaiLoginToken(home, fetch)
-    : readSecret(selected.apiKeyRef, home);
+  const key = usesNoAuth(selected)
+    ? NO_AUTH_PLACEHOLDER_KEY
+    : isXaiLogin(selected)
+      ? xaiLoginToken(home, fetch)
+      : readSecret(selected.apiKeyRef, home);
   if (selected.kind === 'anthropic') {
     if (typeof key !== 'string') throw new Error('secret://xai_oauth is not an Anthropic key');
     return new AnthropicProvider(key, selected.baseUrl, fetch ? { fetch } : {});

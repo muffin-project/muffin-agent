@@ -17,6 +17,7 @@ import {
   loadConfig,
   readSecret,
   saveConfig,
+  usesNoAuth,
   withInferenceProvider,
   writeAuthoritativeSecret,
 } from '../core/config/config.js';
@@ -1233,6 +1234,7 @@ export function keyForEndpoints(
   home: string,
 ): string | undefined {
   try {
+    if (usesNoAuth(provider)) return undefined;
     // The xAI login is a session, not a key: its current access token, if fresh.
     if (provider.apiKeyRef === XAI_OAUTH_REF)
       return new XaiOAuthConnection(home).cachedAccessToken();

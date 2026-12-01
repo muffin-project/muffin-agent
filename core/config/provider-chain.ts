@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { FallbackLink, InferenceLane } from './config.js';
+import { type FallbackLink, type InferenceLane, usesNoAuth } from './config.js';
 import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
 import { PROVIDERS, providerFor } from './providers.js';
 
@@ -72,7 +72,12 @@ export function linkLabel(link: FallbackLink): string {
   }
   const ref = link.provider.apiKeyRef.replace(/^secret:\/\//, '');
   const account =
-    entry !== null && ref !== entry.secretName && ref !== 'provider_api_key' ? ` (${ref})` : '';
+    !usesNoAuth(link.provider) &&
+    entry !== null &&
+    ref !== entry.secretName &&
+    ref !== 'provider_api_key'
+      ? ` (${ref})`
+      : '';
   return `${name}${account} · ${link.model}`;
 }
 
