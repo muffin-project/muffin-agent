@@ -38,6 +38,28 @@ describe('source-public workflow invariants', () => {
     }
   });
 
+  it.each(files)('%s never leaves a checkout token in .git/config', (file) => {
+    // A persisted token is readable by every later step and by anything that
+    // uploads the workspace (zizmor `artipacked`, OpenSSF Token-Permissions).
+    const text = workflow(file);
+    const steps = text.split(/^\s*- /m).filter((step) => /uses:\s+actions\/checkout@/.test(step));
+    for (const step of steps) expect(step).toMatch(/persist-credentials:\s*false/);
+  });
+
+  it.each(files)('%s pins the runner image instead of following ubuntu-latest', (file) => {
+    // `ubuntu-latest` moved to 26.04 without notice and the sandbox/AppArmor
+    // set-up is image-specific; bump the label on purpose, in a PR.
+    expect(workflow(file)).not.toMatch(/runs-on:\s*ubuntu-latest\b/);
+  });
+
+  it('seeds the npm cache in the dev scope with the key setup-node computes', () => {
+    const warm = workflow('cache-warm.yml');
+    expect(warm).toMatch(/branches:\s*\[dev\]/);
+    expect(warm).toContain('cache: npm');
+    expect(warm).toContain('package-lock.json');
+    expect(warm).not.toMatch(/^ {2}pull_request:/m);
+  });
+
   it('runs DCO before the expensive verification job', () => {
     const ci = workflow('ci.yml');
     expect(ci).toContain('\n  dco:\n');

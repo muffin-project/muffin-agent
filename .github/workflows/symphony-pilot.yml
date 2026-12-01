@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   symphony-fixture:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       # `fetch-depth: 0` e non il default 1: lo scope gate confronta

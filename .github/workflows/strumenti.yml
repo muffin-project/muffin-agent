@@ -159,7 +159,7 @@ permissions:
 
 jobs:
   strumenti:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       # `fetch-depth: 0` e non il default 1: lo scope gate confronta
@@ -167,6 +167,7 @@ jobs:
       # storia da attraversare (stessa ragione di `install.yml` e `ci.yml`).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Scope gate (`scripts/ci/strumenti-scope.mjs`): questo job prova gli
