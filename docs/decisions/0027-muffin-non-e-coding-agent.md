@@ -1,5 +1,7 @@
 # ADR-0027 — Muffin non è un coding agent: legge ed esegue, non sviluppa
 
+**Stato: superata da [ADR-0117](0117-muffin-vive-nel-computer.md) (2026-12-01).** L'owner ha deciso che Muffin ha un loop di coding proprio e delega i lavori grossi; il testo sotto resta come registro della decisione di allora.
+
 **Contesto.** ADR-0015 dava alla capability `dev` due livelli: (a) lavori piccoli col proprio loop su un clone dedicato → branch+PR; (b) lavori grossi orchestrando un harness di coding maturo via API. In M3 ho costruito il livello (a) — `dev_clone` + `dev_run` su workspace sotto `~/.muffin/dev/` (commit `7d2d175`). Direttiva owner (2026-08-09, dopo due redirect consecutivi sulla stessa area — quindi trattata come tronco, non ritocco): *"Muffin non è un coding agent, al massimo farà script da runnare ma non farà effettivo coding… i check che fanno i comandi dev possiamo farli in generale nel comando bash."* Il livello (a) fa competere Muffin con harness di coding maturi (Claude Code, Cursor) — esattamente il "non riscrivere roba risolta" dei principi, e fuori dall'identità del progetto (specchio + agente che orchestra, non strumento di coding).
 
 **Decisione.** Il livello (a) è **tagliato**. Muffin, sul codice, fa tre cose e nessuna di più:
