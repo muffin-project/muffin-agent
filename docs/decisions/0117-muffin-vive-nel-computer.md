@@ -58,6 +58,25 @@ legge dal disco entra a `DISK_TIER` (2) e il taint governa l'**uscita**, non la 
 rete (o solo i domini del grant, D-5), (c) scrive solo nel progetto, e (d) un
 **checkpoint prima del comando** lo rende annullabile (`/annulla`). Regola del journal:
 *se il checkpoint non si può prendere, il comando non parte in auto-allow: chiede.*
+**Chiede davvero (revisione dell'owner, 01/12/2026):** il verdetto scala a `ask` con una
+card che dice perché la foto manca (la foto si tenta comunque **prima** di chiedere, così un comando approvato resta annullabile quando possibile); se non c'è un canale interattivo la domanda non ha a
+chi arrivare e il comando non parte (`ApprovalRequired`). Il «rifiuto» secco della prima
+bozza (F3) è tolto.
+**Rete per progetto (D-5, F4).** `net: [domini]` nel grant apre la rete **solo** per le
+`project_run` che la chiedono con `network: true`, e solo verso quei nomi: srt registra
+una lista **per comando** (`registerCommandNetworkLists`, id casuale a 128 bit, tolta a
+fine comando) e il proxy nega tutto il resto. Per farlo il lucchetto globale
+`deniedDomains: ['*']` è stato tolto da `networkOff()` — srt controlla i `deniedDomains`
+prima di ogni lista, quindi con `*` nessun varco per-comando sarebbe mai esistito. Al suo
+posto reggono: `allowedDomains: []` (rete del kernel spenta, ogni host non nominato
+negato), l'assenza di un ask callback (test statico `executor-rete.test.ts`), una lista di
+host sempre negati (metadati cloud, loopback) e il fatto che solo la corsia in scrittura
+ha il campo `allowedDomains` (la sola lettura no, per tipo). Un grant accetta solo **nomi
+pubblici** (`core/projects/domains.ts`: niente IP, `localhost`, suffissi interni, porte,
+jolly nudo; il jolly `*.dominio` concede anche i sottodomini che altri registrano e la CLI
+lo segnala). **Taint:** una `project_run` con `network: true` dopo che il turno ha letto
+contenuto non fidato (tier ≥ 2, la soglia di `paramsMaxTaint`) **chiede**, mostrando i
+domini; in un turno pulito parte da sola; senza `network` non cambia niente rispetto a F3.
 Principal `system`/`agent` (routine, job) restano `ask` in coda (ADR-0074). Fuori da
 un progetto, in un progetto `read`, o con `exec: none`: invariato.
 
@@ -65,6 +84,27 @@ un progetto, in un progetto `read`, o con `exec: none`: invariato.
 **card sempre** con branch, diff stat e remote; **rifiutati a codice** `--force`,
 `--force-with-lease`, push su `main`/`master`/branch protetti, `gh pr merge`. Il merge
 resta all'owner (ADR-0015).
+
+*Com'è fatto (F10).* Capability `outward.publish` (riga `outward`: `ask` all'owner, mai a
+un principal `system`: `forbiddenForSystem` la copre con `outward.*`). La card mostra
+`resource` = l'oggetto esatto che `approvalObject` del tool costruisce — repo, branch,
+HEAD, commit, diffstat, titolo e testo della PR — e **il sì è legato a quella stringa**
+(`approvalScope`): se il repo cambia fra la domanda e la ripresa, non pubblica. Gira
+sull'host con le credenziali che l'owner ha già (`git` + credential helper, `gh auth`),
+mai nella sandbox e mai nel contesto; se `gh` non è collegato dice di fare `gh auth
+login`. Rifiutato a codice: nessun `--force`/`+refspec`/cancellazione/tag/`--mirror`;
+branch protetti (`main`, `master`, `dev`, `develop`, `release/*`, `hotfix/*`…) e il base
+della PR; un remote che non sia l'unico `origin` su github.com; **la config locale del
+repo con qualunque chiave fuori da un elenco chiuso** (`core.hooksPath`,
+`credential.helper`, `url.*.insteadOf`, `core.sshCommand`, `http.*`…: un comando in
+sandbox ha scritto nel progetto, e quelle chiavi sarebbero codice o rete sull'host con le
+credenziali); Git LFS; un branch che cambia file dal nome di segreto (`.env`, chiavi,
+certificati: lo stesso elenco di D-2). Hook disattivati e `--no-verify`. Dopo `gh pr
+create` la PR si **rilegge da GitHub** (branch e base devono coincidere) e si riporta
+quello, non l'output del comando. Il grant è `muffin progetto aggiungi <dir> --scrittura
+--git publish`. Residuo: i commit del branch sono visibili a chi ha accesso al repo — la
+card mostra il diffstat, non ogni riga; il controllo sui nomi dei segreti non vede un
+segreto dentro un file con un nome innocuo.
 
 ## Harness esterni (D-6/D-7): ricerca e interfaccia
 
@@ -132,8 +172,8 @@ type HarnessEvent =
 ## Minaccia (residui da non dimenticare)
 
 - **Prompt injection da repo/pagina/PDF:** contenuta da sandbox, checkpoint e taint sul gate egress; test di accettazione per slice con un repo ostile (hook, rete, voce dell'owner).
-- **Esfiltrazione verso domini concessi** (github.com accetta dati): per questo l'auto-allow **con rete** resta vincolato al taint del turno (F4), mentre senza rete è sempre ammesso.
-- **Socket AF_UNIX su macOS** (ssh-agent, docker.sock): da negare nel profilo Seatbelt prima che l'auto-allow si accenda su macOS; oggi il filtro verificato c'è solo su Linux. Finché non c'è, **su macOS `sys.project.exec` degrada ad `ask`**.
+- **Esfiltrazione verso domini concessi** (github.com accetta dati): per questo l'auto-allow **con rete** è vincolato al taint del turno (F4, imposto: `network: true` dopo contenuto non fidato chiede), mentre senza rete è sempre ammesso. Residuo: un nome concesso che punta a un indirizzo interno (rebinding) è risolto dal proxy di srt, non da noi.
+- **Socket AF_UNIX su macOS** (ssh-agent, docker.sock): da negare nel profilo Seatbelt prima che l'auto-allow si accenda su macOS; oggi il filtro verificato c'è solo su Linux. Finché non c'è, **su macOS `sys.project.exec` degrada ad `ask`** — imposto nel codice (`afUnixBlockMissing` in `agent/tools/project-exec.ts` → `autoAllowBlocker` → il loop scala a `ask` mostrando la ragione); quando Seatbelt avrà il blocco, è quella l'unica riga da cambiare.
 - **`sandbox-exec` è deprecato** (man page) ma usato da tutto il campo; il piano B (container/VM) resta documentato.
 - **Modelli deboli:** il coding richiede la corsia `main`; un modello troppo piccolo viene rifiutato con un messaggio chiaro.
 

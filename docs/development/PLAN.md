@@ -134,13 +134,13 @@ iniziate; F1, F2, F3, F5 hanno una PR aperta).
 | F1 | Progetti e grant | F0 | deciso | #1065 |
 | F2 | Checkpoint git ombra e annulla | F1 | deciso | #1056 |
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1; #1014 | deciso | #1068 |
-| F4 | Rete per progetto | F3 | deciso | — |
+| F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | deciso | #1055 |
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
 | F7 | Git host e worktree | F1 | deciso | — |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |
-| F10 | Pubblica: push e PR (#665) | F7 | deciso | — |
+| F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno | F11 | deciso | — |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |

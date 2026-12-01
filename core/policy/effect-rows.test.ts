@@ -7,6 +7,7 @@ import { sendFileCapability } from '../../agent/tools/deliver.js';
 import { documentCapability } from '../../agent/tools/document.js';
 import { effectsCapability } from '../../agent/tools/effects.js';
 import { fsCapabilities } from '../../agent/tools/fs.js';
+import { publishCapability } from '../../agent/tools/git-publish.js';
 import { httpCapability } from '../../agent/tools/http.js';
 import { inspectCapability } from '../../agent/tools/inspect.js';
 import { mcpCapabilityFor } from '../../agent/tools/mcp.js';
@@ -14,6 +15,7 @@ import { memoryCapability } from '../../agent/tools/memory.js';
 import { memoryForgetCapability } from '../../agent/tools/memory-forget.js';
 import { memoryProposeCapability } from '../../agent/tools/memory-propose.js';
 import { processCapabilities } from '../../agent/tools/process.js';
+import { projectExecCapability } from '../../agent/tools/project-exec.js';
 import { scheduleCapability } from '../../agent/tools/schedule.js';
 import { searchCapability } from '../../agent/tools/search.js';
 import { shellCapability, shellWriteCapability } from '../../agent/tools/shell.js';
@@ -62,6 +64,8 @@ const ALL: readonly CapabilityDecl[] = [
   ...fsCapabilities,
   shellCapability,
   shellWriteCapability,
+  projectExecCapability,
+  publishCapability,
   ...processCapabilities,
   sendFileCapability,
   capabilityDiscoveryCapability,
@@ -80,7 +84,11 @@ const ALL: readonly CapabilityDecl[] = [
   waitCapability,
   scheduleCapability,
   vaultWriteCapability,
-  mcpCapabilityFor('esempio', { name: 'scrivi', description: 'd', inputSchema: { type: 'object' } }),
+  mcpCapabilityFor('esempio', {
+    name: 'scrivi',
+    description: 'd',
+    inputSchema: { type: 'object' },
+  }),
   // Il gemello read-only (ADR-0074 punto 5): stessa riga `external`, altro
   // `reversible` — l'oracolo sopra lo vuole `allow` sotto il soffitto, e così
   // la cella della riga resta provata in entrambe le direzioni.
@@ -327,6 +335,8 @@ describe('la matrice normativa è eseguibile', () => {
         'process.ts:processCapabilities',
         'search.ts:searchCapability',
         'shell.ts:shellCapability',
+        'git-publish.ts:publishCapability',
+        'project-exec.ts:projectExecCapability',
         'shell.ts:shellWriteCapability',
         'skill.ts:skillCapability',
         'todo.ts:todoCapability',
