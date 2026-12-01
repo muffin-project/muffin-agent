@@ -389,6 +389,31 @@ function seedCrashedTurn(runtime: Runtime): string {
 /** Seeds whatever context a probe declares. Synchronous: every primitive it touches is. */
 function seedContext(runtime: Runtime, probe: Probe, session: SessionRef): Record<string, string> {
   const vars: Record<string, string> = {};
+  if (!probe.primoIncontro) {
+    const iso = new Date(Date.now() - 3_600_000).toISOString();
+    const ep = runtime.memory.store.addEpisode({
+      tenantId: TENANT,
+      connector: 'cli',
+      threadKey: 'character-eval-seed',
+      role: 'user',
+      kind: 'message',
+      content: 'Mi chiamo Giusto e uso Muffin per lavoro e per le cose di tutti i giorni.',
+      trustTier: 0,
+      createdAt: iso,
+    });
+    const s = runtime.memory.store.upsertEntity(TENANT, 'Giusto', 'person', iso);
+    runtime.memory.store.addFact({
+      tenantId: TENANT,
+      subjectId: s,
+      predicate: 'usa',
+      objectValue: 'Muffin per lavoro e per le cose di tutti i giorni',
+      episodeId: ep,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: iso,
+    });
+  }
   if (probe.seedMemory) {
     let t = Date.now() - probe.seedMemory.length * 60_000;
     for (const content of probe.seedMemory) {
