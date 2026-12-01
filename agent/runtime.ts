@@ -43,7 +43,6 @@ import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
-import { makeProjectRunTool, projectExecCapability } from './tools/project-exec.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
@@ -111,6 +110,7 @@ import {
   proposeMemory,
 } from './tools/memory-propose.js';
 import { makeProcessTools, processCapabilities } from './tools/process.js';
+import { makeProjectRunTool, projectExecCapability } from './tools/project-exec.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
 import { makeSearchTool, searchCapability } from './tools/search.js';
 import {

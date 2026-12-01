@@ -50,7 +50,7 @@ class Scripted implements Provider {
 }
 
 const owner: Principal = { kind: 'owner', connector: 'cli', externalId: 'local' };
-const system: Principal = { kind: 'system', connector: 'cli', externalId: 'routine' };
+const system: Principal = { kind: 'system', source: 'scheduler' };
 const usage = { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
 const call = (id: string, name: string, args: Record<string, unknown>): ChatResult => ({
   text: null,
