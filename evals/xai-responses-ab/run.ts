@@ -52,6 +52,7 @@ const opt = (name: string, fallback: string): string => {
 };
 const RUNS = Number(opt('runs', '6'));
 const MODEL = opt('model', 'grok-4.7');
+const TASKS = opt('tasks', 'mixed');
 const OUT = opt('out', 'xai-responses-ab.json');
 
 const home = process.env.MUFFIN_HOME ?? muffinHome();
@@ -74,6 +75,11 @@ const TOOLS = [
     name: 'read_file',
     description: 'Read a file of the archive by name and return its text.',
     inputSchema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },
+  },
+  {
+    name: 'item_info',
+    description: 'Return weight in kg and value in euro of a camping item.',
+    inputSchema: { type: 'object', properties: { item: { type: 'string' } }, required: ['item'] },
   },
   {
     name: 'lookup_price',
@@ -146,6 +152,38 @@ function ledgerTask(seed: string): Task {
       const nums = (a.replace(',', '.').match(/\d+(?:\.\d+)?/g) ?? []).map(Number);
       return nums.some((n) => Math.abs(n - total) < 0.011);
     },
+  };
+}
+
+function knapTask(seed: string): Task {
+  const r = rng(seed);
+  const names = ['tenda', 'fornello', 'sacco', 'corda', 'borraccia', 'lanterna', 'mappa', 'kit'];
+  const weight = names.map(() => Math.floor(r() * 7 + 2));
+  const value = names.map(() => Math.floor(r() * 40 + 10));
+  const capacity = Math.floor(weight.reduce((a, b) => a + b, 0) * 0.45);
+  let best = 0;
+  for (let mask = 0; mask < 1 << names.length; mask++) {
+    let w = 0;
+    let v = 0;
+    for (let i = 0; i < names.length; i++)
+      if (mask & (1 << i)) {
+        w += weight[i] ?? 0;
+        v += value[i] ?? 0;
+      }
+    if (w <= capacity && v > best) best = v;
+  }
+  return {
+    id: 'knap',
+    prompt: `Zaino da ${capacity} kg. Articoli disponibili: ${names.join(', ')}. Con item_info ottieni peso e valore di ciascuno. Scegli l'insieme che massimizza il valore totale senza superare la capacità (ogni articolo al più una volta). Rispondi solo con il valore totale massimo, numero intero.`,
+    tools: {
+      item_info: (i) => {
+        const k = names.indexOf(String(i.item));
+        return k < 0
+          ? `errore: articolo ${String(i.item)} sconosciuto`
+          : `peso ${weight[k]} kg, valore ${value[k]}`;
+      },
+    },
+    grade: (a) => (a.match(/\d+/g) ?? []).map(Number).includes(best),
   };
 }
 
@@ -241,7 +279,11 @@ async function runConversation(arm: Arm, run: number): Promise<void> {
   ];
   const seed = `${nonce}-${run}`;
   const tasks =
-    run % 2 === 0 ? [hopTask(seed), ledgerTask(seed)] : [ledgerTask(seed), hopTask(seed)];
+    TASKS === 'knap'
+      ? [knapTask(seed), knapTask(`${seed}b`)]
+      : run % 2 === 0
+        ? [hopTask(seed), ledgerTask(seed)]
+        : [ledgerTask(seed), hopTask(seed)];
   const messages: Message[] = [];
   for (const task of tasks) await runTask(arm, run, task, system, `ab-${nonce}`, messages);
 }
