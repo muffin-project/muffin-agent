@@ -80,6 +80,12 @@ describe.runIf(sandboxCap.ok)(
 
     it('senza lista: nessuna rete. Con la lista: solo i suoi host, e solo quel comando', async () => {
       if (!(await ilControlloRaggiungeLaRete())) return; // senza rete di controllo non si certifica niente
+      const logs: string[] = [];
+      for (const k of ['error', 'warn', 'log', 'debug', 'info'] as const) {
+        (console as unknown as Record<string, unknown>)[k] = (...a: unknown[]) => {
+          logs.push(a.map(String).join(' '));
+        };
+      }
       const senza = await executor.run({ command: curl('example.com'), cwd, writeScope: [cwd] });
       expect(senza.stdout).toContain('NORETE');
 
@@ -98,7 +104,7 @@ describe.runIf(sandboxCap.ok)(
       });
       if (!con.stdout.includes('200'))
         throw new Error(
-          `DBGOUT ${JSON.stringify(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`)}`,
+          `DBGOUT LOGS=${JSON.stringify(logs.slice(-40))} ${JSON.stringify(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`)}`,
         );
 
       const altroHost = await executor.run({
