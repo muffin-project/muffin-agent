@@ -95,7 +95,10 @@ describe.runIf(sandboxCap.ok)(
         writeScope: [cwd],
         allowedDomains: ['example.com'],
       });
-      expect(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`).toContain('200');
+      if (!con.stdout.includes('200'))
+        throw new Error(
+          `DBGOUT ${JSON.stringify(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`)}`,
+        );
 
       const altroHost = await executor.run({
         command: curl('www.iana.org'),
