@@ -128,6 +128,9 @@ export async function annulla(
   return { code: 0, lines };
 }
 
+/** Quanti nomi di file mostra la lista di `muffin undo` per turno. */
+const ELENCO_FILE_MAX = 5;
+
 /** La lista per `muffin undo` senza argomenti: i turni disfacibili, dal più recente. */
 export function elencoDisfacibili(home: string): string[] {
   const all = candidates(home);
@@ -135,8 +138,13 @@ export function elencoDisfacibili(home: string): string[] {
     const parts = [`${c.turnId}  ${c.at}`];
     if (c.entry !== null) {
       const files = [...new Set(c.entry.snapshots.map((s) => s.path))];
+      // I nomi, con un tetto: «cosa posso disfare?» si risponde con i file, non con un
+      // conteggio; ma un turno da cento file non deve riempire il terminale.
+      const n = c.entry.snapshots.length;
+      const mostrati = files.slice(0, ELENCO_FILE_MAX);
+      const resto = files.length - mostrati.length;
       parts.push(
-        `    ${c.entry.snapshots.length} ${c.entry.snapshots.length === 1 ? 'modifica' : 'modifiche'} da ${files.length} file`,
+        `    ${n} ${n === 1 ? 'modifica' : 'modifiche'}: ${mostrati.join(', ')}${resto > 0 ? ` e altri ${resto}` : ''}`,
       );
     }
     if (c.store !== null) parts.push(`    workspace con checkpoint`);
