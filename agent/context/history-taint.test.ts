@@ -33,11 +33,11 @@ describe('messageTier — three sources, tried in order', () => {
     expect(messageTier(msg({ role: 'user', traceId: 'ghost' }), new Map())).toBe(0);
   });
 
-  it('fail-closed: a user line with neither source is 0 — the owner\'s own words by construction', () => {
+  it("fail-closed: a user line with neither source is 0 — the owner's own words by construction", () => {
     expect(messageTier(msg({ role: 'user' }), new Map())).toBe(0);
   });
 
-  it('fail-closed: an assistant line with neither source is the scale\'s ceiling — doubt raises, never lowers', () => {
+  it("fail-closed: an assistant line with neither source is the scale's ceiling — doubt raises, never lowers", () => {
     expect(messageTier(msg({ role: 'assistant' }), new Map())).toBe(3);
   });
 
@@ -57,7 +57,11 @@ describe('historyTaint — the max over the set, never a guess', () => {
   });
 
   it('one tier-3 message is enough to taint the whole set, whatever else is clean', () => {
-    const messages = [msg({ role: 'user', tier: 0 }), msg({ role: 'assistant', tier: 0 }), msg({ role: 'assistant', tier: 3 })];
+    const messages = [
+      msg({ role: 'user', tier: 0 }),
+      msg({ role: 'assistant', tier: 0 }),
+      msg({ role: 'assistant', tier: 3 }),
+    ];
     expect(historyTaint(messages, new Map())).toBe(3);
   });
 });
@@ -92,11 +96,53 @@ describe('reinjectedHistory — the same cut buildContext renders, single source
   it('a message cut from kept cannot taint historyTaint — the property is on what is reinjected', () => {
     const history: SessionMessage[] = [
       msg({ role: 'assistant', tier: 3, content: 'vecchissimo e tainted' }),
-      ...Array.from({ length: 40 }, (_, i) => msg({ role: i % 2 === 0 ? 'user' : 'assistant', tier: 0, content: `filler ${i}` })),
+      ...Array.from({ length: 40 }, (_, i) =>
+        msg({ role: i % 2 === 0 ? 'user' : 'assistant', tier: 0, content: `filler ${i}` }),
+      ),
     ];
     const { kept, dropped } = reinjectedHistory(history, 40);
     expect(dropped).toBe(1);
     expect(kept.some((m) => m.content === 'vecchissimo e tainted')).toBe(false);
     expect(historyTaint(kept, new Map())).toBe(0);
+  });
+});
+
+describe('reinjectedHistory — stepped cut keeps the first kept message still between steps', () => {
+  const make = (n: number): SessionMessage[] =>
+    Array.from({ length: n }, (_, i) =>
+      msg({ role: i % 2 === 0 ? 'user' : 'assistant', content: `m${i}` }),
+    );
+
+  it('cuts nothing up to the limit, then HISTORY_CUT_STEP at once', () => {
+    expect(reinjectedHistory(make(40), 40, 20).dropped).toBe(0);
+    expect(reinjectedHistory(make(41), 40, 20).dropped).toBe(20);
+    expect(reinjectedHistory(make(41), 40, 20).kept[0]?.content).toBe('m20');
+  });
+
+  it('the first kept message is constant for a whole step, so the cached prefix survives', () => {
+    const firsts = new Map<string, number>();
+    for (let n = 41; n <= 80; n++) {
+      const first = reinjectedHistory(make(n), 40, 20).kept[0]?.content ?? '';
+      firsts.set(first, (firsts.get(first) ?? 0) + 1);
+    }
+    // 41..60 → m20 (20 turns), 61..80 → m40 (20 turns): two cut points in 40 turns, not 40.
+    expect([...firsts.entries()]).toEqual([
+      ['m20', 20],
+      ['m40', 20],
+    ]);
+  });
+
+  it('never keeps more than the limit nor fewer than limit - step + 1', () => {
+    for (let n = 41; n <= 200; n++) {
+      const { kept, dropped } = reinjectedHistory(make(n), 40, 20);
+      expect(kept.length).toBeLessThanOrEqual(40);
+      expect(kept.length).toBeGreaterThanOrEqual(21);
+      expect(kept.length + dropped).toBe(n);
+    }
+  });
+
+  it('a step larger than the window degrades to the window, and step 1 is the sliding window', () => {
+    expect(reinjectedHistory(make(45), 10, 99).kept.length).toBeGreaterThanOrEqual(1);
+    expect(reinjectedHistory(make(45), 40, 1).dropped).toBe(5);
   });
 });
