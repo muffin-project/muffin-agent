@@ -27,3 +27,12 @@ clearGitEnv(process.env);
 export function setup(): void {
   clearGitEnv(process.env);
 }
+
+// TRACE TEMPORANEO (scratch, non da unire): i test rossi nel log della CI.
+import { afterEach as __afterEach } from 'vitest';
+__afterEach((ctx) => {
+  const r = ctx.task.result;
+  if (r?.state === 'fail') {
+    process.stderr.write(`\nTRACE-FAIL ${ctx.task.file?.name} :: ${ctx.task.name} :: ${(r.errors ?? []).map((e) => String(e.message).slice(0, 400)).join(' | ')}\n`);
+  }
+});
