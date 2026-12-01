@@ -1,4 +1,5 @@
 import type { ApprovalStore } from '../../core/approvals/store.js';
+import type { Checkpointer } from '../../core/checkpoint/checkpointer.js';
 import type { ShadowJudge } from '../../core/judgment/shadow.js';
 import type { RecallDeps } from '../../core/memory/recall.js';
 import type { MemoryStore } from '../../core/memory/store.js';
@@ -746,6 +747,12 @@ export type LoopDeps = {
    * `draft` invece di `allow`.
    */
   undo?: UndoJournal | undefined;
+  /**
+   * Il checkpoint dell'albero prima di un effetto sul workspace (S2,
+   * `core/checkpoint`). Assente = nessun checkpoint e nessun cambiamento: è un
+   * livello **in più** sopra `undo`, mai un sostituto, e non decide niente.
+   */
+  checkpoints?: Checkpointer | undefined;
   /**
    * The turn ended. **Synchronous, and it must not block.**
    *

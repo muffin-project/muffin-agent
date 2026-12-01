@@ -972,7 +972,14 @@ export async function runTool(
             },
           }
         : {};
-    const outcome = await eseguiConRitentativi(
+    // Il checkpoint dell'albero, **dopo** ogni verdetto (allow, draft, ask già
+    // approvato) e **prima** che l'handler tocchi il mondo: copre anche ciò che
+    // fa un comando di shell, che il journal per-file non sa nominare. Se non si
+    // riesce a prenderlo l'effetto parte lo stesso — l'owner ha già detto sì, e
+    // questo livello non allarga né stringe nessun permesso — ma il risultato
+    // lo dice, così il modello non promette un `/annulla` che non c'è.
+    const checkpointNote = await takeCheckpoint(deps, ctx, call, capability, span);
+    const grezzo = await eseguiConRitentativi(
       tool,
       args,
       {
@@ -987,6 +994,10 @@ export async function runTool(
       input.onProgress,
       input.signal,
     );
+    const outcome =
+      checkpointNote === ''
+        ? grezzo
+        : { ...grezzo, content: `${grezzo.content}\n${checkpointNote}` };
     // Unconditional. The `!== undefined` guard that used to stand here was the
     // whole defect: it turned "this tool said nothing about provenance" into
     // "this tool brought nothing in". `raiseTaint` only ever raises, so a tool
@@ -1275,6 +1286,38 @@ function effectResource(
   if (resource.kind !== 'none') return redactText(resource.value);
   const riassunto = summarizeCallArgs(args);
   return riassunto === undefined ? null : redactText(riassunto.slice(0, MAX_RESOURCE_CHARS));
+}
+
+/**
+ * Il checkpoint pre-effetto (`core/checkpoint`), per le capability che cambiano
+ * il workspace. Torna la riga da accodare al risultato quando il checkpoint non
+ * si è potuto prendere, altrimenti `''`. Non lancia mai: un guasto qui è un
+ * `/annulla` in meno, mai un turno in meno.
+ */
+async function takeCheckpoint(
+  deps: LoopDeps,
+  ctx: ToolContext,
+  call: { id: string },
+  capability: string,
+  span: SpanHandle,
+): Promise<string> {
+  const cp = deps.checkpoints;
+  if (cp === undefined || !cp.covers(capability)) return '';
+  try {
+    const out = await cp.before({ turnId: ctx.turnId, callId: call.id, capability });
+    if (out.ok) {
+      if (out.skipped.length > 0) {
+        span.setAttributes({ 'muffin.checkpoint.skipped_files': out.skipped.length });
+        return `[checkpoint: ${out.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+      }
+      return '';
+    }
+    span.setAttributes({ 'muffin.checkpoint.failed': out.reason });
+    return `[nessun checkpoint (${out.reason}: ${out.detail}): questa modifica non si può disfare con /annulla]`;
+  } catch (error) {
+    span.setAttributes({ 'muffin.checkpoint.failed': 'exception' });
+    return `[nessun checkpoint (${error instanceof Error ? error.message : String(error)}): questa modifica non si può disfare con /annulla]`;
+  }
 }
 
 function recordIntent(

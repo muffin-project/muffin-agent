@@ -1,0 +1,192 @@
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { CheckpointStore, type GitRunner, listCheckpointStores } from './shadow.js';
+
+function setup(limits?: ConstructorParameters<typeof CheckpointStore>[2]) {
+  const base = mkdtempSync(join(tmpdir(), 'muffin-cp-'));
+  const work = join(base, 'work');
+  mkdirSync(work, { recursive: true });
+  const store = new CheckpointStore(join(base, 'checkpoints'), work, limits);
+  return { base, work, store };
+}
+
+describe('git ombra', () => {
+  it('un comando che cancella 3 file → il checkpoint pre-exec li riporta, e toglie ciò che è nato dopo', async () => {
+    const { work, store } = setup();
+    writeFileSync(join(work, 'a.txt'), 'A\n');
+    writeFileSync(join(work, 'b.txt'), 'B\n');
+    mkdirSync(join(work, 'sub'));
+    writeFileSync(join(work, 'sub', 'c.txt'), 'C\n');
+    const cp = await store.before({ turnId: 't1', callId: 'c1', cause: 'pre-exec' });
+    expect(cp.ok).toBe(true);
+    // "Il comando": cancella 3 file, ne crea uno e ne cambia un altro.
+    rmSync(join(work, 'a.txt'));
+    rmSync(join(work, 'b.txt'));
+    rmSync(join(work, 'sub'), { recursive: true });
+    writeFileSync(join(work, 'nuovo.txt'), 'x\n');
+
+    const r = await store.restore('t1', 'annulla-t1');
+    expect(r.ok).toBe(true);
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('A\n');
+    expect(readFileSync(join(work, 'b.txt'), 'utf8')).toBe('B\n');
+    expect(readFileSync(join(work, 'sub', 'c.txt'), 'utf8')).toBe('C\n');
+    expect(existsSync(join(work, 'nuovo.txt'))).toBe(false);
+    if (r.ok) expect(r.changes.join('\n')).toMatch(/rimesso: a\.txt[\s\S]*tolto: nuovo\.txt/);
+  });
+
+  it('l’undo si disfa: il turno `annulla-…` riporta lo stato di prima dell’undo', async () => {
+    const { work, store } = setup();
+    writeFileSync(join(work, 'a.txt'), 'vecchio\n');
+    await store.before({ turnId: 't1', callId: 'c1', cause: 'pre-turn' });
+    writeFileSync(join(work, 'a.txt'), 'nuovo\n');
+    await store.restore('t1', 'annulla-t1');
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('vecchio\n');
+    await store.restore('annulla-t1', 'annulla-annulla-t1');
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('nuovo\n');
+  });
+
+  it('pre-turn: il primo effetto fotografa, i successivi riusano; pre-exec fotografa ancora', async () => {
+    const { work, store } = setup();
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    const first = await store.before({ turnId: 't', callId: 'c1', cause: 'pre-turn' });
+    writeFileSync(join(work, 'a.txt'), '2\n');
+    const second = await store.before({ turnId: 't', callId: 'c2', cause: 'pre-turn' });
+    expect(first.ok && second.ok).toBe(true);
+    if (first.ok && second.ok) {
+      expect(second.created).toBe(false);
+      expect(second.sha).toBe(first.sha);
+    }
+    const third = await store.before({ turnId: 't', callId: 'c3', cause: 'pre-exec' });
+    if (first.ok && third.ok) expect(third.sha).not.toBe(first.sha);
+    // L'undo del turno porta a prima del primo effetto, non al pre-exec.
+    await store.restore('t', 'annulla-t');
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('1\n');
+  });
+
+  it('non tocca il repo dell’owner e nessun suo hook gira', async () => {
+    const { work, store } = setup();
+    mkdirSync(join(work, '.git', 'hooks'), { recursive: true });
+    const marker = join(work, 'HOOK-RAN');
+    for (const hook of ['pre-commit', 'post-commit', 'reference-transaction', 'post-checkout']) {
+      writeFileSync(join(work, '.git', 'hooks', hook), `#!/bin/sh\ntouch '${marker}'\n`);
+      chmodSync(join(work, '.git', 'hooks', hook), 0o755);
+    }
+    writeFileSync(
+      join(work, '.git', 'config'),
+      '[core]\n\thooksPath = .git/hooks\n[filter "x"]\n\tclean = touch HOOK-RAN\n',
+    );
+    writeFileSync(join(work, '.gitattributes'), '* filter=x text eol=crlf\n');
+    writeFileSync(join(work, 'a.txt'), 'riga\n');
+    const cp = await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    expect(cp.ok).toBe(true);
+    writeFileSync(join(work, 'a.txt'), 'cambiata\n');
+    await store.restore('t', 'annulla-t');
+    expect(existsSync(marker)).toBe(false);
+    // Nessuna conversione di a-capo: i byte tornano identici.
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('riga\n');
+    // Il `.git` dell'owner è com'era.
+    expect(readFileSync(join(work, '.git', 'config'), 'utf8')).toContain('hooksPath');
+  });
+
+  it('esclude node_modules e un file oltre il tetto (e lo dice); un workspace troppo grande non si fotografa', async () => {
+    const { work, store } = setup({ limits: { maxFileBytes: 100, maxFiles: 50 } });
+    mkdirSync(join(work, 'node_modules', 'x'), { recursive: true });
+    writeFileSync(join(work, 'node_modules', 'x', 'i.js'), 'dep\n');
+    writeFileSync(join(work, 'grosso.bin'), 'g'.repeat(500));
+    writeFileSync(join(work, 'piccolo.txt'), 'p\n');
+    const cp = await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    expect(cp.ok).toBe(true);
+    if (cp.ok) expect(cp.skipped).toEqual(['grosso.bin']);
+    rmSync(join(work, 'node_modules'), { recursive: true });
+    rmSync(join(work, 'grosso.bin'));
+    rmSync(join(work, 'piccolo.txt'));
+    await store.restore('t', 'annulla-t');
+    expect(existsSync(join(work, 'piccolo.txt'))).toBe(true);
+    // Ciò che non è nel checkpoint non si inventa.
+    expect(existsSync(join(work, 'node_modules'))).toBe(false);
+    expect(existsSync(join(work, 'grosso.bin'))).toBe(false);
+
+    const { work: w2, store: s2 } = setup({ limits: { maxFiles: 3 } });
+    for (let i = 0; i < 5; i++) writeFileSync(join(w2, `f${i}`), 'x');
+    const big = await s2.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    expect(big).toMatchObject({ ok: false, reason: 'too_large' });
+  });
+
+  it('git assente o guasto → ok:false con il motivo, mai un lancio', async () => {
+    const { work, base } = setup();
+    writeFileSync(join(work, 'a.txt'), 'a\n');
+    const senzaGit: GitRunner = async () => ({ code: 127, stdout: '', stderr: '' });
+    const store = new CheckpointStore(join(base, 'cp2'), work, { git: senzaGit });
+    expect(await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' })).toMatchObject({
+      ok: false,
+      reason: 'git_unavailable',
+    });
+    expect(store.has('t')).toBe(false);
+  });
+
+  it('un restore che non riesce a mettere da parte lo stato attuale non tocca niente', async () => {
+    const { work, base, store } = setup();
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    writeFileSync(join(work, 'a.txt'), '2\n');
+    const rotto: GitRunner = async () => ({ code: 1, stdout: '', stderr: 'disco pieno' });
+    const guasto = new CheckpointStore(join(base, 'checkpoints'), work, { git: rotto });
+    const r = await guasto.restore('t', 'annulla-t');
+    expect(r.ok).toBe(false);
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('2\n');
+  });
+
+  it('retention: i turni oltre i giorni o oltre il tetto vengono dimenticati', async () => {
+    let now = new Date('2026-01-01T00:00:00Z');
+    const { work, store } = setup({ now: () => now, limits: { retentionDays: 30, maxTurns: 2 } });
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    await store.before({ turnId: 'vecchio', callId: 'c', cause: 'pre-turn' });
+    now = new Date('2026-03-01T00:00:00Z');
+    for (const id of ['r1', 'r2', 'r3']) {
+      writeFileSync(join(work, 'a.txt'), id);
+      now = new Date(now.getTime() + 1000);
+      await store.before({ turnId: id, callId: 'c', cause: 'pre-turn' });
+    }
+    const { removed } = await store.prune();
+    expect(removed).toBe(2); // 'vecchio' per età, 'r1' per tetto
+    expect(
+      store
+        .turns()
+        .map((t) => t.turnId)
+        .sort(),
+    ).toEqual(['r2', 'r3']);
+  });
+
+  it('un symlink nel workspace resta un symlink e non viene seguito', async () => {
+    const { work, base, store } = setup();
+    mkdirSync(join(base, 'fuori'));
+    writeFileSync(join(base, 'fuori', 'segreto.txt'), 'S\n');
+    symlinkSync(join(base, 'fuori'), join(work, 'ponte'));
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    rmSync(join(work, 'ponte'));
+    await store.restore('t', 'annulla-t');
+    expect(readFileSync(join(base, 'fuori', 'segreto.txt'), 'utf8')).toBe('S\n');
+    expect(existsSync(join(work, 'ponte', 'segreto.txt'))).toBe(true);
+  });
+
+  it('listCheckpointStores ritrova i workspace con un git ombra', async () => {
+    const { base, work, store } = setup();
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    const found = listCheckpointStores(join(base, 'checkpoints'));
+    expect(found).toHaveLength(1);
+    expect(found[0]?.has('t')).toBe(true);
+  });
+});

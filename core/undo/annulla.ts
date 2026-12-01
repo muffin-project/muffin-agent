@@ -1,0 +1,145 @@
+import { type CheckpointStore, listCheckpointStores } from '../checkpoint/shadow.js';
+import { paths } from '../config/config.js';
+import { type UndoEntry, UndoJournal } from './journal.js';
+import { marcaDisfatto, restoreJournalTurn, type UndoLine, undoOfId } from './restore-turn.js';
+
+/**
+ * `muffin undo` e `/annulla`, le due porte della stessa operazione: disfare
+ * l'ultimo turno, sia ciò che il journal per-file ha fotografato (`fs_write`
+ * e simili, anche fuori dal workspace) sia ciò che ha cambiato l'albero del
+ * workspace — comandi di shell compresi — e che solo il git ombra
+ * (`core/checkpoint`) sa riportare indietro (ADR-0067: l'undo **marca** il
+ * turno, non lo riscrive).
+ *
+ * Restituisce frasi, non le stampa: il terminale le scrive su stdout/stderr,
+ * Telegram le manda in chat. Il comando senza `yes` mostra cosa farebbe e non
+ * tocca niente.
+ */
+
+export type AnnullaResult = { code: number; lines: UndoLine[] };
+
+type Candidate = {
+  turnId: string;
+  at: string;
+  entry: UndoEntry | null;
+  store: CheckpointStore | null;
+};
+
+const MAX_CHANGE_LINES = 40;
+
+function candidates(home: string): Candidate[] {
+  const journal = new UndoJournal(paths(home).undo);
+  const stores = listCheckpointStores(paths(home).checkpoints);
+  const byId = new Map<string, Candidate>();
+  for (const turnId of journal.turns()) {
+    const entry = journal.read(turnId);
+    if (entry === null) continue;
+    byId.set(turnId, { turnId, at: entry.snapshots.at(-1)?.takenAt ?? '', entry, store: null });
+  }
+  for (const store of stores) {
+    for (const t of store.turns()) {
+      const prev = byId.get(t.turnId);
+      byId.set(t.turnId, {
+        turnId: t.turnId,
+        at: prev !== undefined && prev.at > t.at ? prev.at : t.at,
+        entry: prev?.entry ?? null,
+        store,
+      });
+    }
+  }
+  return [...byId.values()].sort((a, b) =>
+    a.at === b.at ? (a.turnId < b.turnId ? 1 : -1) : a.at < b.at ? 1 : -1,
+  );
+}
+
+function cap(changes: string[]): string[] {
+  return changes.length <= MAX_CHANGE_LINES
+    ? changes
+    : [...changes.slice(0, MAX_CHANGE_LINES), `… e altri ${changes.length - MAX_CHANGE_LINES}`];
+}
+
+/** Il turno più recente che si può disfare (`/annulla`, `muffin undo --last`), o `null`. */
+export function ultimoDisfacibile(home: string): { turnId: string; at: string } | null {
+  const first = candidates(home)[0];
+  return first === undefined ? null : { turnId: first.turnId, at: first.at };
+}
+
+export async function annulla(
+  home: string,
+  req: { turnId: string; yes: boolean },
+): Promise<AnnullaResult> {
+  const lines: UndoLine[] = [];
+  const out = (text: string): void => void lines.push({ stream: 'out', text });
+  const err = (text: string): void => void lines.push({ stream: 'err', text });
+
+  const all = candidates(home);
+  const exact = all.find((c) => c.turnId === req.turnId);
+  const matches =
+    exact === undefined ? all.filter((c) => c.turnId.startsWith(req.turnId)) : [exact];
+  if (matches.length === 0) {
+    err(`nessun turno "${req.turnId}" nel registro di undo.\n`);
+    return { code: 1, lines };
+  }
+  if (matches.length > 1) {
+    err(`"${req.turnId}" è ambiguo: ${matches.map((m) => m.turnId).join(', ')}\n`);
+    return { code: 1, lines };
+  }
+  const target = matches[0] as Candidate;
+  const { turnId } = target;
+
+  if (!req.yes) {
+    out(`disfare ${turnId} rimetterebbe:\n`);
+    if (target.store !== null) {
+      const p = await target.store.preview(turnId);
+      if (p.ok) for (const c of cap(p.changes)) out(`    ${c}\n`);
+      else err(`    (anteprima del workspace non disponibile: ${p.detail})\n`);
+    }
+    if (target.entry !== null)
+      for (const s of [...target.entry.snapshots].reverse())
+        out(`    ${s.path} — ${s.copy === null ? 'rimosso (non esisteva)' : 'ripristinato'}\n`);
+    out(`\nlo stato attuale viene messo da parte come "${undoOfId(turnId)}".\n`);
+    out(`aggiungi --yes per procedere.\n`);
+    return { code: 1, lines };
+  }
+
+  const journal = new UndoJournal(paths(home).undo);
+  if (target.store !== null) {
+    const rete = undoOfId(turnId);
+    const callIds = target.store.callIds(turnId);
+    const r = await target.store.restore(turnId, rete);
+    if (!r.ok) {
+      err(`non ho potuto ripristinare il workspace: ${r.detail}\n`);
+      return { code: 1, lines };
+    }
+    for (const c of cap(r.changes)) out(`  ${c}\n`);
+    await target.store.drop(turnId);
+    const avviso = marcaDisfatto(home, turnId, callIds);
+    if (avviso !== null) err(avviso);
+    if (target.entry === null) {
+      out(`\ndisfatto ${turnId}. per tornare com'era: muffin undo ${rete} --yes\n`);
+      return { code: 0, lines };
+    }
+  }
+  if (target.entry !== null) {
+    const j = restoreJournalTurn(home, journal, turnId, target.entry);
+    lines.push(...j.lines);
+    return { code: j.code, lines };
+  }
+  return { code: 0, lines };
+}
+
+/** La lista per `muffin undo` senza argomenti: i turni disfacibili, dal più recente. */
+export function elencoDisfacibili(home: string): string[] {
+  const all = candidates(home);
+  return all.map((c) => {
+    const parts = [`${c.turnId}  ${c.at}`];
+    if (c.entry !== null) {
+      const files = [...new Set(c.entry.snapshots.map((s) => s.path))];
+      parts.push(
+        `    ${c.entry.snapshots.length} ${c.entry.snapshots.length === 1 ? 'modifica' : 'modifiche'} da ${files.length} file`,
+      );
+    }
+    if (c.store !== null) parts.push(`    workspace con checkpoint`);
+    return parts.join('\n');
+  });
+}

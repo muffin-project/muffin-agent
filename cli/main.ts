@@ -109,7 +109,7 @@ import {
 } from './surface.js';
 import { formatSpan, formatTurn, readSpans } from './trace.js';
 import { styleFor } from './ui.js';
-import { cmdUndo, UNDO_USAGE } from './undo.js';
+import { cmdUndoAll, UNDO_USAGE } from './undo.js';
 import { cmdUpdate, describeBuild, UPDATE_USAGE } from './update.js';
 import { cmdVaultAdd, cmdVaultCheck, cmdVaultLs, cmdVaultReindex, VAULT_USAGE } from './vault.js';
 import { cmdWorkspace, WORKSPACE_USAGE } from './workspace.js';
@@ -402,7 +402,7 @@ async function main(rawArgv: string[]): Promise<number> {
       return runResume({ turnId: target, ...(rest.includes('--json') ? { json: true } : {}) });
     }
     case 'undo':
-      return cmdUndo(rest);
+      return cmdUndoAll(rest);
     case 'orientamento':
       return cmdOrientamento(rest);
     case 'effects':

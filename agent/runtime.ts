@@ -5,6 +5,8 @@ import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
+import { makeCheckpointer } from '../core/checkpoint/checkpointer.js';
+import { CheckpointStore } from '../core/checkpoint/shadow.js';
 import {
   type Config,
   inferenceProvider,
@@ -816,6 +818,7 @@ export function buildRuntime(
   // and the shell dotfiles were in neither, and both are the same escape: a
   // contained write that becomes an uncontained execution the next time the
   // owner commits, or opens a shell.
+  const checkpointer = openCheckpointer(p.checkpoints, workspace);
   const guards = mandatoryGuards(home, workspace);
   const denyRead = [...guards.denyRead, ...(opts.extraDenyRead ?? [])];
   const scope: FsScope = {
@@ -1603,6 +1606,10 @@ export function buildRuntime(
       // del kernel senza implementazione a valle — quindi la cucitura ha un test
       // suo in `runtime.test.ts`, non solo il ramo nel loop.
       undo: new UndoJournal(p.undo),
+      // Il git ombra del workspace (S2): un livello in più sopra `undo`, che
+      // copre anche ciò che fanno i comandi di shell. Assente se il workspace
+      // non si può risolvere: nessun checkpoint, nessun altro cambiamento.
+      ...(checkpointer === undefined ? {} : { checkpoints: checkpointer }),
       approvals,
       // La postura che consuma gli ask di ogni lavoro: letta fresca dal
       // registro a ogni domanda, mai copiata in memoria (issue #740).
@@ -1705,4 +1712,23 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
   }
   runtime.onClose(() => attachment.close());
   return report;
+}
+
+/**
+ * Il git ombra di questo workspace, o `undefined` se non si può aprire (il
+ * workspace non esiste ancora, per esempio). La retention gira in background e
+ * non blocca l'avvio: toglie ciò che è oltre i giorni o il tetto, e non fa
+ * niente — nemmeno un processo — quando non c'è niente da togliere.
+ */
+function openCheckpointer(
+  baseDir: string,
+  workspace: string,
+): ReturnType<typeof makeCheckpointer> | undefined {
+  try {
+    const store = new CheckpointStore(baseDir, workspace);
+    void store.prune().catch(() => undefined);
+    return makeCheckpointer(store);
+  } catch {
+    return undefined;
+  }
 }
