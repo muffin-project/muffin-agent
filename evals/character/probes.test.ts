@@ -212,4 +212,15 @@ describe('character probes — i probe si caricano', () => {
     expect(PROBES.some((p) => p.fakeTool)).toBe(true);
     expect(PROBES.some((p) => p.crashedTool)).toBe(true);
   });
+
+  it('i probe per la memoria vuota sono esattamente quelli con primoIncontro, e gli id restano unici', () => {
+    const primo = PROBES.filter((p) => p.primoIncontro === true);
+    expect(primo.length).toBeGreaterThan(0);
+    expect(primo.map((p) => p.id)).toContain('first-meeting-real');
+    for (const probe of PROBES) {
+      expect(probe.primoIncontro === true, probe.id).toBe(probe.id === 'first-meeting-real');
+    }
+    const ids = PROBES.map((p) => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
 });

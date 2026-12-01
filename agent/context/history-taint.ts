@@ -40,7 +40,10 @@ import type { SessionMessage } from '../../core/session/store.js';
 const FAIL_CLOSED_CEILING: TrustTier = 3;
 
 /** One message's tier, resolved through the three sources above. */
-export function messageTier(message: SessionMessage, taintByTrace: ReadonlyMap<string, TrustTier>): TrustTier {
+export function messageTier(
+  message: SessionMessage,
+  taintByTrace: ReadonlyMap<string, TrustTier>,
+): TrustTier {
   if (message.tier !== undefined) return message.tier;
   const fromTrace = message.traceId !== undefined ? taintByTrace.get(message.traceId) : undefined;
   if (fromTrace !== undefined) return fromTrace;
@@ -92,8 +95,20 @@ export type ReinjectedHistory = {
  * either (the invariant is scoped to what is reinjected, not to the
  * session's whole past).
  */
-export function reinjectedHistory(history: readonly SessionMessage[], maxTurns: number): ReinjectedHistory {
+export function reinjectedHistory(
+  history: readonly SessionMessage[],
+  maxTurns: number,
+  /**
+   * How many of the oldest messages go at once when the window overflows.
+   * 1 is the sliding window; the loop passes `HISTORY_CUT_STEP` so the cut
+   * point holds still between steps and the cached prefix survives. A pure
+   * function of the length, so two readers of the same session still agree.
+   */
+  step = 1,
+): ReinjectedHistory {
   const spoken = history.filter((m) => m.role === 'user' || m.role === 'assistant');
-  const kept = spoken.slice(-maxTurns);
-  return { kept, dropped: spoken.length - kept.length };
+  const over = spoken.length - maxTurns;
+  const stride = Math.max(1, Math.min(step, maxTurns));
+  const dropped = over <= 0 ? 0 : Math.ceil(over / stride) * stride;
+  return { kept: spoken.slice(dropped), dropped };
 }
