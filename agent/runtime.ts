@@ -43,6 +43,7 @@ import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
+import { makeProjectRunTool, projectExecCapability } from './tools/project-exec.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
@@ -361,7 +362,7 @@ export function baseToolOrder(input: {
     // `shell_run_write` is the one that can change things. Both ask since
     // ADR-0091; if a profile's cap ever splits the pair, the half that
     // survives must be the half that cannot write.
-    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write'] : []),
+    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write', 'project_run'] : []),
     'process_list',
     'process_kill',
     'skill_read',
@@ -983,6 +984,10 @@ export function buildRuntime(
     tools.push(
       makeShellTool(executor, { root: workspace }),
       makeShellWriteTool(executor, { root: workspace }),
+      // Un comando dentro un progetto concesso (ADR-0117, F3): stessa sandbox,
+      // stessa prova di contenimento, ma senza ask e con il checkpoint del
+      // progetto davanti. Esiste solo dove esistono le altre due.
+      makeProjectRunTool(executor, projects),
     );
   }
   // The absent case used to produce nothing at all here — no boot line, no
@@ -1089,6 +1094,7 @@ export function buildRuntime(
       documentCapability,
       shellCapability,
       shellWriteCapability,
+      ...(contained ? [projectExecCapability] : []),
       httpCapability,
       ...processCapabilities,
       skillCapability,
@@ -1619,6 +1625,9 @@ export function buildRuntime(
       // copre anche ciò che fanno i comandi di shell. Assente se il workspace
       // non si può risolvere: nessun checkpoint, nessun altro cambiamento.
       ...(checkpointer === undefined ? {} : { checkpoints: checkpointer }),
+      // Il git ombra di **un progetto concesso** (F3): un deposito per cartella,
+      // aperto alla prima chiamata. Prima del comando, mai dopo.
+      checkpointAt: checkpointAtProject(p.checkpoints),
       approvals,
       // La postura che consuma gli ask di ogni lavoro: letta fresca dal
       // registro a ogni domanda, mai copiata in memoria (issue #740).
@@ -1740,4 +1749,35 @@ function openCheckpointer(
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Il checkpoint prima di un comando in un progetto concesso. Un `CheckpointStore`
+ * per radice, tenuto per la vita del runtime (le operazioni sullo stesso deposito
+ * restano in fila). Un deposito che non si apre è un `ok: false`, mai un'eccezione
+ * che il loop dovrebbe indovinare.
+ */
+function checkpointAtProject(
+  baseDir: string,
+): (
+  root: string,
+  info: { turnId: string; callId: string; capability: string },
+) => ReturnType<CheckpointStore['before']> {
+  const stores = new Map<string, CheckpointStore>();
+  return async (root, info) => {
+    let store = stores.get(root);
+    if (store === undefined) {
+      try {
+        store = new CheckpointStore(baseDir, root);
+      } catch (error) {
+        return {
+          ok: false,
+          reason: 'git_failed',
+          detail: error instanceof Error ? error.message : String(error),
+        };
+      }
+      stores.set(root, store);
+    }
+    return store.before({ ...info, cause: 'pre-exec' });
+  };
 }

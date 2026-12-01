@@ -1,0 +1,181 @@
+import { realpathSync } from 'node:fs';
+import { isAbsolute, relative, sep } from 'node:path';
+import { z } from 'zod';
+import type { CapabilityDecl } from '../../core/policy/types.js';
+import type { Project, ProjectRegistry } from '../../core/projects/registry.js';
+import { EXEC_MAX_TIMEOUT_MS, type SandboxExecutor } from '../../core/sandbox/executor.js';
+import type { RegisteredTool } from '../loop.js';
+import type { ToolSpec } from '../providers/types.js';
+import { formatExecOutcome, sandboxAssente, shellInvocation } from './shell.js';
+
+/**
+ * `project_run` — un comando dentro un **progetto concesso** (ADR-0117, F3, D-3).
+ *
+ * Qui nasce l'unico rilassamento di un `ask` di questa slice, e per questo è
+ * stretto su ogni lato:
+ *
+ *  - **Dove**: solo con `cwd` dentro un progetto che l'owner ha concesso con
+ *    `--scrittura --comandi` (`muffin progetto`). Fuori da lì il tool risponde
+ *    che non c'è, e `shell_run`/`shell_run_write` restano come sono (ADR-0091).
+ *  - **Come**: la stessa sandbox di `shell_run_write` (`executor.run`), con la
+ *    **sola** cartella del progetto scrivibile, rete spenta (i domini per
+ *    progetto sono F4), e nessun retry non contenuto.
+ *  - **Con quale rete di sicurezza**: `reversible: 'undoable'` + `checkpointRoot`.
+ *    Il loop prende il git ombra del progetto **prima** di eseguire, e se non ci
+ *    riesce non esegue (`agent/loop/tool-call.ts`, ramo `draft`): è il patto del
+ *    journal — *un checkpoint che non si può prendere è un effetto che non deve
+ *    avvenire* — portato da un file a una cartella. `/annulla` lo disfa.
+ *  - **Per chi**: il kernel lo giudica come ogni `draft`; un principal
+ *    `system`/`agent` (routine, job) resta `ask` in coda perché `risk: 'high'`
+ *    (`core/policy/decide.ts`, ADR-0074). Nessuna routine esegue da sola.
+ *
+ * Non copre — e lo dice all'owner, non lo nasconde — ciò che un comando può fare
+ * **fuori** dall'albero e dalla rete: segnali ai processi dello stesso utente e
+ * consumo di CPU. Sono i residui di ADR-0018, già dichiarati per le due corsie
+ * shell, e non sono peggiori qui.
+ */
+export const projectExecCapability: CapabilityDecl = {
+  id: 'sys.project.exec',
+  effect: 'host',
+  risk: 'high',
+  // `undoable` è una promessa, e il loop la mantiene: senza checkpoint il
+  // comando non parte (vedi sopra). Se questa riga diventasse `'yes'` il kernel
+  // direbbe `allow` e la promessa non sarebbe più verificata da nessuno.
+  reversible: 'undoable',
+  rerunnable: false,
+  resourceKind: 'none',
+  policyArgs: ['command'],
+  hostOnly: true,
+  timeoutMs: EXEC_MAX_TIMEOUT_MS,
+};
+
+export const projectRunSpec: ToolSpec = {
+  name: 'project_run',
+  description:
+    'Run a non-interactive shell command INSIDE a project the owner granted for commands. Use it when you work ' +
+    'in such a project: tests, build, lint, codegen, git read-only. Not for anything outside one (use shell_run ' +
+    'or shell_run_write there, which ask), nor for editing a single file (fs_edit / fs_write), nor for the ' +
+    'network (it is off). It runs without asking: it is sandboxed, writes only inside that project, has no ' +
+    'network, and every call takes a checkpoint first so the owner can undo it with /annulla. `cwd` is required ' +
+    'and must be an absolute path inside such a project. A pipeline fails if any stage fails and a ' +
+    'sequence stops at the first failing command. The working directory does not persist between calls. ' +
+    'Returns the exit code, stdout and stderr (long output is cut head-and-tail).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      command: { type: 'string', description: 'The command line, run with bash -c.' },
+      cwd: {
+        type: 'string',
+        description: 'Absolute path of the directory to run in, inside a granted project.',
+      },
+      timeout_ms: {
+        type: 'integer',
+        description: `Kill after this many ms (max ${EXEC_MAX_TIMEOUT_MS}).`,
+      },
+      description: { type: 'string', description: 'One short line: what this command is for.' },
+    },
+    required: ['command', 'cwd', 'description'],
+  },
+};
+
+const argsSchema = z.object({
+  command: z.string().min(1),
+  cwd: z.string().min(1),
+  timeout_ms: z.number().int().min(1_000).max(EXEC_MAX_TIMEOUT_MS).optional(),
+  description: z.string().optional(),
+});
+
+type WriteExec = Pick<SandboxExecutor, 'run'>;
+
+function inside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+/**
+ * Il progetto che consente comandi per questo `cwd`, sul percorso **reale** (un
+ * symlink dentro il progetto che punta fuori non porta fuori il grant), o un
+ * errore che spiega cosa serve.
+ */
+export function projectForExec(registry: ProjectRegistry, args: unknown): Project {
+  const parsed = argsSchema.safeParse(args);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new Error(`invalid arguments: ${issue?.path.join('.') ?? '?'} — ${issue?.message ?? ''}`);
+  }
+  if (!isAbsolute(parsed.data.cwd)) {
+    throw new Error('cwd must be an absolute path inside a granted project');
+  }
+  let real: string;
+  try {
+    real = realpathSync(parsed.data.cwd);
+  } catch {
+    throw new Error(`cwd does not exist: ${parsed.data.cwd}`);
+  }
+  const live = new Set(registry.scopeRoots().map((r) => r.id));
+  const eligible = registry
+    .active()
+    .filter((p) => live.has(p.id) && p.access === 'write' && p.exec === 'sandboxed');
+  const hit = eligible.find((p) => inside(p.path, real));
+  if (hit === undefined) {
+    const lista = eligible.map((p) => p.path);
+    throw new Error(
+      lista.length === 0
+        ? 'no project is granted for commands. The owner can grant one with `muffin progetto aggiungi <dir> --scrittura --comandi`.'
+        : `${parsed.data.cwd} is not inside a project granted for commands (${lista.join(', ')}).`,
+    );
+  }
+  return hit;
+}
+
+export function makeProjectRunTool(executor: WriteExec, registry: ProjectRegistry): RegisteredTool {
+  return {
+    capability: projectExecCapability.id,
+    spec: projectRunSpec,
+    throwTier: 0,
+    checkpointRoot: (args) => projectForExec(registry, args).path,
+    approvalScope: (args) => {
+      const project = projectForExec(registry, args);
+      return shellInvocation(project.path, { command: 'x', cwd: (args as { cwd: string }).cwd })
+        .scope;
+    },
+    handler: async (args, ctx) => {
+      let project: Project;
+      let invocation: ReturnType<typeof shellInvocation>;
+      try {
+        project = projectForExec(registry, args);
+        invocation = shellInvocation(project.path, args);
+      } catch (error) {
+        return {
+          content: error instanceof Error ? error.message : String(error),
+          isError: true,
+          tier: 0,
+        };
+      }
+      const approvedScope = ctx.approvedScope;
+      const { command, timeoutMs } = invocation;
+      try {
+        const result = await executor.run({
+          command,
+          cwd: invocation.cwdResolved,
+          ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          writeScope: [invocation.rootResolved],
+          ...(approvedScope === undefined
+            ? {}
+            : {
+                validateScope: () => {
+                  if (shellInvocation(project.path, args).scope !== approvedScope) {
+                    throw new Error(
+                      'La cartella approvata è cambiata. Non ho eseguito il comando.',
+                    );
+                  }
+                },
+              }),
+        });
+        return formatExecOutcome(command, result);
+      } catch (error) {
+        return { content: sandboxAssente(projectRunSpec.name, error), isError: true, tier: 0 };
+      }
+    },
+  };
+}

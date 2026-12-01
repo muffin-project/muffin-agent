@@ -16,6 +16,7 @@ import { memoryProposeCapability } from '../../agent/tools/memory-propose.js';
 import { processCapabilities } from '../../agent/tools/process.js';
 import { scheduleCapability } from '../../agent/tools/schedule.js';
 import { searchCapability } from '../../agent/tools/search.js';
+import { projectExecCapability } from '../../agent/tools/project-exec.js';
 import { shellCapability, shellWriteCapability } from '../../agent/tools/shell.js';
 import { skillCapability } from '../../agent/tools/skill.js';
 import { todoCapability } from '../../agent/tools/todo.js';
@@ -62,6 +63,7 @@ const ALL: readonly CapabilityDecl[] = [
   ...fsCapabilities,
   shellCapability,
   shellWriteCapability,
+  projectExecCapability,
   ...processCapabilities,
   sendFileCapability,
   capabilityDiscoveryCapability,
@@ -327,6 +329,7 @@ describe('la matrice normativa è eseguibile', () => {
         'process.ts:processCapabilities',
         'search.ts:searchCapability',
         'shell.ts:shellCapability',
+        'project-exec.ts:projectExecCapability',
         'shell.ts:shellWriteCapability',
         'skill.ts:skillCapability',
         'todo.ts:todoCapability',

@@ -304,6 +304,8 @@ export async function runTool(
    * eseguendo un `draft` travestito da `allow`.
    */
   let risolto: string | undefined;
+  /** Una riga da accodare al risultato quando il checkpoint dell'albero ha dei limiti (F3). */
+  let treeNote = '';
 
   const decisionSpan = deps.tracer.start(
     'muffin.policy_decision',
@@ -383,6 +385,67 @@ export async function runTool(
        * mai eseguendo lo stesso — perché eseguire senza copia è precisamente
        * trasformare `draft` in `allow`, che è il difetto da cui si veniva.
        */
+      if (tool.checkpointRoot !== undefined) {
+        /**
+         * **Un comando in un progetto concesso (ADR-0117, D-3).** Non c'è un file
+         * da fotografare: c'è un albero, e il suo checkpoint è il git ombra
+         * (`core/checkpoint`). Stessa frase del ramo per-file qui sotto —
+         * *un checkpoint che non si può prendere è un effetto che non deve
+         * avvenire* — quindi se la radice non si risolve, se questo processo
+         * non sa fotografare, o se la foto fallisce, **il comando non parte**:
+         * l'auto-allow esiste solo finché esiste la rete sotto di lui.
+         */
+        const rifiuta = (perche: string, codice: string) => {
+          span.end({ status: 'error', error: codice });
+          emitToolEnd(true);
+          return {
+            type: 'tool_result' as const,
+            toolCallId: call.id,
+            content: `Non eseguito: ${perche}`,
+            isError: true as const,
+          };
+        };
+        let radice: string;
+        try {
+          radice = tool.checkpointRoot(args, ctx);
+        } catch (error) {
+          return rifiuta(
+            error instanceof Error ? error.message : String(error),
+            'draft_tree_root_unresolved',
+          );
+        }
+        if (deps.checkpointAt === undefined) {
+          return rifiuta(
+            `"${capability}" parte da sola solo con un checkpoint del progetto, e questo processo non lo sa prendere.`,
+            'draft_tree_unavailable',
+          );
+        }
+        let esito: Awaited<ReturnType<NonNullable<typeof deps.checkpointAt>>>;
+        try {
+          esito = await deps.checkpointAt(radice, {
+            turnId: ctx.turnId,
+            callId: call.id,
+            capability,
+          });
+        } catch (error) {
+          return rifiuta(
+            `non ho potuto prendere il checkpoint di ${radice} (${error instanceof Error ? error.message : String(error)}). Senza copia non si torna indietro.`,
+            'draft_tree_checkpoint_failed',
+          );
+        }
+        if (!esito.ok) {
+          return rifiuta(
+            `non ho potuto prendere il checkpoint di ${radice} (${esito.reason}: ${esito.detail}). Senza copia non si torna indietro: il comando non parte da solo.`,
+            'draft_tree_checkpoint_failed',
+          );
+        }
+        if (esito.skipped.length > 0) {
+          span.setAttributes({ 'muffin.checkpoint.skipped_files': esito.skipped.length });
+          treeNote = `[checkpoint: ${esito.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+        }
+        span.setAttributes({ 'muffin.policy.undo_window_s': decision.undo.windowSeconds });
+        break; // checkpoint dell'albero preso: si esegue, come 'allow'
+      }
       if (!deps.undo) {
         // Nessun journal cablato su questa superficie. Non è un caso di
         // produzione — `buildRuntime` lo passa sempre — ma un default che
@@ -978,7 +1041,8 @@ export async function runTool(
     // riesce a prenderlo l'effetto parte lo stesso — l'owner ha già detto sì, e
     // questo livello non allarga né stringe nessun permesso — ma il risultato
     // lo dice, così il modello non promette un `/annulla` che non c'è.
-    const checkpointNote = await takeCheckpoint(deps, ctx, call, capability, span);
+    const checkpointNote =
+      treeNote !== '' ? treeNote : await takeCheckpoint(deps, ctx, call, capability, span);
     const grezzo = await eseguiConRitentativi(
       tool,
       args,

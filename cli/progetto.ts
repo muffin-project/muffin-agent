@@ -19,7 +19,13 @@ export type ProgettoDeps = { out: (line: string) => void; err: (line: string) =>
 /** Cosa del grant oggi si applica davvero. Una riga onesta, non una promessa. */
 export function applicazione(p: Project): string[] {
   const note: string[] = [];
-  if (p.exec !== 'none') note.push('comandi: registrati, non ancora applicati (F3)');
+  if (p.exec !== 'none') {
+    note.push(
+      p.access === 'write'
+        ? 'comandi: partono senza chiedere dentro la sandbox, con un checkpoint prima (`/annulla` li disfa); rete spenta'
+        : 'comandi: ignorati, il progetto è in sola lettura',
+    );
+  }
   if (p.net.length > 0) note.push('rete: registrata, non ancora applicata (F4)');
   if (p.git !== 'none') note.push('git: registrato, non ancora applicato (F7/F10)');
   return note;
@@ -117,6 +123,12 @@ export function cmdProgetto(home: string, argv: string[], deps?: Partial<Progett
       const dir = sub === 'home' ? '~' : parsed.positional[0];
       if (dir === undefined || parsed.positional.length > (sub === 'home' ? 0 : 1)) {
         err(PROGETTO_USAGE.trim());
+        return 2;
+      }
+      if (parsed.comandi && !parsed.scrittura) {
+        err(
+          '--comandi vuole --scrittura: un comando può scrivere, e Muffin scrive solo dove glielo concedi.',
+        );
         return 2;
       }
       if (parsed.scrittura && parsed.lettura) {

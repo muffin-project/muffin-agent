@@ -19,10 +19,11 @@ describe('muffin progetto', () => {
     const dir = join(home(), 'foo');
     mkdirSync(dir, { recursive: true });
     expect(run(h, []).out).toContain('nessun progetto concesso');
-    const r = run(h, ['aggiungi', dir, '--comandi', '--rete', 'registry.npmjs.org']);
+    expect(run(h, ['aggiungi', dir, '--comandi']).code).toBe(2);
+    const r = run(h, ['aggiungi', dir, '--scrittura', '--comandi', '--rete', 'registry.npmjs.org']);
     expect(r.code).toBe(0);
-    expect(r.out).toContain('sola lettura');
-    expect(r.out).toContain('comandi: registrati, non ancora applicati');
+    expect(r.out).toContain('lettura+scrittura');
+    expect(r.out).toContain('partono senza chiedere dentro la sandbox');
     expect(r.out).toContain('rete: registrata, non ancora applicata');
     expect(run(h, ['lista']).out).toContain(dir);
   });

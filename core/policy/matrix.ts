@@ -168,6 +168,7 @@ export const MAI_CONCEDIBILI: readonly CapabilityId[] = [
   'sys.effects',
   'sys.shell',
   'sys.shell.*',
+  'sys.project.*',
   'sys.process.*',
   'fs.*',
   'rot.*',
