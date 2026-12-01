@@ -20,8 +20,8 @@ processes or durable schema, follow `docs/development/RESEARCH.md` **before** im
 A prior Muffin decision is a hypothesis, not binding fact; peer code is prior
 art, not authority. Simplifying or removing a mechanism is valid.
 
-A mechanical fix with clear behavior still requires tracing production, not a
-literature review. If it exposes an architectural assumption, do the full pass.
+A mechanical fix still requires tracing production, not a literature review; an
+exposed architectural assumption requires the full pass.
 
 ## Classify the claim before implementing it
 
@@ -43,17 +43,14 @@ Follow ADR-0020 for language: code, identifiers, commits and outward technical
 interfaces are English; internal design material may be Italian. No duplicate
 bilingual copies.
 
-Never put personal data or owner state in the repository. Installation data
-belongs under the Muffin home, not in Git.
+Never commit personal data or owner state; installation data belongs under the
+Muffin home.
+
+Muffin serves everyone: low-friction governance, defaults from the user's setup,
+nothing hardcoded: `docs/development/STANDING-RULES.md`.
 
 Do not reopen a recorded decision merely because another design is possible.
 Bring new evidence; a material reversal is a new ADR, not a rewrite of the old.
-
-## Standing rules for every agent
-
-Muffin is open source and used by everyone: low-friction governance, defaults from
-the user's setup, nothing hardcoded. The binding list (what "done" means, how code
-and docs merge) is `docs/development/STANDING-RULES.md`.
 
 ## Engineering harness
 
