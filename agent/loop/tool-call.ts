@@ -536,8 +536,10 @@ export async function runTool(
     case 'ask': {
       let invocation: ApprovalInvocation | undefined;
       let preparedScope: string | undefined;
+      let oggettoCard: string | undefined;
       try {
         preparedScope = tool.approvalScope?.(call.args);
+        oggettoCard = tool.approvalObject?.(args);
         // A checkpoint deliberately redacts secrets. Leave a consent for a
         // command that cannot be recovered exactly on the existing retry path.
         if (preparedScope !== undefined) {
@@ -574,12 +576,14 @@ export async function runTool(
         // so the call's own arguments are the action — `sys.shell`'s
         // command+cwd, a pid+name — and hiding them made the ask
         // unanswerable (D12-min, RETURN S3).
-        ...(resource.kind === 'path' ||
-        resource.kind === 'url' ||
-        resource.kind === 'url-read' ||
-        resource.kind === 'query'
-          ? { resource: resource.value }
-          : { resource: summarizeCallArgs(call.args) }),
+        ...(oggettoCard !== undefined
+          ? { resource: oggettoCard }
+          : resource.kind === 'path' ||
+              resource.kind === 'url' ||
+              resource.kind === 'url-read' ||
+              resource.kind === 'query'
+            ? { resource: resource.value }
+            : { resource: summarizeCallArgs(call.args) }),
         ...(descriptionOf(call.args) === undefined
           ? {}
           : { description: descriptionOf(call.args) }),

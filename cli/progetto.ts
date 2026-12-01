@@ -39,7 +39,15 @@ export function applicazione(p: Project): string[] {
       );
     }
   }
-  if (p.git !== 'none') note.push('git: registrato, non ancora applicato (F7/F10)');
+  if (p.git === 'publish') {
+    note.push(
+      p.access === 'write'
+        ? 'git: push e PR dal branch di lavoro con il TUO account GitHub (`gh`), sempre con una card che mostra repo, diff, titolo e testo; mai force, mai sul branch di base'
+        : 'git: la pubblicazione serve anche --scrittura',
+    );
+  } else if (p.git !== 'none') {
+    note.push('git: registrato, il worktree per questo progetto non è ancora applicato (F7)');
+  }
   return note;
 }
 

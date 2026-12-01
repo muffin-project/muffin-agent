@@ -58,6 +58,20 @@ describe('muffin progetto', () => {
     expect(ok.out).toContain('sottodomini che altri possono registrare');
   });
 
+  it("git publish: dice cosa fa davvero (card, account dell'owner, mai force)", () => {
+    const h = home();
+    const p = join(home(), 'pub');
+    mkdirSync(p);
+    const r = run(h, ['aggiungi', p, '--scrittura', '--git', 'publish']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('TUO account GitHub');
+    expect(r.out).toContain('sempre con una card');
+    const dir2 = join(home(), 'x');
+    mkdirSync(dir2);
+    const sola = run(h, ['aggiungi', dir2, '--git', 'publish']);
+    expect(sola.out + sola.err).toContain('--scrittura');
+  });
+
   it('rifiuta opzioni sconosciute, doppi livelli e la casa di Muffin', () => {
     const h = home();
     const p = join(home(), 'p');

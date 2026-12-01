@@ -7,6 +7,7 @@ import { sendFileCapability } from '../../agent/tools/deliver.js';
 import { documentCapability } from '../../agent/tools/document.js';
 import { effectsCapability } from '../../agent/tools/effects.js';
 import { fsCapabilities } from '../../agent/tools/fs.js';
+import { publishCapability } from '../../agent/tools/git-publish.js';
 import { httpCapability } from '../../agent/tools/http.js';
 import { inspectCapability } from '../../agent/tools/inspect.js';
 import { mcpCapabilityFor } from '../../agent/tools/mcp.js';
@@ -64,6 +65,7 @@ const ALL: readonly CapabilityDecl[] = [
   shellCapability,
   shellWriteCapability,
   projectExecCapability,
+  publishCapability,
   ...processCapabilities,
   sendFileCapability,
   capabilityDiscoveryCapability,
@@ -333,6 +335,7 @@ describe('la matrice normativa è eseguibile', () => {
         'process.ts:processCapabilities',
         'search.ts:searchCapability',
         'shell.ts:shellCapability',
+        'git-publish.ts:publishCapability',
         'project-exec.ts:projectExecCapability',
         'shell.ts:shellWriteCapability',
         'skill.ts:skillCapability',

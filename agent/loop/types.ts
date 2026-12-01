@@ -551,6 +551,14 @@ export type RegisteredTool = {
    * scala il verdetto a `ask` e mostra la ragione all'owner.
    */
   autoAllowBlocker?: (args: Record<string, unknown>, ctx: ToolContext) => string | undefined;
+  /**
+   * L'oggetto esatto che la card di approvazione mostra, quando gli argomenti
+   * grezzi non lo dicono (una pubblicazione: repo, branch, diffstat, testo della
+   * PR). Diventa `resource` della richiesta, quindi **il sì è legato a quella
+   * stringa**: se lo stato che la descrive cambia fra la domanda e la ripresa, la
+   * ripresa non coincide più e non esegue. Sincrono e senza effetti.
+   */
+  approvalObject?: (args: Record<string, unknown>) => string;
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };

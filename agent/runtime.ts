@@ -92,6 +92,7 @@ import { type CapabilityGap, formatCapabilityGap } from './tools/capability-stat
 import { documentCapability, makeDocumentTool } from './tools/document.js';
 import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
+import { makeGitPublishTool, publishCapability } from './tools/git-publish.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
 import { buildMcpTools } from './tools/mcp.js';
@@ -363,6 +364,7 @@ export function baseToolOrder(input: {
     // ADR-0091; if a profile's cap ever splits the pair, the half that
     // survives must be the half that cannot write.
     ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write', 'project_run'] : []),
+    'git_publish',
     'process_list',
     'process_kill',
     'skill_read',
@@ -990,6 +992,10 @@ export function buildRuntime(
       makeProjectRunTool(executor, projects),
     );
   }
+  // Push e PR con l'account GitHub dell'owner (ADR-0117, F10). Non ha bisogno della
+  // sandbox — gira sull'host con le credenziali che l'owner ha già — ma ogni
+  // chiamata chiede, e senza un progetto concesso con `--git publish` non fa niente.
+  tools.push(makeGitPublishTool(projects));
   // The absent case used to produce nothing at all here — no boot line, no
   // structured record, not even the generic degrade note the search failures
   // got. `sys.shell` simply was not in the tool list, and the only way to
@@ -1095,6 +1101,7 @@ export function buildRuntime(
       shellCapability,
       shellWriteCapability,
       ...(contained ? [projectExecCapability] : []),
+      publishCapability,
       httpCapability,
       ...processCapabilities,
       skillCapability,
