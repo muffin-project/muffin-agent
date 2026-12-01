@@ -21,6 +21,8 @@ import { z } from 'zod';
 import { isIncarnationFile } from '../../core/lock/incarnation.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
+import type { ScopeRoot } from '../../core/projects/registry.js';
+import { isSensitivePath } from '../../core/projects/sensitive.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
@@ -53,6 +55,21 @@ export type FsScope = {
    * the default working directory is `$HOME`, which contains `~/.muffin`.
    */
   denyRead?: readonly string[];
+  /**
+   * Progetti concessi dall'owner oltre al workspace (ADR-0117, F1). Una lettura
+   * o una scrittura dentro una di queste radici è nello scope; una scrittura in
+   * una radice `read` no. Può essere un getter che rilegge il registro a ogni
+   * chiamata, così una revoca vale dal comando successivo.
+   */
+  roots?: readonly ScopeRoot[];
+  /**
+   * Percorsi che nessun grant rende leggibili (la casa di Muffin), in più
+   * all'elenco dei segreti della home (`core/projects/sensitive.ts`). Valgono
+   * solo per i percorsi raggiunti **attraverso** una radice concessa.
+   */
+  rootsDeny?: readonly string[];
+  /** La home dell'utente, per l'elenco dei segreti. Default: `os.homedir()`. */
+  userHome?: string;
 };
 
 /**
@@ -563,6 +580,41 @@ function realpathDeepest(target: string, terminal: 'follow' | 'reject'): string 
  */
 const CASE_BLIND = process.platform === 'darwin' || process.platform === 'win32';
 const norm = (p: string): string => (CASE_BLIND ? p.toLowerCase() : p);
+
+/**
+ * La radice concessa (ADR-0117) che contiene `target`, o `undefined`. Le radici
+ * si leggono a ogni chiamata (`scope.roots` può essere un getter sul registro);
+ * una radice che non si risolve più è saltata, mai trattata come aperta.
+ */
+function grantedRootOf(scope: FsScope, target: string): ScopeRoot | undefined {
+  for (const root of scope.roots ?? []) {
+    let real: string;
+    try {
+      real = realpathSync(resolve(root.path));
+    } catch {
+      continue;
+    }
+    if (containmentCheck(real, target)) return root;
+  }
+  return undefined;
+}
+
+function sensitiveOpts(scope: FsScope): { homeDir?: string; extraDeny?: readonly string[] } {
+  return {
+    ...(scope.userHome === undefined ? {} : { homeDir: scope.userHome }),
+    ...(scope.rootsDeny === undefined ? {} : { extraDeny: scope.rootsDeny }),
+  };
+}
+
+/** Una riga che dice al modello dove può andare, quando un percorso è fuori scope. */
+function grantedHint(scope: FsScope): string {
+  const roots = scope.roots ?? [];
+  if (roots.length === 0) return '';
+  const lista = roots.map(
+    (r) => `${r.path} (${r.access === 'write' ? 'read/write' : 'read-only'})`,
+  );
+  return `. Granted projects: ${lista.join(', ')} — use absolute paths there`;
+}
 
 /** Is `target` (already real) inside `base` (already real)? */
 function containmentCheck(base: string, target: string): boolean {
@@ -1463,7 +1515,9 @@ function isDenied(scope: FsScope, target: string, forWrite: boolean): boolean {
   // nested checkouts needed, and independent of the per-turn deny list.
   if (isGitControlPath(target)) return true;
   if (isNestedGitHooksPath(target)) return true;
-  if (isGitExecutionControlTarget(target, scope.root)) return true;
+  if (isGitExecutionControlTarget(target, grantedRootOf(scope, target)?.path ?? scope.root)) {
+    return true;
+  }
   const denied = [...scope.denyWrite, ...(scope.denyRead ?? [])];
   const t = norm(target);
   return denied.some((path) => {
@@ -1507,7 +1561,27 @@ export function resolveInScope(scope: FsScope, requested: string, forWrite: bool
   const target = realpathDeepest(requestedFull, forWrite ? 'reject' : 'follow');
 
   if (!containmentCheck(base, target)) {
-    throw new PathDenied(`outside the working directory: ${requested}`, 'outside_scope');
+    // Fuori dal workspace: dentro un progetto concesso? (ADR-0117, F1). Il
+    // controllo gira sul percorso **reale**, come quello del workspace: un
+    // symlink dentro un progetto che punta fuori non lo allarga.
+    const granted = grantedRootOf(scope, target);
+    if (granted === undefined) {
+      throw new PathDenied(
+        `outside the working directory: ${requested}${grantedHint(scope)}`,
+        'outside_scope',
+      );
+    }
+    if (forWrite && granted.access !== 'write') {
+      throw new PathDenied(
+        `the project ${granted.id} is granted read-only: ${requested}`,
+        'outside_scope',
+      );
+    }
+    if (isSensitivePath(target, sensitiveOpts(scope))) {
+      throw new PathDenied(
+        `${forWrite ? 'write' : 'read'} denied: ${requested} looks like a secret or sensitive data`,
+      );
+    }
   }
 
   // Writes check the full deny-list; reads check the narrower one — see
@@ -1650,7 +1724,12 @@ export function fsList(scope: FsScope, path: string): string {
           } catch {
             return `${entry} (link rotto)`;
           }
-          if (!containmentCheck(base, resolved) || isDenied(scope, resolved, false)) {
+          if (
+            (!containmentCheck(base, resolved) &&
+              (grantedRootOf(scope, resolved) === undefined ||
+                isSensitivePath(resolved, sensitiveOpts(scope)))) ||
+            isDenied(scope, resolved, false)
+          ) {
             return `${entry} → (fuori dallo scope)`;
           }
           const target = statSync(entryPath, { throwIfNoEntry: false });
