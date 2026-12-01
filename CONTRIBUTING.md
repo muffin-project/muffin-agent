@@ -42,6 +42,11 @@ certifying legacy rights. These rules grant no retroactive permissions; see
 The `Muffin` name and logo are **not** covered by that grant — see
 `TRADEMARK.md`.
 
+**If the `dco` check fails on your PR:** a commit has no `Signed-off-by` trailer
+matching its Git author. Add it to your own commits (`git rebase --signoff
+origin/dev`, or `git commit --amend -s` for the last one) and push the branch.
+Never add someone else's sign-off.
+
 ## Start here
 
 Read [`AGENTS.md`](AGENTS.md) first, then use
@@ -110,6 +115,9 @@ Before writing:
 - compare the scope with other active claims, worktrees and files changed in open
   PRs. Independent scopes may proceed in parallel; coordinate or narrow overlap.
 
+A claim lapses after 14 days without a commit, comment or draft PR; a maintainer
+comments first, then unassigns, so someone else can take it. Say so if you stop.
+
 Use the issue body for durable dependencies and acceptance, and the linked PR for
 candidate SHA and check/review evidence. When work is duplicated or superseded,
 link the surviving issue/PR and close the stale claim with a short reason. Do not
@@ -137,6 +145,17 @@ attention.
   (ADR-0020, `docs/decisions/0020-lingua-del-progetto.md`). Internal design
   material may remain Italian where the project already uses it; do not maintain
   duplicate translations as separate truths.
+
+## What to expect from us
+
+Muffin has one maintainer, so these are best-effort targets, not a service
+level. A new issue or PR gets a first human response (triage label, a question,
+or "not now" with a reason) within 7 days. A PR with required checks green and a
+claimed issue is reviewed in order; one merge owner merges one PR at a time
+(`docs/development/STANDING-RULES.md`). A draft with no activity for 30 days gets
+a status comment, not a silent close. Merging into `dev` closes issues named
+with `Closes #N` in the PR title or body automatically (GitHub itself only does
+that on `main`). Security reports go to `SECURITY.md`, never a public issue.
 
 ## What review expects
 
