@@ -41,6 +41,7 @@ export function actionKindOf(capability: string): ApprovalActionKind {
   if (
     capability === 'sys.shell' ||
     capability === 'sys.shell.write' ||
+    capability === 'sys.project.exec' ||
     capability === 'sys.process.kill'
   ) {
     return 'command';

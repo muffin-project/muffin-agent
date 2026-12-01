@@ -1,4 +1,5 @@
 import { execFileSync, spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import {
   type Dirent,
   lstatSync,
@@ -74,6 +75,14 @@ export type ExecRequest = {
   signal?: AbortSignal;
   /** Recheck a caller's approved directory identity across async setup. */
   validateScope?: () => void;
+  /**
+   * Host names this ONE invocation may reach through srt's proxy (ADR-0117 D-5,
+   * F4). Empty or absent: no network at all, exactly as before. Registered under
+   * a fresh unguessable id just before the child spawns and removed when it
+   * exits; the global config never grows. **Writing lane only** — the read-only
+   * request type omits it, so `sys.shell` cannot be handed a network.
+   */
+  allowedDomains?: readonly string[];
 };
 
 /**
@@ -86,7 +95,7 @@ export type ExecRequest = {
  * at one call site — it is an edit to this file, which is what separates a
  * wiring from a prohibition (AGENTS.md, "un divieto non regge il cablaggio").
  */
-export type ReadOnlyExecRequest = Omit<ExecRequest, 'writeScope'>;
+export type ReadOnlyExecRequest = Omit<ExecRequest, 'writeScope' | 'allowedDomains'>;
 
 export type ExecResult = {
   code: number | null;
@@ -349,10 +358,54 @@ function isMissingDependency(detail: string): boolean {
  * — written down in `docs/architecture/SECURITY.md` rather than left as a gap
  * between what the code does and what the capability declares.
  */
+/**
+ * **Cosa è cambiato con F4 (ADR-0117 D-5), e cosa regge al suo posto.**
+ * `deniedDomains: ['*']` è stato il secondo lucchetto fin dalla prima versione:
+ * ma srt controlla i **deniedDomains prima di tutto**, quindi con `*` nessuna lista
+ * per-comando (`registerCommandNetworkLists`) avrebbe mai potuto aprire un varco.
+ * Il lucchetto globale è tolto; restano (1) `allowedDomains: []` definito, che
+ * spegne la rete del kernel (`--unshare-net` / niente `(allow network*)`) e fa
+ * negare al proxy ogni host che nessuna lista nomina, (2) l'assenza di un
+ * `SandboxAskCallback` — **vincolata da un test statico**
+ * (`executor-rete.test.ts`: `SandboxManager.initialize` si chiama con un solo
+ * argomento) — e (3) questi host, negati comunque anche se una lista li nominasse
+ * (metadati cloud, loopback). Una lista per-comando esiste solo per la durata di
+ * una `project_run` con un grant `net` e una richiesta esplicita.
+ */
+const ALWAYS_DENIED_HOSTS = [
+  '169.254.169.254',
+  'metadata.google.internal',
+  'localhost',
+  '127.0.0.1',
+  '::1',
+  '0.0.0.0',
+] as const;
+
+/**
+ * Addresses a *permitted name* must never resolve to. srt already refuses loopback,
+ * link-local, cloud metadata and this host's own interface addresses; RFC1918, CGNAT
+ * and unique-local are opt-in (`deniedResolvedAddresses`), and a granted name (above
+ * all a wildcard such as `*.github.io`) is controlled by whoever owns its DNS, so
+ * without these the proxy would dial the owner's LAN (router, NAS, printers).
+ */
+const DENIED_RESOLVED_ADDRESSES = [
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '100.64.0.0/10',
+  'fc00::/7',
+] as const;
+
+/** A grant is for the web: each host entry is reachable on 443 and 80 only. */
+export function webPortEntries(domains: readonly string[]): string[] {
+  return domains.flatMap((d) => [`${d}:443`, `${d}:80`]);
+}
+
 function networkOff(): SandboxRuntimeConfig['network'] {
   return {
     allowedDomains: [],
-    deniedDomains: ['*'],
+    deniedDomains: [...ALWAYS_DENIED_HOSTS],
+    deniedResolvedAddresses: [...DENIED_RESOLVED_ADDRESSES],
     // Linux: request the seccomp filter (srt's default, stated explicitly so
     // the next reader does not "simplify" it back to true). macOS Seatbelt
     // expresses Unix-socket policy in its profile and ignores this key.
@@ -1332,22 +1385,31 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
       },
     };
 
-    const wrapped = await SandboxManager.wrapWithSandboxArgv(
-      // The strict prefix is part of the COMMAND, not of the wrapping: srt
-      // quotes this whole string into its own `bash -c`, so what the inner
-      // shell executes is `set -eo pipefail; <the caller's command>`. `req`
-      // itself keeps the caller's text — `spawnCollect` only reads `cwd` and
-      // `signal` from it, and the self-test legs below bypass `execute()` on
-      // purpose (they probe raw containment, not the outcome contract).
-      STRICT_SHELL_PREFIX + req.command,
-      undefined,
-      perCall,
-      req.signal,
-      req.cwd,
-    );
-
-    const started = Date.now();
+    // F4: the per-invocation network list, under an id nobody can guess (16 random
+    // bytes = srt's own floor), registered as late as possible and removed in the
+    // `finally` below whether the child ran, failed to spawn, or the wrap threw.
+    const domains = webPortEntries(req.allowedDomains ?? []);
+    const commandId = domains.length > 0 ? randomBytes(16).toString('base64url') : undefined;
     try {
+      if (commandId !== undefined) {
+        SandboxManager.registerCommandNetworkLists(commandId, { allowedDomains: domains });
+      }
+      const wrapped = await SandboxManager.wrapWithSandboxArgv(
+        // The strict prefix is part of the COMMAND, not of the wrapping: srt
+        // quotes this whole string into its own `bash -c`, so what the inner
+        // shell executes is `set -eo pipefail; <the caller's command>`. `req`
+        // itself keeps the caller's text — `spawnCollect` only reads `cwd` and
+        // `signal` from it, and the self-test legs below bypass `execute()` on
+        // purpose (they probe raw containment, not the outcome contract).
+        STRICT_SHELL_PREFIX + req.command,
+        undefined,
+        perCall,
+        req.signal,
+        req.cwd,
+        commandId === undefined ? undefined : { commandId },
+      );
+
+      const started = Date.now();
       return await this.spawnCollect(
         puntaTmpdirAlloScratch(wrapped.argv, scratch),
         this.childEnv(wrapped.env, scratch),
@@ -1356,6 +1418,7 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
         started,
       );
     } finally {
+      if (commandId !== undefined) SandboxManager.unregisterCommandNetworkLists(commandId);
       // Linux leaves ghost mount-point files for deny paths that did not exist;
       // upstream documents this as the embedder's job after every command.
       SandboxManager.cleanupAfterCommand();

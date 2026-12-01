@@ -93,6 +93,7 @@ import {
 } from './onboarding.js';
 import { probeSavedRoute } from './openrouter-connect.js';
 import { cmdOrientamento, ORIENTAMENTO_USAGE } from './orientamento.js';
+import { cmdProgetto } from './progetto.js';
 import { promptLine, promptSecret, resolveSecretInput, secretStoreHint } from './prompt.js';
 import { cmdPromptShow, cmdPromptVersion, PROMPT_USAGE } from './prompt-show.js';
 import { runRepl } from './repl.js';
@@ -109,7 +110,7 @@ import {
 } from './surface.js';
 import { formatSpan, formatTurn, readSpans } from './trace.js';
 import { styleFor } from './ui.js';
-import { cmdUndo, UNDO_USAGE } from './undo.js';
+import { cmdUndoAll, UNDO_USAGE } from './undo.js';
 import { cmdUpdate, describeBuild, UPDATE_USAGE } from './update.js';
 import { cmdVaultAdd, cmdVaultCheck, cmdVaultLs, cmdVaultReindex, VAULT_USAGE } from './vault.js';
 import { cmdWorkspace, WORKSPACE_USAGE } from './workspace.js';
@@ -296,6 +297,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdConfig(paths().home, rest);
     case 'workspace':
       return cmdWorkspace(paths().home, rest);
+    case 'progetto':
+      return cmdProgetto(paths().home, rest);
     case 'chatgpt':
       return cmdChatGPT(paths().home, rest, { out: (line) => process.stdout.write(`${line}\n`) });
     case 'auth':
@@ -402,7 +405,7 @@ async function main(rawArgv: string[]): Promise<number> {
       return runResume({ turnId: target, ...(rest.includes('--json') ? { json: true } : {}) });
     }
     case 'undo':
-      return cmdUndo(rest);
+      return cmdUndoAll(rest);
     case 'orientamento':
       return cmdOrientamento(rest);
     case 'effects':

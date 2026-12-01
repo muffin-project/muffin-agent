@@ -1,0 +1,596 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { join, relative } from 'node:path';
+import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
+
+/**
+ * Git ombra: un checkpoint del workspace prima che qualcosa lo cambi
+ * (agentic-foundations §3.9, ADR-0067).
+ *
+ * **Perché esiste accanto al journal per-file.** `UndoJournal` fotografa il file
+ * che `fs_write` sta per toccare, perché il tool sa quale è. Un comando di shell
+ * no: `rm -rf build && ./gen.sh` può toccare qualunque cosa nel workspace, e il
+ * journal non ha niente da dire. Un git ombra — `GIT_DIR` nostro, `GIT_WORK_TREE`
+ * il workspace — fotografa **l'albero**, quindi copre anche ciò che fanno i
+ * comandi, che è il punto debole dichiarato di Claude Code.
+ *
+ * **Non è il repo dell'owner.** Il `GIT_DIR` sta sotto `~/.muffin/checkpoints/`,
+ * fuori dal workspace e fuori da ogni scrittura del sandbox. Niente di ciò che
+ * sta nel workspace può dire a questo git cosa fare: ogni invocazione azzera
+ * config di sistema e globale, hook (`core.hooksPath=/dev/null`), fsmonitor,
+ * e `info/attributes` spegne filtri, conversioni di a-capo e `ident` che un
+ * `.gitattributes` del workspace volesse imporre. Gli hook del repo dell'owner
+ * non girano mai da qui, e il `.git` dell'owner non viene letto né scritto.
+ *
+ * **Limiti dichiarati, mai silenziosi.** Un file oltre `maxFileBytes` non entra
+ * nel checkpoint (e il risultato lo dice); il `.gitignore` del workspace **non**
+ * conta (un comando che cancella `.env` si disfa come uno che cancella `src/`); un workspace oltre `maxTotalBytes` o
+ * `maxFiles` non si fotografa affatto (`ok: false`, `too_large`) invece di
+ * riempire il disco. Fuori restano `.git`, `node_modules`, e i repo annidati
+ * sono un gitlink (il loro contenuto non è coperto: è il lavoro di S7).
+ *
+ * **Un checkpoint che non si può prendere si dice.** Il chiamante riceve
+ * `{ ok: false, reason }` e decide (oggi: avvisa il modello; con l'auto-allow di
+ * S3, il comando torna a chiedere).
+ */
+
+export type CheckpointLimits = {
+  maxFileBytes: number;
+  maxTotalBytes: number;
+  maxFiles: number;
+  /** Quanti giorni si tiene un turno prima di essere dimenticato. */
+  retentionDays: number;
+  /** Tetto ai turni tenuti: i più vecchi saltano per primi. */
+  maxTurns: number;
+};
+
+export const DEFAULT_LIMITS: CheckpointLimits = {
+  maxFileBytes: 5 * 1024 * 1024,
+  maxTotalBytes: 1024 * 1024 * 1024,
+  maxFiles: 100_000,
+  retentionDays: 30,
+  maxTurns: 300,
+};
+
+export type CheckpointCause = 'pre-turn' | 'pre-exec';
+
+export type CheckpointOutcome =
+  | {
+      ok: true;
+      sha: string;
+      /** Falso quando il turno aveva già un checkpoint (o l'albero era identico). */
+      created: boolean;
+      /** File lasciati fuori per il tetto di dimensione, per nome. */
+      skipped: string[];
+    }
+  | { ok: false; reason: 'git_unavailable' | 'too_large' | 'git_failed'; detail: string };
+
+type TurnRecord = {
+  at: string;
+  /** Lo stato **prima del primo effetto** del turno: è dove porta l'undo. */
+  first: string;
+  calls: { callId: string; cause: CheckpointCause; sha: string; at: string }[];
+};
+
+type Manifest = { root: string; turns: Record<string, TurnRecord>; lastGcAt?: string };
+
+const ALWAYS_EXCLUDED = ['.git', 'node_modules'] as const;
+
+function projectId(realRoot: string): string {
+  return createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
+}
+
+/** Un nome di turno diventa un componente di ref sicuro. */
+function refName(turnId: string): string {
+  return turnId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+}
+
+export type GitRunner = (
+  args: string[],
+  opts: { env: NodeJS.ProcessEnv; cwd: string; timeoutMs: number },
+) => Promise<{ code: number; stdout: string; stderr: string }>;
+
+const realGit: GitRunner = (args, opts) =>
+  new Promise((resolve) => {
+    execFile(
+      'git',
+      args,
+      {
+        cwd: opts.cwd,
+        env: opts.env,
+        timeout: opts.timeoutMs,
+        maxBuffer: 64 * 1024 * 1024,
+        windowsHide: true,
+        shell: false,
+      },
+      (error, stdout, stderr) => {
+        const code =
+          error === null
+            ? 0
+            : typeof (error as NodeJS.ErrnoException).code === 'number'
+              ? ((error as NodeJS.ErrnoException).code as unknown as number)
+              : (error as NodeJS.ErrnoException).code === 'ENOENT'
+                ? 127
+                : 1;
+        resolve({ code, stdout: String(stdout), stderr: String(stderr) });
+      },
+    );
+  });
+
+export class CheckpointStore {
+  readonly dir: string;
+  private readonly gitDir: string;
+  private readonly realRoot: string;
+  private chain: Promise<unknown> = Promise.resolve();
+
+  constructor(
+    baseDir: string,
+    workRoot: string,
+    private readonly opts: {
+      limits?: Partial<CheckpointLimits>;
+      now?: () => Date;
+      git?: GitRunner;
+    } = {},
+  ) {
+    this.realRoot = realpathSync(workRoot);
+    this.dir = join(baseDir, projectId(this.realRoot));
+    this.gitDir = join(this.dir, 'git');
+  }
+
+  private get limits(): CheckpointLimits {
+    return { ...DEFAULT_LIMITS, ...this.opts.limits };
+  }
+
+  private now(): Date {
+    return (this.opts.now ?? (() => new Date()))();
+  }
+
+  /** Le operazioni sul repo ombra una alla volta, in questo processo. */
+  private serial<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.chain.then(fn, fn);
+    this.chain = next.catch(() => undefined);
+    return next;
+  }
+
+  private env(): NodeJS.ProcessEnv {
+    return {
+      PATH: process.env.PATH ?? '',
+      LANG: 'C',
+      LC_ALL: 'C',
+      HOME: this.dir,
+      GIT_DIR: this.gitDir,
+      GIT_WORK_TREE: this.realRoot,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_TERMINAL_PROMPT: '0',
+      GIT_OPTIONAL_LOCKS: '0',
+      GIT_AUTHOR_NAME: 'muffin',
+      GIT_AUTHOR_EMAIL: 'muffin@checkpoint.invalid',
+      GIT_COMMITTER_NAME: 'muffin',
+      GIT_COMMITTER_EMAIL: 'muffin@checkpoint.invalid',
+    };
+  }
+
+  private async git(args: string[], timeoutMs = 120_000) {
+    const run = this.opts.git ?? realGit;
+    return run(
+      [
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'core.fsmonitor=false',
+        '-c',
+        'core.autocrlf=false',
+        '-c',
+        'core.safecrlf=false',
+        '-c',
+        'core.quotepath=off',
+        '-c',
+        'core.symlinks=true',
+        '-c',
+        'gc.auto=0',
+        '-c',
+        'advice.addEmbeddedRepo=false',
+        '-c',
+        'protocol.allow=never',
+        ...args,
+      ],
+      { env: this.env(), cwd: this.realRoot, timeoutMs },
+    );
+  }
+
+  private manifestPath(): string {
+    return join(this.dir, 'manifest.json');
+  }
+
+  private readManifest(): Manifest {
+    try {
+      const m = JSON.parse(readFileSync(this.manifestPath(), 'utf8')) as Manifest;
+      if (typeof m.turns === 'object' && m.turns !== null) return m;
+    } catch {
+      // Assente o illeggibile: si riparte da vuoto, e i ref restano la verità.
+    }
+    return { root: this.realRoot, turns: {} };
+  }
+
+  private writeManifest(m: Manifest): void {
+    const tmp = `${this.manifestPath()}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify(m, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
+    tightenPrivateFile(tmp);
+    renameSync(tmp, this.manifestPath());
+    tightenPrivateFile(this.manifestPath());
+  }
+
+  private async ensureInit(): Promise<{ ok: true } | Extract<CheckpointOutcome, { ok: false }>> {
+    if (!ensurePrivateDir(this.dir))
+      return {
+        ok: false,
+        reason: 'git_failed',
+        detail: `la directory ${this.dir} non è privata (symlink sulla catena)`,
+      };
+    if (!existsSync(join(this.gitDir, 'HEAD'))) {
+      const r = await this.git(['init', '-q'], 30_000);
+      if (r.code !== 0) return failed(r.stderr, r.code);
+    }
+    const info = join(this.gitDir, 'info');
+    mkdirSync(info, { recursive: true });
+    // Spegne ciò che un `.gitattributes` del workspace potrebbe imporre: la
+    // precedenza di `info/attributes` è la più alta.
+    writeFileSync(
+      join(info, 'attributes'),
+      '* -text -filter -ident -diff -merge -working-tree-encoding\n',
+    );
+    return { ok: true };
+  }
+
+  /**
+   * Cammina il workspace per contare e per nominare i file troppo grossi.
+   * Non segue symlink e non entra in `ALWAYS_EXCLUDED`.
+   */
+  private scan(): { files: number; bytes: number; big: string[] } | { tooMany: true } {
+    const { maxFiles, maxFileBytes } = this.limits;
+    let files = 0;
+    let bytes = 0;
+    const big: string[] = [];
+    const walk = (dir: string): boolean => {
+      let names: string[];
+      try {
+        names = readdirSync(dir);
+      } catch {
+        return true;
+      }
+      for (const name of names) {
+        if ((ALWAYS_EXCLUDED as readonly string[]).includes(name)) continue;
+        const full = join(dir, name);
+        let st: ReturnType<typeof lstatSync>;
+        try {
+          st = lstatSync(full);
+        } catch {
+          continue;
+        }
+        if (st.isDirectory()) {
+          if (existsSync(join(full, '.git'))) continue; // repo annidato: gitlink, non contenuto
+          if (!walk(full)) return false;
+        } else if (st.isFile()) {
+          files += 1;
+          if (files > maxFiles) return false;
+          // Un file oltre il tetto non entra nel checkpoint, quindi non pesa nel totale.
+          if (st.size > maxFileBytes) big.push(relative(this.realRoot, full));
+          else bytes += st.size;
+        }
+      }
+      return true;
+    };
+    return walk(this.realRoot) ? { files, bytes, big } : { tooMany: true };
+  }
+
+  /** `git add -A` con i tetti applicati: l'albero risultante, o il motivo per cui non si può. */
+  private async stage(): Promise<
+    { ok: true; tree: string; skipped: string[] } | Extract<CheckpointOutcome, { ok: false }>
+  > {
+    const init = await this.ensureInit();
+    if (!init.ok) return init;
+    const scan = this.scan();
+    if ('tooMany' in scan)
+      return {
+        ok: false,
+        reason: 'too_large',
+        detail: `oltre ${this.limits.maxFiles} file nel workspace`,
+      };
+    if (scan.bytes > this.limits.maxTotalBytes)
+      return {
+        ok: false,
+        reason: 'too_large',
+        detail: `workspace oltre ${Math.round(this.limits.maxTotalBytes / 1024 / 1024)} MB`,
+      };
+    // Né il `.gitignore` del workspace né altro decide cosa entra: un comando
+    // che cancella `.env` o `dist/` (ignorati) deve poter essere disfatto come
+    // uno che cancella `src/`. Quindi `add -f`, e i soli esclusi sono quelli
+    // nominati qui — per pathspec, che `-f` non scavalca, e non per
+    // `info/exclude`, che `-f` scavalcherebbe.
+    const bigSpecs = scan.big.map((f) => `:(exclude,literal)${f}`);
+    const pathspecs = [
+      '.',
+      ...ALWAYS_EXCLUDED.map((n) => `:(exclude,glob)**/${n}/**`),
+      ...bigSpecs,
+    ];
+    const specFile = join(this.dir, 'pathspec');
+    writeFileSync(specFile, `${pathspecs.join('\0')}\0`);
+    // Un file già tracciato che ha superato il tetto esce dall'indice.
+    if (scan.big.length > 0) {
+      const bigFile = join(this.dir, 'pathspec-big');
+      writeFileSync(bigFile, `${scan.big.map((f) => `:(literal)${f}`).join('\0')}\0`);
+      const rm = await this.git([
+        'rm',
+        '--cached',
+        '-q',
+        '--ignore-unmatch',
+        `--pathspec-from-file=${bigFile}`,
+        '--pathspec-file-nul',
+      ]);
+      if (rm.code !== 0) return failed(rm.stderr, rm.code);
+    }
+    const add = await this.git([
+      'add',
+      '-A',
+      '-f',
+      `--pathspec-from-file=${specFile}`,
+      '--pathspec-file-nul',
+    ]);
+    if (add.code !== 0) return failed(add.stderr, add.code);
+    const tree = await this.git(['write-tree']);
+    if (tree.code !== 0) return failed(tree.stderr, tree.code);
+    return { ok: true, tree: tree.stdout.trim(), skipped: scan.big };
+  }
+
+  /**
+   * Prima di un effetto. Il primo del turno prende il checkpoint «pre-turno»;
+   * un `pre-exec` ne prende uno anche dopo (l'albero identico non crea un
+   * commit nuovo). Gli altri effetti dello stesso turno riusano il primo.
+   */
+  before(info: {
+    turnId: string;
+    callId: string;
+    cause: CheckpointCause;
+  }): Promise<CheckpointOutcome> {
+    return this.serial(async () => {
+      const manifest = this.readManifest();
+      const existing = manifest.turns[info.turnId];
+      if (existing !== undefined && info.cause === 'pre-turn')
+        return { ok: true, sha: existing.first, created: false, skipped: [] };
+      const staged = await this.stage();
+      if (!staged.ok) return staged;
+      const sha = await this.commitTree(staged.tree, info.turnId, info.cause);
+      if (!sha.ok) return sha;
+      const at = this.now().toISOString();
+      const record: TurnRecord = existing ?? { at, first: sha.sha, calls: [] };
+      record.calls.push({ callId: info.callId, cause: info.cause, sha: sha.sha, at });
+      manifest.turns[info.turnId] = record;
+      this.writeManifest(manifest);
+      return { ok: true, sha: sha.sha, created: sha.created, skipped: staged.skipped };
+    });
+  }
+
+  private async commitTree(
+    tree: string,
+    turnId: string,
+    cause: string,
+  ): Promise<
+    { ok: true; sha: string; created: boolean } | Extract<CheckpointOutcome, { ok: false }>
+  > {
+    // Albero identico a un checkpoint già preso: nessun commit nuovo.
+    const manifest = this.readManifest();
+    const last = Object.values(manifest.turns)
+      .flatMap((t) => t.calls)
+      .sort((a, b) => (a.at < b.at ? 1 : -1))[0];
+    if (last !== undefined) {
+      const lastTree = await this.git(['rev-parse', `${last.sha}^{tree}`]);
+      if (lastTree.code === 0 && lastTree.stdout.trim() === tree) {
+        await this.pinRef(turnId, last.sha);
+        return { ok: true, sha: last.sha, created: false };
+      }
+    }
+    const commit = await this.git([
+      'commit-tree',
+      tree,
+      '-m',
+      `muffin checkpoint ${cause} ${turnId}`,
+    ]);
+    if (commit.code !== 0) return failed(commit.stderr, commit.code);
+    const sha = commit.stdout.trim();
+    await this.pinRef(turnId, sha);
+    return { ok: true, sha, created: true };
+  }
+
+  /** Un ref per turno: è ciò che tiene vivi i commit, e ciò che la retention toglie. */
+  private async pinRef(turnId: string, sha: string): Promise<void> {
+    await this.git(['update-ref', `refs/muffin/${refName(turnId)}`, sha]);
+  }
+
+  /** I turni che hanno un checkpoint, dal più recente. */
+  turns(): { turnId: string; at: string; calls: number }[] {
+    return Object.entries(this.readManifest().turns)
+      .map(([turnId, t]) => ({ turnId, at: t.at, calls: t.calls.length }))
+      .sort((a, b) => (a.at === b.at ? (a.turnId < b.turnId ? 1 : -1) : a.at < b.at ? 1 : -1));
+  }
+
+  has(turnId: string): boolean {
+    return this.readManifest().turns[turnId] !== undefined;
+  }
+
+  callIds(turnId: string): string[] {
+    return (this.readManifest().turns[turnId]?.calls ?? []).map((c) => c.callId);
+  }
+
+  /** Cosa cambierebbe un undo: stato attuale contro lo stato prima del turno. */
+  preview(
+    turnId: string,
+  ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
+    return this.serial(async () => {
+      const rec = this.readManifest().turns[turnId];
+      if (rec === undefined)
+        return { ok: false as const, detail: `nessun checkpoint per ${turnId}` };
+      const staged = await this.stage();
+      if (!staged.ok) return { ok: false as const, detail: staged.detail };
+      const diff = await this.git([
+        'diff-tree',
+        '-r',
+        '--name-status',
+        '--no-renames',
+        staged.tree,
+        rec.first,
+      ]);
+      if (diff.code !== 0) return { ok: false as const, detail: diff.stderr.trim().slice(0, 200) };
+      return { ok: true as const, changes: describeChanges(diff.stdout) };
+    });
+  }
+
+  /**
+   * Rimette il workspace com'era prima del turno. **Prima** mette da parte lo
+   * stato di adesso come turno `safetyTurnId`, così che l'undo si possa
+   * disfare (stessa regola del `muffin undo` per-file: mai sovrascrivere ciò
+   * che si può ancora salvare).
+   */
+  restore(
+    turnId: string,
+    safetyTurnId: string,
+  ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
+    return this.serial(async () => {
+      const manifest = this.readManifest();
+      const rec = manifest.turns[turnId];
+      if (rec === undefined)
+        return { ok: false as const, detail: `nessun checkpoint per ${turnId}` };
+      const staged = await this.stage();
+      if (!staged.ok)
+        return {
+          ok: false as const,
+          detail: `non posso mettere da parte lo stato attuale (${staged.detail}): niente è stato toccato`,
+        };
+      const safety = await this.commitTree(staged.tree, safetyTurnId, 'pre-undo');
+      if (!safety.ok)
+        return {
+          ok: false as const,
+          detail: `non posso mettere da parte lo stato attuale (${safety.detail})`,
+        };
+      const at = this.now().toISOString();
+      manifest.turns[safetyTurnId] = {
+        at,
+        first: safety.sha,
+        calls: [{ callId: 'undo', cause: 'pre-exec', sha: safety.sha, at }],
+      };
+      this.writeManifest(manifest);
+      const diff = await this.git([
+        'diff-tree',
+        '-r',
+        '--name-status',
+        '--no-renames',
+        staged.tree,
+        rec.first,
+      ]);
+      const changes = diff.code === 0 ? describeChanges(diff.stdout) : [];
+      // L'indice è appena stato scritto da `stage()` e coincide con lo stato
+      // attuale: `read-tree -u --reset` porta indice e albero di lavoro al
+      // target, togliendo ciò che il target non ha.
+      const rt = await this.git(['read-tree', '-u', '--reset', rec.first]);
+      if (rt.code !== 0)
+        return { ok: false as const, detail: rt.stderr.trim().slice(0, 300) || 'read-tree' };
+      return { ok: true as const, changes };
+    });
+  }
+
+  /** Dimentica i turni oltre la retention o oltre il tetto, e libera gli oggetti. */
+  prune(): Promise<{ removed: number }> {
+    return this.serial(async () => {
+      const manifest = this.readManifest();
+      const cutoff = this.now().getTime() - this.limits.retentionDays * 86_400_000;
+      const entries = Object.entries(manifest.turns).sort(([, a], [, b]) => (a.at < b.at ? -1 : 1));
+      const drop = new Set<string>();
+      for (const [id, rec] of entries) if (new Date(rec.at).getTime() < cutoff) drop.add(id);
+      const keep = entries.filter(([id]) => !drop.has(id));
+      for (const [id] of keep.slice(0, Math.max(0, keep.length - this.limits.maxTurns)))
+        drop.add(id);
+      if (drop.size === 0) return { removed: 0 };
+      for (const id of drop) {
+        await this.git(['update-ref', '-d', `refs/muffin/${refName(id)}`]);
+        delete manifest.turns[id];
+      }
+      manifest.lastGcAt = this.now().toISOString();
+      this.writeManifest(manifest);
+      await this.git(['reflog', 'expire', '--expire=now', '--all']);
+      await this.git(['gc', '--prune=now', '--quiet'], 300_000);
+      return { removed: drop.size };
+    });
+  }
+
+  /** Toglie un turno dal registro (dopo un undo riuscito); gli oggetti li libera `prune`. */
+  drop(turnId: string): Promise<void> {
+    return this.serial(async () => {
+      const manifest = this.readManifest();
+      if (manifest.turns[turnId] === undefined) return;
+      delete manifest.turns[turnId];
+      this.writeManifest(manifest);
+      await this.git(['update-ref', '-d', `refs/muffin/${refName(turnId)}`]);
+    });
+  }
+
+  /** Cancella ogni checkpoint di questo workspace (per i test e per `muffin undo --dimentica`). */
+  forgetAll(): void {
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+}
+
+function failed(stderr: string, code: number): Extract<CheckpointOutcome, { ok: false }> {
+  return code === 127
+    ? { ok: false, reason: 'git_unavailable', detail: 'git non trovato nel PATH' }
+    : {
+        ok: false,
+        reason: 'git_failed',
+        detail: stderr.trim().slice(0, 200) || `git ha risposto ${code}`,
+      };
+}
+
+function describeChanges(nameStatus: string): string[] {
+  // `diff-tree <attuale> <prima>`: A = esiste solo prima (verrà rimesso), D = esiste
+  // solo adesso (verrà tolto), M = cambia.
+  return nameStatus
+    .split('\n')
+    .filter((l) => l !== '')
+    .map((l) => {
+      const [s, ...rest] = l.split('\t');
+      const file = rest.join('\t');
+      return `${s === 'A' ? 'rimesso' : s === 'D' ? 'tolto' : 'ripristinato'}: ${file}`;
+    });
+}
+
+/** Tutti i workspace che hanno un git ombra sotto `baseDir`, con il loro `root`. */
+export function listCheckpointStores(
+  baseDir: string,
+  opts?: ConstructorParameters<typeof CheckpointStore>[2],
+): CheckpointStore[] {
+  if (!existsSync(baseDir)) return [];
+  const out: CheckpointStore[] = [];
+  for (const e of readdirSync(baseDir, { withFileTypes: true })) {
+    if (!e.isDirectory()) continue;
+    try {
+      const m = JSON.parse(
+        readFileSync(join(baseDir, e.name, 'manifest.json'), 'utf8'),
+      ) as Manifest;
+      if (typeof m.root === 'string' && existsSync(m.root))
+        out.push(new CheckpointStore(baseDir, m.root, opts));
+    } catch {
+      // Cartella non nostra o manifest rotto: non è un workspace da elencare.
+    }
+  }
+  return out;
+}

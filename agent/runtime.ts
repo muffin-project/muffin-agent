@@ -5,6 +5,8 @@ import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
+import { makeCheckpointer } from '../core/checkpoint/checkpointer.js';
+import { CheckpointStore } from '../core/checkpoint/shadow.js';
 import {
   type Config,
   inferenceProvider,
@@ -40,6 +42,7 @@ import { createDecide } from '../core/policy/decide.js';
 import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
@@ -107,6 +110,7 @@ import {
   proposeMemory,
 } from './tools/memory-propose.js';
 import { makeProcessTools, processCapabilities } from './tools/process.js';
+import { makeProjectRunTool, projectExecCapability } from './tools/project-exec.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
 import { makeSearchTool, searchCapability } from './tools/search.js';
 import {
@@ -358,7 +362,7 @@ export function baseToolOrder(input: {
     // `shell_run_write` is the one that can change things. Both ask since
     // ADR-0091; if a profile's cap ever splits the pair, the half that
     // survives must be the half that cannot write.
-    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write'] : []),
+    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write', 'project_run'] : []),
     'process_list',
     'process_kill',
     'skill_read',
@@ -816,12 +820,21 @@ export function buildRuntime(
   // and the shell dotfiles were in neither, and both are the same escape: a
   // contained write that becomes an uncontained execution the next time the
   // owner commits, or opens a shell.
+  const checkpointer = openCheckpointer(p.checkpoints, workspace);
   const guards = mandatoryGuards(home, workspace);
   const denyRead = [...guards.denyRead, ...(opts.extraDenyRead ?? [])];
+  // I progetti concessi dall'owner (ADR-0117, F1): un registro nella casa che
+  // nessun turno può scrivere, riletto a ogni chiamata dal confine dei tool
+  // file — una revoca vale dal comando successivo, senza riavviare il gateway.
+  const projects = ProjectRegistry.forHome(home);
   const scope: FsScope = {
     root: workspace,
     denyWrite: guards.denyWrite,
     denyRead,
+    rootsDeny: projects.hardDeny(),
+    get roots() {
+      return projects.scopeRoots();
+    },
   };
   /**
    * Ogni capacità spenta o tagliata a questo assemblaggio, riempito via `push`
@@ -971,6 +984,10 @@ export function buildRuntime(
     tools.push(
       makeShellTool(executor, { root: workspace }),
       makeShellWriteTool(executor, { root: workspace }),
+      // Un comando dentro un progetto concesso (ADR-0117, F3): stessa sandbox,
+      // stessa prova di contenimento, ma senza ask e con il checkpoint del
+      // progetto davanti. Esiste solo dove esistono le altre due.
+      makeProjectRunTool(executor, projects),
     );
   }
   // The absent case used to produce nothing at all here — no boot line, no
@@ -1077,6 +1094,7 @@ export function buildRuntime(
       documentCapability,
       shellCapability,
       shellWriteCapability,
+      ...(contained ? [projectExecCapability] : []),
       httpCapability,
       ...processCapabilities,
       skillCapability,
@@ -1603,6 +1621,13 @@ export function buildRuntime(
       // del kernel senza implementazione a valle — quindi la cucitura ha un test
       // suo in `runtime.test.ts`, non solo il ramo nel loop.
       undo: new UndoJournal(p.undo),
+      // Il git ombra del workspace (S2): un livello in più sopra `undo`, che
+      // copre anche ciò che fanno i comandi di shell. Assente se il workspace
+      // non si può risolvere: nessun checkpoint, nessun altro cambiamento.
+      ...(checkpointer === undefined ? {} : { checkpoints: checkpointer }),
+      // Il git ombra di **un progetto concesso** (F3): un deposito per cartella,
+      // aperto alla prima chiamata. Prima del comando, mai dopo.
+      checkpointAt: checkpointAtProject(p.checkpoints),
       approvals,
       // La postura che consuma gli ask di ogni lavoro: letta fresca dal
       // registro a ogni domanda, mai copiata in memoria (issue #740).
@@ -1705,4 +1730,54 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
   }
   runtime.onClose(() => attachment.close());
   return report;
+}
+
+/**
+ * Il git ombra di questo workspace, o `undefined` se non si può aprire (il
+ * workspace non esiste ancora, per esempio). La retention gira in background e
+ * non blocca l'avvio: toglie ciò che è oltre i giorni o il tetto, e non fa
+ * niente — nemmeno un processo — quando non c'è niente da togliere.
+ */
+function openCheckpointer(
+  baseDir: string,
+  workspace: string,
+): ReturnType<typeof makeCheckpointer> | undefined {
+  try {
+    const store = new CheckpointStore(baseDir, workspace);
+    void store.prune().catch(() => undefined);
+    return makeCheckpointer(store);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Il checkpoint prima di un comando in un progetto concesso. Un `CheckpointStore`
+ * per radice, tenuto per la vita del runtime (le operazioni sullo stesso deposito
+ * restano in fila). Un deposito che non si apre è un `ok: false`, mai un'eccezione
+ * che il loop dovrebbe indovinare.
+ */
+function checkpointAtProject(
+  baseDir: string,
+): (
+  root: string,
+  info: { turnId: string; callId: string; capability: string },
+) => ReturnType<CheckpointStore['before']> {
+  const stores = new Map<string, CheckpointStore>();
+  return async (root, info) => {
+    let store = stores.get(root);
+    if (store === undefined) {
+      try {
+        store = new CheckpointStore(baseDir, root);
+      } catch (error) {
+        return {
+          ok: false,
+          reason: 'git_failed',
+          detail: error instanceof Error ? error.message : String(error),
+        };
+      }
+      stores.set(root, store);
+    }
+    return store.before({ ...info, cause: 'pre-exec' });
+  };
 }
