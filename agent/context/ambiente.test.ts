@@ -124,11 +124,14 @@ describe('con chi stai parlando', () => {
 });
 
 describe('primo incontro', () => {
-  it('is a volatile owner-only instruction, not another durable profile', () => {
+  it('solo contesto, mai un imperativo: solo owner, mai gruppo', () => {
     const fresh = ambienteSection({ ...base, firstEncounter: true });
-    expect(fresh).toContain('primo incontro');
-    expect(fresh).toContain('al massimo una domanda');
-    expect(ambienteSection({ ...base, classe: 'group', firstEncounter: true })).not.toContain('primo incontro');
+    expect(fresh).toContain('primo scambio');
+    expect(fresh).not.toContain('presentati');
+    expect(fresh).not.toContain('domanda');
+    expect(ambienteSection({ ...base, classe: 'group', firstEncounter: true })).not.toContain(
+      'primo scambio',
+    );
   });
 });
 
