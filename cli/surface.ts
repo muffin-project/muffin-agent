@@ -28,6 +28,7 @@ import {
   telegramSurface,
 } from '../connectors/telegram/surface.js';
 import { UpdateInbox } from '../connectors/telegram/updates.js';
+import { collectActivity, formatActivity } from '../core/activity/snapshot.js';
 import { decidiVoce, type Voce } from '../core/audio/voce.js';
 import {
   type Config,
@@ -754,6 +755,10 @@ function comandiPerTelegram(
         runtime.deps.profile.thinking = t;
       },
       budget: runtime.budget,
+      attivita: () => {
+        const adesso = new Date();
+        return formatActivity(collectActivity(runtime.db, adesso), adesso);
+      },
       sessionId,
       // Telegram non ha una riga di stato né un footer dove metterli: il
       // livello di dettaglio parte da quello normale a ogni avvio, e `/debug`

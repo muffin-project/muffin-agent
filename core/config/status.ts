@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import DatabaseCtor from 'better-sqlite3';
+import { activityLine, collectActivity } from '../activity/snapshot.js';
 import { readGateway } from '../gateway/lock.js';
 import { type EgressPolicy, hostAllowed, loadEgress } from '../net/egress.js';
 import { describeChain } from './chain-describe.js';
@@ -31,6 +32,8 @@ export type StatusReport = {
   ricerca: string;
   embedding: string;
   memoria: string;
+  /** Cosa sta facendo adesso (ADR-0118): un conteggio e la strada per il dettaglio. */
+  attivita?: string;
 };
 
 export type IdentityStatusLayers = {
@@ -180,10 +183,25 @@ function memoryLine(home: string): string {
   }
 }
 
+function attivitaLine(home: string, now: number): string | undefined {
+  const file = paths(home).db;
+  if (!existsSync(file)) return undefined;
+  let db: DatabaseCtor.Database | undefined;
+  try {
+    db = new DatabaseCtor(file, { readonly: true, fileMustExist: true });
+    return activityLine(collectActivity(db, new Date(now), TENANT));
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
 export function collectStatus(home: string, config: Config, deps: StatusDeps): StatusReport {
   const now = deps.now ?? Date.now();
   const channel = deps.channel?.() ?? null;
   const chain = describeChain(config, 'main', home, now);
+  const attivita = attivitaLine(home, now);
   return {
     versione: channel === null ? deps.version : `${deps.version} · canale ${channel}`,
     home,
@@ -194,6 +212,7 @@ export function collectStatus(home: string, config: Config, deps: StatusDeps): S
     ricerca: searchLine(config, home),
     embedding: embeddingLine(config),
     memoria: memoryLine(home),
+    ...(attivita === undefined ? {} : { attivita }),
   };
 }
 
@@ -210,6 +229,7 @@ export function formatStatus(r: StatusReport): string[] {
     row('ricerca', r.ricerca),
     row('embedding', r.embedding),
     row('memoria', r.memoria),
+    ...(r.attivita === undefined ? [] : [row('attività', r.attivita)]),
     '',
     'Dettagli e rimedi: muffin doctor',
   ];

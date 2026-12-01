@@ -13,6 +13,7 @@ import { runTurn, type TurnDelta, type TurnEvent, type TurnResult } from '../age
 import { attachMcp, buildRuntime, type Runtime } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import { toolLine, toolPhrase } from '../agent/tool-phrase.js';
+import { collectActivity, formatActivity } from '../core/activity/snapshot.js';
 import { allowLabelFor, renderApprovalCardPlain, resolutionLine } from '../core/approvals/card.js';
 import { costUsd } from '../core/budget/pricing.js';
 import { paths } from '../core/config/config.js';
@@ -1050,6 +1051,10 @@ export async function runRepl(
             runtime.deps.profile.thinking = t;
           },
           budget: runtime.budget,
+          attivita: () => {
+            const adesso = new Date();
+            return formatActivity(collectActivity(runtime.db, adesso), adesso);
+          },
           sessionId: session.id,
           verbosity,
           puoiUscire: true,
