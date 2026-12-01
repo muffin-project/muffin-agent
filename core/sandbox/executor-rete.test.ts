@@ -1,4 +1,3 @@
-process.env.SRT_DEBUG = '1';
 import { mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -17,6 +16,7 @@ import { type ReadOnlyExecRequest, SandboxExecutor } from './executor.js';
  * corsia di sola lettura non ha il campo `allowedDomains`, per tipo.
  * Il resto gira sul sandbox vero, dove c'è (CI Linux, Mac di prova).
  */
+process.env.SRT_DEBUG = '1';
 const sorgente = readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'executor.ts'), 'utf8');
 
 describe('F4: i vincoli che reggono al posto di deniedDomains:["*"]', () => {
