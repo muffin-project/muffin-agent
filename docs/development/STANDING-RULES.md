@@ -70,16 +70,30 @@ or bypass a gate; if one fails, fix the cause.
   an independent review: a different agent or person, after a separate, rigorous
   pass, recorded as a comment with the verdict and the SHA. The author does not
   approve their own code. When in doubt, do not merge.
-- **Docs-only** changes merge as soon as the required checks pass, with no
-  independent review.
+- **Docs-only** changes need the required checks green and no independent
+  review, but the same single merge owner as code.
+- **One merge owner, merge queue (owner decisions 2026-12-01).** No author
+  merges to `dev`, not even docs. When a PR is green, leave it. The independent
+  reviewer agent is the only one that merges, one PR at a time, by adding the PR
+  to the `dev` merge queue (`gh pr merge <number> --merge`, see `BRANCHING.md`).
+  The queue rebuilds on the latest `dev`, re-runs the required checks and
+  merges; nobody updates branches by hand or races for the up-to-date rule.
+  Verified live the same day: PR #1154 went through it.
+
+- **External contributors (owner decision 2026-12-01).** Agents may reply to
+  external contributors on GitHub for triage and PR status (what blocks a PR,
+  how to update a branch, whether a claim is still live). They ask the owner
+  first before any rejection, closing a contributor's PR or issue, or anything
+  sensitive (security, licensing or DCO questions, conduct, money, a promise
+  about direction). Replies are polite, in English, and say what happens next.
 
 ## 7. Git hygiene
 
 - Work from a fresh standalone clone, not a shared or reused worktree; unset
   inherited `GIT_*` environment variables.
 - Never force-push; never rewrite history another agent may have fetched.
-- Merge with `gh pr merge --merge --delete-branch`. Never `--admin`, never
-  squash (see `BRANCHING.md`).
+- The merge owner merges with `gh pr merge --merge --delete-branch`. Never
+  `--admin`, never squash (see `BRANCHING.md`).
 - Small PRs, one theme each; claim the slice on GitHub first.
 
 ## 8. One shared plan

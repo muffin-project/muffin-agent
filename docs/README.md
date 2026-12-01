@@ -69,6 +69,8 @@ unused manifest would be another source of drift.
 | In which order do remaining DAY-1 blockers get attacked? | `docs/status/day1/critical-path.md` |
 | What work is active right now? | Observed Git/GitHub state, summarized by `scripts/agent/repo-state.mjs`. |
 | How is repository work orchestrated and verified? | `docs/development/ORCHESTRATION.md`, with `BRANCHING.md`, `JUDGE.md` and `PRACTICES.md` for their scoped concerns. Assistant-specific skills, commands and roles are optional local adapters, not contributor requirements. |
+| Where are we, what was decided and when, how do I test and deploy to the test bot, and where do the designs live? (a fresh session starts here) | `docs/development/STATO.md`, with the research lineage in `docs/design/` |
+| How are issues triaged and labeled, what do milestones mean, how do releases and repository health work? | `docs/development/MAINTAINING.md` |
 | What rules bind every agent, whatever tool it uses (open-source framing, no hardcoded behavior, research, done = live-verified, review and git hygiene)? | `docs/development/STANDING-RULES.md` |
 | What evidence informed a decision? | `docs/evidence/`, audits and `docs/evidence/lessons.md` |
 | What did the project believe or do at an earlier point? | `docs/history/` and rebuild-era material; never a claim about HEAD |
