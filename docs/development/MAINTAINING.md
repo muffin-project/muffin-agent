@@ -69,7 +69,11 @@ CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, SUPPORT, issue forms with a
 Dependabot security updates, secret scanning with push protection; rulesets
 protecting `dev` and `main` (required checks `dco`, `verifica`, `accettazione`,
 `install`, `collegamenti`, `strumenti`, merge commits only, no force-push, no
-deletion) and tags. Not yet present: Dependabot version updates, scheduled
-code scanning, OpenSSF Scorecard, release notes config, Discussions. Settings
-and automation changes are the owner's call and are proposed in the OSS
-milestone, not made by a slice.
+deletion) and tags. Settings changed 2026-12-01 by the owner's decision: squash and rebase merges
+off (merge commits only), auto-merge allowed, Discussions on. Added by the
+automation PR (#1146): Dependabot version updates, Scorecard, close-on-merge to
+`dev`, release-notes categories. CodeQL runs through GitHub's default setup
+(weekly, `main`); moving it to an advanced workflow that also scans `dev` means
+disabling default setup first. The merge queue for `dev` is enabled after #1146
+merges; this file is updated when it is. Settings and automation changes are the
+owner's call and are proposed in the OSS milestone, not made by a slice.
