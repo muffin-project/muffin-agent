@@ -52,6 +52,7 @@ import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
 import {
   assertNever,
+  HISTORY_CUT_STEP,
   type LoopDeps,
   MAX_HISTORY_TURNS,
   MAX_TRANSPORT_RETRIES,
@@ -598,7 +599,11 @@ async function runClaimedTurn(
      * esattamente i turni che il modello ha gia davanti, e sono cio che il
      * recall deve smettere di ripescare.
      */
-    const spoken = reinjectedHistory(deps.sessions.read(input.session), MAX_HISTORY_TURNS);
+    const spoken = reinjectedHistory(
+      deps.sessions.read(input.session),
+      MAX_HISTORY_TURNS,
+      HISTORY_CUT_STEP,
+    );
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.
      *
