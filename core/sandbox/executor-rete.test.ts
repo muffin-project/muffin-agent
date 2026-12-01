@@ -1,3 +1,4 @@
+process.env.SRT_DEBUG = '1';
 import { mkdtempSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
