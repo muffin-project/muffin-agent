@@ -44,7 +44,7 @@ prior art, not authority.
 
 Work is not done when it compiles or when its tests pass. It is done when it is
 merged to `dev` **and** observed working on a test bot. Verification climbs the
-test ladder (ADR-0116, "Livelli di test e istanze"):
+test ladder (the thread-and-context ADR, "Livelli di test e istanze", PR #1054; cite it by number once it is on `dev`):
 
 | Level | What it proves | Where |
 |---|---|---|

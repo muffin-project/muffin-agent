@@ -45,13 +45,9 @@ Bring new evidence; a material reversal is a new ADR, not a rewrite of the old.
 
 ## Standing rules for every agent
 
-Muffin is open source and used by everyone: governance with low friction,
-defaults derived from the user's own setup, no hardcoded behavior (the model
-decides; fixed limits only for safety and privacy), official docs and peers
-researched and cited before design, "done" means merged to `dev` and verified on
-a test bot, code needs full CI plus an independent review while docs-only
-changes merge on required checks, no skipped hooks, no force-push, never
-`--admin`. The full list is `docs/development/STANDING-RULES.md`.
+Muffin is open source and used by everyone: low-friction governance, defaults from
+the user's setup, nothing hardcoded. The binding list (what "done" means, how code
+and docs merge) is `docs/development/STANDING-RULES.md`.
 
 ## Engineering harness
 
