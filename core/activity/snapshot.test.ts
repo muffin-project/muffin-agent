@@ -8,6 +8,7 @@ import {
   type ActivityState,
   activityLine,
   collectActivity,
+  footerCounter,
   formatActivity,
   stateOfTurn,
 } from './snapshot.js';
@@ -98,6 +99,7 @@ describe('collectActivity su righe vere', () => {
     expect(snap.items).toEqual([]);
     expect(formatActivity(snap, NOW)).toBe('niente in corso.');
     expect(activityLine(snap)).toBe('niente in corso');
+    expect(footerCounter(snap)).toBe('');
   });
 
   it('una home senza tabelle si legge come niente, non come un errore', () => {
@@ -155,6 +157,7 @@ describe('collectActivity su righe vere', () => {
     expect(text).toContain('in sfondo');
     expect(text).toContain('Per sbloccare');
     expect(activityLine(collectActivity(h.db, NOW))).toBe('5 in corso · 1 aspetta te → /stato');
+    expect(footerCounter(collectActivity(h.db, NOW))).toBe('5 in corso · 1 aspetta te');
   });
 
   it("un turno chiuso bene sparisce, uno chiuso male resta per un'ora e poi sparisce", () => {
