@@ -1,0 +1,7 @@
+{"type":"system","subtype":"init","session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab","model":"claude-sonnet-5","tools":["Read","Edit","Bash"],"mcp_servers":[]}
+{"type":"assistant","message":{"content":[{"type":"text","text":"Leggo il file."},{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/p/src/a.ts"}}]},"session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab"}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"..."}]}}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":3,"retry_delay_ms":1000,"error_status":529,"error":"overloaded","session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab"}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Edit","input":{"file_path":"/p/src/a.ts","old_string":"a","new_string":"b"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"rm -rf /"}}]}}
+{"type":"result","subtype":"success","is_error":false,"result":"Fatto: a.ts aggiornato.","session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab","num_turns":3,"permission_denials":[{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}],"total_cost_usd":0.01}

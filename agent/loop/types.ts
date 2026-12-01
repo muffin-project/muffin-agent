@@ -1,4 +1,6 @@
 import type { ApprovalStore } from '../../core/approvals/store.js';
+import type { Checkpointer } from '../../core/checkpoint/checkpointer.js';
+import type { CheckpointOutcome } from '../../core/checkpoint/shadow.js';
 import type { ShadowJudge } from '../../core/judgment/shadow.js';
 import type { RecallDeps } from '../../core/memory/recall.js';
 import type { MemoryStore } from '../../core/memory/store.js';
@@ -552,6 +554,30 @@ export type RegisteredTool = {
    * nessun undo (vedi il paragrafo sopra). `fs.ts` lo ignora, come faceva.
    */
   resolveEffectPath?: (args: Record<string, unknown>, ctx: ToolContext) => string;
+  /**
+   * La radice di un **albero** che questa chiamata può cambiare, per una
+   * capability `undoable` che non tocca un file solo (un comando in un progetto
+   * concesso, ADR-0117 F3). Il loop prende il checkpoint di quell'albero
+   * (`LoopDeps.checkpointAt`) **prima** di eseguire, e se non lo prende non
+   * esegue: lo stesso patto del journal per-file, alla scala di una cartella.
+   * Lancia quando la chiamata non sta in nessun progetto che lo consente.
+   */
+  checkpointRoot?: (args: Record<string, unknown>, ctx: ToolContext) => string;
+  /**
+   * Una ragione per cui **su questo host** la corsia non può partire da sola,
+   * anche se il kernel dice `draft` (ADR-0117 D-3: l'auto-allow vale solo dove
+   * il confine tiene). `undefined` = il confine tiene. Con una ragione il loop
+   * scala il verdetto a `ask` e mostra la ragione all'owner.
+   */
+  autoAllowBlocker?: (args: Record<string, unknown>, ctx: ToolContext) => string | undefined;
+  /**
+   * L'oggetto esatto che la card di approvazione mostra, quando gli argomenti
+   * grezzi non lo dicono (una pubblicazione: repo, branch, diffstat, testo della
+   * PR). Diventa `resource` della richiesta, quindi **il sì è legato a quella
+   * stringa**: se lo stato che la descrive cambia fra la domanda e la ripresa, la
+   * ripresa non coincide più e non esegue. Sincrono e senza effetti.
+   */
+  approvalObject?: (args: Record<string, unknown>) => string;
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };
@@ -765,6 +791,22 @@ export type LoopDeps = {
    * `draft` invece di `allow`.
    */
   undo?: UndoJournal | undefined;
+  /**
+   * Il checkpoint dell'albero prima di un effetto sul workspace (S2,
+   * `core/checkpoint`). Assente = nessun checkpoint e nessun cambiamento: è un
+   * livello **in più** sopra `undo`, mai un sostituto, e non decide niente.
+   */
+  checkpoints?: Checkpointer | undefined;
+  /**
+   * Il checkpoint dell'albero di **un progetto concesso** (F3), per i tool che
+   * dichiarano `checkpointRoot`. Assente = quei tool non partono.
+   */
+  checkpointAt?:
+    | ((
+        root: string,
+        info: { turnId: string; callId: string; capability: string },
+      ) => Promise<CheckpointOutcome>)
+    | undefined;
   /**
    * The turn ended. **Synchronous, and it must not block.**
    *

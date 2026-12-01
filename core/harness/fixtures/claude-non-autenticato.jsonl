@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab"}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":2,"retry_delay_ms":500,"error_status":401,"error":"authentication_failed"}
+{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab","permission_denials":[]}

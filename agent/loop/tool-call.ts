@@ -304,13 +304,15 @@ export async function runTool(
    * eseguendo un `draft` travestito da `allow`.
    */
   let risolto: string | undefined;
+  /** Una riga da accodare al risultato quando il checkpoint dell'albero ha dei limiti (F3). */
+  let treeNote = '';
 
   const decisionSpan = deps.tracer.start(
     'muffin.policy_decision',
     { [ATTR.capability]: capability, [ATTR.taint]: snapshot.currentTaint() },
     span,
   );
-  const decision = hooks?.decided ?? snapshot.check(capability, resource, args);
+  let decision = hooks?.decided ?? snapshot.check(capability, resource, args);
   decisionSpan.setAttributes({
     [ATTR.policyEffect]: decision.effect,
     ...(decision.effect === 'deny' ? { [ATTR.policyDenyCode]: decision.code } : {}),
@@ -328,6 +330,78 @@ export async function runTool(
       isError: true,
       content: 'Work message refused by the reply policy.',
     };
+  }
+
+  /**
+   * **Un comando in un progetto concesso (ADR-0117, D-3).** Non c'è un file da
+   * fotografare: c'è un albero, e il suo checkpoint è il git ombra
+   * (`core/checkpoint`). Il comando parte da solo **solo** con la foto in mano
+   * e senza una ragione, su questo host o per questa chiamata, per chiedere
+   * (`autoAllowBlocker`: macOS senza blocco AF_UNIX, rete richiesta dopo che il
+   * turno ha letto contenuto non fidato). Altrimenti il verdetto **scala a
+   * `ask`** e l'owner vede perché. La foto si prende **prima** anche quando si
+   * chiede: se l'owner dice sì, il comando che parte è comunque annullabile.
+   * Senza canale interattivo lo stesso ramo `ask` solleva `ApprovalRequired`:
+   * il comando non parte, ed è l'unico caso in cui rifiuta (D-3, 01/12/2026).
+   * Su una ripresa dopo approvazione si riprova la foto ma il verdetto resta
+   * `ask`: l'owner ha già detto sì, sapendo cosa mancava.
+   */
+  let treeCheckpointed = false;
+  if (decision.effect === 'draft' && tool.checkpointRoot !== undefined) {
+    let radice: string | undefined;
+    let motivo: string | undefined;
+    try {
+      radice = tool.checkpointRoot(args, ctx);
+    } catch (error) {
+      motivo = error instanceof Error ? error.message : String(error);
+    }
+    if (radice !== undefined) {
+      if (deps.checkpointAt === undefined) {
+        motivo = 'questo processo non sa prendere il checkpoint di un progetto';
+      } else {
+        try {
+          const esito = await deps.checkpointAt(radice, {
+            turnId: ctx.turnId,
+            callId: call.id,
+            capability,
+          });
+          if (!esito.ok) {
+            motivo = `${radice}: ${esito.reason}: ${esito.detail}`;
+          } else {
+            treeCheckpointed = true;
+            if (esito.skipped.length > 0) {
+              span.setAttributes({ 'muffin.checkpoint.skipped_files': esito.skipped.length });
+              treeNote = `[checkpoint: ${esito.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+            }
+          }
+        } catch (error) {
+          motivo = `${radice}: ${error instanceof Error ? error.message : String(error)}`;
+        }
+      }
+    }
+    const chiedi = (prompt: string): Decision => ({
+      effect: 'ask',
+      ask: { audience: 'owner', prompt },
+    });
+    let bloccato: string | undefined;
+    try {
+      bloccato = tool.autoAllowBlocker?.(args, ctx);
+    } catch (error) {
+      bloccato = error instanceof Error ? error.message : String(error);
+    }
+    if (replay !== undefined) {
+      treeCheckpointed = false;
+      decision = chiedi('già chiesto');
+    } else if (!treeCheckpointed) {
+      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'failed_asking' });
+      decision = chiedi(
+        `"${capability}" parte da sola solo con un checkpoint del progetto, e non l'ho potuto prendere: ${motivo ?? 'motivo sconosciuto'}. Eseguo lo stesso, senza /annulla per questo comando?`,
+      );
+    } else if (bloccato !== undefined) {
+      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'blocker_asking' });
+      treeCheckpointed = false;
+      decision = chiedi(`"${capability}" non parte da sola: ${bloccato}. Eseguo questo comando?`);
+    }
   }
 
   // A `switch` over `decision.effect` with an explicit `default`, not the
@@ -383,6 +457,7 @@ export async function runTool(
        * mai eseguendo lo stesso — perché eseguire senza copia è precisamente
        * trasformare `draft` in `allow`, che è il difetto da cui si veniva.
        */
+      if (treeCheckpointed) break; // checkpoint dell'albero già preso sopra: si esegue, come 'allow'
       if (!deps.undo) {
         // Nessun journal cablato su questa superficie. Non è un caso di
         // produzione — `buildRuntime` lo passa sempre — ma un default che
@@ -461,8 +536,10 @@ export async function runTool(
     case 'ask': {
       let invocation: ApprovalInvocation | undefined;
       let preparedScope: string | undefined;
+      let oggettoCard: string | undefined;
       try {
         preparedScope = tool.approvalScope?.(call.args);
+        oggettoCard = tool.approvalObject?.(args);
         // A checkpoint deliberately redacts secrets. Leave a consent for a
         // command that cannot be recovered exactly on the existing retry path.
         if (preparedScope !== undefined) {
@@ -499,12 +576,14 @@ export async function runTool(
         // so the call's own arguments are the action — `sys.shell`'s
         // command+cwd, a pid+name — and hiding them made the ask
         // unanswerable (D12-min, RETURN S3).
-        ...(resource.kind === 'path' ||
-        resource.kind === 'url' ||
-        resource.kind === 'url-read' ||
-        resource.kind === 'query'
-          ? { resource: resource.value }
-          : { resource: summarizeCallArgs(call.args) }),
+        ...(oggettoCard !== undefined
+          ? { resource: oggettoCard }
+          : resource.kind === 'path' ||
+              resource.kind === 'url' ||
+              resource.kind === 'url-read' ||
+              resource.kind === 'query'
+            ? { resource: resource.value }
+            : { resource: summarizeCallArgs(call.args) }),
         ...(descriptionOf(call.args) === undefined
           ? {}
           : { description: descriptionOf(call.args) }),
@@ -972,7 +1051,15 @@ export async function runTool(
             },
           }
         : {};
-    const outcome = await eseguiConRitentativi(
+    // Il checkpoint dell'albero, **dopo** ogni verdetto (allow, draft, ask già
+    // approvato) e **prima** che l'handler tocchi il mondo: copre anche ciò che
+    // fa un comando di shell, che il journal per-file non sa nominare. Se non si
+    // riesce a prenderlo l'effetto parte lo stesso — l'owner ha già detto sì, e
+    // questo livello non allarga né stringe nessun permesso — ma il risultato
+    // lo dice, così il modello non promette un `/annulla` che non c'è.
+    const checkpointNote =
+      treeNote !== '' ? treeNote : await takeCheckpoint(deps, ctx, call, capability, span);
+    const grezzo = await eseguiConRitentativi(
       tool,
       args,
       {
@@ -987,6 +1074,10 @@ export async function runTool(
       input.onProgress,
       input.signal,
     );
+    const outcome =
+      checkpointNote === ''
+        ? grezzo
+        : { ...grezzo, content: `${grezzo.content}\n${checkpointNote}` };
     // Unconditional. The `!== undefined` guard that used to stand here was the
     // whole defect: it turned "this tool said nothing about provenance" into
     // "this tool brought nothing in". `raiseTaint` only ever raises, so a tool
@@ -1275,6 +1366,38 @@ function effectResource(
   if (resource.kind !== 'none') return redactText(resource.value);
   const riassunto = summarizeCallArgs(args);
   return riassunto === undefined ? null : redactText(riassunto.slice(0, MAX_RESOURCE_CHARS));
+}
+
+/**
+ * Il checkpoint pre-effetto (`core/checkpoint`), per le capability che cambiano
+ * il workspace. Torna la riga da accodare al risultato quando il checkpoint non
+ * si è potuto prendere, altrimenti `''`. Non lancia mai: un guasto qui è un
+ * `/annulla` in meno, mai un turno in meno.
+ */
+async function takeCheckpoint(
+  deps: LoopDeps,
+  ctx: ToolContext,
+  call: { id: string },
+  capability: string,
+  span: SpanHandle,
+): Promise<string> {
+  const cp = deps.checkpoints;
+  if (cp === undefined || !cp.covers(capability)) return '';
+  try {
+    const out = await cp.before({ turnId: ctx.turnId, callId: call.id, capability });
+    if (out.ok) {
+      if (out.skipped.length > 0) {
+        span.setAttributes({ 'muffin.checkpoint.skipped_files': out.skipped.length });
+        return `[checkpoint: ${out.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+      }
+      return '';
+    }
+    span.setAttributes({ 'muffin.checkpoint.failed': out.reason });
+    return `[nessun checkpoint (${out.reason}: ${out.detail}): questa modifica non si può disfare con /annulla]`;
+  } catch (error) {
+    span.setAttributes({ 'muffin.checkpoint.failed': 'exception' });
+    return `[nessun checkpoint (${error instanceof Error ? error.message : String(error)}): questa modifica non si può disfare con /annulla]`;
+  }
 }
 
 function recordIntent(

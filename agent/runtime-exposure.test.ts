@@ -65,7 +65,7 @@ function ownerProjection(runtime: ReturnType<typeof buildRuntime>) {
  * dentro il confronto e lo renderebbe dipendente dall'host, che è esattamente
  * il difetto che questa costante evita.
  */
-const SANDBOXED = ['shell_run', 'shell_run_write'];
+const SANDBOXED = ['shell_run', 'shell_run_write', 'project_run', 'harness_run'];
 
 /**
  * L'ordine dichiarato, sandbox e search a parte — non più un secondo elenco
