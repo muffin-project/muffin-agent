@@ -60,6 +60,7 @@ unused manifest would be another source of drift.
 | How should installable capability grow around the core? | `docs/architecture/EXTENSIONS.md` |
 | How should the owner-run project become public/community-maintained? | `docs/project/OPEN-SOURCE-STRATEGY.md` |
 | How do public/current/historical claims stay honest outside this repo? | `docs/project/PUBLIC-NARRATIVE.md` |
+| In what order are the slices of the large workstreams done, and what does each depend on? Who is working is the GitHub claim, not this file. | `docs/development/PLAN.md` |
 | What is the current release boundary and where is live work observed? | `docs/STATUS.md` |
 | Why was an architectural choice made? | The relevant ADR in `docs/decisions/` |
 | What makes DAY-1 true? | `docs/status/day1/readiness-criteria.md` |
@@ -67,6 +68,7 @@ unused manifest would be another source of drift.
 | In which order do remaining DAY-1 blockers get attacked? | `docs/status/day1/critical-path.md` |
 | What work is active right now? | Observed Git/GitHub state, summarized by `scripts/agent/repo-state.mjs`. |
 | How is repository work orchestrated and verified? | `docs/development/ORCHESTRATION.md`, with `BRANCHING.md`, `JUDGE.md` and `PRACTICES.md` for their scoped concerns. Assistant-specific skills, commands and roles are optional local adapters, not contributor requirements. |
+| What rules bind every agent, whatever tool it uses (open-source framing, no hardcoded behavior, research, done = live-verified, review and git hygiene)? | `docs/development/STANDING-RULES.md` |
 | What evidence informed a decision? | `docs/evidence/`, audits and `docs/evidence/lessons.md` |
 | What did the project believe or do at an earlier point? | `docs/history/` and rebuild-era material; never a claim about HEAD |
 
