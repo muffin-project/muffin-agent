@@ -82,13 +82,13 @@ function richTesto(rich: { html?: string; blocks?: unknown[] }): string {
   return Array.isArray(rich.blocks) ? rich.blocks.map(blockText).join('\n') : '';
 }
 
-function harness(script: Risposta[]) {
+function harness(script: Risposta[], opts: { notifications?: 'important' | 'all' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-busy-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-busy-tg-ws-'));
   runInit({ home, apiKey: 'sk-busy-never-called' });
   const runtime = buildRuntime(home, workspace);
 
-  const sent: { method: string; text: string; replyTo?: number }[] = [];
+  const sent: { method: string; text: string; replyTo?: number; silent?: boolean }[] = [];
   const chiamate: ChatCall[] = [];
   const batches: Update[][] = [];
   let sveglia: (() => void) | null = null;
@@ -103,13 +103,13 @@ function harness(script: Risposta[]) {
       return batches.shift() ?? [];
     },
     setMyCommands: async () => true,
-    sendMessage: async (_chatId: number, text: string, options?: { replyTo?: number }) => {
-      sent.push({ method: 'sendMessage', text, ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+    sendMessage: async (_chatId: number, text: string, options?: { replyTo?: number; silent?: boolean }) => {
+      sent.push({ method: 'sendMessage', text, ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }), ...(options?.silent === true ? { silent: true } : {}) });
       return { message_id: sent.length } as never;
     },
 
-    sendRichMessage: async (_chatId: number, rich: { html?: string; blocks?: unknown[] }, options?: { replyTo?: number }) => {
-      sent.push({ method: 'sendRichMessage', text: richTesto(rich), ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+    sendRichMessage: async (_chatId: number, rich: { html?: string; blocks?: unknown[] }, options?: { replyTo?: number; silent?: boolean }) => {
+      sent.push({ method: 'sendRichMessage', text: richTesto(rich), ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }), ...(options?.silent === true ? { silent: true } : {}) });
       return { message_id: sent.length } as never;
     },
     sendChatAction: async () => true,
@@ -138,6 +138,7 @@ function harness(script: Risposta[]) {
     delivery: new TelegramDeliveryStore(runtime.db),
     api,
     config: { token: 't', ownerUserId: OWNER, ownerChatId: OWNER },
+    notifications: () => opts.notifications,
     comandi: async (riga, sessionId, controlli: Controlli) => {
       const e = await eseguiComando(riga, {
         home,
@@ -180,6 +181,41 @@ async function until(check: () => boolean, stato: () => unknown = () => '', ms =
 
 const testiUtente = (call: ChatCall): string[] =>
   call.messages.filter((m) => m.role === 'user').flatMap((m) => m.content.map((b) => (b.type === 'text' ? b.text : '')));
+
+describe('quali messaggi suonano (ADR-0118, U5)', () => {
+  it('di default la conferma di coda esce senza suono; la risposta e il verdetto di /stop suonano', async () => {
+    const primo = tenuta(testo('prima risposta'));
+    const h = harness([primo.risposta, testo('seconda risposta')]);
+    try {
+      h.manda(msg(1, 'una cosa lunga'));
+      await until(() => h.chiamate.length === 1);
+      h.manda(msg(2, 'e poi questa'));
+      await until(() => h.sent.some((s) => s.text.includes('in coda')));
+      h.manda(msg(3, '/stop'));
+      await until(() => h.sent.some((s) => s.text.includes('fermato')), () => h.sent);
+      await until(() => h.sent.some((s) => s.text === 'Interrotto.'), () => h.sent);
+      expect(h.sent.find((s) => s.text.includes('in coda'))?.silent).toBe(true);
+      expect(h.sent.find((s) => s.text.includes('fermato'))?.silent).toBeUndefined();
+      expect(h.sent.find((s) => s.text === 'Interrotto.')?.silent).toBeUndefined();
+    } finally {
+      await h.chiudi();
+    }
+  });
+
+  it('con notifications: all niente esce senza suono (falsificatore della manopola)', async () => {
+    const primo = tenuta(testo('prima risposta'));
+    const h = harness([primo.risposta, testo('seconda risposta')], { notifications: 'all' });
+    try {
+      h.manda(msg(1, 'una cosa lunga'));
+      await until(() => h.chiamate.length === 1);
+      h.manda(msg(2, 'e poi questa'));
+      await until(() => h.sent.some((s) => s.text.includes('in coda')));
+      expect(h.sent.find((s) => s.text.includes('in coda'))?.silent).toBeUndefined();
+    } finally {
+      await h.chiudi();
+    }
+  });
+});
 
 describe('il poller riceve mentre un turno gira', () => {
   it('un secondo messaggio viene confermato «in coda» subito, e risposto dopo il primo', async () => {

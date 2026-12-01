@@ -422,6 +422,13 @@ export const ConfigSchema = z.object({
         ownerUserId: z.number().int().optional(),
         /** Where to deliver. A room, which is a different question from who. */
         ownerChatId: z.number().int().optional(),
+        /**
+         * Which messages ring the phone (ADR-0118, U5). `important` (default):
+         * the final answer, approval cards, command replies and work
+         * messages; a queue confirmation or a conversational preamble arrive
+         * silently. `all`: every message rings, as before.
+         */
+        notifications: z.enum(['important', 'all']).optional(),
         /** The outstanding pairing code, hashed. Cleared the moment it matches. */
         pairing: z
           .object({
