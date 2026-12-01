@@ -20,6 +20,7 @@ import {
   createCapabilityExposure,
   DEFAULT_CORE_TOOL_NAMES,
   preloadCapabilitiesForTask,
+  SessionToolMenus,
 } from '../capability-exposure.js';
 import { tenantClass, visibleTools } from '../context/assemble.js';
 import { historyTaint, reinjectedHistory } from '../context/history-taint.js';
@@ -169,6 +170,21 @@ export type DriveOptions = {
  * Non si chiama mai direttamente: si entra da `drive`, che è l'imbuto — vedi
  * il suo commento in `agent/loop/entry.ts`.
  */
+/**
+ * One `SessionToolMenus` per session store, created on first use. Keyed on the
+ * store the loop already holds so no wiring changes: every `drive` over the
+ * same sessions sees the same menus, and a test harness with its own store gets
+ * its own.
+ */
+const toolMenusByStore = new WeakMap<object, SessionToolMenus>();
+function toolMenusFor(deps: LoopDeps): SessionToolMenus {
+  const existing = toolMenusByStore.get(deps.sessions);
+  if (existing !== undefined) return existing;
+  const fresh = new SessionToolMenus();
+  toolMenusByStore.set(deps.sessions, fresh);
+  return fresh;
+}
+
 export async function guidaIlTurno(
   deps: LoopDeps,
   record: TurnRecord,
@@ -442,8 +458,10 @@ async function runClaimedTurn(
           : [],
       )
     : [];
+  const toolMenu = toolMenusFor(deps).for(input.session.id);
   const capabilityExposure = createCapabilityExposure({
     eligible: eligibleTools,
+    sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
       ...DEFAULT_CORE_TOOL_NAMES,
@@ -582,6 +600,7 @@ async function runClaimedTurn(
     refusalLabel,
     memoryDoorOpen,
     execution,
+    toolMenu,
   };
 
   if (!run.contextBuilt) {
