@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { AuxiliaryHealth, isFreeRoute, linkKey, resolveAuxiliary } from './auxiliary.js';
+import {
+  AuxiliaryHealth,
+  fastModelFor,
+  isFreeRoute,
+  linkKey,
+  resolveAuxiliary,
+} from './auxiliary.js';
 import { diagnoseAuxiliary } from './auxiliary-doctor.js';
 import {
   type Config,
@@ -109,6 +115,82 @@ describe('auxiliary models: auto resolves from the chains the user already has',
     expect(linkKey({ provider: xai, model: 'm' })).not.toBe(
       linkKey({ provider: openrouter, model: 'm' }),
     );
+  });
+});
+
+describe("auto tries the main provider's own small model first", () => {
+  const anthropic = { kind: 'anthropic', apiKeyRef: 'secret://anthropic_api_key' };
+
+  it('anthropic main: Haiku, then the light chain, then the main chain', () => {
+    const c = config({
+      provider: anthropic,
+      lightProvider: openrouter,
+      models: { main: 'claude-sonnet-5', light: 'openrouter/free' },
+    });
+    expect(models(resolveAuxiliary(c, 'rerank'))).toEqual([
+      'claude-haiku-4-5-20251001',
+      'claude-sonnet-5',
+      'openrouter/free',
+    ]);
+    expect(resolveAuxiliary(c, 'rerank').candidates[0]?.origin).toBe('fast');
+  });
+
+  it('a router is keyed by the vendor of the main model, and free main has none', () => {
+    const routed = config({
+      provider: openrouter,
+      lightProvider: openrouter,
+      models: { main: 'anthropic/claude-sonnet-5', light: 'openrouter/free' },
+    });
+    expect(models(resolveAuxiliary(routed, 'rerank'))[0]).toBe('anthropic/claude-haiku-4.5');
+    const free = config({
+      provider: openrouter,
+      lightProvider: openrouter,
+      models: { main: 'openrouter/free', light: 'openrouter/free' },
+    });
+    expect(fastModelFor(free)).toBeNull();
+  });
+
+  it('a provider with no entry (xAI) offers none: nothing is guessed', () => {
+    expect(fastModelFor(config())).toBeNull();
+  });
+
+  it('the user overrides the alias, or says none, per provider', () => {
+    const base = {
+      provider: anthropic,
+      lightProvider: openrouter,
+      models: { main: 'claude-sonnet-5', light: 'openrouter/free' },
+    };
+    const over = config({ ...base, auxiliary: { fastModels: { anthropic: 'claude-haiku-5' } } });
+    expect(fastModelFor(over)).toMatchObject({
+      source: 'config',
+      link: { model: 'claude-haiku-5' },
+    });
+    expect(models(resolveAuxiliary(over, 'judge'))[0]).toBe('claude-haiku-5');
+    const none = config({ ...base, auxiliary: { fastModels: { anthropic: null } } });
+    expect(models(resolveAuxiliary(none, 'judge'))).toEqual(['claude-sonnet-5', 'openrouter/free']);
+  });
+
+  it('does not use a provider the user did not configure, and drops a free fast model to the end', () => {
+    const free = config({
+      provider: openrouter,
+      lightProvider: openrouter,
+      models: { main: 'qwen/qwen3.8-27b', light: 'openrouter/free' },
+      auxiliary: { fastModels: { openrouter: 'vendor/tiny:free' } },
+    });
+    const m = models(resolveAuxiliary(free, 'rerank'));
+    expect(m.at(0)).toBe('qwen/qwen3.8-27b');
+    expect(m.slice(-2)).toEqual(['vendor/tiny:free', 'openrouter/free']);
+  });
+
+  it('compaction defaults to main with its chain; the other tasks to auto', () => {
+    const c = config({ fallbacks: { main: [{ provider: openrouter, model: 'vendor/m' }] } });
+    const compaction = resolveAuxiliary(c, 'compaction');
+    expect(compaction.setting).toBe('main');
+    expect(models(compaction)).toEqual(['grok-4.7', 'vendor/m']);
+    expect(resolveAuxiliary(c, 'rerank').setting).toBe('auto');
+    expect(resolveAuxiliary(c, 'judge').setting).toBe('auto');
+    const pinned = config({ auxiliary: { compaction: 'auto' } });
+    expect(resolveAuxiliary(pinned, 'compaction').setting).toBe('auto');
   });
 });
 

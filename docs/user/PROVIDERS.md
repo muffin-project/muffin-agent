@@ -134,11 +134,23 @@ Spending on a fallback counts against the same budget caps.
 ## Side jobs: `auxiliary`
 
 Rerank, compaction, extraction and the contradiction judge are side jobs, and
-each one can have its own model. You do not have to configure anything: the
-default for every job is `auto`, which is built from what you already set up —
-your light lane and its fallbacks, then your main lane and its fallbacks, with
-free routes (`openrouter/free`, `…:free`) last. Muffin never picks a provider
-you did not configure.
+each one can have its own model. You do not have to configure anything.
+
+- `compaction` defaults to `main`: your main model and its fallbacks.
+- The others default to `auto`, built from what you already set up, in order:
+  1. the small/fast model of your **main provider**, when it has one (Anthropic →
+     Haiku, ChatGPT plan → `gpt-6-luna`, OpenRouter → by the vendor of your main
+     model; providers with none listed, like xAI, are skipped), on the connection
+     you already have;
+  2. your light lane and its fallbacks;
+  3. your main lane and its fallbacks;
+  with free routes (`openrouter/free`, `…:free`) last. Muffin never picks a
+  provider you did not configure. The fast-model table is a default, not a rule:
+  override it with `auxiliary.fastModels` (`{"anthropic": "claude-haiku-5"}`, or
+  `null` to say a provider has none for you). The idea follows Claude Code's
+  per-provider `haiku` alias and OpenClaw's `utilityModel`
+  ([Claude Code model config](https://code.claude.com/docs/en/model-config),
+  [OpenClaw models](https://docs.openclaw.ai/concepts/models)).
 
 ```json
 {
@@ -146,6 +158,7 @@ you did not configure.
     "rerank": "auto",
     "judge": "main",
     "extraction": "off",
+    "fastModels": { "anthropic": "claude-haiku-5" },
     "compaction": { "model": "grok-4.7", "provider": { "kind": "openai-compat", "baseUrl": "https://api.x.ai/v1", "apiKeyRef": "secret://xai" } }
   }
 }

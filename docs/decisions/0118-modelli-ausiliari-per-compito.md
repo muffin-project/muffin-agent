@@ -32,7 +32,8 @@ chi ha solo rotte gratuite o una chiave che non è nel nostro catalogo.
   rotazione per un po' e poi viene riprovato
   (<https://docs.litellm.ai/docs/routing>).
 - **Claude Code** — gli alias `sonnet`/`opus`/`haiku` si risolvono per
-  provider e si ridefiniscono con `ANTHROPIC_DEFAULT_HAIKU_MODEL`
+  provider (il compito leggero usa l'alias piccolo) e si ridefiniscono con
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL`
   (<https://code.claude.com/docs/en/model-config>).
 - **Codex** — `review_model` e la compattazione sono chiavi per compito; non
   impostate valgono «il modello della sessione», con config a livelli
@@ -47,12 +48,30 @@ lenta.
 
 1. `config.auxiliary.<compito>` con `rerank`, `compaction`, `extraction`,
    `judge`. Ogni voce è `auto` (anche se assente), `main`, `light`, `off`, oppure
-   `{ model, provider?, fallbacks?, budgetMs? }`. Una parola sbagliata o un
+   `{ model, provider?, fallbacks?, budgetMs? }`. Se assente: `compaction` è
+   `main`, gli altri `auto`. Una parola sbagliata o un
    compito sconosciuto è un errore di configurazione che elenca le scelte.
-2. **`auto`** = la catena light dell'utente, poi la sua catena main (ADR-0110),
-   senza doppioni, con le **rotte gratuite spostate in fondo**: veloce prima,
-   gratuito come ripiego. Non nomina nessun provider che l'utente non abbia già
-   configurato. Chi ha solo rotte gratuite le usa, e `muffin doctor` lo dice.
+2. **`auto`** (il default di `rerank`, `extraction`, `judge`), in ordine:
+   a. il **modello piccolo/veloce del provider principale** dell'utente, se ne
+      ha uno: una tabella per provider del catalogo (`FAST_MODEL_ALIASES`),
+      sovrascrivibile con `auxiliary.fastModels.<provider>` (`null` = nessuno).
+      Il modello gira sulla connessione main che l'utente ha già. Un provider
+      senza voce (xAI: la sua pagina modelli elenca solo grok-4.7) non offre
+      nulla, e non si indovina; per un router (OpenRouter) la voce dipende dal
+      fornitore del modello main (`anthropic/…` → Haiku, `openrouter/free` →
+      nessuna);
+   b. la catena light dell'utente;
+   c. la catena main dell'utente;
+   senza doppioni e con le **rotte gratuite in fondo**: veloce prima, gratuito
+   come ripiego. Non nomina nessun provider che l'utente non abbia configurato.
+   Chi ha solo rotte gratuite le usa, e `muffin doctor` lo dice. La tabella
+   invecchia (OpenAI ha ritirato gpt-5.4-mini da Codex il 2026-08-31, sostituito
+   da gpt-6-luna «quando disponibile»): per questo è sovrascrivibile, e una rotta
+   il cui modello è rifiutato (404) va in pausa invece di costare un giro a vuoto
+   a ogni ricerca.
+   **`compaction` è `main` con la sua catena** (ADR-0116, decisione 13: la
+   compattazione riassume tutto il filo, la sua qualità è la qualità della
+   conversazione), salvo `auxiliary.compaction` esplicito.
 3. **Un override esplicito è stretto**: il suo modello (sulla connessione light
    se `provider` manca) e i suoi `fallbacks`, nient'altro.
 4. **Guardia di latenza**: il rerank gira sotto il budget di recall (3 s di
@@ -81,8 +100,9 @@ lenta.
   provider e rompe per gli altri; è esattamente il comportamento cablato che
   l'owner vuole evitare.
 - **`auto` = il solo modello principale** (come Hermes): sicuro, ma paga un
-  modello grande per un lavoro che una rotta light fa; per il rerank la scelta
-  dell'utente (light) è anche la più economica.
+  modello grande per un lavoro che il modello piccolo dello stesso provider fa.
+- **Light prima del modello piccolo del provider**: rispetta la scelta
+  dell'utente, ma la light può essere una coda condivisa gratuita (22–27 s).
 - **Un budget fisso e basta**: il budget da solo paga 3 s a ogni ricerca per
   una rotta che non risponderà mai. La pausa per rotta è ciò che evita il
   secondo e il terzo pagamento.

@@ -191,8 +191,9 @@ export type AuxiliaryTask = (typeof AUXILIARY_TASKS)[number];
 /**
  * One side job's model, by a word or by a route.
  *
- * - `auto` (also what an absent key means): a fast model taken from the user's
- *   own configured chains, free routes last — `core/config/auxiliary.ts`.
+ * - `auto` (what an absent key means, except for `compaction`, which is
+ *   `main`): a fast model taken from the user's own configured providers, free
+ *   routes last — `core/config/auxiliary.ts`.
  * - `main` / `light`: exactly that lane's chain.
  * - `off`: do not run the job (recall falls back to full-text order, say).
  * - an object: this model, on `provider` (absent = the light lane's connection),
@@ -248,8 +249,9 @@ export const ConfigSchema = z.object({
   }),
   /**
    * Per-task model for the side jobs (rerank, compaction, extraction, judge).
-   * Absent = every task is `auto`: nothing to configure, and the default comes
-   * from the connections and models the user already set up.
+   * Absent = `auto` for every task but `compaction`, which is `main` (ADR-0116,
+   * decision 13): nothing to configure, and the default comes from the
+   * connections and models the user already set up.
    */
   auxiliary: z
     .object({
@@ -257,6 +259,13 @@ export const ConfigSchema = z.object({
       compaction: AuxiliaryTaskSchema.optional(),
       extraction: AuxiliaryTaskSchema.optional(),
       judge: AuxiliaryTaskSchema.optional(),
+      /**
+       * Overrides of the small/fast model `auto` tries first on the user's
+       * main provider, by catalog provider id (`openrouter`, `chatgpt`,
+       * `anthropic`, `xai`). A model slug replaces the shipped alias; `null`
+       * says "this provider has none for me" and skips it.
+       */
+      fastModels: z.record(z.string().min(1), z.string().min(1).nullable()).optional(),
     })
     .strict()
     .optional(),

@@ -1,4 +1,4 @@
-import { resolveAuxiliary } from './auxiliary.js';
+import { resolveAuxiliary, unknownFastModelKeys } from './auxiliary.js';
 import { credentialPresent, credentialRemedy } from './chain-describe.js';
 import { AUXILIARY_TASKS, type Config } from './config.js';
 import { linkLabel } from './provider-chain.js';
@@ -29,7 +29,7 @@ export function diagnoseAuxiliary(config: Config, home: string): AuxiliaryCheck[
     const usable = r.candidates.filter((c) => credentialPresent(c.link, home));
     const missing = r.candidates.filter((c) => !credentialPresent(c.link, home));
     const label = (c: (typeof r.candidates)[number]): string =>
-      `${c.link.model} (${linkLabel(c.link)}${c.free ? ', gratuito' : ''})`;
+      `${c.link.model} (${linkLabel(c.link)}${c.origin === 'fast' ? ', modello veloce del provider' : ''}${c.free ? ', gratuito' : ''})`;
     const from = r.setting === 'explicit' ? 'configurato' : r.setting;
     if (usable.length === 0) {
       const remedy =
@@ -60,6 +60,15 @@ export function diagnoseAuxiliary(config: Config, home: string): AuxiliaryCheck[
       ...(extra.length > 0 && missing.length > 0
         ? { remedy: missing.map((c) => credentialRemedy(c.link)).join(' · ') }
         : {}),
+    });
+  }
+  const unknown = unknownFastModelKeys(config);
+  if (unknown.length > 0) {
+    out.push({
+      name: 'auxiliary fastModels',
+      level: 'warn',
+      detail: `${unknown.join(', ')}: non sono provider del catalogo (openrouter, chatgpt, anthropic, xai), ignorati`,
+      remedy: 'correggi le chiavi di auxiliary.fastModels in config.json',
     });
   }
   return out;

@@ -135,4 +135,27 @@ describe('buildAuxiliaryReranker', () => {
     expect(asked).toEqual([]);
     expect(out?.reordered).toBe(false);
   });
+
+  it('a refused model name (404) pauses that route instead of costing a round trip per search', async () => {
+    const h = home();
+    writeSecret('xai', 'k1', h);
+    let calls = 0;
+    const refuse: typeof globalThis.fetch = async (_url, init) => {
+      if (init?.body === undefined)
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      calls += 1;
+      return new Response(JSON.stringify({ error: { message: 'model not found' } }), {
+        status: 404,
+      });
+    };
+    const reranker = buildAuxiliaryReranker(
+      config({ auxiliary: { rerank: 'main' } }),
+      deps(h, refuse),
+    );
+    await reranker?.rerank('q', items(20), 3);
+    const first = calls;
+    await reranker?.rerank('q', items(20), 3);
+    expect(first).toBeGreaterThan(0);
+    expect(calls).toBe(first);
+  });
 });

@@ -11,6 +11,7 @@ import {
   resolveAuxiliary,
 } from '../../core/config/auxiliary.js';
 import type { Config, FallbackLink } from '../../core/config/config.js';
+import type { FailoverReason } from '../../core/config/provider-chain.js';
 import {
   GuardedReranker,
   LlmReranker,
@@ -21,7 +22,19 @@ import { CONSERVATIVE, type Profile } from '../profiles/profile.js';
 import { DEFAULT_COOLDOWN_MS, failoverReason } from './chain.js';
 import { connectionProvider } from './configured.js';
 import { type LightAttemptReport, type LightSpend, lightLane } from './light-lane.js';
-import type { Provider } from './types.js';
+import { type Provider, ProviderError } from './types.js';
+
+/**
+ * A fault of the route, not of the request: the chain's own classification
+ * (quota, sign-in, rate limit, outage) plus a refused model name. The fast
+ * model of a provider comes from a table that ages (plans and slugs change), so
+ * a 404 pauses that route rather than costing a failed round trip per search.
+ */
+function routeFault(error: unknown): FailoverReason | null {
+  const reason = failoverReason(error);
+  if (reason !== null) return reason;
+  return error instanceof ProviderError && error.status === 404 ? 'outage' : null;
+}
 
 export interface AuxiliaryBuildDeps {
   home: string;
@@ -69,7 +82,7 @@ export function buildAuxiliaryReranker(
     if (provider === undefined) continue;
     routes.push({
       key: c.key,
-      reranker: new LlmReranker(provider, c.link.model, failoverReason),
+      reranker: new LlmReranker(provider, c.link.model, routeFault),
     });
   }
   return new GuardedReranker(
