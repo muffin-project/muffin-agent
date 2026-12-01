@@ -281,6 +281,9 @@ describe('F3: project_run attraversa il loop', () => {
     );
     await turn({ ...w2.runtime.deps, tools: tools2 }, 'pe-mac2', [run(w2.project)], owner, 'allow');
     expect(w2.ran).toEqual(['exec']);
+    // la foto è stata presa **prima** di chiedere: il comando approvato si annulla
+    const anteprima = await eseguiComando('/annulla', comandi(w2.home));
+    expect(anteprima.testo).toContain('tolto: nato-dal-comando.txt');
   });
 
   it("su Linux il blocco c'è: nessuna ragione per chiedere", () => {

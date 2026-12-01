@@ -550,7 +550,7 @@ export type RegisteredTool = {
    * il confine tiene). `undefined` = il confine tiene. Con una ragione il loop
    * scala il verdetto a `ask` e mostra la ragione all'owner.
    */
-  autoAllowBlocker?: () => string | undefined;
+  autoAllowBlocker?: (args: Record<string, unknown>, ctx: ToolContext) => string | undefined;
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };

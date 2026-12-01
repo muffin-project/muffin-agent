@@ -59,7 +59,7 @@ rete (o solo i domini del grant, D-5), (c) scrive solo nel progetto, e (d) un
 **checkpoint prima del comando** lo rende annullabile (`/annulla`). Regola del journal:
 *se il checkpoint non si può prendere, il comando non parte in auto-allow: chiede.*
 **Chiede davvero (revisione dell'owner, 01/12/2026):** il verdetto scala a `ask` con una
-card che dice perché la foto manca; se non c'è un canale interattivo la domanda non ha a
+card che dice perché la foto manca (la foto si tenta comunque **prima** di chiedere, così un comando approvato resta annullabile quando possibile); se non c'è un canale interattivo la domanda non ha a
 chi arrivare e il comando non parte (`ApprovalRequired`). Il «rifiuto» secco della prima
 bozza (F3) è tolto.
 Principal `system`/`agent` (routine, job) restano `ask` in coda (ADR-0074). Fuori da
