@@ -44,7 +44,6 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: 'progetto',
     summary: 'concede a Muffin cartelle da leggere o modificare',
     audience: 'owner',
-    primary: true,
     subcommands: ['aggiungi', 'home', 'revoca'],
   },
   {
