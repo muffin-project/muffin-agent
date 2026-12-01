@@ -381,10 +381,31 @@ const ALWAYS_DENIED_HOSTS = [
   '0.0.0.0',
 ] as const;
 
+/**
+ * Addresses a *permitted name* must never resolve to. srt already refuses loopback,
+ * link-local, cloud metadata and this host's own interface addresses; RFC1918, CGNAT
+ * and unique-local are opt-in (`deniedResolvedAddresses`), and a granted name (above
+ * all a wildcard such as `*.github.io`) is controlled by whoever owns its DNS, so
+ * without these the proxy would dial the owner's LAN (router, NAS, printers).
+ */
+const DENIED_RESOLVED_ADDRESSES = [
+  '10.0.0.0/8',
+  '172.16.0.0/12',
+  '192.168.0.0/16',
+  '100.64.0.0/10',
+  'fc00::/7',
+] as const;
+
+/** A grant is for the web: each host entry is reachable on 443 and 80 only. */
+export function webPortEntries(domains: readonly string[]): string[] {
+  return domains.flatMap((d) => [`${d}:443`, `${d}:80`]);
+}
+
 function networkOff(): SandboxRuntimeConfig['network'] {
   return {
     allowedDomains: [],
     deniedDomains: [...ALWAYS_DENIED_HOSTS],
+    deniedResolvedAddresses: [...DENIED_RESOLVED_ADDRESSES],
     // Linux: request the seccomp filter (srt's default, stated explicitly so
     // the next reader does not "simplify" it back to true). macOS Seatbelt
     // expresses Unix-socket policy in its profile and ignores this key.
@@ -1367,7 +1388,7 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
     // F4: the per-invocation network list, under an id nobody can guess (16 random
     // bytes = srt's own floor), registered as late as possible and removed in the
     // `finally` below whether the child ran, failed to spawn, or the wrap threw.
-    const domains = [...(req.allowedDomains ?? [])];
+    const domains = webPortEntries(req.allowedDomains ?? []);
     const commandId = domains.length > 0 ? randomBytes(16).toString('base64url') : undefined;
     try {
       if (commandId !== undefined) {

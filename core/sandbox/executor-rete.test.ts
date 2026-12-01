@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, describe, expect, it } from 'vitest';
 import { capability, withReason } from '../../test-support/requires.js';
-import { type ReadOnlyExecRequest, SandboxExecutor } from './executor.js';
+import { type ReadOnlyExecRequest, SandboxExecutor, webPortEntries } from './executor.js';
 
 /**
  * F4 (ADR-0117 D-5): la rete per comando.
@@ -33,6 +33,30 @@ describe('F4: i vincoli che reggono al posto di deniedDomains:["*"]', () => {
     for (const h of ['169.254.169.254', 'metadata.google.internal', 'localhost']) {
       expect(sorgente).toContain(`'${h}'`);
     }
+  });
+
+  it("un nome concesso non può risolvere nella LAN dell'owner (RFC1918, CGNAT, ULA)", () => {
+    const blocco = sorgente.slice(sorgente.indexOf('function networkOff()'));
+    expect(blocco.slice(0, 600)).toContain('deniedResolvedAddresses');
+    for (const r of [
+      '10.0.0.0/8',
+      '172.16.0.0/12',
+      '192.168.0.0/16',
+      '100.64.0.0/10',
+      'fc00::/7',
+    ]) {
+      expect(sorgente).toContain(`'${r}'`);
+    }
+  });
+
+  it('un grant vale per le porte web: ogni host solo su 443 e 80', () => {
+    expect(webPortEntries(['registry.npmjs.org', '*.githubusercontent.com'])).toEqual([
+      'registry.npmjs.org:443',
+      'registry.npmjs.org:80',
+      '*.githubusercontent.com:443',
+      '*.githubusercontent.com:80',
+    ]);
+    expect(webPortEntries([])).toEqual([]);
   });
 
   it('la corsia di sola lettura non può ricevere domini (per tipo)', () => {
