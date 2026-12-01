@@ -84,9 +84,17 @@ Risposte dell'owner alla review della PR (2026-12-01, sera):
     test serve solo a verificare che Telegram consegni `message_reaction`, non a
     decidere se usarle (§11).
 11. **CLI e Telegram**: **lo stesso filo** (§1).
-12. **A10** (xAI su Responses) resta **dopo A0–A5**, salvo obiezioni.
-13. **Chi scrive il riassunto di compattazione**: l'owner ha chiesto una
-    ricerca. La raccomandazione è nel §5 e il punto resta **da confermare**.
+12. **A10** (xAI su Responses) resta dopo A0–A5, salvo obiezioni. *(Superata
+    dalla 14.)*
+13. **Chi scrive il riassunto di compattazione**: `compaction.model`
+    **configurabile**, con **default `main`** e la catena di ripiego (§5). La
+    ricerca che lo sostiene è nella sezione «Chi scrive il riassunto di
+    compattazione».
+14. **A10** (xAI su Responses) si fa **subito**, non dopo A0–A5: è in lavorazione
+    da un altro agente (piano, riga A10). Questo sostituisce la risposta 12.
+15. **Coordinamento**: il piano è un **file nel repository**
+    (`docs/development/PLAN.md`), con i claim su GitHub; una **reazione
+    dell'owner può svegliare il modello**, come impostazione configurabile.
 
 Regola trasversale dell'owner (già in `AGENTS.md`, ricordata qui perché guida
 ogni scelta sotto): **niente comportamenti cablati**. I limiti fissi esistono
@@ -162,7 +170,7 @@ risultati di tool.
 | **C. Piccolo modello dedicato**, anche locale | privacy e costo zero (OpenClaw con `ollama/…`); l'owner sceglie | finestra piccola (Hermes: un ausiliario piccolo abbassa la soglia; OpenClaw limita l'input), qualità variabile; serve un'altra connessione |
 | **D. System One tipizzato** | nessun testo inventato; verbatim; rapidissimo | **non è un riassunto**; solo pulizia dei tool; terza parte che vede il contenuto; evidenza avversa già in ADR-0096 (Jev 62,6% vs 81,3%) |
 
-**Raccomandazione (da confermare dall'owner).**
+**Decisione dell'owner (1 dicembre, sera):** la raccomandazione sotto è accolta.
 1. L'impostazione è **configurabile** come in OpenClaw: `compaction.model` con
    un alias di corsia o una connessione con nome (§8). Nessuna scelta cablata.
 2. **Default: la corsia `main`** (A), con il ripiego della catena. La
@@ -294,9 +302,8 @@ nota è un parametro di configurazione, non una costante di codice.
   riassunto precedente**, non solo dal precedente (un errore non si
   accumula).
 - **Quale modello lo scrive** è configurazione (`compaction.model`: alias di
-  corsia o connessione con nome, come OpenClaw). **Raccomandazione, da
-  confermare dall'owner: di default la corsia `main`**, con il ripiego della
-  catena; `light` o un modello locale a scelta. La ricerca e il confronto sono
+  corsia o connessione con nome, come OpenClaw). **Deciso dall'owner: di
+  default la corsia `main`**, con il ripiego della catena; `light` o un modello locale a scelta. La ricerca e il confronto sono
   nella sezione «Chi scrive il riassunto». I messaggi dell'owner restano
   verbatim nella coda: il riassunto non è l'unico testimone. Il System One
   tipizzato (ADR-0096) **non scrive testo** e non è l'autore del riassunto;
@@ -453,8 +460,9 @@ Uno strumento `react`, **scelto dal modello**, modellato su `work_message`
 - le reazioni **dell'owner** (`message_reaction`) si usano **da subito** come
   **eventi tipizzati** (emoji, messaggio a cui si riferisce, aggiunta o
   rimozione): entrano nel filo come riga dell'harness, **mai** come approvazione
-  di un'azione e mai con l'autorità di un messaggio dell'owner. Se un evento
-  possa anche svegliare il modello è configurazione. Il bot di test serve **solo
+  di un'azione e mai con l'autorità di un messaggio dell'owner. Un evento
+  **può anche svegliare il modello**: è un'impostazione configurabile (decisione
+  dell'owner). Il bot di test serve **solo
   a verificare la consegna** (`allowed_updates` e i permessi che Telegram chiede
   a un bot privato): se non arriva, il codice non produce l'evento e la
   verifica lo mostra, ma la decisione di usarle è presa.
@@ -530,14 +538,14 @@ qui l'ordine e la ragione.
 | **A2** | Il filo append-only: annotazione salvata, provider fissato, modello effettivo; prova di `prompt_cache_key` su ChatGPT plan quando la quota torna (niente più lavoro sulla chiave xAI) | CRITICAL (tocca il formato di sessione) | A1, A11, A13 | **E9** failover forzato → un solo provider per turno e il runtime nomina il modello vero. **E11** `cache_read` fra turni misurato su xAI e su ChatGPT plan |
 | **A3** | Digest dei tool richiamabili e nota «dove eravamo» | STANDARD | A2 | **E4** ricerca al turno 1, «usa ciò che hai trovato» al 2 → 0 chiamate ripetute. **E5** interruzione e «Riprendi» → nessuna riscoperta |
 | **A4** | Igiene del recall e governance dell'embedder; correzioni che ritirano i fatti | CRITICAL (memoria durevole) | — | **E6** saluto → zero o poche voci. **E1 bis** dopo la correzione i fatti del collaudo sono `expired` |
-| **A5** | Riassunto e compattazione con flush; `compaction.model` configurabile (default `main`, da confermare); recinto e taint del riassunto | CRITICAL | A1, A2, A4 | **E7** evento saliente sintetico → tre giorni dopo «sono giù» → collegamento senza riesporre i dettagli |
+| **A5** | Riassunto e compattazione con flush; `compaction.model` configurabile (default `main`); recinto e taint del riassunto | CRITICAL | A1, A2, A4 | **E7** evento saliente sintetico → tre giorni dopo «sono giù» → collegamento senza riesporre i dettagli |
 | **A6** | Via `/new`; **CLI e DM nello stesso filo**; topic come agenti con opzione `solo-topic` | CRITICAL (autorità/memoria) | A5 | un topic ha filo e riassunto propri; il DM no; «tabula rasa» = topic o `memory_forget` |
 | **A7** | Connessioni con nome, `fallback add` con endpoint, `auth:'none'`, tetto in tempo | CRITICAL (credenziali) | — | un modello locale come ripiego di `main` si aggiunge dal CLI e risponde al failover |
 | **A8** | Strumento `react` e reazioni dell'owner come eventi tipizzati; verifica della consegna sul bot di test | STANDARD | — | il modello sceglie una reazione e continua; stessa chat; emoji non ammesso → errore tipizzato; una reazione dell'owner entra nel filo come riga dell'harness, non come ordine |
 | **A9** | Consegne tardive ancorate; contratto dei job; input segmentato | STANDARD | A5 (per il riassunto nei job) | **E3**, **E10**, **E8** |
-| **A10** | xAI su Responses con reasoning cifrato (dopo A0–A5, deciso dall'owner) | STANDARD | A2, A5 | tracce prima e dopo |
+| **A10** | xAI su Responses con reasoning cifrato — **subito**, in lavorazione da un altro agente | STANDARD | — | tracce prima e dopo |
 
-Ordine: **A13, A11, A12 per prime** (sono la rottura di cache misurata dall'eval live, e A14 è indipendente e può andare in parallelo), poi A0 e A1, poi A2 e A4 in parallelo (sono disgiunte nei file),
+Ordine: **A10 subito** (è già in lavorazione), **A13, A11, A12 per prime** fra le altre (sono la rottura di cache misurata dall'eval live, e A14 è indipendente e può andare in parallelo), poi A0 e A1, poi A2 e A4 in parallelo (sono disgiunte nei file),
 poi A3, A5, A6. A7 e A8 sono indipendenti e possono andare in qualunque
 momento. **A5 e A6 non vanno prima di A2 e A4**: un riassunto scritto sopra un
 filo che non è ancora append-only e un recall rumoroso insegna al riassunto gli
@@ -564,18 +572,13 @@ errori del recall.
 
 ## Domande aperte per l'owner
 
-Già decise nella review del 2026-12-01 (sera): topic e memoria (condivisa con
-`solo-topic`), reazioni dell'owner come eventi, CLI e DM nello stesso filo,
-A10 dopo A0–A5. Restano:
-
-1. **Chi scrive il riassunto di compattazione: da confermare.** Proposta: la
-   corsia `main` di default, `compaction.model` configurabile (`light`, locale o
-   connessione con nome); il System One non lo scrive (sezione «Chi scrive il
-   riassunto di compattazione»).
-2. **Il piano nel repository**: file `docs/development/PLAN.md` con stato
-   (proposta) oppure solo il progetto GitHub come unica fonte?
-3. **Un evento di reazione dell'owner può svegliare il modello?** Proposta:
-   sì, configurabile; di default entra nel filo e si vede al turno successivo.
+Decise nella review del 2026-12-01: topic e memoria (condivisa con `solo-topic`),
+reazioni dell'owner come eventi che possono anche svegliare il modello
+(impostazione configurabile), CLI e DM nello stesso filo, chi scrive il
+riassunto (`compaction.model`, default `main`), il piano come file nel
+repository con i claim su GitHub, A10 subito. **Nessuna domanda resta aperta in
+questo ADR**; le decisioni D1, D6 e D9 di MC-17 (proattività) restano
+dell'owner e stanno nel workstream C del piano.
 
 ## Conseguenze e rollback
 
