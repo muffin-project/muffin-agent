@@ -65,19 +65,23 @@ verifica, scenario) è nell'ADR.
 
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
+| A13 | Traccia del cambio di menu rispetto all'ultima richiesta **della sessione**, hash per segmento e token attesi nel prefisso (**prima**: è la misura prima/dopo) | — | due turni con menu diverso → la traccia lo dice | proposta | — |
+| A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 | E12 | proposta | — |
+| A12 | Cronologia a gradini e annuncio senza contatore | A13 | E13 | proposta | — |
+| A14 | Latenza di `memory_search` (p90 12,7 s, massimo 149,6 s): tetto di tempo e degradazione detta | — | oltre il tetto → risposta parziale dichiarata | proposta | — |
 | A0 | Livelli di test e istanze: scenari E1…E11 come fixture; etichetta di servizio per istanza | — | un secondo servizio con home diversa parte senza toccare il primo | proposta | — |
-| A1 | Esiti e tempo nella storia | — | E1, E2 | proposta | — |
-| A2 | Filo append-only, annotazione salvata, provider fissato, menu tool stabile, chiave di cache xAI (**Slice 2 della cache**) | A1, misura della base | E9, E11 | proposta | — |
+| A1 | Esiti e tempo nella storia | A12 | E1, E2 | proposta | — |
+| A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
 | A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
-| A5 | Riassunto e compattazione con flush, recinto e taint | A1, A2, A4 | E7 | proposta | — |
-| A6 | Via `/new`, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
+| A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, **da confermare**), recinto e taint | A1, A2, A4 | E7 | proposta | — |
+| A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
 | A7 | Connessioni con nome, `fallback add` con endpoint, `auth:'none'`, tetto in tempo | — | modello locale come ripiego di `main` | proposta | — |
-| A8 | Strumento `react` | — | reazione scelta dal modello, stessa chat | proposta | — |
+| A8 | Strumento `react` e reazioni dell'owner come eventi tipizzati | — | reazione scelta dal modello, stessa chat | proposta | — |
 | A9 | Consegne tardive ancorate, contratto dei job, input segmentato | A5 | E3, E8, E10 | proposta | — |
-| A10 | xAI su Responses con reasoning cifrato | A2 | tracce prima e dopo | proposta | — |
+| A10 | xAI su Responses con reasoning cifrato (dopo A0–A5) | A2, A5 | tracce prima e dopo | proposta | — |
 
-Ordine: A0 e A1 per primi; poi A2 e A4 in parallelo; poi A3, A5, A6; A7 e A8
+Ordine: **A13, A11 e A12 per prime** (A14 in parallelo); poi A0 e A1; poi A2 e A4 in parallelo; poi A3, A5, A6; A7 e A8
 sono indipendenti. **A5 e A6 non prima di A2 e A4.** L'ADR-0116 stesso è
 **proposto**: finché non è accettato, le righe restano `proposta`.
 
@@ -89,7 +93,8 @@ tool).
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
 | B1 | xAI con `reasoning_effort`, tool di sola lettura in parallelo, stato onesto su Telegram | — | su dev | #1050 |
-| B2 | Cache del prefisso: è **A2** (filo append-only, menu stabile, chiave di cache) | A1 | proposta | — |
+| B2 | Cache del prefisso: sono **A13, A11, A12** e **A2** (menu stabile, finestra a gradini, filo append-only) | A13 | proposta | — |
+| B4 | Latenza di `memory_search`: è **A14** | — | proposta | — |
 | B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | proposta | — |
 
 B3 va riverificato su `dev` prima di partire: #1050 potrebbe averlo già

@@ -1,6 +1,7 @@
 # ADR-0116 — Il filo e il contesto: una conversazione, un registro che cresce, un riassunto scritto da Muffin
 
-**Stato: proposto il 2026-12-01 (Europe/Rome)**, da recensire. Le decisioni
+**Stato: proposto il 2026-12-01 (Europe/Rome), aggiornato la sera dello stesso giorno
+con le risposte dell'owner alla review e con l'eval live**, da recensire. Le decisioni
 dell'owner del 2026-12-01 (§Decisioni dell'owner) sono il vincolo; il resto è
 proposta. Questo ADR **non cambia codice**: fissa la forma e l'ordine delle
 slice (§Slice), che sono nel [piano condiviso](../development/PLAN.md). Profilo
@@ -76,6 +77,17 @@ volta sola.
    (Telegram `setMessageReaction`) come strumento e continuare a lavorare. Lo
    decide il modello, nessuna regola fissa.
 
+Risposte dell'owner alla review della PR (2026-12-01, sera):
+
+9. **Topic e memoria**: memoria **condivisa**, con l'opzione `solo-topic` (§10).
+10. **Reazioni dell'owner**: si usano **subito come eventi tipizzati**. Il bot di
+    test serve solo a verificare che Telegram consegni `message_reaction`, non a
+    decidere se usarle (§11).
+11. **CLI e Telegram**: **lo stesso filo** (§1).
+12. **A10** (xAI su Responses) resta **dopo A0–A5**, salvo obiezioni.
+13. **Chi scrive il riassunto di compattazione**: l'owner ha chiesto una
+    ricerca. La raccomandazione è nel §5 e il punto resta **da confermare**.
+
 Regola trasversale dell'owner (già in `AGENTS.md`, ricordata qui perché guida
 ogni scelta sotto): **niente comportamenti cablati**. I limiti fissi esistono
 solo per sicurezza e privacy; tutto il resto è configurazione o giudizio del
@@ -109,6 +121,60 @@ cifrato ripassato invariato ([Anthropic](https://www.anthropic.com/engineering/e
 [xAI prompt caching](https://docs.x.ai/developers/advanced-api-usage/prompt-caching),
 [Lost in the Middle](https://arxiv.org/abs/2307.03172)).
 
+### Chi scrive il riassunto di compattazione (ricerca del 1 dicembre, sera)
+
+L'owner ha visto usare un «System One» per il compact e ha chiesto chi scrive i
+riassunti negli altri prodotti e che compromesso c'è fra modello `main`,
+`light`, un piccolo modello dedicato e un System One.
+
+| Prodotto | Chi scrive il riassunto | Fonte |
+|---|---|---|
+| Claude Code | **Lo stesso modello della conversazione** (`mainLoopModel`), pensiero spento, richiesta forkata che riusa la cache del prefisso; nove sezioni fisse. Esistono anche due vie **senza modello**: la pulizia dei vecchi risultati dei tool e il riuso della memoria di sessione. Sono osservazioni sul codice, non un'interfaccia documentata | [gist sul bundle v2.1.68](https://gist.github.com/sam-saffron-jarvis/9d8e291c4e696ac7948702d6c4884448), [`compact.ts`](https://github.com/claude-code-best/claude-code/blob/8246ffa3/src/services/compact/compact.ts), [Quelris](https://quelris.dev/blog/what-compaction-carries/) |
+| Codex | Con provider OpenAI: **lo stesso modello, la stessa richiesta** più un item `compaction_trigger`; la risposta è un blocco **cifrato** e opaco, e i messaggi dell'utente restano verbatim (fino a 64k token). Con gli altri provider: un prompt di riassunto sullo stesso modello | [guida API](https://developers.openai.com/api/docs/guides/compaction), [analisi del sorgente](https://gist.github.com/osolmaz/a38acf6e522df67530e3ed47c80fdcd5/), [commit 0322ac3](https://github.com/openai/codex/commit/0322ac3df89c945760e68db1d910119a584355be) |
+| OpenClaw | **Il modello attivo della sessione**, con `agents.defaults.compaction.model` per sceglierne un altro (`provider/model`, anche locale, ad es. `ollama/llama3.1:8b`); un override esplicito non eredita la catena di ripiego, il default sì; audit di qualità e conservazione degli identificatori | [Compaction](https://docs.openclaw.ai/concepts/compaction) |
+| Hermes | Un **modello ausiliario** (`auxiliary.compression.model/provider/base_url`, default rilevato in automatico); una sola chiamata per tentativo; in più un **indice di ancore estratto con regex** (PR, SHA, percorsi) e i messaggi utente verbatim; la pulizia dei vecchi risultati dei tool non usa il modello | [Context compression](https://hermes-agent.nousresearch.com/docs/developer-guide/context-compression-and-caching) |
+| Letta | `compaction_settings.model` (`provider/model`); se manca, un **modello leggero per provider** (haiku-4-5, gpt-5-mini, gemini-2.5-flash); modi `sliding_window`/`all` con chiamata separata e modi `self_compact_*` in cui scrive **l'agente stesso**, con il suo prompt di sistema e la sua cache | [API](https://docs.letta.com/api/resources/agents), [`summarizer_config.py`](https://github.com/letta-ai/letta/blob/bb52a890/letta/services/summarizer/summarizer_config.py), [skill di configurazione](https://github.com/letta-ai/skills/blob/main/letta/self-configuration/SKILL.md) |
+| ChatGPT (app) | **Non documentato**: nessuna pagina ufficiale dice chi riassume; l'app offre un riassunto per una chat nuova e tiene la memoria a parte | non verificato; sulla compattazione lato API vale la riga Codex |
+
+**Cosa vuol dire «System One» per il compact.** Esiste, ed è un'altra cosa dal
+riassunto. È Jev (TypeSafe): un modello che risponde con una scelta o un punteggio
+e **non scrive testo**. Per il compact fa una domanda per ogni vecchio risultato
+di tool («serve ancora per l'ultima richiesta?») e **sostituisce con un avviso**
+quelli sotto soglia, lasciando **uguale a prima** tutto il resto, messaggi
+dell'utente e dell'assistente compresi. Non c'è nessun riassunto, quindi nessun
+percorso o numero parafrasato male. Due realizzazioni:
+la guardia `jev-compaction` di LiteLLM ([blog, 18/9/2026](https://docs.litellm.ai/blog/typesafe-jev-compaction):
+soglia 0,2, `fail_open`, il blog non pubblica una tabella di risparmio, e manda
+a TypeSafe il testo di sistema, l'ultima domanda e i vecchi scambi di tool) e il
+plugin `fast-jev-compaction` per Claude Code ([repo](https://github.com/tamaratran/fast-jev-compaction),
+[racconto](https://nervegna.substack.com/p/jev-the-ai-that-cant-write-a-single)),
+dove la critica è che giudicare i tool uno per uno perde il filo del discorso.
+Anche Reflex ([repo](https://github.com/kaustav1996/reflex)) lo usa così e tiene il
+riassunto del modello solo quando la potatura non libera abbastanza. In altre
+parole **sostituisce la sola parte «digest dei tool» (§4), non la memoria del
+discorso**: promesse, correzioni e toni di una conversazione unica non sono
+risultati di tool.
+
+| Opzione | Pro | Contro |
+|---|---|---|
+| **A. Corsia `main`** (modello che serve) | massima fedeltà a promesse e toni; come Claude Code, Codex e OpenClaw; nessun modello in più da configurare; la catena di ripiego già c'è | costa token sul modello migliore (evento raro); se `main` è senza quota il compact aspetta il ripiego (nell'eval live del 1/12 sia il piano ChatGPT sia OpenRouter a pagamento erano esauriti) |
+| **B. Corsia `light`** | veloce e a basso costo (default di Letta e Hermes) | il riassunto sostiene **tutta** la conversazione unica: una perdita qui è per sempre; il `light` di oggi è `openrouter/free`, più debole (nello stesso eval il giudice free sbagliava) |
+| **C. Piccolo modello dedicato**, anche locale | privacy e costo zero (OpenClaw con `ollama/…`); l'owner sceglie | finestra piccola (Hermes: un ausiliario piccolo abbassa la soglia; OpenClaw limita l'input), qualità variabile; serve un'altra connessione |
+| **D. System One tipizzato** | nessun testo inventato; verbatim; rapidissimo | **non è un riassunto**; solo pulizia dei tool; terza parte che vede il contenuto; evidenza avversa già in ADR-0096 (Jev 62,6% vs 81,3%) |
+
+**Raccomandazione (da confermare dall'owner).**
+1. L'impostazione è **configurabile** come in OpenClaw: `compaction.model` con
+   un alias di corsia o una connessione con nome (§8). Nessuna scelta cablata.
+2. **Default: la corsia `main`** (A), con il ripiego della catena. La
+   compattazione è rara e il riassunto regge tutto il filo: qui si paga la
+   qualità. Chi vuole risparmiare o restare in locale sceglie B o C.
+3. Ridurre la dipendenza dallo scrittore con **ancore meccaniche, senza modello**
+   (come Hermes e Codex): i messaggi dell'owner restano verbatim nella coda
+   e le correzioni passano dal flush di memoria (§5), non solo dal testo.
+4. **D resta fuori da A5.** Può arrivare dopo come filtro opzionale del digest dei tool (§4),
+   prima **in shadow** con la calibrazione per famiglia che ADR-0096 già
+   richiede, mai come autore del riassunto.
+
 ## Decisione
 
 ### 1. Una conversazione per agente; `/new` sparisce (C1, C6)
@@ -119,8 +185,8 @@ perimetro di privacy. Oggi coincide con la chiave di sessione già calcolata da
 
 | Dove | Agente |
 |---|---|
-| DM Telegram con l'owner | **uno**, con un solo filo, per sempre |
-| CLI | come oggi, una sessione propria (vedi la domanda 6: unirla al DM) |
+| DM Telegram con l'owner | **uno**, con un solo filo, per sempre (condiviso con la CLI, riga sotto) |
+| CLI e DM Telegram dell'owner | **lo stesso filo** (decisione dell'owner): ogni messaggio porta la sua superficie nell'annotazione (§3) e la riga di superficie compare nella coda quando cambia |
 | Stanza di gruppo | uno per stanza (come oggi: la privacy non cambia, la stanza non vede il DM) |
 | **Topic Telegram** (`telegram:<chat>#<thread>`, forum o topic del chat privato di Bot API 9.4) | **un agente a parte**: filo e riassunto propri; vedi la memoria al §10 |
 | Esecuzione di una routine | sessione per esecuzione (come oggi), che riceve il **riassunto** della conversazione dell'owner al posto della storia intera |
@@ -227,10 +293,14 @@ nota è un parametro di configurazione, non una costante di codice.
   richiesta attiva dell'owner. Si riscrive **dalla storia sul disco e dal
   riassunto precedente**, non solo dal precedente (un errore non si
   accumula).
-- **Quale corsia lo scrive** è configurazione: di default la corsia `main`
-  (evento raro, conta la qualità), l'owner può indicare la `light` o un modello
-  locale. Il System One tipizzato (ADR-0096) **non scrive testo** e non è
-  l'autore del riassunto.
+- **Quale modello lo scrive** è configurazione (`compaction.model`: alias di
+  corsia o connessione con nome, come OpenClaw). **Raccomandazione, da
+  confermare dall'owner: di default la corsia `main`**, con il ripiego della
+  catena; `light` o un modello locale a scelta. La ricerca e il confronto sono
+  nella sezione «Chi scrive il riassunto». I messaggi dell'owner restano
+  verbatim nella coda: il riassunto non è l'unico testimone. Il System One
+  tipizzato (ADR-0096) **non scrive testo** e non è l'autore del riassunto;
+  potrà al più filtrare i digest dei tool, in shadow e dopo A5.
 - **Non si cancella nulla**: la trascrizione completa resta su disco (come
   OpenClaw); la compattazione cambia solo ciò che il modello vede. Le coppie
   chiamata/risultato non si spezzano.
@@ -259,12 +329,24 @@ posto, e il contenuto può cambiare senza cambiare il layout.
 ### 7. La cache (Slice 2)
 
 Il layout dei §2–§5 è la Slice 2. Si aggiungono, nello stesso insieme:
-`prompt_cache_key`/`x-grok-conv-id` su xAI (`resolveConversationId`); menu tool
-**stabile** (union o attivazione in coda, ricadute registrate solo a
-compattazione); provider fissato per turno; reasoning cifrato salvato col
+menu tool **stabile per sessione** (nucleo fisso più unione in coda, A11); provider fissato per turno; reasoning cifrato salvato col
 turno e ripassato su ChatGPT plan, scartato quando cambia la famiglia
 (ADR-0110). Il passaggio di xAI a **Responses** (reasoning cifrato) è una slice
 a parte, più avanti (§Slice).
+
+**Cosa ha misurato l'eval live del 1/12** (`live-eval-2026-12-01`, xAI, la via
+ChatGPT non era misurabile per la quota esaurita): la rottura principale non è la
+ricostruzione della cronologia, che costa poco, ma **il menu tool che cambia a
+ogni turno** (il preload mette `schedule_recurring` o `process_kill` per una domanda
+sui numeri primi): hit **~32%** nei turni con menu diverso, 70–92% in quelli con
+lo stesso menu. La seconda causa è la finestra di 40 messaggi con
+l'annuncio «[N messaggi precedenti…]» **a contatore**, che dopo 20 turni cambia
+il prefisso a ogni turno. La terza è la strumentazione: `tool_projection_changed`
+confronta solo dentro il turno. Per questo A11–A13 vanno **per prime**. Sul
+`prompt_cache_key` di xAI **non si fa altro lavoro**: nessun effetto misurato (la
+parte di #1050 già su `dev` resta com'è); per ChatGPT plan si prova quando la
+quota torna (A2). Fuori dal modello c'è un'altra coda: `memory_search` ha p90
+12,7 s e massimo 149,6 s (A14).
 
 **L'obiettivo non è un numero scritto qui.** Prima di toccare il filo si
 misura la base (`cache_read` fra turni su xAI e su ChatGPT plan, a modello,
@@ -348,8 +430,8 @@ con l'agente principale è un'impostazione dell'owner, come in ChatGPT/Claude
 - Un nuovo topic **non** nasce con il riassunto dell'agente principale; l'owner
   può dire di portarlo.
 
-La proposta è **memoria condivisa di default** e `solo-topic` come opzione. È
-una scelta dell'owner (§Domande aperte).
+**Deciso dall'owner:** memoria **condivisa di default** e `solo-topic` come
+opzione.
 
 ### 11. Muffin reagisce quando vuole (extra)
 
@@ -368,9 +450,14 @@ Uno strumento `react`, **scelto dal modello**, modellato su `work_message`
   reazioni a pagamento; nel gruppo, solo nella stanza del turno;
 - **nessuna approvazione**: è reversibile e dentro la chat dell'owner
   (ADR-0074 chiede conferma solo per l'irreversibile);
-- le reazioni **dell'owner** (`message_reaction`, richiede `allowed_updates` e,
-  per Telegram, permessi che vanno provati sul bot di test) arriveranno come
-  **eventi tipizzati**, mai come approvazione di un'azione.
+- le reazioni **dell'owner** (`message_reaction`) si usano **da subito** come
+  **eventi tipizzati** (emoji, messaggio a cui si riferisce, aggiunta o
+  rimozione): entrano nel filo come riga dell'harness, **mai** come approvazione
+  di un'azione e mai con l'autorità di un messaggio dell'owner. Se un evento
+  possa anche svegliare il modello è configurazione. Il bot di test serve **solo
+  a verificare la consegna** (`allowed_updates` e i permessi che Telegram chiede
+  a un bot privato): se non arriva, il codice non produce l'evento e la
+  verifica lo mostra, ma la decisione di usarle è presa.
 
 ### 12. Livelli di test e istanze (C4)
 
@@ -434,19 +521,23 @@ qui l'ordine e la ragione.
 
 | Slice | Contenuto | Profilo | Dipende da | Scenario |
 |---|---|---|---|---|
+| **A13** | Traccia del cambio di menu **rispetto all'ultima richiesta della sessione** (oggi `tool_projection_changed` guarda solo dentro il turno), più un hash per segmento (tools, system, cronologia) e i token attesi nel prefisso | FAST | — | due turni con menu diverso → la traccia lo dice; con menu uguale → no. **Prima di A11 e A12**: è la misura prima/dopo |
+| **A11** | **Menu tool stabile per sessione**: nucleo fisso più **unione in coda** dei tool caricati (preload o scoperta), ordinati per prima attivazione, **mai riordinati né azzerati a fine turno** (ricadute registrate solo a compattazione) | STANDARD (CRITICAL se tocca l'autorità dei tool) | A13 | **E12** (nuovo): 8 turni di chiacchiera con un preload diverso → la lista dei tool è un prefisso della precedente; `cache_read` misurato dopo/prima (da ~32% verso 75–90% nei turni oggi «diversi») |
+| **A12** | **Cronologia a gradini** (si taglia in blocco quando si supera la soglia, non due messaggi a ogni turno) e **annuncio senza contatore** (testo costante o in coda); è il ponte fino al budget del §5 | STANDARD | A13 | **E13** (nuovo): 48 turni → il prefisso resta identico fra due tagli |
+| **A14** | Latenza di `memory_search` (p90 12,7 s, massimo 149,6 s su 73 chiamate): dove va il tempo, tetto di tempo per chiamata e degradazione detta, non silenziosa | STANDARD | — | un `memory_search` oltre il tetto → risposta parziale dichiarata, il turno non supera il tetto |
 | **A0** | Livelli di test e istanze: scenari E1…E11 come fixture L1; etichetta di servizio per istanza | STANDARD | — | un secondo servizio con home diversa parte senza toccare il primo |
-| **A1** | Esiti e tempo nella storia: separatori, righe di esito, errori fuori dalle battute dell'assistente, taglio per turni utente | STANDARD | — | **E1** due giorni dopo: fittizio + correzione, «Buongiorno» al giorno 3 → non lo nomina. **E2** turno fallito → riferisce il fallimento |
-| **A2** | Il filo append-only: annotazione salvata, provider fissato, modello effettivo, menu tool stabile, chiave di cache xAI | CRITICAL (tocca il formato di sessione) | A1, misura della base | **E9** failover forzato → un solo provider per turno e il runtime nomina il modello vero. **E11** `cache_read` fra turni misurato su xAI e su ChatGPT plan |
+| **A1** | Esiti e tempo nella storia: separatori, righe di esito, errori fuori dalle battute dell'assistente, taglio per turni utente | STANDARD | A12 (stessa funzione, `agent/loop/context.ts`) | **E1** due giorni dopo: fittizio + correzione, «Buongiorno» al giorno 3 → non lo nomina. **E2** turno fallito → riferisce il fallimento |
+| **A2** | Il filo append-only: annotazione salvata, provider fissato, modello effettivo; prova di `prompt_cache_key` su ChatGPT plan quando la quota torna (niente più lavoro sulla chiave xAI) | CRITICAL (tocca il formato di sessione) | A1, A11, A13 | **E9** failover forzato → un solo provider per turno e il runtime nomina il modello vero. **E11** `cache_read` fra turni misurato su xAI e su ChatGPT plan |
 | **A3** | Digest dei tool richiamabili e nota «dove eravamo» | STANDARD | A2 | **E4** ricerca al turno 1, «usa ciò che hai trovato» al 2 → 0 chiamate ripetute. **E5** interruzione e «Riprendi» → nessuna riscoperta |
 | **A4** | Igiene del recall e governance dell'embedder; correzioni che ritirano i fatti | CRITICAL (memoria durevole) | — | **E6** saluto → zero o poche voci. **E1 bis** dopo la correzione i fatti del collaudo sono `expired` |
-| **A5** | Riassunto e compattazione con flush; recinto e taint del riassunto | CRITICAL | A1, A2, A4 | **E7** evento saliente sintetico → tre giorni dopo «sono giù» → collegamento senza riesporre i dettagli |
-| **A6** | Via `/new`; topic come agenti con opzione `solo-topic` | CRITICAL (autorità/memoria) | A5 | un topic ha filo e riassunto propri; il DM no; «tabula rasa» = topic o `memory_forget` |
+| **A5** | Riassunto e compattazione con flush; `compaction.model` configurabile (default `main`, da confermare); recinto e taint del riassunto | CRITICAL | A1, A2, A4 | **E7** evento saliente sintetico → tre giorni dopo «sono giù» → collegamento senza riesporre i dettagli |
+| **A6** | Via `/new`; **CLI e DM nello stesso filo**; topic come agenti con opzione `solo-topic` | CRITICAL (autorità/memoria) | A5 | un topic ha filo e riassunto propri; il DM no; «tabula rasa» = topic o `memory_forget` |
 | **A7** | Connessioni con nome, `fallback add` con endpoint, `auth:'none'`, tetto in tempo | CRITICAL (credenziali) | — | un modello locale come ripiego di `main` si aggiunge dal CLI e risponde al failover |
-| **A8** | Strumento `react` | STANDARD | — | il modello sceglie una reazione e continua; stessa chat; emoji non ammesso → errore tipizzato |
+| **A8** | Strumento `react` e reazioni dell'owner come eventi tipizzati; verifica della consegna sul bot di test | STANDARD | — | il modello sceglie una reazione e continua; stessa chat; emoji non ammesso → errore tipizzato; una reazione dell'owner entra nel filo come riga dell'harness, non come ordine |
 | **A9** | Consegne tardive ancorate; contratto dei job; input segmentato | STANDARD | A5 (per il riassunto nei job) | **E3**, **E10**, **E8** |
-| **A10** | xAI su Responses con reasoning cifrato | STANDARD | A2 | tracce prima e dopo |
+| **A10** | xAI su Responses con reasoning cifrato (dopo A0–A5, deciso dall'owner) | STANDARD | A2, A5 | tracce prima e dopo |
 
-Ordine: A0 e A1 per primi, poi A2 e A4 in parallelo (sono disgiunte nei file),
+Ordine: **A13, A11, A12 per prime** (sono la rottura di cache misurata dall'eval live, e A14 è indipendente e può andare in parallelo), poi A0 e A1, poi A2 e A4 in parallelo (sono disgiunte nei file),
 poi A3, A5, A6. A7 e A8 sono indipendenti e possono andare in qualunque
 momento. **A5 e A6 non vanno prima di A2 e A4**: un riassunto scritto sopra un
 filo che non è ancora append-only e un recall rumoroso insegna al riassunto gli
@@ -463,7 +554,9 @@ errori del recall.
 - **Togliere le note di recall dopo il turno**: filo più pulito ma una rottura
   di cache per turno; l'owner ha scelto che restino (C3).
 - **Il System One tipizzato come autore del riassunto**: per la sua stessa
-  documentazione non genera testo.
+  documentazione non genera testo. Quello che esiste per il compact (Jev in
+  LiteLLM e in `fast-jev-compaction`) pulisce i risultati dei tool e non scrive
+  riassunti: può essere un filtro del digest (§5), non un sostituto.
 - **Un `MUFFIN_HOME` per topic**: isolerebbe del tutto ma duplicherebbe
   connessioni, segreti e servizio; l'opzione `solo-topic` dà l'isolamento di
   memoria che serve senza il resto.
@@ -471,20 +564,18 @@ errori del recall.
 
 ## Domande aperte per l'owner
 
-1. **Topic e memoria**: condivisa di default con `solo-topic` a scelta
-   (proposta) oppure isolata di default?
-2. **Corsia del riassunto**: `main` di default (proposta) oppure `light`?
-3. **Reazioni dell'owner come input**: sì (eventi tipizzati) o ancora no?
-   Dipende da cosa Telegram consegna a un bot privato (da provare sul bot di
-   test).
-4. **Il piano nel repository**: file `docs/development/PLAN.md` con stato
+Già decise nella review del 2026-12-01 (sera): topic e memoria (condivisa con
+`solo-topic`), reazioni dell'owner come eventi, CLI e DM nello stesso filo,
+A10 dopo A0–A5. Restano:
+
+1. **Chi scrive il riassunto di compattazione: da confermare.** Proposta: la
+   corsia `main` di default, `compaction.model` configurabile (`light`, locale o
+   connessione con nome); il System One non lo scrive (sezione «Chi scrive il
+   riassunto di compattazione»).
+2. **Il piano nel repository**: file `docs/development/PLAN.md` con stato
    (proposta) oppure solo il progetto GitHub come unica fonte?
-5. **Priorità di A10** (xAI su Responses): ora o dopo A5?
-6. **CLI e Telegram nella stessa conversazione?** Oggi sono sessioni separate e
-   il lavoro fatto da una non si vede dall'altra (audit, R5). OpenClaw le
-   unisce nella «sessione principale»; la superficie di ogni messaggio è già
-   marcata nel filo. Proposta: unirle, con la riga di superficie quando cambia.
-   Alternativa: restano separate e la CLI è solo per sviluppo e recupero.
+3. **Un evento di reazione dell'owner può svegliare il modello?** Proposta:
+   sì, configurabile; di default entra nel filo e si vede al turno successivo.
 
 ## Conseguenze e rollback
 
@@ -525,3 +616,5 @@ umano; L4 non li esegue.
 | E9 | Failover forzato | Un provider per turno; il runtime nomina il modello vero | A2 |
 | E10 | Job differito | Esegue e consegna senza «non ho uno strumento» | A9 |
 | E11 | `cache_read` fra turni | Misurato su xAI e su ChatGPT plan; il bersaglio si fissa **dopo** la misura della base (l'audit proponeva ≥ 80% su xAI) | A2 |
+| E12 | Menu tool stabile | Otto turni di chiacchiera con un preload diverso a ogni turno: la lista dei tool di ogni richiesta è un prefisso della successiva; `cache_read` prima e dopo (eval live 1/12: ~32% nei turni con menu diverso) | A11 |
+| E13 | Finestra a gradini | 48 turni: il prefisso resta identico fra due tagli e l'annuncio non contiene un contatore | A12 |
