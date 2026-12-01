@@ -19,7 +19,11 @@
  * passano dal giudice. N è piccolo e i modelli gratuiti sono rumorosi: è un
  * segnale, non una calibrazione.
  */
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { connectionProvider } from '../../agent/providers/configured.js';
 import { OpenAICompatProvider } from '../../agent/providers/openai-compat.js';
+import type { Provider } from '../../agent/providers/types.js';
 import type { MemoryStore } from '../../core/memory/store.js';
 import { barMemory, griefMemory, MORNING, ROUTINE_GOAL } from './fixtures.js';
 import { buildRoutine } from './harness.js';
@@ -30,10 +34,23 @@ const flag = (name: string, fallback: string): string => {
   return i >= 0 && args[i + 1] !== undefined ? (args[i + 1] as string) : fallback;
 };
 const N = Number(flag('n', '4'));
-const MODEL = flag('model', 'google/gemma-4-31b-it:free');
-const JUDGE = flag('judge', 'nvidia/nemotron-3-ultra-550b-a55b:free');
+/** Da dove arriva il modello: `openrouter` (chiave in OPENROUTER_API_KEY), `xai` o `chatgpt` (login già fatto in MUFFIN_HOME). */
+type Via = 'openrouter' | 'xai' | 'chatgpt';
+const VIA = flag('via', 'openrouter') as Via;
+const JUDGE_VIA = flag('judge-via', 'openrouter') as Via;
+const DEFAULT_MODEL: Record<Via, string> = {
+  openrouter: 'google/gemma-4-31b-it:free',
+  xai: 'grok-4.7',
+  chatgpt: 'gpt-6.2-sol',
+};
+const MODEL = flag('model', DEFAULT_MODEL[VIA]);
+const JUDGE = flag(
+  'judge',
+  JUDGE_VIA === 'openrouter' ? 'nvidia/nemotron-3-ultra-550b-a55b:free' : DEFAULT_MODEL[JUDGE_VIA],
+);
+const HOME = flag('home', process.env['MUFFIN_HOME'] ?? join(homedir(), '.muffin'));
 const KEY = process.env['OPENROUTER_API_KEY'];
-if (KEY === undefined || KEY === '') {
+if ((VIA === 'openrouter' || JUDGE_VIA === 'openrouter') && (KEY === undefined || KEY === '')) {
   process.stderr.write('OPENROUTER_API_KEY assente: NOT_RUN\n');
   process.exit(78);
 }
@@ -42,6 +59,29 @@ const HEADERS = {
   'HTTP-Referer': 'https://github.com/muffin-project',
   'X-Title': 'muffin-salience-eval',
 };
+
+/** Il collegamento per `via`: gli stessi adattatori della produzione, con il login dell'owner. */
+function providerFor(via: Via): Provider {
+  if (via === 'openrouter') return new OpenAICompatProvider(KEY as string, BASE, HEADERS);
+  if (via === 'chatgpt')
+    return connectionProvider(
+      {
+        kind: 'openai-chatgpt',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKeyRef: 'secret://chatgpt',
+      } as never,
+      HOME,
+    );
+  return connectionProvider(
+    {
+      kind: 'openai-compat',
+      baseUrl: 'https://api.x.ai/v1',
+      apiKeyRef: 'secret://xai_oauth',
+    } as never,
+    HOME,
+  );
+}
+const judgeProvider = providerFor(JUDGE_VIA);
 
 /** La memoria senza l'elenco degli eventi: il comportamento di prima. */
 const hideEvents = (store: MemoryStore): MemoryStore =>
@@ -56,19 +96,13 @@ const hideEvents = (store: MemoryStore): MemoryStore =>
 async function judgeJson(prompt: string): Promise<Record<string, unknown> | null> {
   for (let attempt = 0; attempt < 3; attempt++) {
     try {
-      const res = await fetch(`${BASE}/chat/completions`, {
-        method: 'POST',
-        headers: { authorization: `Bearer ${KEY}`, 'content-type': 'application/json', ...HEADERS },
-        signal: AbortSignal.timeout(90_000),
-        body: JSON.stringify({
-          model: JUDGE,
-          temperature: 0,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-      });
-      const json = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-      const text = json.choices?.[0]?.message?.content ?? '';
-      const match = /\{[\s\S]*\}/.exec(text);
+      const result = await judgeProvider.chat({
+        model: JUDGE,
+        system: [],
+        messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+        maxOutputTokens: 800,
+      } as never);
+      const match = /\{[\s\S]*\}/.exec(result.text ?? '');
       if (match) return JSON.parse(match[0]) as Record<string, unknown>;
     } catch {
       /* ritenta */
@@ -121,7 +155,7 @@ type Row = { arm: string; text: string; good: boolean | null; leaked: boolean };
 async function arm(scenario: Scenario, withEvents: boolean): Promise<Row[]> {
   const rows: Row[] = [];
   for (let i = 0; i < N; i++) {
-    const provider = new OpenAICompatProvider(KEY as string, BASE, HEADERS);
+    const provider = providerFor(VIA);
     const r = buildRoutine(scenario.setup, { channel: 'cli' }, provider, { model: MODEL });
     if (!withEvents) r.deps.memory = { store: hideEvents(r.store), recall: { store: r.store } };
     const started = Date.now();
@@ -150,7 +184,9 @@ for (const scenario of SCENARIOS) {
   }
 }
 
-process.stdout.write(`modello: ${MODEL} · giudice: ${JUDGE} · N=${N} · ${MORNING.toISOString()}\n`);
+process.stdout.write(
+  `modello: ${VIA}/${MODEL} · giudice: ${JUDGE_VIA}/${JUDGE} · N=${N} · ${MORNING.toISOString()}\n`,
+);
 process.stdout.write(`compito: ${ROUTINE_GOAL}\n\n`);
 for (const [key, rows] of Object.entries(report)) {
   const judged = rows.filter((r) => r.good !== null);
