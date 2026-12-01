@@ -110,6 +110,11 @@ function addLocalLink(
   deps.out(
     'nota: un modello locale non è controllato da questo comando — verifica con `muffin doctor`',
   );
+  if (lane === 'main') {
+    deps.out(
+      'attenzione: le chiamate a strumenti su /v1 dei server locali sono meno affidabili (OpenClaw consiglia l’API nativa di Ollama); i modelli piccoli reggono meglio i lavori leggeri (`--light`)',
+    );
+  }
   return 0;
 }
 

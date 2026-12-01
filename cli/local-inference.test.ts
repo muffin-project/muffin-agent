@@ -81,6 +81,9 @@ describe('muffin fallback add local', () => {
       ['http://127.0.0.1:8080/v1', 'gemma3:1b', 'none'],
     ]);
     expect(out.join('\n')).not.toContain('manca la credenziale');
+    expect(out.join('\n')).not.toContain('strumenti');
+    expect(run('add', 'local', 'big:70b')).toBe(0);
+    expect(out.join('\n')).toContain('strumenti');
     expect(run('add', 'local', 'x', '--url', 'not a url')).toBe(2);
     expect(run('add', 'openrouter', 'x/y', '--url', 'http://a')).toBe(2);
   });
