@@ -70,16 +70,23 @@ or bypass a gate; if one fails, fix the cause.
   an independent review: a different agent or person, after a separate, rigorous
   pass, recorded as a comment with the verdict and the SHA. The author does not
   approve their own code. When in doubt, do not merge.
-- **Docs-only** changes merge as soon as the required checks pass, with no
-  independent review.
+- **Docs-only** changes need the required checks green and no independent
+  review, but the same single merge owner as code.
+- **One merge owner, serial queue (owner decision 2026-12-01).** No author
+  merges to `dev`, not even docs. When a PR is green, leave it. The independent
+  reviewer agent is the only one that merges, one PR at a time; it updates the
+  branch from `dev` (merge, never force-push) and waits for the checks again
+  when `dev` moved. This replaces the race between agents for the strict
+  up-to-date rule. GitHub's merge queue is the long-term mechanism (a proposal,
+  not enabled).
 
 ## 7. Git hygiene
 
 - Work from a fresh standalone clone, not a shared or reused worktree; unset
   inherited `GIT_*` environment variables.
 - Never force-push; never rewrite history another agent may have fetched.
-- Merge with `gh pr merge --merge --delete-branch`. Never `--admin`, never
-  squash (see `BRANCHING.md`).
+- The merge owner merges with `gh pr merge --merge --delete-branch`. Never
+  `--admin`, never squash (see `BRANCHING.md`).
 - Small PRs, one theme each; claim the slice on GitHub first.
 
 ## 8. One shared plan

@@ -43,7 +43,7 @@ close real intent.
 - A PR states one claim (template), links its issue (`Closes #N` or `Refs #N`) and updates `PLAN.md` when it lands a slice.
 - **Closing keywords act only on the default branch.** PRs here merge into `dev`, so after the merge close the issue by hand, with a link to the merge, until automation does it.
 - A PR from an external contributor needs a DCO sign-off ([`CONTRIBUTING.md`](../../CONTRIBUTING.md)); answer it or say what blocks it. A draft with no activity for 30 days gets a status comment, not a silent close.
-- Docs-only PRs merge once the required checks pass; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. Never `--admin`, never force-push, delete a branch only after its PR merged.
+- Docs-only PRs need the required checks; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. **One merge owner, serial queue:** the independent reviewer agent is the only one that merges to `dev`, one PR at a time; authors leave green PRs alone. Never `--admin`, never force-push, delete a branch only after its PR merged.
 
 ## Branches
 

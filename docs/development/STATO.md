@@ -67,7 +67,7 @@ One issue per slice or open item, linked to its milestone. The claim and PR are 
 | WS-E | homelab ADRs [#1106](https://github.com/muffin-project/muffin-agent/issues/1106) |
 | Open decisions (`decisione`) | D6 [#1123](https://github.com/muffin-project/muffin-agent/issues/1123), D9 [#1124](https://github.com/muffin-project/muffin-agent/issues/1124), D8 [#1125](https://github.com/muffin-project/muffin-agent/issues/1125), H-D1 [#1126](https://github.com/muffin-project/muffin-agent/issues/1126), H-D3 [#1127](https://github.com/muffin-project/muffin-agent/issues/1127), H-D5 [#1128](https://github.com/muffin-project/muffin-agent/issues/1128), H-D7 [#1129](https://github.com/muffin-project/muffin-agent/issues/1129), roadmap cuts [#972](https://github.com/muffin-project/muffin-agent/issues/972) |
 | Answered decisions (closed) | foundations [#1130](https://github.com/muffin-project/muffin-agent/issues/1130), proactivity [#1131](https://github.com/muffin-project/muffin-agent/issues/1131), event signals off by default [#1132](https://github.com/muffin-project/muffin-agent/issues/1132), auxiliary models [#1133](https://github.com/muffin-project/muffin-agent/issues/1133) |
-| OSS and maintenance (proposals for the owner) | close-on-merge to dev [#1134](https://github.com/muffin-project/muffin-agent/issues/1134), Dependabot/CodeQL/Scorecard [#1135](https://github.com/muffin-project/muffin-agent/issues/1135), release flow [#1136](https://github.com/muffin-project/muffin-agent/issues/1136), settings and rulesets [#1137](https://github.com/muffin-project/muffin-agent/issues/1137), stale policy [#1138](https://github.com/muffin-project/muffin-agent/issues/1138), external contributors [#1139](https://github.com/muffin-project/muffin-agent/issues/1139) |
+| OSS and maintenance (proposals for the owner) | close-on-merge to dev [#1134](https://github.com/muffin-project/muffin-agent/issues/1134), Dependabot/CodeQL/Scorecard [#1135](https://github.com/muffin-project/muffin-agent/issues/1135), release flow [#1136](https://github.com/muffin-project/muffin-agent/issues/1136), settings and rulesets [#1137](https://github.com/muffin-project/muffin-agent/issues/1137), merge queue for `dev` [#1144](https://github.com/muffin-project/muffin-agent/issues/1144), stale policy [#1138](https://github.com/muffin-project/muffin-agent/issues/1138), external contributors [#1139](https://github.com/muffin-project/muffin-agent/issues/1139) |
 
 ## Test ladder and the two Telegram bots
 
@@ -89,7 +89,7 @@ never mix fixture results with live ones.
 
 ## Deploying to and verifying on the test bot
 
-1. Merge to `dev` (required checks green; code also needs an independent review that ends in `Verdict: APPROVE` with the reviewed SHA).
+1. Get the PR green (required checks; code also needs an independent review ending in `Verdict: APPROVE` with the reviewed SHA) and leave it: the merge owner (the independent reviewer agent) merges one PR at a time into `dev`.
 2. On the test environment run `muffin update --channel dev`: it builds and smoke-tests the new commit in `.releases/<sha>`, takes a backup, then swings the launcher symlink; the running tree is never modified. `muffin update --rollback` is the inverse flip. See [`INSTALL.md`](../user/INSTALL.md). Make sure the gateway is running the new release afterwards.
 3. Check `muffin status` and `muffin doctor` on that `MUFFIN_HOME`: version is the merged SHA, providers resolve, nothing is flagged.
 4. Run the L3 scenario the slice named in `PLAN.md` from Telegram; record PASS/FAIL with evidence (turn trace, log line or message), in the PR or the slice issue.
@@ -110,7 +110,8 @@ ADR (a reversal is a new ADR). Open decisions are issues labeled
 | 2026-12-01 | Thread is an append-only log; `/new` is replaced by summary plus memory flush; `compaction.model` defaults to `main` with its fallback chain | ADR-0116 |
 | 2026-12-01 | Two Telegram bots (test and serious), separate `MUFFIN_HOME`; test ladder L0–L4 | ADR-0116 §12, above |
 | 2026-12-01 | One shared plan for all agents; claim on GitHub; update the plan in the PR that does the work | `PLAN.md` |
-| 2026-12-01 | Docs-only PRs merge once required checks pass (no independent review); code needs full CI plus an independent review | this file |
+| 2026-12-01 | Docs-only PRs need only the required checks (no independent review); code needs full CI plus an independent review | `STANDING-RULES.md` §6 |
+| 2026-12-01 | One merge owner, serial queue: authors never merge to `dev`, not even docs; the independent reviewer agent merges one PR at a time. Merge queue is the long-term proposal | `STANDING-RULES.md` §6 |
 | 2026-12-01 | Done means merged to `dev`, installed on the test bot and verified live, not a document | this file |
 | 2026-12-01 | Foundations: supersede ADR-0027 (own loop plus delegation of big jobs); read the home except secrets, write only in granted projects; auto-allow commands in sandbox with checkpoint; worktree by default; domains per project, card for push and PR; several external CLIs (Codex, Claude Code) behind replaceable adapters first, native subagents later | ADR-0117 |
 | 2026-12-01 | Proactivity: free text with a verifiable anchor; no private context in routines toward groups or third parties; optional rituals may stay silent, requested reminders always fire (the model infers which); no numeric cap; notes visible and deletable | `proactivity-salience-design.md` §5 |
