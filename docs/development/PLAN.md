@@ -143,6 +143,20 @@ Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → 
 possono andare in parallelo. Le dipendenze oltre F1 sono l'ordine consigliato,
 non vincoli verificati: chi prende una slice le riconferma sul codice.
 
+## Workstream U — Stato dell'attività (ADR-0118)
+
+Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da
+eventi, un solo messaggio di stato, un registro del lavoro staccato con avviso
+alla chat di origine, notifiche quiete di default.
+
+| Slice | Che cosa | Dipende da | Stato | Claim |
+|---|---|---|---|---|
+| U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | in lavorazione | — |
+| U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
+| U3 | Registro del lavoro staccato e avviso di fine | F8 | proposta | — |
+| U4 | Terminale: «N in sfondo» nel footer | U1, U3 | proposta | — |
+| U5 | Telegram: `disable_notification` sui messaggi non finali | — | proposta | — |
+
 ## Workstream E — Homelab e voce
 
 Satelliti vocali, bridge Home Assistant, hardware: **vive in un repository
