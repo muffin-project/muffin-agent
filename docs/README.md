@@ -51,6 +51,7 @@ unused manifest would be another source of drift.
 | Where is the product trying to go? | `docs/product/VISION.md` |
 | What is the MVP, what proves it, and what is explicitly out? | `docs/product/MVP.md` |
 | Which cognitive/human hypotheses is Muffin exploring, with what evidence status and kill criteria? | `docs/product/COGNITIVE-DESIGN.md` |
+| What does each product version include, exclude, and accept as done? Live membership is the GitHub milestone and its issues, not a second copy of status. | `docs/product/ROADMAP.md` |
 | In which phase should a deliberately deferred capability be reconsidered? | `docs/product/ROADMAP.md` |
 | How is Muffin shaped now? | `docs/architecture/ARCHITECTURE.md` |
 | What security boundary does Muffin claim now? | `docs/architecture/SECURITY.md` |
@@ -59,6 +60,7 @@ unused manifest would be another source of drift.
 | How should installable capability grow around the core? | `docs/architecture/EXTENSIONS.md` |
 | How should the owner-run project become public/community-maintained? | `docs/project/OPEN-SOURCE-STRATEGY.md` |
 | How do public/current/historical claims stay honest outside this repo? | `docs/project/PUBLIC-NARRATIVE.md` |
+| In what order are the slices of the large workstreams done, and what does each depend on? Who is working is the GitHub claim, not this file. | `docs/development/PLAN.md` |
 | What is the current release boundary and where is live work observed? | `docs/STATUS.md` |
 | Why was an architectural choice made? | The relevant ADR in `docs/decisions/` |
 | What makes DAY-1 true? | `docs/status/day1/readiness-criteria.md` |

@@ -5,9 +5,12 @@ import {
 } from '../agent/providers/models-discovery.js';
 import { verifyInferenceRoute } from '../agent/providers/verify.js';
 import { isOpenRouterFreeRoute, priceOf } from '../core/budget/pricing.js';
+import { ownerCommandAuthorization, plan } from '../core/config/actions.js';
+import { commit } from '../core/config/actions-commit.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
   type Config,
+  ConfigError,
   type InferenceLane,
   type InferenceProviderConfig,
   inferenceProvider,
@@ -19,10 +22,13 @@ import {
 } from '../core/config/config.js';
 import { buildEndpointsUrl, parseEndpointTags } from '../core/config/endpoints.js';
 import { type EndpointEvidence, resolveModelSwitch } from '../core/config/model-resolve.js';
+import { clearChainPauses, linkLabel } from '../core/config/provider-chain.js';
 import { PROVIDERS, type ProviderEntry, providerFor } from '../core/config/providers.js';
+import { XAI_OAUTH_REF, XaiOAuthConnection } from '../core/config/xai-oauth.js';
 import { askGateway } from '../core/gateway/control-socket.js';
-import { makeEmbedder } from '../core/memory/embed.js';
+import { makeEmbedder, OllamaEmbedder } from '../core/memory/embed.js';
 import { openChatGPTBrowser } from './chatgpt-browser.js';
+import { ensureOpenRouterSecret, probeSavedRoute } from './openrouter-connect.js';
 import { promptLine, promptSecret } from './prompt.js';
 
 /**
@@ -55,6 +61,10 @@ import { promptLine, promptSecret } from './prompt.js';
 
 /** Le tre corsie che un'installazione ha, e che fino a oggi si cambiavano solo a mano. */
 type Lane = 'main' | 'light' | 'embed';
+
+/** One line, shared by the error path below and `muffin model --help`. */
+export const MODEL_USAGE =
+  'uso: muffin model [main|light|embed] <slug> · muffin model embed <off|on|--openai> · muffin model [main|light] [--provider <id>|--endpoint <url>] <slug> · muffin model [main|light] --list [filtro] [--provider <id>] · muffin model --select';
 
 export type CatalogueModel = { id: string; inputPerMTok: number; outputPerMTok: number };
 
@@ -247,6 +257,8 @@ export type ModelDeps = {
   /** Account lifecycle is read-only here; conversational callers never sign in or prompt for keys. */
   chatgpt?: Pick<ChatGPTConnection, 'listModels' | 'session' | 'signIn'>;
   verify?: typeof verifyInferenceRoute;
+  /** Interactive OpenRouter connect. Tests inject this so a menu never opens a browser. */
+  ensureOpenRouter?: typeof ensureOpenRouterSecret;
   ask?: (question: string) => Promise<string | undefined>;
   interactive?: boolean;
   /** Sonda l'embedder per misurarne la dimensione. Iniettabile: un test non ha un embedder acceso. */
@@ -373,8 +385,8 @@ function sameLaneState(a: Config, b: Config, lane: InferenceLane): boolean {
  * toglie: una chiamata e un `vector.length` lo tolgono.
  */
 async function probeDimensions(config: Config, slug: string, home: string): Promise<number> {
-  const scelta = { ...(config.embedder ?? { kind: 'ollama' as const }), model: slug };
-  const embedder = makeEmbedder(scelta, (ref) => readSecret(ref, home));
+  const { fallback: _fallback, ...primary } = config.embedder ?? { kind: 'ollama' as const };
+  const embedder = makeEmbedder({ ...primary, model: slug }, (ref) => readSecret(ref, home));
   if (embedder.probeDimensions === undefined) {
     throw new Error(`l'embedder "${slug}" non può misurare la dimensione del vettore`);
   }
@@ -400,7 +412,18 @@ function mostra(config: Config, out: (l: string) => void): void {
       : p(lane);
   out(`main       ${config.models.main} · ${label('main')} — ${rate('main')}${route('main')}`);
   out(`light      ${config.models.light} · ${label('light')} — ${rate('light')}${route('light')}`);
+  for (const lane of ['main', 'light'] as const) {
+    const extra = config.fallbacks?.[lane] ?? [];
+    if (extra.length === 0) continue;
+    out(
+      `ripieghi   ${lane}: ${extra.map((link) => linkLabel(link)).join(' → ')} (muffin fallback)`,
+    );
+  }
   const emb = config.embedder;
+  if (emb?.enabled === false) {
+    out('embed      off · ricerca testuale attiva');
+    return;
+  }
   out(
     emb === undefined
       ? 'embed      ollama:qwen3-embedding:0.6b (default) · 1024 dim'
@@ -419,6 +442,25 @@ function mostra(config: Config, out: (l: string) => void): void {
  * la cucitura che `docs/development/JUDGE.md` descrive: corrette separatamente, capaci di
  * non essere d'accordo il giorno che una delle due cambia.
  */
+
+async function noteGatewayRestartIfRunning(
+  home: string,
+  deps: ModelDeps,
+  out: (line: string) => void,
+): Promise<void> {
+  const query =
+    deps.gatewayStatus ?? (() => askGateway(home, 'status') as Promise<GatewayStatus | null>);
+  let status: GatewayStatus | null = null;
+  try {
+    status = await query();
+  } catch {
+    status = null;
+  }
+  if (status?.pid !== undefined && status.pid > 0) {
+    out('Riavvia il gateway per applicare il cambio a un’istanza in esecuzione.');
+  }
+}
+
 export async function cmdModel(home: string, argv: string[], deps: ModelDeps): Promise<number> {
   const { out } = deps;
   const original = loadConfig(home);
@@ -544,7 +586,21 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     out('Argomenti in eccesso: specifica un solo modello oppure --list [filtro].');
     return 2;
   }
-  const slug = primo;
+  const directOpenAIEmbeddings = lane === 'embed' && primo === '--openai';
+  let slug = directOpenAIEmbeddings ? 'text-embedding-3-small' : primo;
+  if (lane === 'embed' && primo === 'on') {
+    if (original.embedder?.enabled !== false) {
+      out('Embedding già attivi.');
+      return 0;
+    }
+    slug =
+      original.embedder.model ??
+      (original.embedder.kind === 'ollama' ? new OllamaEmbedder().model : undefined);
+    if (slug === undefined) {
+      out('Indica il modello con `muffin model embed <slug>` per riattivare gli embedding.');
+      return 2;
+    }
+  }
   const selectedProvider =
     requestedEndpoint !== undefined
       ? endpointConfigFor(laneProvider, requestedEndpoint, requestedKeyRef)
@@ -559,6 +615,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     lane === 'embed' ? original : withInferenceProvider(original, switchLane, selectedProvider);
   const entry = lane === 'embed' ? providerFor(config.provider) : providerFor(selectedProvider);
   const chatgpt = selectedProvider.kind === 'openai-chatgpt';
+  let oauthJustConnected = false;
 
   if (
     !chatgpt &&
@@ -568,14 +625,32 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     if (keyForEndpoints(selectedProvider, home) === undefined) {
       const entryForSecret = providerFor(selectedProvider);
       const name = selectedProvider.apiKeyRef.replace(/^secret:\/\//, '');
-      const key = await promptSecret(
-        `Chiave API per ${entryForSecret?.label ?? selectedProvider.kind}${requestedEndpoint === undefined ? ' (nascosta; invio annulla)' : ' (nascosta; endpoint locale senza auth: inserisci local)'}: `,
-      );
-      if (!key) {
-        out('Selezione annullata. Configurazione preservata.');
-        return 1;
+      if (entryForSecret?.id === 'openrouter') {
+        const outcome = await (deps.ensureOpenRouter ?? ensureOpenRouterSecret)({
+          home,
+          secretName: name,
+          out,
+          ask: deps.ask ?? promptLine,
+          ssh: Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY),
+          stdinIsTTY: process.stdin.isTTY === true,
+        });
+        if (outcome === 'cancelled') {
+          out('Selezione annullata. Configurazione preservata.');
+          return 1;
+        }
+        oauthJustConnected = outcome === 'oauth-pkce';
+      } else {
+        const anthropicNote =
+          entryForSecret?.id === 'anthropic' ? ' Chiave Console/API, non un login claude.ai.' : '';
+        const key = await promptSecret(
+          `Chiave API per ${entryForSecret?.label ?? selectedProvider.kind}${requestedEndpoint === undefined ? ' (nascosta; invio vuoto chiede conferma)' : ' (nascosta; endpoint locale senza auth: inserisci local)'}:${anthropicNote} `,
+        );
+        if (!key) {
+          out('Selezione annullata. Configurazione preservata.');
+          return 1;
+        }
+        writeAuthoritativeSecret(name, key, home);
       }
-      writeAuthoritativeSecret(name, key, home);
     }
   } else if (!chatgpt && (requestedProvider !== undefined || requestedEndpoint !== undefined)) {
     const selectedEntry = providerFor(selectedProvider);
@@ -589,6 +664,17 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
       return 1;
     }
   }
+
+  const finishProbe = async (code: number): Promise<number> => {
+    if (code !== 0 || !oauthJustConnected || entry?.id !== 'openrouter') return code;
+    const probeCode = await probeSavedRoute(home, out, {
+      ...(deps.verify ? { verify: deps.verify } : {}),
+      lane: switchLane,
+      style: 'it',
+    });
+    if (probeCode !== 0) out('La chiave è salvata. Riprova la prova con `muffin doctor --online`.');
+    return probeCode;
+  };
 
   if (argv.length === 0) {
     mostra(original, out);
@@ -654,6 +740,9 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
       out(`${m.id}  ${usd(m.inputPerMTok)}/${usd(m.outputPerMTok)} per MTok`);
     if (righe.length > 60)
       out(`… e altri ${righe.length - 60}. Restringi con \`muffin model --list <filtro>\`.`);
+    if (oauthJustConnected && entry.id === 'openrouter') {
+      out('Chiave OpenRouter salvata. La prova della rotta parte quando scegli un modello.');
+    }
     return 0;
   }
 
@@ -769,29 +858,54 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
   }
 
   if (slug === undefined || slug.startsWith('-')) {
-    out(
-      'uso: muffin model [main|light|embed] <slug> · muffin model [main|light] [--provider <id>|--endpoint <url>] <slug> · muffin model [main|light] --list [filtro] [--provider <id>] · muffin model --select',
-    );
+    out(MODEL_USAGE);
     return 2;
   }
 
   if (lane === 'embed') {
-    // Nessun catalogo da interrogare: OpenRouter instrada chat, non embedding.
-    // Quello che si può fare — ed è di più — è **chiamarlo**: se risponde
-    // esiste, e il vettore che torna dice la dimensione.
+    if (primo === 'off') {
+      const ctx = { home, source: 'cli' as const };
+      const planned = plan('embeddings.off', {}, ctx);
+      if (!planned.ok) {
+        out(planned.reason);
+        return 1;
+      }
+      const written = commit(planned.plan, ctx, ownerCommandAuthorization(planned.plan, 'cli'));
+      if (!written.ok) {
+        out(written.reason);
+        return 1;
+      }
+      out('Embedding disattivati. La ricerca testuale resta attiva.');
+      await noteGatewayRestartIfRunning(home, deps, out);
+      return 0;
+    }
+    // The OpenAI shortcut replaces the entire embedding route. The probe sends
+    // a synthetic string and measures dimensions before committing the switch.
+    const selected: NonNullable<Config['embedder']> = directOpenAIEmbeddings
+      ? {
+          kind: 'openai-compat',
+          model: slug,
+          apiKeyRef: 'secret://openai_api_key',
+          dimensions: 1536,
+        }
+      : { ...(config.embedder ?? { kind: 'ollama' }), model: slug };
+    if (selected.enabled === false) selected.enabled = true;
     let dim: number;
     try {
-      dim = await (deps.probe ?? probeDimensions)(config, slug, home);
+      dim = await (deps.probe ?? probeDimensions)({ ...config, embedder: selected }, slug, home);
     } catch (error) {
       out(
         `l'embedder "${slug}" non ha risposto: ${error instanceof Error ? error.message : String(error)}`,
       );
+      if (error instanceof ConfigError) out(error.remedy);
       out('Niente scritto: un modello che non risponde adesso non indicizzerebbe niente dopo.');
       return 1;
     }
-    const fallbackChoice = config.embedder?.fallback;
+    const fallbackChoice = selected.fallback;
     if (fallbackChoice !== undefined) {
-      const fallbackDimensions = makeEmbedder(fallbackChoice, (ref) => readSecret(ref, home)).dimensions;
+      const fallbackDimensions = makeEmbedder(fallbackChoice, (ref) =>
+        readSecret(ref, home),
+      ).dimensions;
       if (fallbackDimensions !== dim) {
         out(
           `La dimensione misurata (${dim}) non coincide con il fallback (${fallbackDimensions}): ` +
@@ -801,20 +915,38 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
         return 1;
       }
     }
-    const prima = config.embedder?.dimensions;
-    saveConfig(
-      {
-        ...config,
-        embedder: { ...(config.embedder ?? { kind: 'ollama' }), model: slug, dimensions: dim },
-      },
-      home,
-    );
+    const latest = loadConfig(home);
+    if (JSON.stringify(latest.embedder) !== JSON.stringify(original.embedder)) {
+      out(
+        'La corsia embedding è cambiata durante la verifica. Riprova per usare la nuova configurazione.',
+      );
+      return 1;
+    }
+    const prima =
+      original.embedder?.dimensions ?? (original.embedder === undefined ? 1024 : undefined);
+    {
+      const ctx = { home, source: 'cli' as const };
+      const planned = plan('embeddings.set', { embedder: { ...selected, dimensions: dim } }, ctx);
+      if (!planned.ok) {
+        out(planned.reason);
+        return 1;
+      }
+      const written = commit(planned.plan, ctx, ownerCommandAuthorization(planned.plan, 'cli'));
+      if (!written.ok) {
+        out(written.reason);
+        return 1;
+      }
+    }
     out(`embed → ${slug} · ${dim} dimensioni, misurate chiamandolo`);
+    if (directOpenAIEmbeddings) {
+      out('La memoria da indicizzare e le query semantiche saranno inviate all’API OpenAI.');
+    }
     out(
       prima !== undefined && prima !== dim
-        ? `La dimensione cambia (${prima} → ${dim}): l'indice vettoriale si rifà da sé al prossimo consolidamento.`
-        : 'Le righe embeddate col modello di prima vengono buttate e rifatte: due modelli sono due spazi vettoriali.',
+        ? `Dimensioni: ${prima} → ${dim}. L’indice vettoriale sarà ricostruito dai testi conservati.`
+        : 'Se cambia il modello, l’indice vettoriale sarà ricostruito dai testi conservati.',
     );
+    await noteGatewayRestartIfRunning(home, deps, out);
     return 0;
   }
 
@@ -903,7 +1035,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     out(`${lane} → ${slug}, NON verificato.`);
     for (const note of switched.notes) out(note);
     await attiva(switched.config, slug);
-    return 0;
+    return finishProbe(0);
   }
 
   const trovato = catalogo.find((m) => m.id === slug);
@@ -937,7 +1069,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
   await attiva(switched.config, slug);
   if (lane === 'main')
     out('Il profilo si risceglie da solo dal nome del modello: `muffin doctor` dice quale.');
-  return 0;
+  return finishProbe(0);
 }
 
 async function guidedModelSelection(
@@ -984,6 +1116,25 @@ async function guidedModelSelection(
     deps.out(`Provider sconosciuto: ${id}.`);
     return 2;
   }
+  let authorizedOpenRouter = false;
+  if (entry.id === 'openrouter' && deps.interactive) {
+    const selected = providerConfigFor(current, entry.id);
+    if (selected && keyForEndpoints(selected, home) === undefined) {
+      const outcome = await (deps.ensureOpenRouter ?? ensureOpenRouterSecret)({
+        home,
+        secretName: selected.apiKeyRef.replace(/^secret:\/\//, ''),
+        out: deps.out,
+        ask,
+        ssh: Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY),
+        stdinIsTTY: true,
+      });
+      if (outcome === 'cancelled') {
+        deps.out('Selezione annullata. Configurazione preservata.');
+        return 1;
+      }
+      authorizedOpenRouter = outcome === 'oauth-pkce';
+    }
+  }
   if (entry.kind === 'openai-chatgpt') {
     try {
       const connection = deps.chatgpt ?? new ChatGPTConnection(home);
@@ -996,6 +1147,7 @@ async function guidedModelSelection(
           return 1;
         }
         await connection.signIn({ openBrowser: openChatGPTBrowser });
+        clearChainPauses(home, { apiKeyRef: 'secret://chatgpt' });
       }
     } catch (error) {
       deps.out(error instanceof Error ? error.message : 'ChatGPT connection unavailable.');
@@ -1010,7 +1162,16 @@ async function guidedModelSelection(
     deps.out('Selezione annullata.');
     return 1;
   }
-  return cmdModel(home, [laneAnswer, ...providerArgs, model], deps);
+  const code = await cmdModel(home, [laneAnswer, ...providerArgs, model], deps);
+  if (code !== 0 || !authorizedOpenRouter) return code;
+  const probeCode = await probeSavedRoute(home, deps.out, {
+    ...(deps.verify ? { verify: deps.verify } : {}),
+    lane: laneAnswer,
+    style: 'it',
+  });
+  if (probeCode !== 0)
+    deps.out('La chiave è salvata. Riprova la prova con `muffin doctor --online`.');
+  return probeCode;
 }
 
 /**
@@ -1072,6 +1233,9 @@ export function keyForEndpoints(
   home: string,
 ): string | undefined {
   try {
+    // The xAI login is a session, not a key: its current access token, if fresh.
+    if (provider.apiKeyRef === XAI_OAUTH_REF)
+      return new XaiOAuthConnection(home).cachedAccessToken();
     return readSecret(provider.apiKeyRef, home);
   } catch {
     return undefined;

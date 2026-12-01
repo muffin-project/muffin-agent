@@ -2,7 +2,7 @@ import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createDecide } from '../../core/policy/decide.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
@@ -198,6 +198,11 @@ function harness(options: {
   log?: string[];
   messages?: Message[];
   execution?: ExecutionBudget;
+  surface?: TurnInput['surface'];
+  promptMode?: TurnInput['promptMode'];
+  jobId?: string;
+  sendInterimMessage?: LoopDeps['sendInterimMessage'];
+  now?: () => Date;
 }) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-round-'));
   const decls = options.decls ?? [];
@@ -223,6 +228,7 @@ function harness(options: {
     todos: new TodoStore(new DatabaseCtor(':memory:')),
     budgetExhausted: () => false,
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite in un gruppo.' },
+    ...(options.sendInterimMessage ? { sendInterimMessage: options.sendInterimMessage } : {}),
   };
 
   const id = 'b'.repeat(32);
@@ -230,7 +236,7 @@ function harness(options: {
     id,
     principal: owner,
     tenant: 'host',
-    surface: 'cli',
+    surface: options.surface ?? 'cli',
     sessionId: 's1',
     model: options.model ?? 'test',
     messages: options.messages ?? [{ role: 'user', content: [{ type: 'text', text: 'ciao' }] }],
@@ -246,11 +252,13 @@ function harness(options: {
   const input: TurnInput = {
     principal: owner,
     tenant: 'host',
-    surface: 'cli',
+    surface: options.surface ?? 'cli',
     session: { id: 's1', file: join(home, 's1.jsonl') },
     text: 'ciao',
     ...(options.onDelta ? { onDelta: options.onDelta } : {}),
     ...(options.onProgress ? { onProgress: options.onProgress } : {}),
+    ...(options.promptMode ? { promptMode: options.promptMode } : {}),
+    ...(options.jobId ? { jobId: options.jobId } : {}),
   };
   const toolContext: ToolContext = {
     tenant: 'host',
@@ -299,12 +307,14 @@ function harness(options: {
     toolContext,
     noteSensitiveResourceEcho: () => undefined,
     turnClass: 'owner',
-    now: () => new Date('2026-09-05T12:00:00.000Z'),
+    now: options.now ?? (() => new Date('2026-09-05T12:00:00.000Z')),
     door,
     doorRefusal,
     refusalLabel: (refusal) => (refusal.effect === 'deny' ? refusal.code : refusal.effect),
     memoryDoorOpen: () => true,
-    execution: options.execution ?? new ExecutionBudget({ modelCallDeadlineMs: 90_000, turnWallDeadlineMs: 180_000 }),
+    execution:
+      options.execution ??
+      new ExecutionBudget({ modelCallDeadlineMs: 90_000, turnWallDeadlineMs: 180_000 }),
   };
   return { scope, deps, turns, record, span, run, id, home };
 }
@@ -520,7 +530,13 @@ describe('un solo fallback, mai un secondo tentativo in streaming', () => {
     // sleep riceve: senza evento, due minuti di jitter sono muti.
     const retries = progress.filter((e) => e.type === 'model_retry');
     expect(retries).toEqual([
-      { type: 'model_retry', class: 'transport', attempt: 1, max: MAX_TRANSPORT_RETRIES, inMs: expect.any(Number) },
+      {
+        type: 'model_retry',
+        class: 'transport',
+        attempt: 1,
+        max: MAX_TRANSPORT_RETRIES,
+        inMs: expect.any(Number),
+      },
     ]);
   });
 
@@ -583,7 +599,10 @@ describe('un solo fallback, mai un secondo tentativo in streaming', () => {
 
     expect(tentativiHttp).toBe(2);
     expect(richieste).toHaveLength(2);
-    expect(richieste.map((request) => request.model)).toEqual(['openrouter/free', 'openrouter/free']);
+    expect(richieste.map((request) => request.model)).toEqual([
+      'openrouter/free',
+      'openrouter/free',
+    ]);
     expect(typeof richieste[0]?.session_id).toBe('string');
     expect(richieste[1]?.session_id).toBe(richieste[0]?.session_id);
     expect(result).toMatchObject({ stopped: 'answered', text: 'recuperato', iterations: 2 });
@@ -721,8 +740,14 @@ describe('il gate di completezza legge i contatori di vita del turno (#603)', ()
     const first = 'Ho letto il file con fs_read: ecco cosa contiene.';
     const provider = scriptedProvider({
       stream: [
-        [{ type: 'text_delta', text: first }, { type: 'done', result: reply(first) }],
-        [{ type: 'text_delta', text: 'seconda risposta' }, { type: 'done', result: reply('seconda risposta') }],
+        [
+          { type: 'text_delta', text: first },
+          { type: 'done', result: reply(first) },
+        ],
+        [
+          { type: 'text_delta', text: 'seconda risposta' },
+          { type: 'done', result: reply('seconda risposta') },
+        ],
       ],
     });
     const h = harness({ provider, tools: [tool], decls: [decl], onDelta: (d) => deltas.push(d) });
@@ -749,7 +774,12 @@ describe('il gate di completezza legge i contatori di vita del turno (#603)', ()
     const deltas: TurnDelta[] = [];
     const first = 'Ho usato fs_write per salvarlo.';
     const provider = scriptedProvider({
-      stream: [[{ type: 'text_delta', text: first }, { type: 'done', result: reply(first) }]],
+      stream: [
+        [
+          { type: 'text_delta', text: first },
+          { type: 'done', result: reply(first) },
+        ],
+      ],
     });
     const h = harness({ provider, tools: [tool], decls: [decl], onDelta: (d) => deltas.push(d) });
 
@@ -776,7 +806,11 @@ describe('execution budget', () => {
     };
     const h = harness({
       provider,
-      execution: new ExecutionBudget({ modelCallDeadlineMs: 100, turnWallDeadlineMs: 200, activeModelBudgetMs: 0 }),
+      execution: new ExecutionBudget({
+        modelCallDeadlineMs: 100,
+        turnWallDeadlineMs: 200,
+        activeModelBudgetMs: 0,
+      }),
     });
 
     const result = await runRounds(h.scope);
@@ -794,7 +828,11 @@ describe('execution budget', () => {
       async chat(call) {
         calls += 1;
         await new Promise<never>((_, reject) => {
-          call.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+          call.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('aborted', 'AbortError')),
+            { once: true },
+          );
         });
         throw new Error('unreachable');
       },
@@ -802,7 +840,13 @@ describe('execution budget', () => {
     const h = harness({
       provider,
       profile: { ...CONSERVATIVE, recovery: ['retryOnce'] },
-      execution: new ExecutionBudget({ modelCallDeadlineMs: 10, turnWallDeadlineMs: 200, stallTimeoutMs: 20 }),
+      // The model deadline is under test; the wall deadline must leave room
+      // for four aborts even when the test runner is sharing the host.
+      execution: new ExecutionBudget({
+        modelCallDeadlineMs: 10,
+        turnWallDeadlineMs: 5_000,
+        stallTimeoutMs: 20,
+      }),
     });
 
     const result = await runRounds(h.scope);
@@ -844,7 +888,11 @@ describe('execution budget', () => {
     const h = harness({
       provider,
       profile: { ...CONSERVATIVE, recovery: ['retryOnce'] },
-      execution: new ExecutionBudget({ modelCallDeadlineMs: 10, turnWallDeadlineMs: 200, stallTimeoutMs: 20 }),
+      execution: new ExecutionBudget({
+        modelCallDeadlineMs: 10,
+        turnWallDeadlineMs: 5_000,
+        stallTimeoutMs: 20,
+      }),
     });
 
     const result = await runRounds(h.scope);
@@ -876,7 +924,11 @@ describe('execution budget', () => {
         calls += 1;
         if (calls < 3) {
           await new Promise<never>((_, reject) => {
-            call.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+            call.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('aborted', 'AbortError')),
+              { once: true },
+            );
           });
           throw new Error('unreachable');
         }
@@ -885,7 +937,11 @@ describe('execution budget', () => {
     };
     const h = harness({
       provider,
-      execution: new ExecutionBudget({ modelCallDeadlineMs: 10, turnWallDeadlineMs: 500, stallTimeoutMs: 20 }),
+      execution: new ExecutionBudget({
+        modelCallDeadlineMs: 10,
+        turnWallDeadlineMs: 500,
+        stallTimeoutMs: 20,
+      }),
     });
 
     const result = await runRounds(h.scope);
@@ -918,7 +974,11 @@ describe('execution budget', () => {
     const h = harness({
       provider,
       profile: { ...CONSERVATIVE, recovery: ['retryOnce'] },
-      execution: new ExecutionBudget({ modelCallDeadlineMs: 20, turnWallDeadlineMs: 500, stallTimeoutMs: 20 }),
+      execution: new ExecutionBudget({
+        modelCallDeadlineMs: 20,
+        turnWallDeadlineMs: 500,
+        stallTimeoutMs: 20,
+      }),
     });
 
     const result = await runRounds(h.scope);
@@ -981,9 +1041,84 @@ describe('la telemetria di first activity arriva sullo span (#497)', () => {
     return chiamate.at(-1)!.attributes;
   }
 
+  it.each([true, false])(
+    'traces the first nonblank ChatGPT text delta only when observed (%s)',
+    async (withTextDelta) => {
+      vi.useFakeTimers({ toFake: ['performance', 'setTimeout', 'clearTimeout'] });
+      try {
+        let opened!: () => void;
+        const open = new Promise<void>((resolve) => {
+          opened = resolve;
+        });
+        const model = 'gpt-6.1-sol';
+        const text = 'Final answer.';
+        let requests = 0;
+        const provider = new OpenAIChatGPTProvider(
+          { accessToken: async () => 'fixture-token', listModels: async () => [] },
+          {
+            fetch: async () => {
+              requests += 1;
+              const stream = new ReadableStream<Uint8Array>({
+                start(controller) {
+                  const encoder = new TextEncoder();
+                  const emit = (type: string, fields: Record<string, unknown>) => {
+                    controller.enqueue(
+                      encoder.encode(
+                        `event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`,
+                      ),
+                    );
+                  };
+                  setTimeout(() => emit('response.output_text.delta', { delta: ' ' }), 10);
+                  if (withTextDelta)
+                    setTimeout(() => emit('response.output_text.delta', { delta: text }), 40);
+                  setTimeout(() => {
+                    emit('response.completed', {
+                      response: {
+                        id: 'resp_fixture',
+                        model,
+                        status: 'completed',
+                        output: [
+                          {
+                            type: 'message',
+                            role: 'assistant',
+                            status: 'completed',
+                            content: [{ type: 'output_text', text }],
+                          },
+                        ],
+                      },
+                    });
+                    controller.close();
+                  }, 120);
+                  opened();
+                },
+              });
+              return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+            },
+          },
+        );
+        const h = harness({ provider, model, profile: { ...CONSERVATIVE, thinking: 'adaptive' } });
+        const result = runRounds(h.scope);
+        await open;
+        await vi.advanceTimersByTimeAsync(120);
+        expect(await result).toMatchObject({ text, stopped: 'answered' });
+        expect(requests).toBe(1);
+        const attrs = spanChatCall(h.home);
+        expect(attrs['muffin.chat_call.first_text_ms']).toBe(withTextDelta ? 40 : undefined);
+        expect(attrs['muffin.chat_call.first_activity_at']).toBeUndefined();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('uno stream con delta registra first/last activity e ttft', async () => {
     const provider = scriptedProvider({
-      stream: [[{ type: 'text_delta', text: 'ciao' }, { type: 'done', result: reply('ciao') }]],
+      stream: [
+        [
+          { type: 'text_delta', text: 'ciao' },
+          { type: 'done', result: reply('ciao') },
+        ],
+      ],
     });
     // Con onDelta la corsia chiede lo stream: senza, andrebbe di chat() e non
     // ci sarebbe nessuna activity da registrare (vedi il test sotto).
@@ -1039,7 +1174,9 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
   });
 
   it('stop=error + zero token + nessuna attività non consuma la cascata semantica', async () => {
-    const provider = scriptedProvider({ chat: [stall(), stall(), stall(), stall(), stall(), stall()] });
+    const provider = scriptedProvider({
+      chat: [stall(), stall(), stall(), stall(), stall(), stall()],
+    });
     const progress: TurnEvent[] = [];
     const h = harness({ provider, onProgress: (e) => progress.push(e) });
 
@@ -1060,9 +1197,27 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
     // Ogni re-drive è visibile mentre accade: quale budget, quale tentativo,
     // quale attesa — mai una pausa muta.
     expect(progress.filter((e) => e.type === 'model_retry')).toEqual([
-      { type: 'model_retry', class: 'provider_empty', attempt: 1, max: 3, inMs: expect.any(Number) },
-      { type: 'model_retry', class: 'provider_empty', attempt: 2, max: 3, inMs: expect.any(Number) },
-      { type: 'model_retry', class: 'provider_empty', attempt: 3, max: 3, inMs: expect.any(Number) },
+      {
+        type: 'model_retry',
+        class: 'provider_empty',
+        attempt: 1,
+        max: 3,
+        inMs: expect.any(Number),
+      },
+      {
+        type: 'model_retry',
+        class: 'provider_empty',
+        attempt: 2,
+        max: 3,
+        inMs: expect.any(Number),
+      },
+      {
+        type: 'model_retry',
+        class: 'provider_empty',
+        attempt: 3,
+        max: 3,
+        inMs: expect.any(Number),
+      },
     ]);
   });
 
@@ -1071,7 +1226,10 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
     const provider = scriptedProvider({ chat: [stall(), stall(), stall(), stall()] });
     const h = harness({
       provider,
-      profile: { ...CONSERVATIVE, recovery: ['nudge', 'reinjectTools', 'retryOnce', 'strictJson', 'requireTool'] },
+      profile: {
+        ...CONSERVATIVE,
+        recovery: ['nudge', 'reinjectTools', 'retryOnce', 'strictJson', 'requireTool'],
+      },
       tools: [tool],
       decls: [decl],
     });
@@ -1095,7 +1253,9 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
    * `providerIgnore`.
    */
   it('dopo una risposta vuota il re-drive ignora il provider che non ha risposto', async () => {
-    const provider = scriptedProvider({ chat: [{ ...stall(), upstream: 'Reka' }, reply('eccomi')] });
+    const provider = scriptedProvider({
+      chat: [{ ...stall(), upstream: 'Reka' }, reply('eccomi')],
+    });
     const h = harness({ provider });
 
     const result = await runRounds(h.scope);
@@ -1170,7 +1330,13 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
   });
 
   it('un vuoto genuino (stop=end con token) resta della cascata', async () => {
-    const genuino: ChatResult = { text: null, toolCalls: [], stopReason: 'end', usage, model: 'test' };
+    const genuino: ChatResult = {
+      text: null,
+      toolCalls: [],
+      stopReason: 'end',
+      usage,
+      model: 'test',
+    };
     const provider = scriptedProvider({ chat: [genuino, reply('eccomi')] });
     const h = harness({ provider });
 
@@ -1195,7 +1361,9 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
       .filter((l) => l.trim() !== '')
       .map((l) => JSON.parse(l) as { name: string; attributes: Record<string, unknown> });
     const chiamata = righe.filter((r) => r.name === 'muffin.chat_call').at(-1)!;
-    expect(chiamata.attributes['muffin.chat_call.finish_reason']).toBe('ragione-futura-sconosciuta');
+    expect(chiamata.attributes['muffin.chat_call.finish_reason']).toBe(
+      'ragione-futura-sconosciuta',
+    );
     expect(chiamata.attributes['muffin.stop_reason']).toBe('end');
   });
 
@@ -1235,14 +1403,28 @@ describe('la compattazione segue il budget del profilo', () => {
   function transcriptSporco(): Message[] {
     return [
       { role: 'user', content: [{ type: 'text', text: 'ciao' }] },
-      { role: 'assistant', content: [{ type: 'tool_use', id: 'vecchio', name: 'fs_read', input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', toolCallId: 'vecchio', content: big(12_000) }] },
-      { role: 'assistant', content: [{ type: 'tool_use', id: 'nuovo', name: 'fs_read', input: {} }] },
-      { role: 'user', content: [{ type: 'tool_result', toolCallId: 'nuovo', content: big(12_000) }] },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'vecchio', name: 'fs_read', input: {} }],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', toolCallId: 'vecchio', content: big(12_000) }],
+      },
+      {
+        role: 'assistant',
+        content: [{ type: 'tool_use', id: 'nuovo', name: 'fs_read', input: {} }],
+      },
+      {
+        role: 'user',
+        content: [{ type: 'tool_result', toolCallId: 'nuovo', content: big(12_000) }],
+      },
     ];
   }
   function risultatiInviati(provider: { chatCalls: ChatCall[] }): string[] {
-    return provider.chatCalls[0]!.messages.flatMap((m) => m.content).flatMap((b) => (b.type === 'tool_result' ? [b.content] : []));
+    return provider.chatCalls[0]!.messages.flatMap((m) => m.content).flatMap((b) =>
+      b.type === 'tool_result' ? [b.content] : [],
+    );
   }
 
   it('un budget stretto compatta il vecchio e tiene il recente', async () => {
@@ -1304,5 +1486,339 @@ describe('tryAutoRenewLease — rinnovo silenzioso delle lease lente', () => {
       expect(tryAutoRenewLease(r, reason)).toBe(false);
       expect(r.autoRenewsUsed).toBe(0);
     }
+  });
+});
+
+describe('conversational interims between ReAct steps', () => {
+  function spokenCall(text: string, name = 'noop'): ChatResult {
+    return {
+      text,
+      toolCalls: [{ id: 'c0', name, args: {} }],
+      stopReason: 'tool_use',
+      usage,
+      model: 'test',
+    };
+  }
+
+  function sessionOf(h: ReturnType<typeof harness>) {
+    return h.deps.sessions.read({ id: 's1', file: join(h.home, 's1.jsonl') });
+  }
+
+  it('promotes a qualified preamble on the REPL, records it, and keeps only the final in the answering append', async () => {
+    const { tool, decl } = okTool('noop');
+    const progress: TurnEvent[] = [];
+    const deltas: TurnDelta[] = [];
+    const provider = scriptedProvider({
+      stream: [
+        [
+          { type: 'text_delta', text: 'Ok, vado a guardare' },
+          {
+            type: 'done',
+            result: spokenCall('Ok, vado a guardare'),
+          },
+        ],
+        [{ type: 'done', result: reply('ho guardato') }],
+      ],
+    });
+    const h = harness({
+      provider,
+      tools: [tool],
+      decls: [decl],
+      onDelta: (delta) => deltas.push(delta),
+      onProgress: (event) => progress.push(event),
+    });
+
+    const result = await runRounds(h.scope);
+
+    expect(result.text).toBe('ho guardato');
+    expect(progress.filter((event) => event.type === 'interim')).toEqual([
+      { type: 'interim', text: 'Ok, vado a guardare', source: 'preamble' },
+    ]);
+    expect(deltas).toContainEqual({ type: 'boundary', reason: 'tool-call' });
+    const interims = sessionOf(h).filter((row) => row.interim === 'preamble');
+    expect(interims).toHaveLength(1);
+    expect(interims[0]).toMatchObject({
+      role: 'assistant',
+      content: 'Ok, vado a guardare',
+      traceId: h.span.traceId,
+    });
+    const finals = sessionOf(h).filter(
+      (row) => row.role === 'assistant' && row.interim === undefined,
+    );
+    expect(finals.map((row) => row.content)).toEqual(['ho guardato']);
+  });
+
+  it('does not promote “Ecco cosa ho trovato” and never emits an interim event', async () => {
+    const { tool, decl } = okTool('noop');
+    const progress: TurnEvent[] = [];
+    const provider = scriptedProvider({
+      stream: [
+        [{ type: 'done', result: spokenCall('Ecco cosa ho trovato') }],
+        [{ type: 'done', result: reply('Ecco cosa ho trovato: è pronto.') }],
+      ],
+    });
+    const h = harness({
+      provider,
+      tools: [tool],
+      decls: [decl],
+      onDelta: () => undefined,
+      onProgress: (event) => progress.push(event),
+    });
+
+    const result = await runRounds(h.scope);
+
+    expect(result.text).toBe('Ecco cosa ho trovato: è pronto.');
+    expect(progress.filter((event) => event.type === 'interim')).toEqual([]);
+    expect(sessionOf(h).filter((row) => row.interim !== undefined)).toEqual([]);
+  });
+
+  it.each([
+    { name: 'a Telegram group', surface: 'telegram' as const },
+    { name: 'the REPL', surface: 'cli' as const },
+  ])('promotes a qualified preamble on $name', async ({ surface }) => {
+    const { tool, decl } = okTool('noop');
+    const sent: string[] = [];
+    const progress: TurnEvent[] = [];
+    const first = spokenCall('Prima devo controllare.');
+    const last = reply('fatto');
+    const provider = scriptedProvider({
+      chat: [first, last],
+      stream: [[{ type: 'done', result: first }], [{ type: 'done', result: last }]],
+    });
+    const h = harness({
+      provider,
+      tools: [tool],
+      decls: [decl],
+      surface,
+      ...(surface === 'cli' ? { onDelta: () => undefined } : {}),
+      onProgress: (event) => progress.push(event),
+      sendInterimMessage: async (_turnId, _id, text) => {
+        sent.push(text);
+        return 'sent';
+      },
+    });
+
+    await runRounds(h.scope);
+
+    expect(progress.filter((event) => event.type === 'interim')).toEqual([
+      { type: 'interim', text: 'Prima devo controllare.', source: 'preamble' },
+    ]);
+    if (surface === 'telegram') expect(sent).toEqual(['Prima devo controllare.']);
+    else expect(sent).toEqual([]);
+  });
+
+  it('does not promote on a job or a minimal prompt', async () => {
+    const { tool, decl } = okTool('noop');
+    for (const extra of [{ jobId: 'job-1' }, { promptMode: 'minimal' as const }]) {
+      const progress: TurnEvent[] = [];
+      const sent: string[] = [];
+      const h = harness({
+        provider: scriptedProvider({
+          chat: [spokenCall('Ok, vado a guardare'), reply('fatto')],
+        }),
+        tools: [tool],
+        decls: [decl],
+        surface: 'telegram',
+        onProgress: (event) => progress.push(event),
+        sendInterimMessage: async (_turnId, _id, text) => {
+          sent.push(text);
+          return 'sent';
+        },
+        ...extra,
+      });
+      await runRounds(h.scope);
+      expect(sent).toEqual([]);
+      expect(progress.filter((event) => event.type === 'interim')).toEqual([]);
+    }
+  });
+
+  it('promotes at most one preamble per turn and skips a batch that already has work_message', async () => {
+    const { tool, decl } = okTool('noop');
+    const progress: TurnEvent[] = [];
+    const sent: string[] = [];
+    const provider = scriptedProvider({
+      chat: [
+        spokenCall('Ok, vado a guardare'),
+        spokenCall('Adesso leggo il secondo file.'),
+        {
+          text: 'Ok, aggiorno.',
+          toolCalls: [
+            { id: 'w1', name: 'work_message', args: { text: 'Ci sto lavorando' } },
+            { id: 'c1', name: 'noop', args: {} },
+          ],
+          stopReason: 'tool_use',
+          usage,
+          model: 'test',
+        },
+        reply('fine'),
+      ],
+    });
+    const h = harness({
+      provider,
+      tools: [tool],
+      decls: [decl],
+      surface: 'telegram',
+      onProgress: (event) => progress.push(event),
+      sendInterimMessage: async (_turnId, _id, text) => {
+        sent.push(text);
+        return 'sent';
+      },
+    });
+
+    await runRounds(h.scope);
+
+    expect(sent).toEqual(['Ok, vado a guardare']);
+    expect(
+      progress.filter((event) => event.type === 'interim' && event.source === 'preamble'),
+    ).toHaveLength(1);
+  });
+
+  it('does not promote when sendInterimMessage does not confirm delivery', async () => {
+    const { tool, decl } = okTool('noop');
+    const progress: TurnEvent[] = [];
+    const h = harness({
+      provider: scriptedProvider({
+        chat: [spokenCall('Ok, vado a guardare'), reply('fatto')],
+      }),
+      tools: [tool],
+      decls: [decl],
+      surface: 'telegram',
+      onProgress: (event) => progress.push(event),
+      sendInterimMessage: async () => 'deferred',
+    });
+
+    await runRounds(h.scope);
+
+    expect(progress.filter((event) => event.type === 'interim')).toEqual([]);
+    expect(sessionOf(h).filter((row) => row.interim !== undefined)).toEqual([]);
+  });
+});
+
+describe('batch di tool di sola lettura già allow in parallelo', () => {
+  function delayedTool(
+    name: string,
+    delayMs: number,
+    log: string[],
+    over: { tier?: 0 | 1 | 2 | 3; effect?: CapabilityDecl['effect']; rerunnable?: boolean } = {},
+  ): { tool: RegisteredTool; decl: CapabilityDecl } {
+    const decl: CapabilityDecl = {
+      ...searchCapability,
+      id: `sys.${name}` as CapabilityId,
+      hostOnly: false,
+      // `context` + `none` so the kernel floor allows the call; search's
+      // `query` resource would deny an empty-args fixture as resource_denied.
+      effect: over.effect ?? 'context',
+      resourceKind: 'none',
+      policyArgs: [],
+      risk: 'low',
+      rerunnable: over.rerunnable ?? true,
+    };
+    return {
+      decl,
+      tool: {
+        capability: decl.id,
+        spec: { ...searchSpec, name },
+        handler: async () => {
+          log.push(`start:${name}`);
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          log.push(`end:${name}`);
+          return { content: `res-${name}`, tier: over.tier ?? 0 };
+        },
+        throwTier: 0,
+      },
+    };
+  }
+
+  function resultsOf(h: ReturnType<typeof harness>, ids: string[]) {
+    const batch = h.run.messages.find(
+      (message) =>
+        message.role === 'user' &&
+        message.content.some(
+          (block) => block.type === 'tool_result' && block.toolCallId === ids[0],
+        ),
+    );
+    return ids.map((id) => {
+      const block = batch?.content.find(
+        (item) => item.type === 'tool_result' && item.toolCallId === id,
+      );
+      return block && block.type === 'tool_result' ? block.content : undefined;
+    });
+  }
+
+  it("esegue tre web_search-like in parallelo, con result e taint nell'ordine originale", async () => {
+    const log: string[] = [];
+    const a = delayedTool('alpha', 80, log, { tier: 1 });
+    const b = delayedTool('beta', 40, log, { tier: 3 });
+    const c = delayedTool('gamma', 10, log, { tier: 2 });
+    const taintOrder: Array<0 | 1 | 2 | 3> = [];
+    const h = harness({
+      provider: scriptedProvider({ chat: [calls('alpha', 'beta', 'gamma'), reply('ok')] }),
+      tools: [a.tool, b.tool, c.tool],
+      decls: [a.decl, b.decl, c.decl],
+    });
+    const original = h.scope.snapshot.raiseTaint.bind(h.scope.snapshot);
+    h.scope.snapshot.raiseTaint = (tier, origin) => {
+      taintOrder.push(tier);
+      original(tier, origin);
+    };
+
+    const started = Date.now();
+    const result = await runRounds(h.scope);
+    const elapsed = Date.now() - started;
+
+    expect(result.stopped).toBe('answered');
+    expect(resultsOf(h, ['c0', 'c1', 'c2'])).toEqual(['res-alpha', 'res-beta', 'res-gamma']);
+    expect(taintOrder).toEqual([1, 3, 2]);
+    expect(h.scope.snapshot.currentTaint()).toBe(3);
+    // Serial wall time would be 80+40+10ms plus overhead; keep a loose bound so CI jitter cannot fail a real overlap.
+    expect(elapsed).toBeLessThan(400);
+    expect(log.indexOf('start:alpha')).toBeGreaterThanOrEqual(0);
+    expect(log.indexOf('start:beta')).toBeGreaterThanOrEqual(0);
+    expect(log.indexOf('start:gamma')).toBeGreaterThanOrEqual(0);
+    expect(
+      Math.max(log.indexOf('start:alpha'), log.indexOf('start:beta'), log.indexOf('start:gamma')),
+    ).toBeLessThan(
+      Math.min(log.indexOf('end:alpha'), log.indexOf('end:beta'), log.indexOf('end:gamma')),
+    );
+  });
+
+  it('tiene strettamente sequenziali i tool che non sono read-only allow, e il prefisso parallelo finisce prima', async () => {
+    const log: string[] = [];
+    const a = delayedTool('alpha', 40, log, { tier: 1 });
+    const b = delayedTool('beta', 40, log, { tier: 1 });
+    // `todo` is a mutating context tool: allow, but must not join the parallel run.
+    const write = delayedTool('todo', 20, log, { effect: 'context', rerunnable: true, tier: 0 });
+    const h = harness({
+      provider: scriptedProvider({ chat: [calls('alpha', 'beta', 'todo'), reply('ok')] }),
+      tools: [a.tool, b.tool, write.tool],
+      decls: [a.decl, b.decl, write.decl],
+    });
+
+    const result = await runRounds(h.scope);
+
+    expect(result.stopped).toBe('answered');
+    expect(resultsOf(h, ['c0', 'c1', 'c2'])).toEqual(['res-alpha', 'res-beta', 'res-todo']);
+    expect(log.indexOf('start:todo')).toBeGreaterThan(log.indexOf('end:alpha'));
+    expect(log.indexOf('start:todo')).toBeGreaterThan(log.indexOf('end:beta'));
+  });
+
+  it('dopo un write sequenziale riprende il parallelo sul run contiguo successivo', async () => {
+    const log: string[] = [];
+    const write = delayedTool('todo', 15, log, { effect: 'context', rerunnable: true, tier: 0 });
+    const a = delayedTool('alpha', 40, log, { tier: 1 });
+    const b = delayedTool('beta', 40, log, { tier: 1 });
+    const h = harness({
+      provider: scriptedProvider({ chat: [calls('todo', 'alpha', 'beta'), reply('ok')] }),
+      tools: [write.tool, a.tool, b.tool],
+      decls: [write.decl, a.decl, b.decl],
+    });
+
+    await runRounds(h.scope);
+
+    expect(resultsOf(h, ['c0', 'c1', 'c2'])).toEqual(['res-todo', 'res-alpha', 'res-beta']);
+    expect(Math.max(log.indexOf('start:alpha'), log.indexOf('start:beta'))).toBeLessThan(
+      Math.min(log.indexOf('end:alpha'), log.indexOf('end:beta')),
+    );
+    expect(log.indexOf('start:alpha')).toBeGreaterThan(log.indexOf('end:todo'));
   });
 });

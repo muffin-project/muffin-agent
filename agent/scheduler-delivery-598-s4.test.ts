@@ -11,7 +11,12 @@ import type { CapabilityDecl } from '../core/policy/types.js';
 import { Delega } from '../core/runtime/delega.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, JobStore } from '../core/scheduler/jobs.js';
-import { type JobOutcome, Scheduler, type SchedulerEvent } from '../core/scheduler/scheduler.js';
+import {
+  type Deliver,
+  type JobOutcome,
+  Scheduler,
+  type SchedulerEvent,
+} from '../core/scheduler/scheduler.js';
 import { SessionStore } from '../core/session/store.js';
 import { DELIVERED } from '../core/surface/types.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
@@ -91,7 +96,7 @@ function drive(
   w: ReturnType<typeof stubWorld>,
   runJob: (job: Job) => Promise<JobOutcome>,
   events: SchedulerEvent[],
-  deliver: ReturnType<typeof vi.fn>,
+  deliver: Deliver,
   recorded: Array<[string, string]>,
 ) {
   // Lo stub rivendica l'occorrenza come `makeJobRunner` fa in produzione
@@ -183,7 +188,7 @@ describe('#598 S4 · il ramo di consegna (stub runJob, store veri)', () => {
     sched.tick();
     await flush();
 
-    expect(deliver).toHaveBeenCalledWith('cli', 'il brief');
+    expect(deliver).toHaveBeenCalledWith('cli', 'il brief', { id: 'turn-s4-default' });
     expect(must(w.store.get(job.id)).lastRunAt).not.toBeNull();
     const fire = must(w.fires.get(job.id, job.nextFireAt.toISOString()));
     expect(fire.silent).toBe(false);
@@ -214,7 +219,9 @@ describe('#598 S4 · il ramo di consegna (stub runJob, store veri)', () => {
     sched.tick();
     await flush();
 
-    expect(deliver).toHaveBeenCalledWith('cli', 'In coda per te: "probe.act" — conferma?');
+    expect(deliver).toHaveBeenCalledWith('cli', 'In coda per te: "probe.act" — conferma?', {
+      id: 'turn-s4-ask',
+    });
     expect(must(w.store.get(job.id)).lastRunAt).not.toBeNull();
     // La domanda non è un successo ordinario: nessuna ricevuta silenziosa.
     expect(must(w.fires.get(job.id, job.nextFireAt.toISOString())).silent).toBe(false);
@@ -236,7 +243,7 @@ describe('#598 S4 · il ramo di consegna (stub runJob, store veri)', () => {
     sched.tick();
     await flush();
 
-    expect(deliver).toHaveBeenCalledWith('cli', 'il provider non risponde');
+    expect(deliver).toHaveBeenCalledWith('cli', 'il provider non risponde', { id: 'turn-s4-err' });
   });
 
   it('silent + testo vuoto → il ramo del silenzio preesistente, senza ricevuta S4', async () => {

@@ -1,5 +1,9 @@
 import OpenAI, { APIConnectionError, APIError } from 'openai';
-import type { ChatGPTModel } from '../../core/config/chatgpt-oauth.js';
+import {
+  type ChatGPTModel,
+  ChatGPTModelCatalogUnavailable,
+  ChatGPTReauthenticationRequired,
+} from '../../core/config/chatgpt-oauth.js';
 import { isThinkingEffort } from '../../core/config/thinking.js';
 import { compileForOpenAI } from './compile.js';
 import {
@@ -18,11 +22,11 @@ import {
   type ProviderMessageMetadata,
   ProviderStreamError,
   parseRetryAfterMs,
-  type StreamEvent,
   type ToolSpec,
 } from './types.js';
 
 const BASE_URL = 'https://api.openai.com/v1';
+const PLAN_USAGE_LIMIT_CODE = 'subscription_sharing_usage_limit_exceeded';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const UNKNOWN_REASONING_CAPABILITIES = {
   support: 'unknown',
@@ -34,7 +38,11 @@ const UNKNOWN_REASONING_CAPABILITIES = {
 export type ChatGPTConnection = {
   accessToken(signal?: AbortSignal): Promise<string>;
   listModels(signal?: AbortSignal): Promise<ChatGPTModel[]>;
+  /** Optional: remember a plan usage-limit refusal until a reply succeeds. */
+  recordPlanUsage?(limited: boolean): Promise<void>;
 };
+
+type HostedSearchHit = { title: string; url: string; snippet: string };
 
 export type ChatGPTProviderOptions = {
   fetch?: typeof fetch;
@@ -81,11 +89,29 @@ export class OpenAIChatGPTProvider implements Provider {
     let model: ChatGPTModel | undefined;
     try {
       model = await this.findModel(call.model, call.signal);
-    } catch {
+    } catch (error) {
       if (call.signal?.aborted)
         throw new ProviderError('aborted', false, undefined, 'transport', undefined, false, {
           receivedAnyEvent: false,
         });
+      if (error instanceof ChatGPTReauthenticationRequired) throw reauthenticationError(error);
+      if (error instanceof ChatGPTModelCatalogUnavailable) {
+        // The chain can try a fall-back provider. With no usable fallback,
+        // stop the turn instead of repeatedly fetching the same metadata.
+        throw new ProviderError(
+          'ChatGPT model catalog is temporarily unavailable',
+          false,
+          error.status,
+          'transport',
+          undefined,
+          false,
+          {
+            ...(error.status === undefined ? { connection: true } : {}),
+            reasoningCatalogUnavailable: true,
+            receivedAnyEvent: false,
+          },
+        );
+      }
       return {
         requested: request,
         status: 'unsupported',
@@ -141,58 +167,145 @@ export class OpenAIChatGPTProvider implements Provider {
 
   async chat(call: ChatCall): Promise<ChatResult> {
     try {
-      for await (const event of this.run(call)) {
-        if (event.type === 'done') return event.result;
-      }
+      const { response, refusal, firstTextMs } = await this.complete(call);
+      const result = resultFromResponse(
+        response,
+        refusal,
+        new Set((call.tools ?? []).map((tool) => tool.name)),
+      );
+      await this.notePlanUsage(false);
+      return firstTextMs === undefined ? result : { ...result, firstTextMs };
     } catch (error) {
-      // This adapter has no non-streaming route. An unfinished SSE is a
-      // failed chat invocation: let the loop's persisted transport budget
-      // retry it, without publishing partial text or executing partial tools.
+      if (error instanceof ProviderError && error.details?.quota === 'chatgpt-plan')
+        await this.notePlanUsage(true);
+      // Incomplete SSE must not expose partial text or local tool calls.
       if (error instanceof ProviderStreamError)
         throw new ProviderError(error.message, true, undefined, 'transport');
       throw error;
     }
-    throw new ProviderError('Responses stream ended without a completed result', true);
   }
 
-  // No public chatStream: the loop's non-stream fallback would issue a second
-  // SSE request on this streaming-only route. chat() consumes exactly one SSE.
+  /** Called only by the selected search backend after ordinary query authorization. */
+  async searchWeb(
+    model: string,
+    query: string,
+    signal: AbortSignal,
+    options: { maxResults?: number | undefined; beforeSend?: () => void } = {},
+  ): Promise<HostedSearchHit[]> {
+    try {
+      const { response, refusal } = await this.complete(
+        {
+          model,
+          system: [
+            {
+              type: 'text',
+              text: 'Use hosted web search for the supplied query. Return a brief answer with citations to the sources found.',
+            },
+          ],
+          messages: [{ role: 'user', origin: 'owner', content: [{ type: 'text', text: query }] }],
+          // The plan API has no remote output-token control. The caller supplies the deadline.
+          maxOutputTokens: 0,
+          stream: false,
+          signal,
+        },
+        options,
+      );
+      if (
+        refusal ||
+        !response.output.some(
+          (item) => item.type === 'web_search_call' && item.status === 'completed',
+        )
+      ) {
+        throw new ProviderError('ChatGPT returned no completed web search', false);
+      }
+      return webCitations(response, options.maxResults ?? 5);
+    } catch (error) {
+      // A plan-limit refusal keeps its quota classification for the owner.
+      if (error instanceof ProviderError && error.details?.quota === 'chatgpt-plan') {
+        await this.notePlanUsage(true);
+        throw error;
+      }
+      // The server may already have performed a search when transport or
+      // parsing fails. An automatic retry could charge the connected plan again.
+      const detail =
+        error instanceof ProviderError || error instanceof ProviderStreamError
+          ? error.message
+          : 'ChatGPT returned an unreadable web search result';
+      throw new ProviderError(detail, false);
+    }
+  }
 
-  private async *run(call: ChatCall): AsyncIterable<StreamEvent> {
+  /** Diagnostics only: failing to record must not change the turn's outcome. */
+  private async notePlanUsage(limited: boolean): Promise<void> {
+    try {
+      await this.connection.recordPlanUsage?.(limited);
+    } catch {
+      // The reply or the original error is what the caller needs.
+    }
+  }
+
+  // No public chatStream: the loop's non-stream fallback would issue another
+  // request on this streaming-only route. Both operations require a terminal.
+  private async complete(
+    call: ChatCall,
+    hostedSearch?: { beforeSend?: () => void },
+  ): Promise<{
+    response: OpenAI.Responses.Response;
+    refusal: boolean;
+    firstTextMs: number | undefined;
+  }> {
     if (call.signal?.aborted)
       throw new ProviderError('aborted', false, undefined, 'transport', undefined, false, {
         receivedAnyEvent: false,
       });
     const params = await this.requestBody(call);
+    if (hostedSearch) {
+      params.tools = [{ type: 'web_search', external_web_access: true }];
+      params.tool_choice = 'auto';
+    }
 
     let receivedAnyEvent = false;
     let terminal: OpenAI.Responses.Response | undefined;
     let refusal = false;
-    const toolItems = new Map<number, { id?: string; callId?: string; name?: string }>();
+    let firstTextMs: number | undefined;
     const completedOutputItems = new Map<number, OpenAI.Responses.ResponseOutputItem>();
     const allowedTools = new Set((call.tools ?? []).map((tool) => tool.name));
 
     let accessToken: string;
     try {
       accessToken = await this.connection.accessToken(call.signal);
-    } catch {
+    } catch (error) {
       if (call.signal?.aborted)
         throw new ProviderError('aborted', false, undefined, 'transport', undefined, false, {
           receivedAnyEvent: false,
         });
+      if (error instanceof ChatGPTReauthenticationRequired) throw reauthenticationError(error);
       // Credential acquisition is not an inference-stream failure. Preserve
       // its non-retryable boundary without exposing OAuth error details.
-      throw new ProviderError('ChatGPT access token unavailable', false);
+      throw new ProviderError(
+        'ChatGPT access token unavailable',
+        false,
+        undefined,
+        'transport',
+        undefined,
+        false,
+        {
+          credentials: 'unavailable',
+        },
+      );
     }
 
     try {
       call.signal?.throwIfAborted();
+      hostedSearch?.beforeSend?.();
       const client = new OpenAI({
         apiKey: accessToken,
         baseURL: BASE_URL,
         maxRetries: 0,
+        fetchOptions: { redirect: 'error' },
         ...(this.options.fetch === undefined ? {} : { fetch: this.options.fetch }),
       });
+      const requestStartedAt = performance.now();
       const stream = await client.responses.create(
         params,
         call.signal ? { signal: call.signal } : {},
@@ -209,11 +322,11 @@ export class OpenAIChatGPTProvider implements Provider {
         receivedAnyEvent = true;
         switch (event.type) {
           case 'response.output_text.delta':
-            yield { type: 'text_delta', text: event.delta };
-            break;
           case 'response.refusal.delta':
-            refusal = true;
-            yield { type: 'text_delta', text: event.delta };
+            if (event.type === 'response.refusal.delta') refusal = true;
+            if (firstTextMs === undefined && event.delta.trim() !== '') {
+              firstTextMs = Math.round(performance.now() - requestStartedAt);
+            }
             break;
           case 'response.output_item.added':
           case 'response.output_item.done': {
@@ -236,34 +349,11 @@ export class OpenAIChatGPTProvider implements Provider {
               completedOutputItems.set(event.output_index, item);
             }
             if (item.type === 'function_call') {
-              const index = event.output_index;
-              const current = toolItems.get(index) ?? {};
-              if (item.id !== undefined) current.id = item.id;
-              current.callId = item.call_id;
-              current.name = responseToolName(item, allowedTools);
-              toolItems.set(index, current);
-              if (event.type === 'response.output_item.added') {
-                yield {
-                  type: 'tool_call_delta',
-                  index,
-                  ...(current.callId ? { id: current.callId } : {}),
-                  ...(current.name ? { name: current.name } : {}),
-                };
+              if (hostedSearch) {
+                throw new ProviderError('ChatGPT returned an unexpected web search item', false);
               }
+              responseToolName(item, allowedTools);
             }
-            break;
-          }
-          case 'response.function_call_arguments.delta': {
-            const index = event.output_index;
-            const current = toolItems.get(index) ?? {};
-            toolItems.set(index, current);
-            yield {
-              type: 'tool_call_delta',
-              index,
-              ...(current.callId ? { id: current.callId } : {}),
-              ...(current.name ? { name: current.name } : {}),
-              argsDelta: event.delta,
-            };
             break;
           }
           case 'response.failed':
@@ -337,8 +427,7 @@ export class OpenAIChatGPTProvider implements Provider {
               .map(([, item]) => item),
           }
         : terminal;
-    const result = resultFromResponse(resultResponse, refusal, allowedTools);
-    yield { type: 'done', result };
+    return { response: resultResponse, refusal, firstTextMs };
   }
 
   private async requestBody(
@@ -370,6 +459,12 @@ export class OpenAIChatGPTProvider implements Provider {
         : {}),
     };
   }
+}
+
+function reauthenticationError(error: ChatGPTReauthenticationRequired): ProviderError {
+  return new ProviderError(error.message, false, undefined, 'transport', undefined, false, {
+    reauthentication: 'chatgpt',
+  });
 }
 
 function textOnly(block: ContentBlock, label: string): string {
@@ -641,6 +736,29 @@ function resultFromResponse(
   };
 }
 
+function webCitations(response: OpenAI.Responses.Response, maxResults: number): HostedSearchHit[] {
+  const hits = new Map<string, HostedSearchHit>();
+  for (const item of response.output) {
+    if (item.type === 'reasoning' || item.type === 'web_search_call') continue;
+    if (item.type !== 'message' || item.status !== 'completed') {
+      throw new ProviderError('ChatGPT returned an unexpected web search item', false);
+    }
+    for (const part of item.content) {
+      if (part.type === 'refusal') throw new ProviderError('ChatGPT refused the web search', false);
+      if (part.type !== 'output_text') continue;
+      for (const citation of part.annotations) {
+        if (citation.type !== 'url_citation' || typeof citation.title !== 'string') continue;
+        const url = URL.parse(citation.url);
+        if (!url || (url.protocol !== 'https:' && url.protocol !== 'http:')) continue;
+        if (url.username || url.password || hits.has(url.href) || hits.size >= maxResults) continue;
+        const title = citation.title.trim().slice(0, 300);
+        hits.set(url.href, { title: title || url.hostname, url: url.href, snippet: '' });
+      }
+    }
+  }
+  return [...hits.values()];
+}
+
 function responseFailure(error: unknown, requestId: string | undefined): ProviderError {
   const detail =
     error !== null && typeof error === 'object' ? (error as { code?: unknown }) : undefined;
@@ -648,33 +766,81 @@ function responseFailure(error: unknown, requestId: string | undefined): Provide
   const code = /^[a-zA-Z0-9_.-]{1,80}$/.test(rawCode) ? rawCode : 'unknown_error';
   const safeRequestId =
     requestId !== undefined && /^[a-zA-Z0-9_-]{1,100}$/.test(requestId) ? requestId : undefined;
+  const message = `ChatGPT Responses failed (${code})${safeRequestId ? ` [${safeRequestId}]` : ''}`;
+  if (code === PLAN_USAGE_LIMIT_CODE) {
+    const retryAt = declaredResetAt(detail);
+    return new ProviderError(message, false, undefined, 'transport', undefined, false, {
+      quota: 'chatgpt-plan',
+      ...(retryAt === undefined ? {} : { retryAt }),
+    });
+  }
   const retryable =
     /^(rate_limit_exceeded|server_error|temporarily_unavailable|timeout|internal_error)$/i.test(
       code,
     );
-  return new ProviderError(
-    `ChatGPT Responses failed (${code})${safeRequestId ? ` [${safeRequestId}]` : ''}`,
-    retryable,
-  );
+  return new ProviderError(message, retryable);
+}
+
+/**
+ * The reset instant a usage-limit body declares, in epoch ms. Codex-style
+ * bodies carry `resets_at` (epoch seconds) or `resets_in_seconds`; anything
+ * else, or a value that is not a plausible future instant, is undeclared.
+ */
+export function declaredResetAt(body: unknown, now = Date.now()): number | undefined {
+  if (body === null || typeof body !== 'object') return undefined;
+  const record = body as { resets_at?: unknown; resets_in_seconds?: unknown; error?: unknown };
+  if (typeof record.resets_at === 'number' && Number.isFinite(record.resets_at)) {
+    const at = record.resets_at * 1000;
+    return at > now ? at : undefined;
+  }
+  if (
+    typeof record.resets_in_seconds === 'number' &&
+    Number.isFinite(record.resets_in_seconds) &&
+    record.resets_in_seconds > 0
+  ) {
+    return now + record.resets_in_seconds * 1000;
+  }
+  if (record.error !== undefined && record.error !== body)
+    return declaredResetAt(record.error, now);
+  return undefined;
 }
 
 function apiProviderError(error: APIError): ProviderError {
   const status = error.status;
+  const requestId =
+    error.requestID && /^[a-zA-Z0-9_-]{1,100}$/.test(error.requestID) ? error.requestID : undefined;
+  // The plan limit arrives either as HTTP 429 or inside an already open
+  // stream, where the SDK raises an APIError with no status. Both are the
+  // same quota, and neither is helped by retrying soon.
+  if ((status === 429 || status === undefined) && error.code === PLAN_USAGE_LIMIT_CODE) {
+    const retryAt = declaredResetAt(error.error);
+    return new ProviderError(
+      'ChatGPT plan usage limit exceeded',
+      false,
+      status,
+      'transport',
+      undefined,
+      false,
+      {
+        quota: 'chatgpt-plan',
+        ...(requestId === undefined ? {} : { requestId }),
+        ...(retryAt === undefined ? {} : { retryAt }),
+      },
+    );
+  }
   const retryable =
     error instanceof APIConnectionError ||
     status === 408 ||
     status === 409 ||
     status === 429 ||
     (status !== undefined && status >= 500);
-  const requestId =
-    error.requestID && /^[a-zA-Z0-9_-]{1,100}$/.test(error.requestID)
-      ? ` [${error.requestID}]`
-      : '';
   return new ProviderError(
-    `ChatGPT Responses HTTP request failed${status === undefined ? '' : ` (${status})`}${requestId}`,
+    `ChatGPT Responses HTTP request failed${status === undefined ? '' : ` (${status})`}${requestId ? ` [${requestId}]` : ''}`,
     retryable,
     status,
     'transport',
     parseRetryAfterMs(error.headers),
+    false,
+    error instanceof APIConnectionError ? { connection: true } : undefined,
   );
 }

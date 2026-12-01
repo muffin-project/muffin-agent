@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { assicuraVoce } from '../core/audio/trascrivi.js';
+import { rememberKeyProfile } from '../core/config/auth-profile.js';
 import {
   ConfigError,
   loadConfig,
@@ -17,16 +17,25 @@ import {
 import { ALL_API_KEY_NAMES, LEGACY_API_KEY_NAME } from '../core/config/providers.js';
 import { checkTemporalWindow, EVERY_INSTANT, normaliseDate } from '../core/memory/recall.js';
 import type { TrustTier } from '../core/policy/types.js';
-import { buildHardenPlan, formatHardenPlan } from '../core/rot/harden.js';
-import { seal, verify } from '../core/rot/verify.js';
+import { verify } from '../core/rot/verify.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { cmdAdopt } from './adopt.js';
-import { cmdBackup, cmdRestore } from './backup.js';
-import { cmdChatGPT } from './chatgpt.js';
-import { allHelp, canonicalCommand, completion, primaryHelp } from './command-surface.js';
-import { cmdConfig } from './config.js';
+import { AUTH_USAGE, cmdAuth } from './auth.js';
+import { BACKUP_USAGE, cmdBackup, cmdRestore } from './backup.js';
+import { CHATGPT_USAGE, cmdChatGPT } from './chatgpt.js';
+import {
+  allHelp,
+  canonicalCommand,
+  commandHelp,
+  commandSpec,
+  completion,
+  primaryHelp,
+  wantsHelp,
+} from './command-surface.js';
+import { CONFIG_USAGE, cmdConfig } from './config.js';
 import { formatReport, runDoctor } from './doctor.js';
-import { cmdEffects } from './effects.js';
+import { cmdEffects, EFFECTS_USAGE } from './effects.js';
+import { cmdFallback, FALLBACK_USAGE } from './fallback.js';
 import {
   cmdGatewayInstall,
   cmdGatewayRestart,
@@ -35,6 +44,7 @@ import {
   cmdGatewayStatus,
   cmdGatewayStop,
   cmdGatewayTurn,
+  cmdGatewayUnlock,
   GATEWAY_USAGE,
 } from './gateway.js';
 import {
@@ -44,14 +54,16 @@ import {
   resolveLocalHome,
   runInit,
 } from './init.js';
+import { acquireInitCredential } from './init-auth.js';
 import { cmdJobsAdd, cmdJobsCap, cmdJobsList, cmdJobsRemove, JOBS_USAGE } from './jobs.js';
-import { cmdJudgments } from './judgments.js';
+import { cmdJudgments, JUDGMENTS_USAGE } from './judgments.js';
 import { cmdMcpAdd, cmdMcpList, cmdMcpRemove, MCP_USAGE } from './mcp.js';
 import {
   cmdMemoryCheck,
   cmdMemoryExtract,
   cmdMemoryPin,
   cmdMemoryProposals,
+  cmdMemoryRepairTaint,
   cmdMemoryReview,
   cmdMemoryReviewKeep,
   cmdMemorySearch,
@@ -60,8 +72,8 @@ import {
   cmdMemoryWhy,
   MEMORY_USAGE,
 } from './memory.js';
-import { cmdModel } from './model.js';
-import { cmdObserve } from './observe.js';
+import { cmdModel, MODEL_USAGE } from './model.js';
+import { cmdObserve, OBSERVE_USAGE } from './observe.js';
 import {
   askLocalOrApi,
   askModelChoice,
@@ -75,16 +87,20 @@ import {
   localModelChoices,
   looksLikeTelegramToken,
   type ModelChoiceReason,
+  OPENROUTER_BASE_URL,
   OPENROUTER_MODEL_FAMILIES,
   probeLocalRuntime,
 } from './onboarding.js';
-import { cmdOrientamento } from './orientamento.js';
+import { probeSavedRoute } from './openrouter-connect.js';
+import { cmdOrientamento, ORIENTAMENTO_USAGE } from './orientamento.js';
 import { cmdProgetto } from './progetto.js';
 import { promptLine, promptSecret, resolveSecretInput, secretStoreHint } from './prompt.js';
 import { cmdPromptShow, cmdPromptVersion, PROMPT_USAGE } from './prompt-show.js';
 import { runRepl } from './repl.js';
+import { rotMigrateUsage, runRotMigrate } from './rot-migrate.js';
 import { runHeadless } from './run.js';
 import { cmdSearch } from './search-setup.js';
+import { cmdStatus, STATUS_USAGE } from './status.js';
 import {
   cmdSurfaceDefault,
   cmdSurfaceDisable,
@@ -94,10 +110,10 @@ import {
 } from './surface.js';
 import { formatSpan, formatTurn, readSpans } from './trace.js';
 import { styleFor } from './ui.js';
-import { cmdUndo } from './undo.js';
-import { cmdUpdate, describeBuild } from './update.js';
+import { cmdUndo, UNDO_USAGE } from './undo.js';
+import { cmdUpdate, describeBuild, UPDATE_USAGE } from './update.js';
 import { cmdVaultAdd, cmdVaultCheck, cmdVaultLs, cmdVaultReindex, VAULT_USAGE } from './vault.js';
-import { cmdWorkspace } from './workspace.js';
+import { cmdWorkspace, WORKSPACE_USAGE } from './workspace.js';
 
 /**
  * Entry point.
@@ -178,6 +194,72 @@ function streamOverride(argv: string[]): boolean | undefined {
   return undefined;
 }
 
+/**
+ * What `muffin <command> --help` prints under the summary. A command's own
+ * usage text where it already has one (the same constant its error path
+ * prints), a short one here for the commands that only ever parsed flags.
+ * A command missing from this map still gets a page, built from its
+ * subcommands in `COMMANDS`.
+ */
+const COMMAND_USAGE: Readonly<Record<string, string>> = {
+  init: `uso:
+  muffin init                          configurazione guidata (su terminale)
+  muffin init --provider <anthropic|openai-compat> [--base-url URL] [--model M] [--light-model M]
+  muffin init --local <dir>            una seconda Home usa e getta per provare un'installazione nuova
+  muffin init --force                  ricopia i file di serie mancanti; non tocca mai config.json
+La chiave si incolla al prompt nascosto o arriva da stdin, mai da un argomento.`,
+  auth: AUTH_USAGE,
+  chatgpt: CHATGPT_USAGE,
+  model: MODEL_USAGE,
+  fallback: FALLBACK_USAGE,
+  workspace: WORKSPACE_USAGE,
+  surface: SURFACE_USAGE,
+  search: `uso:
+  muffin search                 com'è configurata la ricerca web
+  muffin search <motore>        la accende (chatgpt, tavily, keenable); la chiave si chiede al terminale
+  muffin search off             la spegne`,
+  run: `uso: muffin run [--session ID] [--json] [--timeout SECONDI] [--image FILE]... <obiettivo>
+Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va dopo «--».`,
+  update: UPDATE_USAGE,
+  status: STATUS_USAGE,
+  doctor: `uso: muffin doctor [--online] [--json]
+  --online   prova anche i collegamenti ai provider (una chiamata minima ciascuno)
+  --json     il rapporto completo per uno script
+Per un riassunto di poche righe: muffin status`,
+  config: CONFIG_USAGE,
+  adopt: `uso: muffin adopt [<percorso>... | --tutto]
+  senza argomenti mostra cosa si può adottare; non copia niente.`,
+  backup: BACKUP_USAGE,
+  restore: BACKUP_USAGE,
+  uninstall: 'uso: muffin uninstall [--yes]   rimuove la Home dopo conferma',
+  memory: MEMORY_USAGE,
+  vault: VAULT_USAGE,
+  mcp: MCP_USAGE,
+  jobs: JOBS_USAGE,
+  gateway: GATEWAY_USAGE,
+  observe: OBSERVE_USAGE,
+  prompt: PROMPT_USAGE,
+  secret: 'uso: muffin secret set NOME   (valore da stdin, o al prompt nascosto su un terminale)',
+  trace:
+    'uso: muffin trace tail [-n N] [--errors] [--json] | muffin trace grep PATTERN | muffin trace turn <id>',
+  resume: 'uso: muffin resume <turn-id> [--json]',
+  undo: UNDO_USAGE,
+  orientamento: ORIENTAMENTO_USAGE,
+  effects: EFFECTS_USAGE,
+  judgments: JUDGMENTS_USAGE,
+  completion: 'uso: muffin completion <bash|zsh|fish>',
+  repl: 'uso: muffin repl [--stream|--no-stream] [--debug]',
+};
+
+function usageFor(command: string, home: string): string | undefined {
+  if (command === 'rot') {
+    return `uso:
+  muffin rot verify             confronta rot/ con il manifest (diagnostica, non un incidente)
+${rotMigrateUsage(home)}`;
+  }
+  return COMMAND_USAGE[command];
+}
+
 async function main(rawArgv: string[]): Promise<number> {
   loadDotenvIfPresent();
   // Stripped before the switch below, not parsed per-branch, so reading them
@@ -194,6 +276,13 @@ async function main(rawArgv: string[]): Promise<number> {
   // only ever sees canonical command names. `typed` itself is undefined for a
   // bare `muffin`, which must not become the string "undefined" in a lookup.
   const command = typed !== undefined ? canonicalCommand(typed) : typed;
+  // `--help` is answered here, once, for every known command — before the
+  // command runs. Several parsed their flags strictly and died on it
+  // ("Unknown option '--help'"); one (`adopt`) ignored it and *acted*.
+  if (command !== undefined && command !== 'help' && commandSpec(command) && wantsHelp(rest)) {
+    process.stdout.write(commandHelp(command, usageFor(command, paths().home)) ?? primaryHelp());
+    return 0;
+  }
   switch (command) {
     case 'run':
       return cmdRun(rest);
@@ -212,6 +301,12 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdProgetto(paths().home, rest);
     case 'chatgpt':
       return cmdChatGPT(paths().home, rest, { out: (line) => process.stdout.write(`${line}\n`) });
+    case 'auth':
+      return cmdAuth(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+        ssh: Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY),
+        stdinIsTTY: isatty(0),
+      });
     case 'model': {
       const style = styleFor(process.stdout);
       process.stdout.write(`${style.header('muffin model')}\n`);
@@ -220,6 +315,10 @@ async function main(rawArgv: string[]): Promise<number> {
         interactive: isatty(0),
       });
     }
+    case 'fallback':
+      return cmdFallback(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+      });
     case 'search':
       // `readKey` legge stdin **solo** quando un motore e' stato nominato: senza
       // questa pigrizia, `muffin search` da solo si bloccherebbe su un
@@ -253,6 +352,11 @@ async function main(rawArgv: string[]): Promise<number> {
               chiediConferma: (domanda: string) => promptLine(domanda),
             }
           : {}),
+      });
+    case 'status':
+      return cmdStatus(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+        version: readOwnVersion(),
       });
     case 'doctor':
       return cmdDoctor(rest);
@@ -317,9 +421,20 @@ async function main(rawArgv: string[]): Promise<number> {
       process.stdout.write(script);
       return 0;
     }
-    case 'help':
+    case 'help': {
+      const topic = rest.find((a) => !a.startsWith('-'));
+      if (topic !== undefined) {
+        const page = commandHelp(topic, usageFor(canonicalCommand(topic), paths().home));
+        if (page === null) {
+          process.stderr.write(`comando sconosciuto: ${topic}\n\n${primaryHelp()}`);
+          return 78;
+        }
+        process.stdout.write(page);
+        return 0;
+      }
       process.stdout.write(rest.includes('--all') ? allHelp() : primaryHelp());
       return 0;
+    }
     case undefined: {
       // Bare `muffin` opens the REPL — but on a first run there is no config to
       // open it with. Detect that and route into setup instead of failing with a
@@ -430,6 +545,14 @@ async function cmdInit(argv: string[]): Promise<number> {
     },
     allowPositionals: true,
   });
+
+  if (values.hardened) {
+    process.stderr.write(
+      'The --hardened option is retired. Use `muffin init` for a personal install, ' +
+        'or `muffin doctor` to inspect OS hardening on an existing install.\n',
+    );
+    return 78;
+  }
 
   if (!values.local && positionals.length > 0) {
     process.stderr.write(
@@ -603,9 +726,26 @@ async function cmdInit(argv: string[]): Promise<number> {
     if (probe.available) localRuntime = await askLocalOrApi(probe);
   }
 
+  let openRouterOAuth = false;
   if (!localRuntime && !apiKey && !stored && process.stdin.isTTY) {
-    process.stderr.write(keyHint(providerFlag, values['base-url']));
-    apiKey = await promptSecret('Chiave API (nascosta — incollala, o invio per saltare): ');
+    const baseFlag = values['base-url'];
+    const offerOAuth =
+      providerFlag !== 'anthropic' && (baseFlag === undefined || baseFlag === OPENROUTER_BASE_URL);
+    if (!offerOAuth) {
+      process.stderr.write(keyHint(providerFlag, baseFlag));
+      apiKey = await promptSecret('Chiave API (nascosta — invio vuoto chiede conferma): ');
+    } else {
+      const acquired = await acquireInitCredential({
+        stderr: (text) => process.stderr.write(text),
+        ssh: Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY),
+        stdinIsTTY: true,
+      });
+      if (acquired.kind === 'cancelled') return 1;
+      if (acquired.kind === 'key') {
+        apiKey = acquired.apiKey;
+        openRouterOAuth = acquired.method === 'oauth-pkce';
+      }
+    }
   }
 
   // A local runtime needs no key from the owner, but `readSecret` at boot
@@ -650,8 +790,16 @@ async function cmdInit(argv: string[]): Promise<number> {
         baseUrl: localRuntime.baseUrl,
         reason: 'local' as const,
       }
-    : chooseProvider(providerFlag, keyForInference, values['base-url']);
-  process.stderr.write(describeProviderChoice(choice, keyForInference));
+    : openRouterOAuth
+      ? {
+          provider: 'openai-compat' as const,
+          baseUrl: OPENROUTER_BASE_URL,
+          reason: 'oauth' as const,
+        }
+      : chooseProvider(providerFlag, keyForInference, values['base-url']);
+  process.stderr.write(
+    describeProviderChoice(choice, openRouterOAuth ? undefined : keyForInference),
+  );
 
   // Modello (owner, verbatim: "chiedere che modello si vuole usare") — asked
   // only when nothing already names one, and only on a TTY; headless keeps
@@ -699,12 +847,14 @@ async function cmdInit(argv: string[]): Promise<number> {
   } catch {
     priorProvider = undefined;
   }
-  const effProvider = providerFlag ?? priorProvider?.kind ?? choice.provider;
-  const effBaseUrl = values['base-url'] ?? priorProvider?.baseUrl ?? choice.baseUrl;
+  const effProvider =
+    providerFlag ?? (openRouterOAuth ? choice.provider : (priorProvider?.kind ?? choice.provider));
+  const effBaseUrl =
+    values['base-url'] ??
+    (openRouterOAuth ? choice.baseUrl : (priorProvider?.baseUrl ?? choice.baseUrl));
   let steps: InitStep[];
   try {
     steps = runInit({
-      ...(values.hardened ? { hardened: true } : {}),
       ...(values.force ? { force: true } : {}),
       provider: effProvider,
       ...(effBaseUrl ? { baseUrl: effBaseUrl } : {}),
@@ -737,17 +887,20 @@ async function cmdInit(argv: string[]): Promise<number> {
     return 1;
   }
 
-  // Il fallback vocale, assicurato una volta sola e mai a sorpresa: solo se
-  // una superficie vocale è accesa (una CLI sola non scarica 142 MiB per
-  // niente), e senza far fallire l'init se la rete non c'è — il rimedio
-  // rumoroso a runtime resta l'ultima spiaggia.
-  try {
-    const riga = await assicuraVoce(home, loadConfig(home));
-    if (riga !== null) process.stderr.write(`${riga}\n`);
-  } catch (error) {
-    process.stderr.write(
-      `voce: controllo modello whisper saltato (${error instanceof Error ? error.message : String(error)})\n`,
-    );
+  if (openRouterOAuth) {
+    rememberKeyProfile(home, {
+      id: 'default',
+      provider: 'openrouter',
+      method: 'oauth-pkce',
+      secretName: 'openrouter_api_key',
+    });
+    const probeCode = await probeSavedRoute(home, (line) => process.stderr.write(`${line}\n`));
+    if (probeCode !== 0) {
+      process.stderr.write(
+        'La chiave è salvata. Riprova la prova con `muffin doctor --online` senza ripetere il login.\n',
+      );
+      return 1;
+    }
   }
 
   if (values.local) {
@@ -841,6 +994,11 @@ async function cmdUninstall(argv: string[]): Promise<number> {
       'Removing local credentials does not revoke ChatGPT access. Disconnect Muffin in ChatGPT Settings, or run `muffin chatgpt logout` before uninstalling.\n',
     );
   }
+  if (existsSync(join(home, 'secrets', 'xai_oauth'))) {
+    process.stderr.write(
+      'Removing local credentials does not revoke the xAI login. Run `muffin auth logout xai` before uninstalling.\n',
+    );
+  }
   // Deleting keys and memory is not something a pipe should trigger by accident.
   if (!values.yes) {
     const answer = await promptLine(
@@ -908,7 +1066,7 @@ async function cmdDoctor(argv: string[]): Promise<number> {
   return report.exitCode;
 }
 
-function cmdRot(argv: string[]): number {
+async function cmdRot(argv: string[]): Promise<number> {
   const [sub] = argv;
   let mode: 'hardened' | 'single-user' = 'single-user';
   try {
@@ -921,63 +1079,38 @@ function cmdRot(argv: string[]): number {
   if (sub === 'verify') {
     const outcome = verify(paths().home, mode);
     if (outcome.ok) {
-      process.stdout.write(
-        `root of trust intact: ${outcome.fileCount} files, mode ${outcome.mode}\n`,
-      );
+      process.stdout.write(`rot/: ${outcome.fileCount} files, mode ${outcome.mode}\n`);
       return 0;
     }
-    process.stderr.write(
-      `root of trust diverged (${outcome.reason}):\n` +
+    process.stdout.write(
+      `rot/ diagnostic (${outcome.reason}), mode ${outcome.mode} — not an incident (ADR-0108):\n` +
         outcome.diverged.map((f) => `  ${f}\n`).join('') +
-        `→ ${outcome.remedy}\n`,
+        'Edits take effect without a seal. `muffin rot migrate` applies additive shipped fields and keeps timezone and identity.\n',
     );
-    return outcome.action === 'refuse' ? 2 : 1;
+    return 0;
   }
 
   if (sub === 'reseal') {
-    // The one failure this command was built to produce, and the only one it
-    // used to answer with a Node stack trace.
-    //
-    // `muffin rot harden` tells the owner, correctly, that after hardening
-    // "`muffin rot reseal` ti servirà un privilegio che oggi non ti serve"
-    // (`core/rot/harden.ts`). Following that advice and forgetting `sudo` is
-    // therefore the expected mistake, not an exotic one — and `main()` has no
-    // top-level catch, so the reward for doing what we asked was a raw
-    // `Error: EACCES` with a stack. Named by the judge on PR #138.
-    try {
-      const manifest = seal(paths().home, '1', new Date());
-      process.stdout.write(
-        `resealed ${manifest.files.length} files — the change is now yours and declared\n`,
-      );
-      return 0;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'EACCES' || code === 'EPERM') {
-        process.stderr.write(
-          `non posso riscrivere il sigillo in ${paths().home}/rot: permesso negato.\n` +
-            'Se hai reso vera la modalità hardened, il RoT non è più tuo ed è voluto: ' +
-            'rifai questo comando con il privilegio che serve (es. `sudo`).\n',
-        );
-        return 77; // EX_NOPERM
-      }
-      process.stderr.write(`reseal fallito: ${(error as Error).message}\n`);
-      return 74; // EX_IOERR
-    }
+    process.stderr.write(
+      'The data-tier seal ceremony is retired (ADR-0108). Edits to rot/ take effect on the next load. There is nothing to reseal.\n' +
+        'Use `muffin rot migrate` to apply additive shipped fields without overwriting timezone or identity.\n',
+    );
+    return 78;
+  }
+
+  if (sub === 'migrate') {
+    return runRotMigrate(paths().home, argv.slice(1));
   }
 
   if (sub === 'harden') {
-    // Explains and proposes, never executes — see core/rot/harden.ts. Every
-    // line of the plan goes to stdout ("stdout carries the answer", this
-    // file's own header above), the same as `muffin doctor`: this command's
-    // whole job is the printed report, not a side comment on some other
-    // action.
-    const plan = buildHardenPlan(paths().home, mode);
-    process.stdout.write(formatHardenPlan(plan));
-    if (!plan.owner.known) return 2;
-    return plan.done ? 0 : 1;
+    process.stderr.write(
+      'The manual hardening recipe is retired. OS hardening does not change approvals. ' +
+        'Use `muffin doctor` to inspect this installation.\n',
+    );
+    return 78;
   }
 
-  process.stderr.write(`usage: muffin rot verify | reseal | harden\n`);
+  process.stderr.write(`usage: muffin rot verify | migrate\n`);
   return 78;
 }
 
@@ -1045,6 +1178,14 @@ async function cmdMemory(argv: string[]): Promise<number> {
       return 78;
     }
     return sub === 'pin' ? cmdMemoryPin(home, id) : cmdMemoryUnpin(home, id);
+  }
+
+  if (sub === 'repair-taint') {
+    const { values } = parseArgs({
+      args: rest,
+      options: { apply: { type: 'boolean' }, 'dry-run': { type: 'boolean' } },
+    });
+    return cmdMemoryRepairTaint(home, values.apply === true);
   }
 
   if (sub === 'search') {
@@ -1178,6 +1319,7 @@ async function cmdGateway(argv: string[]): Promise<number> {
   if (sub === 'start') return cmdGatewayStart(home);
   if (sub === 'restart') return cmdGatewayRestart(home);
   if (sub === 'install') return cmdGatewayInstall(home, rest);
+  if (sub === 'unlock') return cmdGatewayUnlock(home, rest);
   process.stderr.write(GATEWAY_USAGE);
   return 78;
 }
@@ -1282,6 +1424,14 @@ async function cmdSecret(argv: string[]): Promise<number> {
   if (sub !== 'set' || !name) {
     process.stderr.write(
       `usage: muffin secret set NAME  (value on stdin, or interactive prompt on a TTY)\n`,
+    );
+    return 78;
+  }
+  if (name === 'xai_oauth') {
+    // Login sessions have their own writer and refresh lock; a pasted value
+    // here would corrupt them. The API key for xAI is `xai_api_key`.
+    process.stderr.write(
+      'xai_oauth is the xAI login session: use `muffin auth login xai`, or `muffin secret set xai_api_key` for a key\n',
     );
     return 78;
   }
@@ -1394,7 +1544,11 @@ async function cmdRun(argv: string[]): Promise<number> {
   });
   const goal = positionals.join(' ').trim();
   if (goal === '') {
-    process.stderr.write(`usage: muffin run "<goal>" [--image FILE]\n`);
+    process.stderr.write(
+      `usage: muffin run "<goal>" [--session ID] [--json] [--image FILE] [--timeout SEC]\n` +
+        `a new session is the default (run-<date>-<hex>). The id is JSON .session and the footer "sessione".\n` +
+        `continue: id=$(muffin run --json "…" | jq -r .session) && muffin run --session "$id" "…"\n`,
+    );
     return 78;
   }
   return runHeadless({

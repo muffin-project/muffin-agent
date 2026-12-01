@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { ApprovalRequest, ApprovalWhere } from '../../agent/loop.js';
-import { TelegramError, type TelegramApiLike } from './api.js';
+import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram, askHtml, askKeyboard, askPlain } from './approval.js';
 
 /**
@@ -28,21 +28,41 @@ const where: ApprovalWhere = {
   approvalId: 'aabbccdd',
 };
 
-function recordingApi(refuseRich = false): { api: TelegramApiLike; calls: { method: string; chatId: number; text: string; threadId?: unknown; keyboard?: unknown }[] } {
-  const calls: { method: string; chatId: number; text: string; threadId?: unknown; keyboard?: unknown }[] = [];
-  const record = (method: string, chatId: number, html: string, options?: { threadId?: unknown; keyboard?: unknown }): void => {
+function recordingApi(refuseRich = false) {
+  const calls: {
+    method: string;
+    chatId: number;
+    messageId: number;
+    text: string;
+    threadId?: unknown;
+    keyboard?: unknown;
+  }[] = [];
+  let nextMessageId = 700;
+  const record = (
+    method: string,
+    chatId: number,
+    html: string,
+    options?: { threadId?: unknown; keyboard?: unknown },
+  ): number => {
+    const messageId = nextMessageId++;
     calls.push({
       method,
       chatId,
+      messageId,
       text: html,
       ...(options?.threadId === undefined ? {} : { threadId: options.threadId }),
       ...(options?.keyboard === undefined ? {} : { keyboard: options.keyboard }),
     });
+    return messageId;
   };
   const api = {
-    sendMessage: async (chatId: number, html: string, options?: { threadId?: unknown; keyboard?: unknown }) => {
-      record('sendMessage', chatId, html, options);
-      return { message_id: calls.length, date: 0, chat: { id: chatId, type: 'private' } };
+    sendMessage: async (
+      chatId: number,
+      html: string,
+      options?: { threadId?: unknown; keyboard?: unknown },
+    ) => {
+      const message_id = record('sendMessage', chatId, html, options);
+      return { message_id, date: 0, chat: { id: chatId, type: 'private' } };
     },
     // La lane rich si registra come il suo gemello legacy: le asserzioni
     // restano sul testo visibile e sulla tastiera. Con `refuseRich` il
@@ -52,42 +72,84 @@ function recordingApi(refuseRich = false): { api: TelegramApiLike; calls: { meth
       rich: { html?: string; blocks?: unknown[] },
       options?: { threadId?: unknown; keyboard?: unknown },
     ) => {
-      record('sendRichMessage', chatId, rich.html ?? JSON.stringify(rich.blocks ?? []), options);
+      const message_id = record(
+        'sendRichMessage',
+        chatId,
+        rich.html ?? JSON.stringify(rich.blocks ?? []),
+        options,
+      );
       if (refuseRich) throw new TelegramError(400, 'Bad Request: ricco rifiutato (simulato)');
-      return { message_id: calls.length, date: 0, chat: { id: chatId, type: 'private' } };
+      return { message_id, date: 0, chat: { id: chatId, type: 'private' } };
     },
   } as unknown as TelegramApiLike;
   return { api, calls };
 }
 
 describe('askHtml / askPlain · le stesse parole, due rese', () => {
-  it('porta prompt, descrizione, comando e taint — in quest’ordine', () => {
+  it('porta domanda, motivo, descrizione e comando — in quest’ordine, senza gergo', () => {
     const html = askHtml(request);
-    expect(html).toContain('non si torna indietro');
+    expect(html).toContain('Vuoi che esegua questo comando?');
+    expect(html).toContain('Questo comando non si può annullare');
     expect(html).toContain('stampa la parola ciao');
     expect(html).toContain('echo ciao');
-    expect(html).toContain('taint 2');
-    expect(html.indexOf('non si torna indietro')).toBeLessThan(html.indexOf('stampa la parola ciao'));
+    expect(html).not.toMatch(/taint/i);
+    expect(html).not.toContain('sys.shell');
+    expect(html).not.toContain('livello 3');
+    expect(html.indexOf('Vuoi che esegua questo comando?')).toBeLessThan(
+      html.indexOf('stampa la parola ciao'),
+    );
     expect(html.indexOf('stampa la parola ciao')).toBeLessThan(html.indexOf('echo ciao'));
   });
 
   it('il gemello in testo semplice dice le stesse cose, senza markup', () => {
     const plain = askPlain(request);
-    expect(plain).toContain('non si torna indietro');
+    expect(plain).toContain('Vuoi che esegua questo comando?');
     expect(plain).toContain('stampa la parola ciao');
     expect(plain).toContain('echo ciao');
-    expect(plain).toContain('taint 2');
+    expect(plain).not.toMatch(/taint/i);
+    expect(plain).not.toContain('sys.shell');
     expect(plain).not.toContain('<b>');
     expect(plain).not.toContain('<pre>');
   });
 
-  it('la tastiera porta l’id dentro i due pulsanti, verbatim', () => {
+  it('la tastiera porta l’id dentro i due pulsanti, e il consenso nomina l’azione', () => {
     const keyboard = askKeyboard('sys.shell.write', 'aabbccdd');
     expect(keyboard.flat().map((b) => b.callback_data)).toEqual(['ok:aabbccdd', 'no:aabbccdd']);
+    expect(keyboard.flat().map((b) => b.text)).toEqual(['Consenti il comando', 'Rifiuta']);
   });
 });
 
 describe('approvatoreTelegram · il ripiego, quando nessuna trascrizione può ospitarla', () => {
+  it.each(['first chunk', 'keyboard chunk'] as const)(
+    'keeps a split ask actionable only on loss of the %s',
+    async (loss) => {
+      const { api, calls } = recordingApi();
+      const send = api.sendMessage.bind(api);
+      const requestTooLong = { ...request, resource: 'x'.repeat(9000) };
+      const confirmed: number[] = [];
+      api.sendMessage = async (...args) => {
+        const receipt = await send(...args);
+        if (loss === 'first chunk' || args[2]?.keyboard !== undefined) {
+          throw new TelegramError(0, 'response lost after send');
+        }
+        return receipt;
+      };
+      const result = approvatoreTelegram(api, (m) => confirmed.push(m.messageId))(
+        requestTooLong,
+        where,
+      );
+      if (loss === 'first chunk') {
+        await expect(result).rejects.toThrow('response lost after send');
+        expect(calls).toHaveLength(1);
+        expect(calls[0]?.keyboard).toBeUndefined();
+      } else {
+        await expect(result).resolves.toBe('asked');
+        expect(calls.filter((c) => c.keyboard !== undefined)).toEqual([calls.at(-1)]);
+      }
+      expect(confirmed).toEqual([]);
+    },
+  );
+
   it('manda la domanda intera e mette la tastiera sull’ultimo pezzo', async () => {
     const { api, calls } = recordingApi();
     const esito = await approvatoreTelegram(api)(request, where);
@@ -97,8 +159,9 @@ describe('approvatoreTelegram · il ripiego, quando nessuna trascrizione può os
     // La lane è quella ricca: la politica fuori-turno non è un `sendMessage`
     // ad hoc che per caso manda le stesse parole.
     expect(calls[0]!.method).toBe('sendRichMessage');
-    expect(calls[0]!.text).toContain('non si torna indietro');
+    expect(calls[0]!.text).toContain('Vuoi che esegua questo comando?');
     expect(calls[0]!.text).toContain('echo ciao');
+    expect(calls[0]!.text).not.toMatch(/taint/i);
     expect(calls[0]!.keyboard).toBeDefined();
   });
 
@@ -151,11 +214,8 @@ describe('approvatoreTelegram · onAsked registra dove la domanda si è mostrata
     })(request, where);
 
     expect(esito).toBe('asked');
-    expect(viste).toHaveLength(1);
-    expect(viste[0]!.approvalId).toBe('aabbccdd');
-    expect(typeof viste[0]!.messageId).toBe('number');
-    // È il messaggio mandato davvero, non un numero inventato.
-    expect(calls.length).toBeGreaterThan(0);
+    expect(calls).toHaveLength(1);
+    expect(viste).toEqual([{ approvalId: where.approvalId, messageId: calls[0]!.messageId }]);
   });
 
   it('una domanda spezzata registra l’ultimo pezzo: è lì che sta la tastiera', async () => {
@@ -168,9 +228,9 @@ describe('approvatoreTelegram · onAsked registra dove la domanda si è mostrata
 
     expect(esito).toBe('asked');
     expect(calls.length).toBeGreaterThan(1);
-    expect(viste).toHaveLength(1);
     // L’ultimo pezzo è l’unico con la tastiera.
-    expect(calls.at(-1)!.keyboard).toBeDefined();
+    expect(calls.filter((c) => c.keyboard !== undefined)).toEqual([calls.at(-1)]);
+    expect(viste).toEqual([{ approvalId: where.approvalId, messageId: calls.at(-1)!.messageId }]);
   });
 
   it('un gancio che lancia non rompe la domanda: è già partita', async () => {

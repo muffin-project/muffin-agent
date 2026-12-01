@@ -1,5 +1,7 @@
 # ADR-0091 — La lettura dell'intera macchina è una disclosure irreversibile
 
+> **Emendato da [ADR-0117](0117-muffin-vive-nel-computer.md) (2026-12-01):** dentro un progetto concesso con `exec: sandboxed`, la capability `sys.project.exec` è annullabile (checkpoint) e non chiede; ogni altro caso resta com'è qui.
+
 **Stato:** accettato · 2026-09-22 · lane #645 · evidenza:
 `docs/evidence/shell-containment-2026-09-21.md` §5 (misura Linux 2026-09-22)
 
