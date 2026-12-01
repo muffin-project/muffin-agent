@@ -209,7 +209,7 @@ jobs:
           node -e "
           const r=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8'));
           console.log('SUMMARY', r.numFailedTests, r.numFailedTestSuites, r.numTotalTests);
-          for (const f of r.testResults) { if (f.status!=='passed' && f.status!=='skipped' || (f.message&&f.message.length)) console.log('FILE', f.name, f.status, String(f.message).slice(0,600)); for (const a of f.assertionResults) if (a.status==='failed') console.log('TEST', f.name, a.fullName, String((a.failureMessages||[]).join(' | ')).slice(0,6000)); }
+          for (const f of r.testResults) { if (f.status!=='passed' && f.status!=='skipped' || (f.message&&f.message.length)) console.log('FILE', f.name, f.status, String(f.message).slice(0,600)); for (const a of f.assertionResults) if (a.status==='failed') console.log('TEST', f.name, a.fullName, String((a.failureMessages||[]).join(' | ')).slice(0,20000)); }
           " "${{ runner.temp }}/suite.json"
 
       # La seconda cintura. Il globalSetup ferma la run se una capacità

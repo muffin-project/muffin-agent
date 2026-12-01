@@ -97,14 +97,14 @@ describe.runIf(sandboxCap.ok)(
       });
       const dbg = await executor.run({
         command:
-          'env | grep -i "proxy" | sed "s/srt\\.[A-Za-z0-9+=%\\/]*:[0-9a-f]*/srt.X:T/g" | cut -c1-200; curl -vsS -m 8 -o /dev/null https://example.com/ 2>&1 | head -40; (command -v socat; ss -ltnp 2>&1 | head; ps aux 2>&1 | head -20) 2>&1',
+          'env | grep -i "proxy" | sed "s/srt\\.[A-Za-z0-9+=%\\/]*:[0-9a-f]*/srt.X:T/g" | grep -v -i -e GIT_ -e CLOUDSDK -e RSYNC -e ftp -e JAVA -e DOCKER | cut -c1-120; curl -vsS -m 8 -o /dev/null https://example.com/ 2>&1 | head -40; (command -v socat; ss -ltnp 2>&1 | head; ps aux 2>&1 | head -20) 2>&1',
         cwd,
         writeScope: [cwd],
         allowedDomains: ['example.com'],
       });
       if (!con.stdout.includes('200'))
         throw new Error(
-          `DBGOUT LOGS=${JSON.stringify(logs.slice(-40))} ${JSON.stringify(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`)}`,
+          `DBGOUT ${JSON.stringify(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`)} LOGS=${JSON.stringify(logs.filter((l) => !l.includes('Sandbox Linux')).slice(-40))}`,
         );
 
       const altroHost = await executor.run({
