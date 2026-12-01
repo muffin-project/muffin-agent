@@ -1192,6 +1192,7 @@ export function buildRuntime(
         eventSignals = makeSignalAnnotator({
           store: memoryStore,
           port,
+          limits: config.recentEvents,
           onFailure: (detail) =>
             (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
               `system one: segnali degli eventi non disponibili (${detail}) — la routine procede senza stime`,
@@ -1626,6 +1627,7 @@ export function buildRuntime(
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
       ...(eventSignals === undefined ? {} : { eventSignals }),
+      ...(config.recentEvents === undefined ? {} : { recentEvents: config.recentEvents }),
       /**
        * L'instradatore, e il fatto che sia qui e non su una superficie è la
        * proprietà: chi chiede è **la superficie da cui il turno è arrivato**,

@@ -375,6 +375,19 @@ export const ConfigSchema = z.object({
   // seal (`rot/budgets.json`, read by `core/rot/budgets.ts`) and this file — which
   // the agent is meant to be able to change while talking (ADR-0036) — must not
   // carry a second copy of them.
+  /**
+   * Quanto è grande il blocco degli **eventi recenti importanti** che le
+   * routine dell'owner ricevono (ADR-0116 §6): quanti fatti «carichi»
+   * (importanza 2) e quanti «notevoli» (importanza 1). È la dimensione del
+   * prompt, non un giudizio su cosa conti. Assenti valgono 5 e 5; 0 spegne
+   * quella fascia.
+   */
+  recentEvents: z
+    .object({
+      charged: z.number().int().min(0).max(50).optional(),
+      notable: z.number().int().min(0).max(50).optional(),
+    })
+    .optional(),
   rot: z.object({ mode: z.enum(['hardened', 'single-user']) }),
   traces: z.object({ retentionDays: z.number().int().positive() }),
   /**

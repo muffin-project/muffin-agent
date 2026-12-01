@@ -35,9 +35,23 @@ import type { Fact, MemoryStore } from './store.js';
  * prerequisito.
  */
 
-/** Quanti eventi caricati e quanti notevoli entrano in una sezione: dimensione del prompt. */
+/**
+ * Quanti eventi caricati e quanti notevoli entrano nel blocco: dimensione del
+ * prompt, non una soglia di giudizio. Si cambiano in `recentEvents` della
+ * configurazione; assenti valgono questi.
+ */
 export const RECENT_EVENTS_CHARGED = 5;
 export const RECENT_EVENTS_NOTABLE = 5;
+
+/** I due limiti di dimensione del blocco; ogni campo assente vale il suo default. */
+export type RecentEventsLimits = { charged?: number | undefined; notable?: number | undefined };
+
+function limitsOf(limits: RecentEventsLimits | undefined): { charged: number; notable: number } {
+  return {
+    charged: limits?.charged ?? RECENT_EVENTS_CHARGED,
+    notable: limits?.notable ?? RECENT_EVENTS_NOTABLE,
+  };
+}
 /** Il tempo massimo che l'annotazione tipizzata può aggiungere a una routine. */
 const SIGNAL_DEADLINE_MS = 5_000;
 
@@ -120,20 +134,19 @@ function factText(fact: Fact): string {
 }
 
 /** Elenco degli eventi importanti recenti, newest first. Niente query, niente modello. */
-export function recentSignificantEvents(store: MemoryStore, tenantId: string): RecentEvent[] {
-  return store
-    .recentSignificantFacts(tenantId, {
-      charged: RECENT_EVENTS_CHARGED,
-      notable: RECENT_EVENTS_NOTABLE,
-    })
-    .map((fact) => ({
-      factId: fact.id,
-      text: factText(fact),
-      recordedAt: fact.recordedAt,
-      happenedAt: fact.validFrom,
-      importance: fact.importance,
-      origin: fact.origin,
-    }));
+export function recentSignificantEvents(
+  store: MemoryStore,
+  tenantId: string,
+  limits?: RecentEventsLimits,
+): RecentEvent[] {
+  return store.recentSignificantFacts(tenantId, limitsOf(limits)).map((fact) => ({
+    factId: fact.id,
+    text: factText(fact),
+    recordedAt: fact.recordedAt,
+    happenedAt: fact.validFrom,
+    importance: fact.importance,
+    origin: fact.origin,
+  }));
 }
 
 /**
@@ -207,6 +220,8 @@ export function makeSignalAnnotator(deps: {
   store: MemoryStore;
   port: SystemOnePort;
   deadlineMs?: number | undefined;
+  /** Gli stessi limiti con cui l'elenco è stato letto. */
+  limits?: RecentEventsLimits | undefined;
   onFailure?: ((detail: string) => void) | undefined;
 }): SignalAnnotator {
   // Per fatto: il giudizio su un evento non cambia a ogni fire della routine.
@@ -216,12 +231,7 @@ export function makeSignalAnnotator(deps: {
   return {
     async annotate(tenantId, events, now, timeZone) {
       const facts = new Map(
-        deps.store
-          .recentSignificantFacts(tenantId, {
-            charged: RECENT_EVENTS_CHARGED,
-            notable: RECENT_EVENTS_NOTABLE,
-          })
-          .map((f) => [f.id, f]),
+        deps.store.recentSignificantFacts(tenantId, limitsOf(deps.limits)).map((f) => [f.id, f]),
       );
       const signal = AbortSignal.timeout(deadline);
       return Promise.all(

@@ -99,6 +99,44 @@ describe('recentSignificantFacts — l’elenco non guarda la query', () => {
     expect(events.length).toBeLessThanOrEqual(RECENT_EVENTS_CHARGED + RECENT_EVENTS_NOTABLE);
   });
 
+  it('i limiti si configurano: ogni campo assente vale il suo default, 0 spegne la fascia', () => {
+    const s = store();
+    const { griefFactId } = griefMemory(s);
+    const owner = s.upsertEntity(HOST, 'Owner', 'person', '2026-12-01T00:00:00Z');
+    const ep = s.addEpisode({
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 'x',
+      role: 'user',
+      kind: 'message',
+      content: 'x',
+      trustTier: 0,
+      createdAt: '2026-12-01T20:00:00Z',
+    });
+    for (let i = 0; i < 12; i++) {
+      s.addFact({
+        tenantId: HOST,
+        subjectId: owner,
+        predicate: `notevole_${i}`,
+        objectValue: 'x',
+        episodeId: ep,
+        trustTier: 0,
+        confidence: 0.9,
+        importance: 1,
+        extractionV: 1,
+        recordedAt: `2026-12-01T21:${String(i).padStart(2, '0')}:00Z`,
+      });
+    }
+    const count = (limits?: { charged?: number; notable?: number }) =>
+      recentSignificantEvents(s, HOST, limits).length;
+    expect(count()).toBe(1 + RECENT_EVENTS_NOTABLE);
+    expect(count({ notable: 9 })).toBe(1 + 9);
+    expect(count({ notable: 0 })).toBe(1);
+    const noCharged = recentSignificantEvents(s, HOST, { charged: 0 });
+    expect(noCharged.map((e) => e.factId)).not.toContain(griefFactId);
+    expect(noCharged.length).toBe(RECENT_EVENTS_NOTABLE);
+  });
+
   it('non porta fatti di un altro tenant, né ritirati, né di fonte non fidata', () => {
     const s = store();
     const { griefFactId } = griefMemory(s);

@@ -105,7 +105,7 @@ export async function recentEventsBlock(
   if (tenantClass(input.principal, input.tenant) !== 'owner') return null;
   if (destinationOf(deps, input) !== 'owner') return null;
   try {
-    const events = recentSignificantEvents(deps.memory.store, input.tenant);
+    const events = recentSignificantEvents(deps.memory.store, input.tenant, deps.recentEvents);
     if (events.length === 0) return null;
     const annotated =
       deps.eventSignals === undefined

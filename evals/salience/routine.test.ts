@@ -54,6 +54,12 @@ describe('giorno speciale — lutto → routine del giorno dopo', () => {
     }
   });
 
+  it('`recentEvents` della configurazione arriva al motore: charged 0 toglie il lutto dal blocco', async () => {
+    const { provider, go } = run(griefMemory, { channel: 'cli' }, { recentEvents: { charged: 0 } });
+    await go();
+    expect(provider.seen()).not.toContain('nonna Ida');
+  });
+
   it('D3: una routine verso un gruppo, un topic o una chat altrui non vede nessun evento privato', async () => {
     for (const channel of [
       'telegram:-1001234567',
