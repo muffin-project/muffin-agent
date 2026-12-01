@@ -15,9 +15,10 @@ the [Open Source Guides for maintainers](https://opensource.guide/best-practices
 
 ## Triage
 
-Every new issue gets, within a few days: one **kind** label, one **area** label
-and a **milestone** when it belongs to a workstream or version. An issue with no
-label is untriaged; there should be none.
+Every issue gets, within a few days: one **kind** label, one **area** label, one
+**priority** label, a **milestone**, a parent tracking issue and a Project item.
+The model and the checks are in [`TRACKING.md`](TRACKING.md); an issue missing
+any of them is untriaged and there should be none.
 
 | Kind | Meaning |
 |---|---|
@@ -26,6 +27,7 @@ label is untriaged; there should be none.
 | `slice` | one slice of [`PLAN.md`](PLAN.md); body links claim, PR and source |
 | `follow-up` | a known limit left by a slice |
 | `decisione` | an owner decision; options and a recommendation in the body, the outcome recorded there, then closed; closed `decisione` issues and ADRs are the record |
+| `priority:p0` to `priority:p3` | how soon, see `TRACKING.md` |
 | `status:blocker`, `tracking`, `good first issue`, `help wanted`, `duplicate`, `invalid`, `wontfix` | as GitHub uses them |
 
 Areas are `area:A-lifecycle`, `area:B-runtime-continuity`,

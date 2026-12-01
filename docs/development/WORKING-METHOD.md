@@ -39,6 +39,10 @@ Muffin is used by everyone who installs it, not by the owner alone. Governance w
 - **`main` belongs to the owner**: only he promotes `dev` to `main`. Releases are pre-release tags on `dev` ([`MAINTAINING.md`](MAINTAINING.md)), created when he asks.
 - A stacked PR says what it is stacked on and the next step in its body ("Handoff note"); keep that note current.
 
+## Issues and PRs
+
+Labels, milestones, parent tracking issues and the Project are described in [`TRACKING.md`](TRACKING.md). **One PR per coherent batch, not per issue**: batch the slices of one workstream that share files, tests or an ADR, and close them together (`Closes #a, #b`); keep security-critical changes in their own PR. Every new issue gets kind, area, priority, milestone, a parent and a Project item.
+
 ## Contributors
 
 Reply to external contributors for triage and PR status. **Ask the owner first** before any rejection, closing a contributor's PR or issue, or anything sensitive (security, licensing and DCO, conduct, money, direction). Triage rules: [`MAINTAINING.md`](MAINTAINING.md).

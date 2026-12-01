@@ -27,6 +27,7 @@ Run these; do not trust a document for them. `R=muffin-project/muffin-agent`.
 | Review verdicts | `gh pr view <n> -R $R --comments` (look for `Verdict:` with a SHA) |
 | The merge queue | `gh api graphql -f query='{repository(owner:"muffin-project",name:"muffin-agent"){mergeQueue(branch:"dev"){entries(first:50){nodes{position state pullRequest{number title}}}}}}'` |
 | Open work per workstream | `gh issue list -R $R -m "WS-A Thread and context"` (milestones below) and `gh api repos/$R/milestones --jq '.[]|[.title,.open_issues,.closed_issues]|@tsv'` |
+| How issues, labels, milestones, parents and the Project fit together | [`TRACKING.md`](TRACKING.md) |
 | Slices and who claimed them | `gh issue list -R $R -l slice`, the assignee or linked PR; `node scripts/agent/repo-state.mjs` |
 | Known follow-ups | `gh issue list -R $R -l follow-up` |
 | Open decisions waiting for the owner | `gh issue list -R $R -l decisione --state open` |
