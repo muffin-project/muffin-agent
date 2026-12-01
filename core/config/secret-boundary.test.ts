@@ -31,6 +31,8 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
   'agent/providers/configured.ts': 'constructs only authenticated production adapters for runtime and doctor; resolved credentials go directly to the provider, never into tool data',
   'agent/runtime.ts': 'builds the model provider and the search backend — the key is passed straight into the SDK/fetch client that puts it on the wire, never stored in a variable of its own',
+  'core/judgment/build.ts':
+    'turns config.judgment into a System One port — the key resolved here is passed straight into the TypeSafePort/LocalJudgePort constructor (same shape as agent/runtime.ts, which used to do this inline); no intermediate structure holds it',
   'cli/surface.ts': 'builds TelegramApi/DiscordApi at pairing/setup time, and one existence check (hasSecret) that discards the value',
   'cli/doctor.ts': 'diagnostic: reports backend, path and byte length only — never a character of the value (see doctor.test.ts)',
   'evals/character/con-la-chiave.ts':
