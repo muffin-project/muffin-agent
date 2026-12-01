@@ -127,25 +127,28 @@ servono sessioni lunghe, steering o più harness con un solo codice. L'interfacc
 non cambia fra i due.
 
 ```ts
+// core/harness/types.ts — l'adapter è puro; il confine sta in core/harness/run.ts
 interface CodingHarness {
-  readonly id: 'codex' | 'claude' | 'gemini' | string;
-  /** Installato, versione, autenticato? Mai un'azione: solo lettura. */
-  probe(): Promise<{ installed: boolean; version?: string; auth: 'ok' | 'missing' | 'unknown' }>;
-  /** Un lavoro: brief + progetto/worktree + limiti. Ritorna uno stream di eventi tipizzati. */
-  run(job: HarnessJob, signal: AbortSignal): AsyncIterable<HarnessEvent>;
+  readonly id: string;                       // 'codex' | 'claude' | …
+  probe(host): Promise<{ installed: boolean; version?: string; auth: 'ok' | 'missing' | 'unknown'; hint?: string }>;
+  invocation(job: HarnessJob, ctx: { stateDir: string }): { argv: string[]; env: Record<string, string>; domains: string[] };
+  parser(): { line(raw: string): HarnessEvent[]; end(): HarnessEvent[]; steps(): number };
+  authLink(host): { source: string; target: string } | undefined;   // il file di login, collegato e mai letto
 }
 type HarnessJob = {
   brief: string;                 // scritto da Muffin, dato per l'harness
-  cwd: string;                   // SEMPRE un worktree di un progetto concesso (D-4)
-  mode: 'read-only' | 'edit';    // 'edit' solo con grant write+exec
+  cwd: string;                   // dentro un progetto concesso con scrittura + comandi
+  mode: 'read-only' | 'edit';
   budget: { maxTurns: number; timeoutMs: number; maxOutputBytes: number };
-  resume?: string;               // id di sessione dell'harness
+  resume?: string;               // id di sessione dell'harness, stesso progetto
+  model?: string;
 };
 type HarnessEvent =
   | { t: 'progress'; text: string }
   | { t: 'tool'; name: string; summary: string }
-  | { t: 'result'; ok: boolean; summary: string; sessionId?: string; changed: string[] }
-  | { t: 'error'; kind: 'auth' | 'rate_limit' | 'timeout' | 'crash' | 'policy'; detail: string };
+  | { t: 'result'; ok: boolean; summary: string; sessionId?: string; changed: string[]; denied: string[] }
+  | { t: 'error'; kind: 'unavailable' | 'auth' | 'rate_limit' | 'timeout' | 'budget' | 'crash' | 'policy'; detail: string };
+// runHarness(harness, job, { executor, host }, { projectRoot, grantDomains, signal, onEvent }) → { events, final, … }
 ```
 
 **Come gira ciascuna CLI** (flag letti nella documentazione ufficiale il 2026-12-01):
@@ -158,16 +161,26 @@ type HarnessEvent =
 | Directory | `-C <dir>`; **richiede un repo git** (`--skip-git-repo-check`) | cwd, `--add-dir` | cwd |
 | Riprendere | `codex exec resume <id>\|--last` | `--resume <session_id>` / `--continue` | — |
 | Exit | 0/≠0, eventi `error` | 0 / ≠0 (SIGTERM = 143); errori tipizzati nel result (`authentication_failed`, `rate_limit`, …) | 0, 1, **42** input, **53** turni esauriti |
-| Auth riusata | `codex login` (ChatGPT) → `~/.codex/auth.json`; oppure `CODEX_API_KEY` solo per l'invocazione | login OAuth già fatto dall'owner, oppure `ANTHROPIC_API_KEY`; `--bare` **non** legge OAuth/keychain | login Google o `GEMINI_API_KEY` |
+| Auth riusata | `codex login` (ChatGPT) → `~/.codex/auth.json` | **solo** il login personale già fatto dall'owner col binario `claude` suo (`~/.claude/.credentials.json`); nessuna chiave API; `--bare` **non** legge OAuth/keychain | login Google o `GEMINI_API_KEY` |
 
 **Limiti di sicurezza (non negoziabili, validi per ogni adapter):**
 1. **cwd = worktree di un progetto concesso** (D-4); mai la home, mai il checkout dell'owner senza richiesta esplicita.
 2. **Sandbox nostra sopra la loro.** La CLI parte **dentro** la sandbox di Muffin (ADR-0018), con `writeScope = [worktree]` e rete = domini del grant più quelli del provider della CLI. Poiché una sandbox non si annida (Seatbelt non applica due profili; bwrap in un servizio può fallire, e Hermes documenta proprio questo per Codex), la CLI gira con la **propria sandbox spenta o permissiva** (`--sandbox danger-full-access`, `--permission-mode dontAsk` con `--allowedTools` stretti, `--approval-mode auto_edit`): **il confine è il nostro**, non il loro. Mai `--dangerously-bypass-…`/`--yolo` fuori dalla nostra sandbox.
 3. **Credenziali:** l'harness usa l'auth che l'owner ha già sulla macchina; Muffin **non legge né copia** token (`~/.codex/auth.json`, keychain), li rende visibili alla CLI solo come file della sua home dentro la sandbox in sola lettura, e non li mette mai nell'output né nel contesto. Il token GitHub non entra mai (push/PR restano `git_publish` lato host).
-4. **Termini d'uso Anthropic (Claude Code):** autenticare con l'OAuth dell'abbonamento è ammesso **solo per il binario Claude Code non modificato lanciato dall'utente**; un prodotto terzo non può offrire il login Claude.ai né instradare le credenziali dell'abbonamento (*code.claude.com/docs/en/legal-and-compliance*). L'adapter Claude quindi **lancia la CLI ufficiale com'è**, non tocca i token e, se il login manca, **dice all'owner di fare `claude` login** (oppure usa una sua `ANTHROPIC_API_KEY`). Mai l'Agent SDK con credenziali d'abbonamento. Codex: l'auth ChatGPT in `codex exec` è prevista solo per runner fidati e non per repo pubblici, la chiave API solo per quell'invocazione.
+4. **Claude Code: solo il binario dell'owner, solo il suo login (decisione di Giusto, 01/12/2026).** L'adapter lancia **unicamente** il binario `claude` che l'owner ha installato, non modificato, col **login personale** dell'owner. **Nessuna via con chiave API** (nessun `ANTHROPIC_API_KEY`: l'ambiente della sandbox è ricostruito e non lo contiene, e l'adapter non lo imposta), **nessun Agent SDK**, e **Muffin non gestisce mai credenziali Claude**: il file di login viene *collegato* (symlink) dentro la cartella di stato della CLI e non è mai letto, copiato, mostrato né messo nel contesto. Se il login manca, Muffin lo dice e basta: l'owner fa `claude auth login` nel suo terminale. **L'owner è responsabile del rispetto dei termini d'uso di Anthropic** (*code.claude.com/docs/en/legal-and-compliance*: l'OAuth dell'abbonamento è ammesso solo per il binario Claude Code non modificato lanciato dall'utente). Codex: l'auth ChatGPT in `codex exec` è prevista per runner fidati e non per repo pubblici; anche qui Muffin collega `auth.json` e non lo legge, e non passa nessuna `CODEX_API_KEY`.
 5. **Output = dato non fidato** (tier 3 come un MCP esterno): il risultato dell'harness entra nel contesto recintato e con taint; un harness che «dice» di aver fatto una PR non è una PR (si rilegge dal repo/GitHub).
 6. **Budget e profondità:** tetto di turni, di secondi e di byte; **nessuna ricorsione** (la CLI non riceve il tool di delega); un solo harness per worktree alla volta; kill dell'albero di processi a timeout (SIGINT prima, poi SIGTERM).
-7. **`AGENTS.md`/config del repo sono input ostile:** `claude -p` senza `--bare` esegue hook e MCP del progetto; `codex exec` carica config e MCP di progetto solo se il progetto è «trusted». Gli adapter passano `--bare`/`--ignore-user-config`/`--ignore-rules` dove esistono e **non** danno mai fiducia a un progetto per conto dell'owner.
+7. **`AGENTS.md`/config del repo sono input ostile:** `claude -p` **senza** `--bare` esegue hook e MCP del progetto, e `--bare` non si può usare col login personale (non legge OAuth/keychain). Al suo posto l'adapter passa `--setting-sources user` (e `user` è lo `stateDir` vuoto, non `~/.claude`), `--strict-mcp-config` senza `--mcp-config`, `--disable-slash-commands`, `--permission-mode dontAsk --permission-prompts none` con `--allowedTools` stretti (`Read,Glob,Grep` in sola lettura; `Read,Edit,Write,Glob,Grep,Bash` in modifica) e `--disallowedTools WebFetch,WebSearch,Agent,Task`. `codex exec` riceve `--ignore-user-config --ignore-rules` e **mai** `--trust`, quindi non carica config né MCP del progetto. Gli adapter **non** danno mai fiducia a un progetto per conto dell'owner.
+
+### Adapter implementato (F12): `core/harness/` e `harness_run`
+
+Un adapter è puro (flag, variabili, domini del provider, lettura dell'output riga per riga); il confine è **uno**, in `core/harness/run.ts`, uguale per tutti: la CLI parte **dentro la sandbox** (`executor.run`) con `writeScope = [progetto, stateDir]` in modifica e `[stateDir]` in sola lettura (il progetto non è scrivibile, e non è la CLI a promettere di non scriverci); rete = host del provider + domini che l'owner ha concesso al progetto (F4); ambiente ricostruito dalla sandbox; brief **dopo `--`** (un brief che inizia con `-` non è un flag; `--allowedTools` di Claude è variadico); `resume` solo con un id che ha la forma di un id di sessione; tetti di passi (la CLI per Claude con `--max-turns`, noi contando gli eventi per Codex), secondi e byte, con kill del gruppo di processi.
+
+- **Stato e login.** `stateDir = <tmp dell'utente>/muffin-harness-<uid>/<harness>/<hash del progetto>` (0700, fuori da casa di Muffin e dal progetto), usato come `CODEX_HOME` / `CLAUDE_CONFIG_DIR`. Il file di login dell'owner è collegato lì e reso leggibile — **lui solo, in sola lettura** (`ExecRequest.readAllow`) — alla sandbox, sotto i `denyRead` delle guardie. Conseguenza: se la CLI deve **rinnovare** il token durante il lavoro, la scrittura fallisce e l'esito è `auth` (l'owner rifà il login dal suo terminale); nessun token riscritto da Muffin.
+- **Output.** Il flusso JSONL arriva intero al parser (`ExecRequest.onStdout`, prima del taglio head-and-tail dell'esecutore), tenuto a `maxOutputBytes`. Il risultato rientra come **tier 3** e dice «dato non fidato»; i file che l'harness dichiara cambiati sono informativi, la prova è il checkpoint (`/annulla`) e la verifica con `project_run`.
+- **Tool `harness_run`** (capability `sys.project.harness`, `host`/`high`/`undoable`): stesse regole di `project_run` — niente card con il checkpoint in mano, `ask` se il checkpoint non si prende, se su macOS manca il blocco AF_UNIX, o se il turno ha letto contenuto non fidato (taint ≥ 2: il brief sarebbe *model-composed bytes* verso un agente con una shell; la card mostra il brief per intero e il sì è legato a quel testo). Nessun principal `system` lo lancia da solo. La CLI non riceve nessun tool di Muffin: niente ricorsione, niente passaggio dei suoi permessi.
+- **Verificato contro il binario vero:** `codex` 0.171.0 (probe; una corsa con `CODEX_HOME` = stato e `auth.json` collegato; lo stream reale — un limite di uso — letto e classificato `rate_limit`), **senza sandbox**. **Non verificato:** Claude Code (non installato dove è stato scritto: i fixture sono costruiti dalla documentazione ufficiale), e il giro **dentro la sandbox vera** con l'harness vero (L3, da fare sul Mac di prova e su Linux con il login dell'owner).
+- **Limiti noti, dichiarati:** (1) su macOS il login di Claude Code sta di norma nel **Keychain**, legato alla cartella di configurazione e non raggiungibile dalla sandbox: `probe` dice `missing` con la ragione, e finché non si sceglie come trattarlo l'harness Claude funziona solo con il login salvato in un file (Linux, o macOS col ripiego su file). (2) Gli host dei provider sono elencati nell'adapter (`chatgpt.com`, `auth.openai.com`, `api.openai.com`; `api.anthropic.com`, `platform.claude.com`, `console.anthropic.com`) e vanno confermati con una corsa vera: un host mancante dà un errore di rete, mai una rete più larga. (3) Un harness dentro la sandbox con il login dell'owner può, se manipolato da un repo ostile, spedire quel token a un host concesso (provider o dominio del progetto): è il motivo per cui il brief dopo contenuto non fidato chiede, e per cui i domini del progetto sono scelti dall'owner. (4) Il worktree per lavoro (F7) non c'è ancora: oggi il lavoro gira nella cartella del progetto con il checkpoint davanti, e `harness_run` userà il worktree quando F7 esiste.
 
 ## Minaccia (residui da non dimenticare)
 

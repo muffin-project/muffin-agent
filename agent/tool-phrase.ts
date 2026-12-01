@@ -56,6 +56,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   shell_run: 'guardo con un comando',
   shell_run_write: 'eseguo un comando',
   project_run: 'eseguo un comando nel progetto',
+  harness_run: 'affido il lavoro a un altro agente di coding',
   git_publish: 'preparo la pubblicazione su GitHub',
   process_list: 'guardo i processi',
   process_kill: 'chiudo un processo',

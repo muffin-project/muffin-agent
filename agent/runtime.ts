@@ -111,6 +111,8 @@ import {
   proposeMemory,
 } from './tools/memory-propose.js';
 import { makeProcessTools, processCapabilities } from './tools/process.js';
+import { HarnessRegistry } from '../core/harness/index.js';
+import { harnessCapability, makeHarnessRunTool } from './tools/harness-run.js';
 import { makeProjectRunTool, projectExecCapability } from './tools/project-exec.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
 import { makeSearchTool, searchCapability } from './tools/search.js';
@@ -363,7 +365,9 @@ export function baseToolOrder(input: {
     // `shell_run_write` is the one that can change things. Both ask since
     // ADR-0091; if a profile's cap ever splits the pair, the half that
     // survives must be the half that cannot write.
-    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write', 'project_run'] : []),
+    ...(input.sandboxAvailable
+      ? ['shell_run', 'shell_run_write', 'project_run', 'harness_run']
+      : []),
     'git_publish',
     'process_list',
     'process_kill',
@@ -990,6 +994,9 @@ export function buildRuntime(
       // stessa prova di contenimento, ma senza ask e con il checkpoint del
       // progetto davanti. Esiste solo dove esistono le altre due.
       makeProjectRunTool(executor, projects),
+      // Il lavoro a un altro agente di coding (ADR-0117, F12): stessa sandbox e stesso
+      // checkpoint di `project_run`, più i limiti di un agente nell'agente.
+      makeHarnessRunTool(executor, projects, { registry: new HarnessRegistry() }),
     );
   }
   // Push e PR con l'account GitHub dell'owner (ADR-0117, F10). Non ha bisogno della
@@ -1100,7 +1107,7 @@ export function buildRuntime(
       documentCapability,
       shellCapability,
       shellWriteCapability,
-      ...(contained ? [projectExecCapability] : []),
+      ...(contained ? [projectExecCapability, harnessCapability] : []),
       publishCapability,
       httpCapability,
       ...processCapabilities,

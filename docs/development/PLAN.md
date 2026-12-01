@@ -142,7 +142,7 @@ iniziate; F1, F2, F3, F5 hanno una PR aperta).
 | F9 | Artefatti | F1 | proposta | — |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
-| F12 | Subagent e harness esterno | F11 | deciso | — |
+| F12 | Subagent e harness esterno | F11 | deciso | PR_F12 |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
 
 Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → F9 → F8 → F4

@@ -113,14 +113,19 @@ export function projectForExec(registry: ProjectRegistry, args: unknown): Projec
     const issue = parsed.error.issues[0];
     throw new Error(`invalid arguments: ${issue?.path.join('.') ?? '?'} — ${issue?.message ?? ''}`);
   }
-  if (!isAbsolute(parsed.data.cwd)) {
+  return projectForCwd(registry, parsed.data.cwd);
+}
+
+/** Lo stesso, per un tool che ha un `cwd` ma non un `command` (`harness_run`). */
+export function projectForCwd(registry: ProjectRegistry, cwd: string): Project {
+  if (!isAbsolute(cwd)) {
     throw new Error('cwd must be an absolute path inside a granted project');
   }
   let real: string;
   try {
-    real = realpathSync(parsed.data.cwd);
+    real = realpathSync(cwd);
   } catch {
-    throw new Error(`cwd does not exist: ${parsed.data.cwd}`);
+    throw new Error(`cwd does not exist: ${cwd}`);
   }
   const live = new Set(registry.scopeRoots().map((r) => r.id));
   const eligible = registry
@@ -132,7 +137,7 @@ export function projectForExec(registry: ProjectRegistry, args: unknown): Projec
     throw new Error(
       lista.length === 0
         ? 'no project is granted for commands. The owner can grant one with `muffin progetto aggiungi <dir> --scrittura --comandi`.'
-        : `${parsed.data.cwd} is not inside a project granted for commands (${lista.join(', ')}).`,
+        : `${cwd} is not inside a project granted for commands (${lista.join(', ')}).`,
     );
   }
   return hit;

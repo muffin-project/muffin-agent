@@ -15,6 +15,7 @@ import {
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { SandboxManager, type SandboxRuntimeConfig } from '@anthropic-ai/sandbox-runtime';
 import {
   APPARMOR_REMEDY,
@@ -83,6 +84,22 @@ export type ExecRequest = {
    * request type omits it, so `sys.shell` cannot be handed a network.
    */
   allowedDomains?: readonly string[];
+  /**
+   * Extra absolute paths this ONE invocation may READ (never write) on top of
+   * the allow-scoped surface — a coding harness's own install tree and its
+   * login file (ADR-0117 D-6/D-7). They are re-allowed *inside* the root deny, so
+   * the guards' own `denyRead` entries (Muffin's home, secrets) still win. Writing
+   * lane only, like `allowedDomains`.
+   */
+  readAllow?: readonly string[];
+  /**
+   * Called with every stdout chunk as it arrives, BEFORE the head-and-tail cut
+   * that `stdout` below gets. A caller that parses a stream (JSONL from a coding
+   * harness) cannot live with a middle that was cut out. The collected text is
+   * still capped as before; whoever listens owns its own bound and aborts the
+   * run (`signal`) when it is exceeded. A throwing listener is ignored.
+   */
+  onStdout?: (chunk: string) => void;
 };
 
 /**
@@ -95,7 +112,10 @@ export type ExecRequest = {
  * at one call site — it is an edit to this file, which is what separates a
  * wiring from a prohibition (AGENTS.md, "un divieto non regge il cablaggio").
  */
-export type ReadOnlyExecRequest = Omit<ExecRequest, 'writeScope' | 'allowedDomains'>;
+export type ReadOnlyExecRequest = Omit<
+  ExecRequest,
+  'writeScope' | 'allowedDomains' | 'readAllow' | 'onStdout'
+>;
 
 export type ExecResult = {
   code: number | null;
@@ -1340,7 +1360,12 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
     req.validateScope?.();
     const scratch = this.scratch();
     const timeoutMs = Math.min(req.timeoutMs ?? EXEC_DEFAULT_TIMEOUT_MS, EXEC_MAX_TIMEOUT_MS);
-    const readScope = buildReadScope([req.cwd, ...req.writeScope, scratch]);
+    const readScope = buildReadScope([
+      req.cwd,
+      ...req.writeScope,
+      scratch,
+      ...(req.readAllow ?? []),
+    ]);
 
     const perCall: Partial<SandboxRuntimeConfig> = {
       network: networkOff(),
@@ -1507,8 +1532,19 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
 
       let stdout = '';
       let stderr = '';
+      // One decoder per stream: a multi-byte character split across two chunks
+      // must not turn into two replacement characters in a JSONL line.
+      const outDecoder = new StringDecoder('utf8');
       child.stdout.on('data', (chunk: Buffer) => {
-        if (stdout.length < BUFFER_HARD_CAP) stdout += chunk.toString('utf8');
+        const text = outDecoder.write(chunk);
+        if (req.onStdout !== undefined) {
+          try {
+            req.onStdout(text);
+          } catch {
+            // the listener's bug is not the command's failure
+          }
+        }
+        if (stdout.length < BUFFER_HARD_CAP) stdout += text;
       });
       child.stderr.on('data', (chunk: Buffer) => {
         if (stderr.length < BUFFER_HARD_CAP) stderr += chunk.toString('utf8');

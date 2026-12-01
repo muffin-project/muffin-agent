@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab"}
+{"type":"result","subtype":"error_max_turns","is_error":true,"session_id":"5d2c1c3e-aaaa-4bbb-8ccc-0123456789ab","num_turns":2,"permission_denials":[]}
