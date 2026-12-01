@@ -33,9 +33,9 @@ uses it. Prefer falsifying evidence; prove wiring when wiring is the guarantee.
 
 ## One shared plan
 
-Read `docs/development/PLAN.md` before choosing work: one ordered plan for every
-agent. Claim slices on GitHub; update the row in the PR that lands it. No other
-plan has authority.
+Start at `docs/development/STATO.md` (state, decisions, test bots), then read
+`docs/development/PLAN.md` before choosing work. Claim slices on GitHub; update
+the plan in the same PR as the work. No other plan has authority.
 
 ## Conventions that do not move
 

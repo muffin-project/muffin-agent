@@ -5,6 +5,9 @@ l'owner. Risponde a una domanda: **in quale ordine si fanno le slice dei
 workstream grandi, e da cosa dipendono**. Decisione dell'owner del 2026-12-01
 ([ADR-0116](../decisions/0116-il-filo-e-il-contesto.md), §13).
 
+Prima di questo file, in una sessione nuova: [STATO.md](STATO.md) (stato, decisioni
+con data, bot di test, indice delle issue per slice).
+
 ## Cosa è e cosa non è
 
 Una fonte, un posto ([docs/README.md](../README.md)):
