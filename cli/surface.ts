@@ -1365,6 +1365,8 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
+    // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
+    notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
     pausa: new Pausa(runtime.db),
     // La metà che torna indietro: i pulsanti li manda l'approvatore qui sotto,

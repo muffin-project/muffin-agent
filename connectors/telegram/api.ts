@@ -79,6 +79,14 @@ export type SendOptions = {
   threadId?: number;
   /** The delivery journal owns every attempt; do not retry a 429 in transport. */
   singleAttempt?: boolean;
+  /**
+   * `disable_notification`: the message arrives without sound or vibration
+   * (Bot API `sendMessage`). For what is not the answer itself — a queue
+   * confirmation, a conversational preamble — so only the final answer, an
+   * approval card and an explicit command reply ring the phone (ADR-0118, U5).
+   * Absent means the platform default: it rings.
+   */
+  silent?: boolean;
 };
 
 type EditOptions = Pick<SendOptions, 'keyboard' | 'singleAttempt'>;
@@ -439,6 +447,7 @@ export class TelegramApi implements TelegramApiLike {
         text: html,
         parse_mode: 'HTML',
         link_preview_options: { is_disabled: options.preview !== true },
+        ...(options.silent === true ? { disable_notification: true } : {}),
         ...(options.threadId === undefined ? {} : { message_thread_id: options.threadId }),
         ...(options.replyTo ? { reply_parameters: { message_id: options.replyTo } } : {}),
         ...(options.keyboard ? { reply_markup: { inline_keyboard: options.keyboard } } : {}),
@@ -679,6 +688,7 @@ export class TelegramApi implements TelegramApiLike {
       {
         chat_id: chatId,
         rich_message: rich,
+        ...(options.silent === true ? { disable_notification: true } : {}),
         ...(options.threadId === undefined ? {} : { message_thread_id: options.threadId }),
         ...(options.replyTo ? { reply_parameters: { message_id: options.replyTo } } : {}),
         ...(options.keyboard ? { reply_markup: { inline_keyboard: options.keyboard } } : {}),
