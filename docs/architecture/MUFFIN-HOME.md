@@ -63,7 +63,7 @@ The current code maps these major classes under the home:
 ├── persona.md                  shared Muffin persona copied into the install
 ├── voice.md                    owner-specific learned voice, mutable by ratchet
 ├── models/                     replaceable local model assets (for example Whisper)
-├── projects.json               folders the owner granted Muffin (ADR-0117); written only by `muffin progetto`
+├── projects.json               folders the owner granted Muffin; written only by `muffin progetto`
 ├── vault/                      private owner data/files managed by Muffin
 ├── traces/                     retained execution/diagnostic traces
 ├── sessions/                   session-local/durable session material

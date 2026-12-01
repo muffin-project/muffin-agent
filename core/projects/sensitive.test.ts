@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { isSensitiveName, isSensitivePath } from './sensitive.js';
 
 describe('segreti e dati sensibili (D-2)', () => {
-  const home = '/Users/giusto';
+  const home = '/Users/utente';
   it('riconosce i nomi di chiavi e .env, non i modelli di esempio', () => {
     for (const n of [
       '.env',
