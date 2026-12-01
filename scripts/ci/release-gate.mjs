@@ -1,0 +1,57 @@
+// Release gate: a commit may be tagged as a pre-release only if the gate that
+// merged it AND the wide lanes passed on exactly that commit.
+//
+// Pure decision logic (tested); release-gate.yml collects the facts with `gh`:
+//   required  the contexts the `dev` ruleset requires (read from the ruleset,
+//             never copied here, so the two cannot drift)
+//   checkRuns the check runs of the commit
+//   extended  workflow runs of extended.yml whose head_sha is the commit
+//
+//   node scripts/ci/release-gate.mjs <facts.json>
+import { readFileSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
+
+// `skipped` passes: it is how a job-level scope gate reports a legitimate no-op,
+// and GitHub itself counts it as satisfying a required check.
+const PASSING = new Set(['success', 'skipped', 'neutral']);
+
+/**
+ * @param {{required: string[], checkRuns: Array<{name: string, status: string, conclusion: string|null, completed_at?: string|null}>, extended: Array<{status: string, conclusion: string|null, created_at?: string}>}} facts
+ */
+export function evaluate(facts) {
+  const reasons = [];
+  if (!Array.isArray(facts.required) || facts.required.length === 0)
+    reasons.push('the ruleset reports no required checks: refusing to guess which ones to trust');
+  const latest = new Map();
+  for (const run of facts.checkRuns ?? []) {
+    const seen = latest.get(run.name);
+    if (!seen || (run.completed_at ?? '') >= (seen.completed_at ?? '')) latest.set(run.name, run);
+  }
+  for (const name of facts.required ?? []) {
+    const run = latest.get(name);
+    if (!run) reasons.push(`required check "${name}" has no run on this commit`);
+    else if (run.status !== 'completed') reasons.push(`required check "${name}" is ${run.status}`);
+    else if (!PASSING.has(run.conclusion ?? ''))
+      reasons.push(`required check "${name}" concluded ${run.conclusion}`);
+  }
+  const ext = [...(facts.extended ?? [])].sort((a, b) =>
+    (b.created_at ?? '').localeCompare(a.created_at ?? ''),
+  )[0];
+  if (!ext)
+    reasons.push(
+      'no `extended` run exists for this commit (dispatch it, or wait for the push to dev)',
+    );
+  else if (ext.status !== 'completed') reasons.push(`the latest \`extended\` run is ${ext.status}`);
+  else if (ext.conclusion !== 'success')
+    reasons.push(`the latest \`extended\` run concluded ${ext.conclusion}`);
+  return { ok: reasons.length === 0, reasons };
+}
+
+export const PRERELEASE_TAG = /^v0\.\d+\.\d+-alpha\.\d+$/;
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const verdict = evaluate(JSON.parse(readFileSync(process.argv[2], 'utf8')));
+  for (const r of verdict.reasons) console.error(`::error::${r}`);
+  console.log(verdict.ok ? 'release gate: PASS' : 'release gate: FAIL');
+  process.exitCode = verdict.ok ? 0 : 1;
+}

@@ -1,0 +1,46 @@
+# Static analysis of the workflows themselves (zizmor): template injection,
+# credential persistence, excessive permissions, unpinned or impostor actions.
+# Vite and others run it; here it is a plain step, not an Action, so it needs no
+# Actions-allowlist entry.
+#
+# Not required. Every PR runs it (no trigger-level path filter, like the
+# required workflows) because it takes seconds.
+#
+# Supply chain of the linter itself: pinned version, installed only from hashes
+# (`pip --require-hashes --only-binary`), in a throwaway virtualenv. Dependabot
+# (`pip`, /scripts/ci) proposes bumps with refreshed hashes. The token is
+# read-only and only lets zizmor's online audits query action refs.
+
+name: zizmor
+
+on:
+  pull_request:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  zizmor:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: zizmor da requirements con hash
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zizmor-venv"
+          "$RUNNER_TEMP/zizmor-venv/bin/pip" install --quiet --require-hashes --only-binary :all: -r scripts/ci/zizmor-requirements.txt
+
+      - name: analisi dei workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: '"$RUNNER_TEMP/zizmor-venv/bin/zizmor" --format=plain .github/workflows'

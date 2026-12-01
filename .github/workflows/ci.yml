@@ -7,10 +7,10 @@
 # Required PR checks have stable names and no trigger-level path filters. The
 # strict ruleset requires branches to include the current base before merge.
 #
-# `verifica` runs typecheck + unit suite. `accettazione` runs only after it
-# succeeds, avoiding a long duplicate run on a failing candidate. Acceptance is
-# sequential after verification; runner fan-out can be revisited if measured
-# latency warrants it. Linux is the production-side runner and requires the real
+# `verifica` runs typecheck + unit suite. `accettazione` is an aggregate over a
+# plan job and N parallel shards that run next to `verifica`; see the comment
+# above `accettazione-plan` for why the required name is carried by an
+# aggregate. Linux is the production-side runner and requires the real
 # sandbox/systemd dependencies.
 #
 # `verifica` also enforces Biome on the PR's changed files (same command as
@@ -260,78 +260,51 @@ jobs:
   # -------------------------------------------------------------------------
   # Accettazione: il binario vero, contro un $HOME finto, senza un modello vero.
   #
-  # Acceptance runs after `verifica` succeeds. Keep its setup and scenario
-  # contract explicit here; Actions is the integration execution authority.
+  # Three kinds of job make one required check, `accettazione`:
   #
-  # Questa suite spawna un processo `node --import tsx cli/main.ts` reale per
-  # ogni asserzione, quindi il setup (~40s: checkout, node, apt, npm ci) è una
-  # frazione del costo e il corpo sono gli scenari. `fileParallelism: false`
-  # nel suo config è una lezione scritta col sangue (timeout flaky sotto
-  # contesa), non prudenza generica: non toccarlo per risparmiare minuti.
+  #   accettazione-plan   decides ONCE whether acceptance runs (scope gate,
+  #                       draft PRs, base branch) and how many shards there are
+  #   accettazione-shard  one matrix leg per shard, in parallel with `verifica`
+  #   accettazione        the aggregate: the only job carrying the required
+  #                       name. It merges the shard reports, runs the per-row
+  #                       report on the whole, and fails unless the plan was
+  #                       obeyed exactly (scripts/ci/acceptance-gate.mjs).
+  #
+  # Why an aggregate: a matrix leg is reported as `name (n/N)`, so sharding or
+  # re-sharding a required job would rename the check and the ruleset would wait
+  # for a name that never arrives. The aggregate keeps one stable name; the
+  # shard count lives in the plan job only. `if: always()` is load-bearing: a
+  # job skipped because a dependency failed reports "skipped", and a skipped
+  # required check counts as passing.
+  #
+  # Shards run next to `verifica`, not after it: the critical path is the
+  # slower of the two, not their sum. The cost is acceptance minutes spent on
+  # a candidate whose unit suite fails; minutes are free on a public repository,
+  # a PR's wall clock is not.
+  #
+  # `fileParallelism: false` in the acceptance config is a lesson learned the
+  # hard way (flaky timeouts under contention), not generic prudence, so shards
+  # fan out across runners instead of inside one: each runner still executes
+  # one file at a time. Do not touch it to save minutes.
   # -------------------------------------------------------------------------
-  accettazione:
+  accettazione-plan:
+    needs: dco
     runs-on: ubuntu-26.04
-    needs: verifica
-    # Preserve the base-branch condition and skip acceptance for draft PRs;
-    # when a draft becomes ready, `ready_for_review` starts a fresh run. On
-    # branch does not run acceptance) and only for ready PRs; on push to `main`
-    # and workflow_dispatch it always runs.
-    #
-    # L'ordine conta e non e' stile: `github.event.pull_request` esiste solo
-    # sugli eventi `pull_request`, quindi il discriminante `event_name` viene
-    # per primo — la forma inversa leggerebbe `draft` su un payload
-    # (`workflow_dispatch`, `push`) che non ce l'ha.
-    #
-    # Draft pushes skip acceptance; `ready_for_review` starts a new run where
-    # it executes. Ready PRs toward dev/main, workflow_dispatch and main pushes
-    # run acceptance after verification. For promotion, the PR checks are the
-    # gate; a main push is post-merge verification.
-    if: >-
-      github.event_name != 'pull_request' ||
-      (
-        github.event.pull_request.draft == false &&
-        contains(fromJSON('["dev", "main"]'), github.base_ref)
-      )
-    # **Venti, e la ragione è che questo tetto ha già sbagliato due volte.**
-    #
-    # Il 02/09/2026 era cinque: la suite chiudeva a 5:03, tre PR verdi sono
-    # uscite «cancellate» e nessuna per un difetto, e il tetto è passato a dieci.
-    # Il 04/09/2026 è successo di nuovo. Misurate, non stimate, le durate degli
-    # ultimi run riusciti: 7,1 · 7,8 · 7,9 · 8,0 · 8,2 · 8,7 · 8,8 minuti. Con un
-    # tetto a dieci il margine peggiore era del 12%, e tre run su quattro lo
-    # hanno superato in una notte di runner lenti — mentre `verifica`, sullo
-    # stesso commit, passava a 10:03 contro una norma di 5–6,5 minuti.
-    #
-    # La lezione non è «alzalo di nuovo di cinque». Un tetto che va rialzato a
-    # ogni crescita della suite è **una stima travestita da gate**: quando scatta
-    # al 12% sopra la norma non misura più «la suite è rotta», misura «stanotte i
-    # runner sono lenti» — e insegna a rilanciare invece che a leggere, che è il
-    # contrario di ciò per cui esiste un gate. `timeout-minutes` serve a uccidere
-    # un run **appeso**, non a fare da budget di prestazione: per quello ci sono
-    # le durate per scenario che il report stampa a ogni giro, che crescono
-    # visibilmente senza far diventare rossa una PR che non ha colpe.
-    #
-    # Venti è quindi generoso di proposito — più del doppio della norma — e resta
-    # un tetto vero: una suite che si appende muore comunque, in un tempo che
-    # nessun runner lento raggiunge per caso.
-    timeout-minutes: 20
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+      shards: ${{ steps.decide.outputs.shards }}
     steps:
-      # `fetch-depth: 0` e non il default 1: lo scope gate confronta
-      # `base...head` e con un clone superficiale quel range non ha una
-      # storia da attraversare (stessa ragione di `install.yml`).
+      # `fetch-depth: 0`: the scope gate compares `base...head`, which a shallow
+      # clone cannot traverse (same reason as `install.yml`).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           fetch-depth: 0
 
-      # Scope gate (`scripts/ci/acceptance-scope.mjs`): la suite di
-      # accettazione (~11min) può falsificare solo una modifica che tocca il
-      # percorso runtime/acceptance. Su una PR il cui diff è provabilmente
-      # fuori da quel percorso (docs, .claude, unit-test, install evals) gli
-      # step pesanti qui sotto vengono saltati e il job conclude `success`
-      # con un no-op veritiero — nessun check pendente, la superficie
-      # required resta quella del job. Fail-safe: range non calcolabile,
-      # evento non-PR o file sconosciuto → la suite gira.
+      # Scope gate (`scripts/ci/acceptance-scope.mjs`): acceptance can only
+      # falsify a change that touches the runtime/acceptance path. Fail-safe:
+      # an unknown range, a non-PR event or an unknown file means "run".
       - id: scope
         name: la modifica può rompere un acceptance journey?
         env:
@@ -340,49 +313,61 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: node scripts/ci/acceptance-scope.mjs
 
-      - if: steps.scope.outputs.run == 'false'
-        name: nessun acceptance journey toccato — no-op veritiero
+      # Draft PRs skip acceptance and `ready_for_review` starts a fresh run
+      # where it executes; PRs toward other bases skip it. Push to `main`,
+      # workflow_dispatch and merge groups always follow the scope gate.
+      # `event_name` is tested first: `pull_request.draft` only exists on PR
+      # payloads. ACCEPTANCE_SHARDS is the only place the shard count is set.
+      - id: decide
+        env:
+          SCOPE_RUN: ${{ steps.scope.outputs.run }}
+          EVENT: ${{ github.event_name }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_REF: ${{ github.base_ref }}
+          ACCEPTANCE_SHARDS: '3'
         run: |
-          echo "acceptance: scope gate says no runtime/acceptance file changed; full suite skipped, other required jobs (verifica, collegamenti, install, strumenti, dco) still ran."
-        # Nota: questo step gira solo quando lo scope è `false`; tutti gli
-        # step pesanti qui sotto girano a meno di un `false` esplicito, così
-        # un output mancante (bug dello scope) gira troppo, mai troppo poco.
-        # Il job conclude sempre `success`: nessun required check pendente.
+          run="$SCOPE_RUN"
+          if [ "$EVENT" = pull_request ]; then
+            if [ "$DRAFT" = true ] || { [ "$BASE_REF" != dev ] && [ "$BASE_REF" != main ]; }; then run=false; fi
+          fi
+          shards=$(node -e 'console.log(JSON.stringify(Array.from({ length: Number(process.env.ACCEPTANCE_SHARDS) }, (_, i) => i + 1)))')
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "acceptance: run=$run shards=$shards"
 
-      - if: steps.scope.outputs.run != 'false'
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+  accettazione-shard:
+    name: accettazione-shard (${{ matrix.shard }}/${{ strategy.job-total }})
+    needs: [dco, accettazione-plan]
+    if: needs.accettazione-plan.outputs.run == 'true'
+    runs-on: ubuntu-26.04
+    # Twenty minutes kills a hung run; it is not a performance budget. A cap that
+    # has to be raised whenever the suite grows is an estimate disguised as a
+    # gate (it fired twice at 5 and 10 minutes on green PRs). Per-scenario
+    # durations in the report are where growth shows up.
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.accettazione-plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
           cache: npm
 
-      # I quattro prerequisiti del sandbox su Linux, identici al job `verifica`
-      # qui sopra — due copie divergenti di una configurazione di contenimento
-      # sono peggio di nessuna. Il perché di ciascuno è misurato e documentato
-      # lì, una volta sola.
-      - if: steps.scope.outputs.run != 'false'
-        name: prerequisiti del sandbox Linux (bwrap, socat, ripgrep)
+      - name: prerequisiti del sandbox Linux (bwrap, socat, ripgrep)
         run: sudo bash scripts/install-ci-bubblewrap.sh
 
-      - if: steps.scope.outputs.run != 'false'
-        name: profilo AppArmor condiviso per bwrap
+      - name: profilo AppArmor condiviso per bwrap
         run: sudo bash scripts/install-ci-apparmor.sh
 
-      - if: steps.scope.outputs.run != 'false'
-        run: npm ci
+      - run: npm ci
 
-      # Il sandbox è un **prerequisito di questo job**, non uno sfondo: senza,
-      # gli scenari che eseguono aspettano un effetto che il runtime rifiuta
-      # correttamente di produrre, e falliscono per timeout con un messaggio che
-      # parla d'altro (successo del primo giro di `slice/job-script-only`:
-      # «il gateway non ha mai scritto /il sito non risponde/», causa vera
-      # «la sandbox non è disponibile su questa macchina»).
-      #
-      # Quindi il verdetto del probe si legge **prima** della suite e con exit
-      # non-zero: un contenimento assente diventa una riga sola, non una diagnosi.
-      # È anche l'unico punto in cui questo job vedrebbe il regresso che ha
-      # tenuto no-op per due mesi il sandbox del vecchio Muffin (ADR-0018).
-      - if: steps.scope.outputs.run != 'false'
-        name: il sandbox contiene davvero, qui?
+      - name: il sandbox contiene davvero, qui?
         run: |
           npx tsx -e "
             import('./core/sandbox/probe.js').then((m) => {
@@ -392,46 +377,78 @@ jobs:
             })
           "
 
-      # Primo gate: uno scenario reale che si rompe fa fallire questo step, e
-      # quindi il job. Senza pipe, per la stessa ragione di `verifica`.
-      # `--reporter=json --outputFile.json=…` alongside `dot`: the same run
-      # feeds the report below, so the suite spawns its real binaries once.
-      # Until 2026-08-23 the report re-ran the whole suite as a subprocess and
-      # the job crossed `timeout-minutes` with every step green — GitHub marks
-      # that `cancelled`, on `dev` too, and a green report in the log was the
-      # only way to tell a timeout from a failure.
-      #
-      # `MUFFIN_REQUIRE_CAPABILITIES`: la gamba Linux di A10 (`systemd-analyze
-      # verify` sulla unit generata da `muffin gateway install`) chiede al
-      # registro delle capacità se può girare. Questo runner è il Linux che sta
-      # al posto della VPS: se il parser mancasse, il globalSetup ferma la run
-      # invece di lasciare che lo scenario salti quella gamba in silenzio (#1038).
-      - if: steps.scope.outputs.run != 'false'
-        name: suite di accettazione
+      # `MUFFIN_REQUIRE_CAPABILITIES`: this runner stands in for the VPS; if
+      # `systemd-analyze` were missing the globalSetup stops the run instead of
+      # letting a scenario skip that leg silently (#1038).
+      # `--shard=i/N` is Vitest's own file-level split; N is the matrix size.
+      - name: suite di accettazione (shard ${{ matrix.shard }}/${{ strategy.job-total }})
         env:
           MUFFIN_REQUIRE_CAPABILITIES: 'systemd-analyze'
-        run: npx vitest run --config vitest.acceptance.config.ts --reporter=dot --reporter=github-actions --reporter=json --outputFile.json=${{ runner.temp }}/accettazione.json
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+          REPORT: ${{ runner.temp }}/accettazione.json
+        run: npx vitest run --config vitest.acceptance.config.ts --shard="$SHARD/$SHARDS" --reporter=dot --reporter=github-actions --reporter=json --outputFile.json="$REPORT"
 
-      # Secondo gate, e non un log informativo. Senza `|| true`: fallisce anche
-      # su una riga `READY` dell'inventario senza uno scenario, o con uno
-      # scenario ancora `atteso-rosso` — "pronta" e "provata rossa apposta" non
-      # possono essere vere insieme (readiness-criteria.md#day-1-ready). Una
-      # riga scoperta o riclassificata male diventa rossa **qui**, dove si vede,
-      # invece di restare una riga di inventario che nessuno rilegge.
-      - name: rapporto per riga
-        if: always() && steps.scope.outputs.run != 'false'
-        env:
-          MUFFIN_ACCEPT_RESULTS: ${{ runner.temp }}/accettazione.json
-        run: npx tsx evals/acceptance/report.ts
-
-      - if: failure() && steps.scope.outputs.run != 'false'
-        name: report JSON dell'accettazione (solo su fallimento)
+      # The aggregate merges these; they are also the only place a failure is
+      # itemised, so they are kept whether the shard passed or not.
+      - if: ${{ !cancelled() }}
+        name: report JSON dello shard
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: accettazione-json
+          name: accettazione-json-${{ matrix.shard }}
           path: ${{ runner.temp }}/accettazione.json
           retention-days: 7
           if-no-files-found: ignore
+
+  accettazione:
+    needs: [dco, accettazione-plan, accettazione-shard]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # `gh run download` of this run's shard reports
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - id: gate
+        name: il piano è stato rispettato?
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci/acceptance-gate.mjs verdict
+
+      - if: steps.gate.outputs.report == 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - if: steps.gate.outputs.report == 'true'
+        run: npm ci
+
+      # No `download-artifact` action: it is not on the Actions allowlist, and
+      # the `gh` CLI on the runner reads this run's artifacts with the token.
+      - if: steps.gate.outputs.report == 'true'
+        name: report degli shard, uniti
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHARDS: ${{ steps.gate.outputs.shards }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --pattern 'accettazione-json-*' --dir "$RUNNER_TEMP/shards"
+          node scripts/ci/acceptance-gate.mjs merge "$RUNNER_TEMP/accettazione.json" "$RUNNER_TEMP/shards" "$SHARDS"
+
+      # Second gate, not an informational log. No `|| true`: it also fails on a
+      # READY inventory row without a scenario, or one still `atteso-rosso`
+      # ("ready" and "proved red on purpose" cannot both be true). It reads the
+      # MERGED report, so row coverage is judged on the whole suite, never on
+      # one shard.
+      - if: steps.gate.outputs.report == 'true'
+        name: rapporto per riga
+        env:
+          MUFFIN_ACCEPT_RESULTS: ${{ runner.temp }}/accettazione.json
+        run: npx tsx evals/acceptance/report.ts
 
 # ---------------------------------------------------------------------------
 # Correzione, 2026-08-15, e il buco che ha scoperto
