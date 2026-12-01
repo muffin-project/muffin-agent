@@ -135,7 +135,7 @@ alone. Details: [`MAINTAINING.md`](MAINTAINING.md#releases).
 
 - **Closing keywords:** GitHub only honors `Closes #N` on the default branch (`main`); the `close-on-dev-merge` workflow closes them on merge to `dev`. `Refs #N` never closes.
 - **ADR numbers:** take the next number by looking at every remote branch (`node docs/decisions/prossimo-numero.mjs`). Two open PRs once both claimed 0118; the owner decided (2026-12-01) that the activity-state ADR (PR #1070) keeps 0118 and the auxiliary-models ADR (PR #1067) is 0119.
-- **Actions allowlist:** the repository allows only `actions/checkout` and `actions/setup-node` (selected actions, SHA pinning required). A workflow that uses any other action ends in `startup_failure` with no jobs. Adding an action means an owner-approved allowlist change first.
+- **Actions allowlist:** the repository allows only `actions/checkout`, `actions/setup-node`, `github/codeql-action/*`, `ossf/scorecard-action` and `actions/upload-artifact` (selected actions, SHA pinning required). A workflow that uses any other action ends in `startup_failure` with no jobs. Adding an action means an owner-approved allowlist change first.
 - `AGENTS.md` has a word budget enforced by a test; put detail in the files it routes to.
 - Never commit personal data, tokens or owner state; fixtures are synthetic.
 

@@ -90,9 +90,10 @@ off (merge commits only), auto-merge allowed, Discussions on, and a second
 ruleset `dev merge queue` (merge method `merge`, concurrency 1, all-green
 grouping; the existing ruleset and `main` are unchanged). Added by PR #1146:
 Dependabot version updates, Scorecard, close-on-merge to `dev`, release-notes
-categories. **CodeQL** still runs through GitHub's default setup (weekly,
-`main`): moving to an advanced workflow that also scans `dev` is decided but
-blocked, because the Actions allowlist permits only `actions/checkout` and
-`actions/setup-node` (the same blocks `scorecard.yml` and any `codeql.yml`).
-Settings and automation changes are the owner's call and are proposed in the
+categories. **CodeQL** runs as an advanced workflow (`codeql.yml`, PR #1155; JS/TS,
+actions and Python on `dev` and `main` plus weekly) and GitHub's default setup
+is off, because the two cannot coexist. The Actions allowlist permits
+`actions/checkout`, `actions/setup-node`, `github/codeql-action/*`,
+`ossf/scorecard-action` and `actions/upload-artifact` (SHA pinning required);
+adding another action is an owner-approved settings change. Settings and automation changes are the owner's call and are proposed in the
 OSS milestone, not made by a slice.
