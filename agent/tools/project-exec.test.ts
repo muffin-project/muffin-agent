@@ -13,7 +13,7 @@ import { ProjectRegistry } from '../../core/projects/registry.js';
 import { SandboxExecutor } from '../../core/sandbox/executor.js';
 import { capability, withReason } from '../../test-support/requires.js';
 import { toolContext } from '../fixtures/tool-context.js';
-import { makeProjectRunTool, projectForExec } from './project-exec.js';
+import { makeProjectRunTool, NET_ASK_FROM_TAINT, projectForExec } from './project-exec.js';
 
 /**
  * `project_run` con il **sandbox vero** (non una finta): un comando dentro un
@@ -53,6 +53,79 @@ describe('project_run: quale progetto', () => {
     expect(() => projectForExec(r2, { command: 'ls', cwd: w.project })).toThrow(/no project/);
     r2.add({ path: w.project, access: 'write', exec: 'none' });
     expect(() => projectForExec(r2, { command: 'ls', cwd: w.project })).toThrow(/no project/);
+  });
+});
+
+describe('project_run: rete per progetto (F4, senza sandbox: un esecutore finto vede la richiesta)', () => {
+  function spia() {
+    const visti: { allowedDomains?: readonly string[]; writeScope: readonly string[] }[] = [];
+    const executor = {
+      run: async (req: { allowedDomains?: readonly string[]; writeScope: readonly string[] }) => {
+        visti.push(req);
+        return {
+          code: 0,
+          stdout: 'ok',
+          stderr: '',
+          truncated: false,
+          timedOut: false,
+          durationMs: 1,
+        };
+      },
+    };
+    return { visti, executor };
+  }
+  function conRete(domini: string[]) {
+    const w = world();
+    w.registry.add({ path: w.project, access: 'write', exec: 'sandboxed', net: domini });
+    return w;
+  }
+
+  it("di default niente rete: nessuna lista passata all'esecutore", async () => {
+    const w = conRete(['registry.npmjs.org']);
+    const { visti, executor } = spia();
+    const tool = makeProjectRunTool(executor, w.registry);
+    await tool.handler({ command: 'ls', cwd: w.project, description: 'x' }, toolContext());
+    expect(visti[0]?.allowedDomains).toBeUndefined();
+  });
+
+  it('network:true passa SOLO i domini del grant', async () => {
+    const w = conRete(['registry.npmjs.org', '*.githubusercontent.com']);
+    const { visti, executor } = spia();
+    const tool = makeProjectRunTool(executor, w.registry);
+    const r = await tool.handler(
+      { command: 'npm ci', cwd: w.project, description: 'x', network: true },
+      toolContext(),
+    );
+    expect(r.isError).not.toBe(true);
+    expect(visti[0]?.allowedDomains).toEqual(['registry.npmjs.org', '*.githubusercontent.com']);
+  });
+
+  it('network:true senza domini concessi non esegue e dice come concederli', async () => {
+    const w = conRete([]);
+    const { visti, executor } = spia();
+    const tool = makeProjectRunTool(executor, w.registry);
+    const r = await tool.handler(
+      { command: 'npm ci', cwd: w.project, description: 'x', network: true },
+      toolContext(),
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('--rete');
+    expect(visti).toEqual([]);
+  });
+
+  it('dopo contenuto non fidato, network:true chiede; senza network no; turno pulito no', () => {
+    const w = conRete(['registry.npmjs.org']);
+    const { executor } = spia();
+    const tool = makeProjectRunTool(executor, w.registry, 'linux');
+    const args = { command: 'npm ci', cwd: w.project, description: 'x' };
+    const sporco = toolContext({ taint: () => NET_ASK_FROM_TAINT });
+    expect(tool.autoAllowBlocker?.({ ...args, network: true }, sporco)).toContain(
+      'registry.npmjs.org',
+    );
+    expect(tool.autoAllowBlocker?.(args, sporco)).toBeUndefined();
+    expect(tool.autoAllowBlocker?.({ ...args, network: true }, toolContext())).toBeUndefined();
+    const meno = toolContext({ taint: () => (NET_ASK_FROM_TAINT - 1) as 0 | 1 | 2 | 3 });
+    expect(tool.autoAllowBlocker?.({ ...args, network: true }, meno)).toBeUndefined();
   });
 });
 

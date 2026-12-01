@@ -290,6 +290,42 @@ describe('F3: project_run attraversa il loop', () => {
     expect(afUnixBlockMissing('linux')).toBeUndefined();
   });
 
+  it('F4: network:true in un turno pulito parte senza card; dopo una lettura da disco chiede, con i domini', async () => {
+    const net = ['--scrittura', '--comandi', '--rete', 'registry.npmjs.org'];
+    const rete = (project: string) =>
+      call('x2', 'project_run', {
+        command: 'npm ci',
+        cwd: project,
+        description: 'installa',
+        network: true,
+      });
+
+    const pulito = world(net);
+    const deps1: LoopDeps = { ...pulito.runtime.deps, tools: pulito.tools };
+    const r1 = await turn(deps1, 'pe-net-1', [rete(pulito.project)]);
+    expect(r1.asked).toEqual([]);
+    expect(pulito.ran).toEqual(['exec']);
+
+    const sporco = world(net);
+    const deps2: LoopDeps = { ...sporco.runtime.deps, tools: sporco.tools };
+    const leggi = call('r1', 'fs_read', { path: join(sporco.project, 'a.txt') });
+    const r2 = await turn(deps2, 'pe-net-2', [leggi, rete(sporco.project)]);
+    expect(r2.asked).toEqual(['sys.project.exec']);
+    expect(r2.prompts[0]).toContain('registry.npmjs.org');
+    expect(r2.prompts[0]).toContain('non fidato');
+    expect(sporco.ran).toEqual([]);
+
+    // senza network, dopo la stessa lettura: nessuna card (la rete è spenta, come F3)
+    const sporco2 = world(net);
+    const deps3: LoopDeps = { ...sporco2.runtime.deps, tools: sporco2.tools };
+    const r3 = await turn(deps3, 'pe-net-3', [
+      call('r2', 'fs_read', { path: join(sporco2.project, 'a.txt') }),
+      run(sporco2.project),
+    ]);
+    expect(r3.asked).toEqual([]);
+    expect(sporco2.ran).toEqual(['exec']);
+  });
+
   it('una routine (principal system) non esegue da sola: resta in coda', async () => {
     const w = world();
     const deps: LoopDeps = { ...w.runtime.deps, tools: w.tools };

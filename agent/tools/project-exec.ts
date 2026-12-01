@@ -4,7 +4,7 @@ import { z } from 'zod';
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import type { Project, ProjectRegistry } from '../../core/projects/registry.js';
 import { EXEC_MAX_TIMEOUT_MS, type SandboxExecutor } from '../../core/sandbox/executor.js';
-import type { RegisteredTool } from '../loop.js';
+import type { RegisteredTool, ToolContext } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { formatExecOutcome, sandboxAssente, shellInvocation } from './shell.js';
 
@@ -56,10 +56,13 @@ export const projectRunSpec: ToolSpec = {
     'Run a non-interactive shell command INSIDE a project the owner granted for commands. Use it when you work ' +
     'in such a project: tests, build, lint, codegen, git read-only. Not for anything outside one (use shell_run ' +
     'or shell_run_write there, which ask), nor for editing a single file (fs_edit / fs_write), nor for the ' +
-    'network (it is off). It runs without asking when a checkpoint can be taken (otherwise the owner is asked): it is sandboxed, writes only inside that project, has no ' +
+    'network unless the command needs it (see `network`). It runs without asking when a checkpoint can be taken (otherwise the owner is asked): it is sandboxed, writes only inside that project, has no ' +
     'network, and every call takes a checkpoint first so the owner can undo it with /annulla. `cwd` is required ' +
     'and must be an absolute path inside such a project. A pipeline fails if any stage fails and a ' +
     'sequence stops at the first failing command. The working directory does not persist between calls. ' +
+    'Network is OFF by default. Set `network: true` only for a command that needs it (install dependencies, git ' +
+    'fetch): it then reaches ONLY the hosts the owner granted to that project, nothing else (the error names them if ' +
+    'none). After this turn has read untrusted content the owner is asked first. ' +
     'Returns the exit code, stdout and stderr (long output is cut head-and-tail).',
   inputSchema: {
     type: 'object',
@@ -73,6 +76,11 @@ export const projectRunSpec: ToolSpec = {
         type: 'integer',
         description: `Kill after this many ms (max ${EXEC_MAX_TIMEOUT_MS}).`,
       },
+      network: {
+        type: 'boolean',
+        description:
+          "true: let this command reach the owner's granted hosts for this project (and no others). Default false.",
+      },
       description: { type: 'string', description: 'One short line: what this command is for.' },
     },
     required: ['command', 'cwd', 'description'],
@@ -84,6 +92,7 @@ const argsSchema = z.object({
   cwd: z.string().min(1),
   timeout_ms: z.number().int().min(1_000).max(EXEC_MAX_TIMEOUT_MS).optional(),
   description: z.string().optional(),
+  network: z.boolean().optional(),
 });
 
 type WriteExec = Pick<SandboxExecutor, 'run'>;
@@ -145,13 +154,38 @@ export function afUnixBlockMissing(
     : `su ${platform === 'darwin' ? 'macOS' : platform} il sandbox non blocca ancora i socket locali (AF_UNIX): un comando potrebbe uscire dal recinto`;
 }
 
+/**
+ * Da questo tier in su il turno ha letto qualcosa che non è parola dell'owner
+ * (disco = 2, web/MCP = 3: ADR-0044). Una `project_run` con `network: true` e un
+ * grant di domini **chiede** invece di partire: github.com e un registry
+ * accettano dati, e un file di un repo ostile può chiedere al modello di
+ * mandarglieli. Senza `network` non c'è nessuna domanda (F3), e un turno
+ * dell'owner pulito (tier < 2) apre la rete del grant da solo. Stessa soglia di
+ * `paramsMaxTaint` del kernel (`core/policy/matrix.ts`): una sola idea di
+ * «abbastanza non fidato da chiedere».
+ */
+export const NET_ASK_FROM_TAINT = 2;
+
+function networkAfterUntrusted(
+  registry: ProjectRegistry,
+  args: Record<string, unknown>,
+  ctx: ToolContext,
+): string | undefined {
+  if (args.network !== true) return undefined;
+  const project = projectForExec(registry, args);
+  if (project.net.length === 0) return undefined; // niente da aprire: lo dice l'handler
+  if (ctx.taint() < NET_ASK_FROM_TAINT) return undefined;
+  return `chiede la rete verso ${project.net.join(', ')} dopo che questo turno ha letto contenuto non fidato (un file o una pagina potrebbe averlo scritto per far uscire dati)`;
+}
+
 export function makeProjectRunTool(
   executor: WriteExec,
   registry: ProjectRegistry,
   platform: NodeJS.Platform = process.platform,
 ): RegisteredTool {
   return {
-    autoAllowBlocker: () => afUnixBlockMissing(platform),
+    autoAllowBlocker: (args, ctx) =>
+      afUnixBlockMissing(platform) ?? networkAfterUntrusted(registry, args, ctx),
     capability: projectExecCapability.id,
     spec: projectRunSpec,
     throwTier: 0,
@@ -174,6 +208,18 @@ export function makeProjectRunTool(
           tier: 0,
         };
       }
+      const parsed = argsSchema.safeParse(args);
+      const vuoleRete = parsed.success && parsed.data.network === true;
+      if (vuoleRete && project.net.length === 0) {
+        return {
+          content:
+            `Questo progetto non ha domini concessi: la rete resta spenta. L'owner può concederli con ` +
+            `\`muffin progetto aggiungi ${project.path} --scrittura --comandi --rete registry.npmjs.org,github.com\`. ` +
+            `Non ho eseguito il comando.`,
+          isError: true,
+          tier: 0,
+        };
+      }
       const approvedScope = ctx.approvedScope;
       const { command, timeoutMs } = invocation;
       try {
@@ -182,6 +228,7 @@ export function makeProjectRunTool(
           cwd: invocation.cwdResolved,
           ...(timeoutMs === undefined ? {} : { timeoutMs }),
           writeScope: [invocation.rootResolved],
+          ...(vuoleRete ? { allowedDomains: project.net } : {}),
           ...(approvedScope === undefined
             ? {}
             : {

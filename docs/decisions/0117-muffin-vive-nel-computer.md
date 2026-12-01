@@ -62,6 +62,21 @@ rete (o solo i domini del grant, D-5), (c) scrive solo nel progetto, e (d) un
 card che dice perché la foto manca (la foto si tenta comunque **prima** di chiedere, così un comando approvato resta annullabile quando possibile); se non c'è un canale interattivo la domanda non ha a
 chi arrivare e il comando non parte (`ApprovalRequired`). Il «rifiuto» secco della prima
 bozza (F3) è tolto.
+**Rete per progetto (D-5, F4).** `net: [domini]` nel grant apre la rete **solo** per le
+`project_run` che la chiedono con `network: true`, e solo verso quei nomi: srt registra
+una lista **per comando** (`registerCommandNetworkLists`, id casuale a 128 bit, tolta a
+fine comando) e il proxy nega tutto il resto. Per farlo il lucchetto globale
+`deniedDomains: ['*']` è stato tolto da `networkOff()` — srt controlla i `deniedDomains`
+prima di ogni lista, quindi con `*` nessun varco per-comando sarebbe mai esistito. Al suo
+posto reggono: `allowedDomains: []` (rete del kernel spenta, ogni host non nominato
+negato), l'assenza di un ask callback (test statico `executor-rete.test.ts`), una lista di
+host sempre negati (metadati cloud, loopback) e il fatto che solo la corsia in scrittura
+ha il campo `allowedDomains` (la sola lettura no, per tipo). Un grant accetta solo **nomi
+pubblici** (`core/projects/domains.ts`: niente IP, `localhost`, suffissi interni, porte,
+jolly nudo; il jolly `*.dominio` concede anche i sottodomini che altri registrano e la CLI
+lo segnala). **Taint:** una `project_run` con `network: true` dopo che il turno ha letto
+contenuto non fidato (tier ≥ 2, la soglia di `paramsMaxTaint`) **chiede**, mostrando i
+domini; in un turno pulito parte da sola; senza `network` non cambia niente rispetto a F3.
 Principal `system`/`agent` (routine, job) restano `ask` in coda (ADR-0074). Fuori da
 un progetto, in un progetto `read`, o con `exec: none`: invariato.
 
@@ -136,7 +151,7 @@ type HarnessEvent =
 ## Minaccia (residui da non dimenticare)
 
 - **Prompt injection da repo/pagina/PDF:** contenuta da sandbox, checkpoint e taint sul gate egress; test di accettazione per slice con un repo ostile (hook, rete, voce dell'owner).
-- **Esfiltrazione verso domini concessi** (github.com accetta dati): per questo l'auto-allow **con rete** resta vincolato al taint del turno (F4), mentre senza rete è sempre ammesso.
+- **Esfiltrazione verso domini concessi** (github.com accetta dati): per questo l'auto-allow **con rete** è vincolato al taint del turno (F4, imposto: `network: true` dopo contenuto non fidato chiede), mentre senza rete è sempre ammesso. Residuo: un nome concesso che punta a un indirizzo interno (rebinding) è risolto dal proxy di srt, non da noi.
 - **Socket AF_UNIX su macOS** (ssh-agent, docker.sock): da negare nel profilo Seatbelt prima che l'auto-allow si accenda su macOS; oggi il filtro verificato c'è solo su Linux. Finché non c'è, **su macOS `sys.project.exec` degrada ad `ask`** — imposto nel codice (`afUnixBlockMissing` in `agent/tools/project-exec.ts` → `autoAllowBlocker` → il loop scala a `ask` mostrando la ragione); quando Seatbelt avrà il blocco, è quella l'unica riga da cambiare.
 - **`sandbox-exec` è deprecato** (man page) ma usato da tutto il campo; il piano B (container/VM) resta documentato.
 - **Modelli deboli:** il coding richiede la corsia `main`; un modello troppo piccolo viene rifiutato con un messaggio chiaro.

@@ -1,3 +1,4 @@
+import { haJolly } from '../core/projects/domains.js';
 import { type Project, ProjectError, ProjectRegistry } from '../core/projects/registry.js';
 
 /**
@@ -22,11 +23,22 @@ export function applicazione(p: Project): string[] {
   if (p.exec !== 'none') {
     note.push(
       p.access === 'write'
-        ? 'comandi: partono senza chiedere dentro la sandbox, con un checkpoint prima (`/annulla` li disfa); rete spenta'
+        ? 'comandi: partono senza chiedere dentro la sandbox, con un checkpoint prima (`/annulla` li disfa); rete spenta salvo i domini concessi'
         : 'comandi: ignorati, il progetto è in sola lettura',
     );
   }
-  if (p.net.length > 0) note.push('rete: registrata, non ancora applicata (F4)');
+  if (p.net.length > 0) {
+    note.push(
+      p.exec !== 'none' && p.access === 'write'
+        ? `rete: ${p.net.join(', ')} — solo per i comandi che la chiedono (\`network: true\`), e dopo che il turno ha letto contenuto non fidato Muffin chiede prima`
+        : 'rete: registrata, ma serve anche --scrittura --comandi per usarla',
+    );
+    if (haJolly(p.net)) {
+      note.push(
+        'attenzione: il jolly (*.dominio) concede anche i sottodomini che altri possono registrare',
+      );
+    }
+  }
   if (p.git !== 'none') note.push('git: registrato, non ancora applicato (F7/F10)');
   return note;
 }

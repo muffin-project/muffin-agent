@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import { isSameOrNestedPath, realishPath } from '../config/workspace.js';
+import { normalizzaDomini } from './domains.js';
 
 /**
  * Il registro dei progetti concessi (ADR-0117, D-2/D-3/D-4/D-5).
@@ -205,15 +206,7 @@ export class ProjectRegistry {
         );
       }
     }
-    const domini = (input.net ?? []).map((d) => d.trim().toLowerCase()).filter((d) => d !== '');
-    for (const d of domini) {
-      if (!/^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(d) || d === '*') {
-        throw new ProjectError(
-          `dominio non valido: ${d}`,
-          'un nome di host, per esempio registry.npmjs.org',
-        );
-      }
-    }
+    const domini = normalizzaDomini(input.net ?? []);
 
     const existing = this.all();
     const vivo = existing.find((p) => p.revokedAt === undefined && p.path === path);

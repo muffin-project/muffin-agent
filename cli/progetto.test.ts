@@ -24,8 +24,38 @@ describe('muffin progetto', () => {
     expect(r.code).toBe(0);
     expect(r.out).toContain('lettura+scrittura');
     expect(r.out).toContain('partono senza chiedere dentro la sandbox');
-    expect(r.out).toContain('rete: registrata, non ancora applicata');
+    expect(r.out).toContain('rete: registry.npmjs.org');
+    expect(r.out).toContain('network: true');
     expect(run(h, ['lista']).out).toContain(dir);
+  });
+
+  it('rifiuta domini che non sono nomi pubblici, e avverte sul jolly', () => {
+    const h = home();
+    const p = join(home(), 'rete');
+    mkdirSync(p);
+    for (const ko of [
+      '*',
+      'localhost',
+      '127.0.0.1',
+      'intranet.local',
+      'com',
+      'a.b:8080',
+      '*.com',
+    ]) {
+      const r = run(h, ['aggiungi', p, '--scrittura', '--comandi', '--rete', ko]);
+      expect(r.code, ko).toBe(2);
+      expect(r.err, ko).toContain('dominio non valido');
+    }
+    const ok = run(h, [
+      'aggiungi',
+      p,
+      '--scrittura',
+      '--comandi',
+      '--rete',
+      '*.githubusercontent.com',
+    ]);
+    expect(ok.code).toBe(0);
+    expect(ok.out).toContain('sottodomini che altri possono registrare');
   });
 
   it('rifiuta opzioni sconosciute, doppi livelli e la casa di Muffin', () => {
