@@ -15,6 +15,7 @@ import {
   loadConfig,
   saveConfig,
 } from '../core/config/config.js';
+import { endpointLocality } from '../core/config/local-endpoint.js';
 import { catalogLink, clearChainPauses, linkId, linkLabel } from '../core/config/provider-chain.js';
 import { PROVIDERS, providerFor } from '../core/config/providers.js';
 import { XAI_OAUTH_REF, XAI_OAUTH_SECRET } from '../core/config/xai-oauth.js';
@@ -107,6 +108,13 @@ function addLocalLink(
   }
   saveConfig({ ...config, fallbacks: { ...config.fallbacks, [lane]: [...current, link] } }, home);
   deps.out(`aggiunto alla catena ${lane}: ${linkLabel(link)} (locale, senza chiave, spesa 0)`);
+  // Declared keyless, but the address is neither this machine nor the LAN: the
+  // owner may have meant a hosted endpoint, and prompts would go out with no key.
+  if (endpointLocality(baseUrl) === 'remote') {
+    deps.out(
+      `attenzione: ${baseUrl} non è su questa macchina né nella tua rete locale e non invia nessuna chiave — se il server ne vuole una usa \`muffin secret set\` e un collegamento con chiave`,
+    );
+  }
   deps.out(
     'nota: un modello locale non è controllato da questo comando — verifica con `muffin doctor`',
   );

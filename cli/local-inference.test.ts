@@ -84,6 +84,11 @@ describe('muffin fallback add local', () => {
     expect(out.join('\n')).not.toContain('strumenti');
     expect(run('add', 'local', 'big:70b')).toBe(0);
     expect(out.join('\n')).toContain('strumenti');
+    expect(out.join('\n')).not.toContain('né nella tua rete');
+    expect(run('add', 'local', 'y', '--url', 'http://192.168.1.20:8080/v1')).toBe(0);
+    expect(out.join('\n')).not.toContain('né nella tua rete');
+    expect(run('add', 'local', 'z', '--url', 'https://api.example.com/v1')).toBe(0);
+    expect(out.join('\n')).toContain('né nella tua rete');
     expect(run('add', 'local', 'x', '--url', 'not a url')).toBe(2);
     expect(run('add', 'openrouter', 'x/y', '--url', 'http://a')).toBe(2);
   });
