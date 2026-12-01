@@ -3,8 +3,8 @@
 How issues, PRs, labels, milestones and releases are run so that a contributor
 or a fresh agent can act without asking. Mechanics of branches and review stay in
 [`BRANCHING.md`](BRANCHING.md), [`ORCHESTRATION.md`](ORCHESTRATION.md) and
-[`JUDGE.md`](JUDGE.md); the current state and decisions are in
-[`STATO.md`](STATO.md). Sources: GitHub's
+[`JUDGE.md`](JUDGE.md); where to see current state is in
+[`STATO.md`](STATO.md) and how we work in [`WORKING-METHOD.md`](WORKING-METHOD.md). Sources: GitHub's
 [community profile](https://docs.github.com/en/communities/setting-up-your-project-for-healthy-contributions/about-community-profiles-for-public-repositories),
 [rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets),
 [automatic release notes](https://docs.github.com/en/repositories/releasing-projects-on-github/automatically-generated-release-notes),
@@ -25,13 +25,13 @@ label is untriaged; there should be none.
 | `research` | audit or design spike; output is a finding or an ADR |
 | `slice` | one slice of [`PLAN.md`](PLAN.md); body links claim, PR and source |
 | `follow-up` | a known limit left by a slice |
-| `decisione` | an owner decision; options and a recommendation in the body, the outcome recorded there, then closed and copied to the log in `STATO.md` |
+| `decisione` | an owner decision; options and a recommendation in the body, the outcome recorded there, then closed; closed `decisione` issues and ADRs are the record |
 | `status:blocker`, `tracking`, `good first issue`, `help wanted`, `duplicate`, `invalid`, `wontfix` | as GitHub uses them |
 
 Areas are `area:A-lifecycle`, `area:B-runtime-continuity`,
 `area:C-memory-acquisition`, `area:D-capability-security`,
 `area:E-observability`. Workstream and version membership is the **milestone**;
-see `STATO.md` for the list. Use issue forms (`.github/ISSUE_TEMPLATE/`) for
+list them with `gh api repos/muffin-project/muffin-agent/milestones` (names and goals in `STATO.md`). Use issue forms (`.github/ISSUE_TEMPLATE/`) for
 external reports; they apply the first label.
 
 Close duplicates with a link to the survivor; close fixed issues with a link to
@@ -64,7 +64,7 @@ is where work lands first (`muffin update` reads either channel).
   `0.1.0-alpha.0`, so the first tag is `v0.1.0-alpha.1`); `muffin --version`
   prints it with the commit.
 - **When:** the owner asks for a tag after a deploy has been verified live on the
-  test bot ([`STATO.md`](STATO.md)). Agents never tag on their own.
+  test bot ([`WORKING-METHOD.md`](WORKING-METHOD.md)). Agents never tag on their own.
 - **How:** a small PR bumps `package.json` and the lockfile root to the new
   version; after the reviewer agent merges it, the owner creates the tag on that
   merge commit and a **pre-release** GitHub release with *Generate release
@@ -85,15 +85,17 @@ CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, SUPPORT, issue forms with a
 Dependabot security updates, secret scanning with push protection; rulesets
 protecting `dev` and `main` (required checks `dco`, `verifica`, `accettazione`,
 `install`, `collegamenti`, `strumenti`, merge commits only, no force-push, no
-deletion) and tags. Settings changed 2026-12-01 by the owner's decision: squash and rebase merges
-off (merge commits only), auto-merge allowed, Discussions on, and a second
-ruleset `dev merge queue` (merge method `merge`, concurrency 1, all-green
-grouping; the existing ruleset and `main` are unchanged). Added by PR #1146:
-Dependabot version updates, Scorecard, close-on-merge to `dev`, release-notes
-categories. **CodeQL** runs as an advanced workflow (`codeql.yml`, PR #1155; JS/TS,
-actions and Python on `dev` and `main` plus weekly) and GitHub's default setup
-is off, because the two cannot coexist. The Actions allowlist permits
-`actions/checkout`, `actions/setup-node`, `github/codeql-action/*`,
-`ossf/scorecard-action` and `actions/upload-artifact` (SHA pinning required);
-adding another action is an owner-approved settings change. Settings and automation changes are the owner's call and are proposed in the
+deletion) and tags. Squash and rebase merges are off (merge commits only),
+auto-merge is allowed and Discussions are on. A second ruleset, `dev merge
+queue`, puts `dev` behind a merge queue (merge method `merge`, grouped builds
+of several PRs, all-green; the queue settings are the source of truth:
+`gh api repos/muffin-project/muffin-agent/rulesets`). Automation in
+`.github/`: Dependabot version updates (npm and github-actions, weekly,
+grouped, targeting `dev`), OpenSSF Scorecard, `close-on-dev-merge`, release-note
+categories, and **CodeQL** as an advanced workflow (`codeql.yml`: JS/TS, actions
+and Python on `dev` and `main` plus weekly). GitHub's CodeQL default setup must
+stay off, because the two cannot coexist. The Actions allowlist is *selected
+actions* with SHA pinning required: list it with
+`gh api repos/muffin-project/muffin-agent/actions/permissions/selected-actions`;
+adding an action is an owner-approved settings change. Settings and automation changes are the owner's call and are proposed in the
 OSS milestone, not made by a slice.

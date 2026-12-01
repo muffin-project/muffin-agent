@@ -33,7 +33,8 @@ uses it. Prefer falsifying evidence; prove wiring when wiring is the guarantee.
 
 ## One shared plan
 
-Start at `docs/development/STATO.md` (state, decisions, test bots), then read
+Start at `docs/development/STATO.md` (where to see state) and
+`docs/development/WORKING-METHOD.md` (how we work), then read
 `docs/development/PLAN.md` before choosing work. Claim slices on GitHub; update
 the plan in the same PR as the work. No other plan has authority.
 
