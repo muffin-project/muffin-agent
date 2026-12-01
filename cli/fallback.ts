@@ -1,3 +1,4 @@
+import { LOCAL_SERVERS } from '../agent/providers/local-servers.js';
 import { AuthProfileError, keySecretName } from '../core/config/auth-profile.js';
 import {
   credentialPresent,
@@ -8,6 +9,7 @@ import {
 import {
   type Config,
   FALLBACK_CHAIN_MAX,
+  type FallbackLink,
   type InferenceLane,
   inferenceChain,
   loadConfig,
@@ -31,9 +33,10 @@ export { credentialRemedy, describeChain, xaiLoginUsable };
 export const FALLBACK_USAGE = `uso:
   muffin fallback                                   mostra le catene e quale anello sta servendo
   muffin fallback add <provider> <model> [--light] [--account <id>]
+  muffin fallback add local <model> [--url <base-url>] [--light]   server locale (Ollama, LM Studio, llama.cpp, vLLM), senza chiave
   muffin fallback remove <provider|posizione> [--light]
   muffin fallback reset [--light|--main]            toglie ogni pausa ora (account invariato)
-provider: ${Object.keys(PROVIDERS).join(', ')}`;
+provider: ${Object.keys(PROVIDERS).join(', ')}, local`;
 
 export type FallbackDeps = { out: (line: string) => void };
 
@@ -41,10 +44,12 @@ function parseFlags(args: string[]): {
   positional: string[];
   lane: InferenceLane;
   account?: string;
+  url?: string;
 } | null {
   const positional: string[] = [];
   let lane: InferenceLane = 'main';
   let account: string | undefined;
+  let url: string | undefined;
   for (let i = 0; i < args.length; i++) {
     const a = args[i] ?? '';
     if (a === '--light') lane = 'light';
@@ -52,10 +57,60 @@ function parseFlags(args: string[]): {
       const v = args[++i];
       if (v === undefined) return null;
       account = v;
+    } else if (a === '--url') {
+      const v = args[++i];
+      if (v === undefined) return null;
+      url = v;
     } else if (a.startsWith('--')) return null;
     else positional.push(a);
   }
-  return { positional, lane, ...(account === undefined ? {} : { account }) };
+  return {
+    positional,
+    lane,
+    ...(account === undefined ? {} : { account }),
+    ...(url === undefined ? {} : { url }),
+  };
+}
+
+/**
+ * A local inference server as a chain link: `auth: 'none'`, no secret to find,
+ * and nothing to "log in" to. The default endpoint is Ollama's, the one local
+ * port worth guessing; every other server is named with `--url`.
+ */
+function addLocalLink(
+  config: Config,
+  home: string,
+  lane: InferenceLane,
+  model: string,
+  url: string | undefined,
+  deps: FallbackDeps,
+): number {
+  const baseUrl = (url ?? LOCAL_SERVERS[0]?.baseUrl ?? '').replace(/\/+$/, '');
+  try {
+    new URL(baseUrl);
+  } catch {
+    deps.out(`--url non è un indirizzo valido: ${baseUrl}`);
+    return 2;
+  }
+  const link: FallbackLink = {
+    provider: { kind: 'openai-compat', baseUrl, auth: 'none' },
+    model,
+  };
+  const current = config.fallbacks?.[lane] ?? [];
+  if (inferenceChain(config, lane).some((l) => linkId(l) === linkId(link))) {
+    deps.out(`${linkLabel(link)} è già nella catena ${lane}`);
+    return 0;
+  }
+  if (current.length >= FALLBACK_CHAIN_MAX) {
+    deps.out(`la catena ha già ${FALLBACK_CHAIN_MAX} ripieghi: togline uno prima`);
+    return 1;
+  }
+  saveConfig({ ...config, fallbacks: { ...config.fallbacks, [lane]: [...current, link] } }, home);
+  deps.out(`aggiunto alla catena ${lane}: ${linkLabel(link)} (locale, senza chiave, spesa 0)`);
+  deps.out(
+    'nota: un modello locale non è controllato da questo comando — verifica con `muffin doctor`',
+  );
+  return 0;
 }
 
 export function cmdFallback(home: string, argv: string[], deps: FallbackDeps): number {
@@ -89,6 +144,13 @@ export function cmdFallback(home: string, argv: string[], deps: FallbackDeps): n
     const [providerId, model, extra] = positional;
     if (providerId === undefined || model === undefined || extra !== undefined) {
       deps.out(FALLBACK_USAGE);
+      return 2;
+    }
+    if (providerId === 'local') {
+      return addLocalLink(config, home, lane, model, flags.url, deps);
+    }
+    if (flags.url !== undefined) {
+      deps.out('--url vale solo per `local`');
       return 2;
     }
     let secretName: string | undefined;

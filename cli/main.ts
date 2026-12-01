@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
+import { detectLocalServers } from '../agent/providers/local-servers.js';
 import { rememberKeyProfile } from '../core/config/auth-profile.js';
 import {
   ConfigError,
@@ -78,7 +79,6 @@ import {
   askLocalOrApi,
   askModelChoice,
   chooseProvider,
-  DEFAULT_LOCAL_RUNTIME_URL,
   describeModelChoice,
   describeProviderChoice,
   describeSandboxProbe,
@@ -89,7 +89,6 @@ import {
   type ModelChoiceReason,
   OPENROUTER_BASE_URL,
   OPENROUTER_MODEL_FAMILIES,
-  probeLocalRuntime,
 } from './onboarding.js';
 import { probeSavedRoute } from './openrouter-connect.js';
 import { cmdOrientamento, ORIENTAMENTO_USAGE } from './orientamento.js';
@@ -717,10 +716,20 @@ async function cmdInit(argv: string[]): Promise<number> {
     // con ollama spento la domanda sul runtime non esiste, e la seconda
     // domanda diventa la prima. Serve anche a chi tiene un runtime su una
     // porta diversa da quella indovinata.
-    const probe = await probeLocalRuntime(
-      process.env['MUFFIN_LOCAL_RUNTIME_URL'] ?? DEFAULT_LOCAL_RUNTIME_URL,
-    );
-    if (probe.available) localRuntime = await askLocalOrApi(probe);
+    // Ollama, LM Studio, llama.cpp and vLLM on their default loopback ports, or
+    // only the owner's URL when MUFFIN_LOCAL_RUNTIME_URL names one. The first that lists a chat model is
+    // offered: the question stays one question, never a menu of servers.
+    const override = process.env['MUFFIN_LOCAL_RUNTIME_URL'];
+    const found = await detectLocalServers({ ...(override ? { only: [override] } : {}) });
+    const offered = found.find((s) => s.models.length > 0) ?? found[0];
+    if (offered) {
+      localRuntime = await askLocalOrApi({
+        available: true,
+        baseUrl: offered.baseUrl,
+        models: offered.models,
+        label: offered.label,
+      });
+    }
   }
 
   let openRouterOAuth = false;

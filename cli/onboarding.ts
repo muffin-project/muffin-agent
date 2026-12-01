@@ -189,13 +189,13 @@ export async function probeLocalRuntime(
  * so there is never a question with only one real answer.
  */
 export async function askLocalOrApi(
-  local: Extract<LocalRuntimeProbe, { available: true }>,
+  local: Extract<LocalRuntimeProbe, { available: true }> & { label?: string },
   input: NodeJS.ReadStream = process.stdin,
   output: NodeJS.WriteStream = process.stdout,
 ): Promise<{ baseUrl: string; models: readonly string[] } | undefined> {
   const count = local.models.length > 0 ? ` (${local.models.length} modelli)` : '';
   const answer = await promptLine(
-    `\nTrovato un runtime locale su ${local.baseUrl}${count}. Usarlo invece di una chiave API? [Y/n] `,
+    `\nTrovato un runtime locale${local.label === undefined ? '' : ` (${local.label})`} su ${local.baseUrl}${count}. Usarlo invece di una chiave API? [Y/n] `,
     input,
     output,
   );
