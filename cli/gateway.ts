@@ -15,6 +15,7 @@ import {
   makeLaneRunner,
   NO_SURFACE,
 } from '../agent/turn-lane.js';
+import { startBackgroundNotices } from '../core/background/notify.js';
 import { ConfigError, paths } from '../core/config/config.js';
 import { ensurePrivateDir, tightenPrivateFile } from '../core/config/private-fs.js';
 import {
@@ -1215,6 +1216,7 @@ export async function cmdGatewayRun(
   onAssembled?.({ turnLane, lock });
 
   let stopSurfaces: ((budgetMs: number) => Promise<void>) | null = null;
+  let stopNotices: (() => void) | null = null;
   let controlSocket: ControlServer | undefined;
   const avviatoAlle = new Date().toISOString();
   const envTickMs = tickMsFromEnv(process.env['MUFFIN_GATEWAY_TICK_MS']);
@@ -1248,6 +1250,7 @@ export async function cmdGatewayRun(
       // budget after its busy-wait — not a second budget invented here, so the
       // "fino a Xs" the owner already read stays true of the whole shutdown,
       // comfortably inside `unit.ts`'s `TimeoutStopSec` margin.
+      stopNotices?.();
       await stopSurfaces?.(remainingMs);
       runtime.close();
     },
@@ -1353,6 +1356,23 @@ export async function cmdGatewayRun(
   // The scheduler has been holding an indirection to this since before the
   // claim; from here on a due job reaches whatever is actually connected.
   deliverToChannel = surfaces.deliverToChannel;
+  // ADR-0118 U3: work that outlives its turn tells the chat it came from, once,
+  // when it ends. Started only now that a channel can actually be reached, and
+  // swept first: a task still `queued`/`running` in the ledger belongs to a
+  // previous process, whose children died with it (they are the sandbox's, bound
+  // to the gateway) — so it is `lost`, said out loud, not awaited forever. A
+  // producer that outlives the gateway (F8/F12) replaces this predicate.
+  const lostTasks = runtime.background.sweep(() => false);
+  if (lostTasks.length > 0) {
+    process.stderr.write(
+      `background: ${lostTasks.length} lavori di un avvio precedente segnati come persi\n`,
+    );
+  }
+  const notices = startBackgroundNotices(runtime.background, deliver, (line) =>
+    process.stderr.write(`${line}\n`),
+  );
+  stopNotices = notices.stop;
+  void notices.pass();
   saluteSuperfici = surfaces.salute;
   // DAY-1 requirement B14, same as runRepl: a file the model produces during a job's
   // turn can reach the owner as a real attachment. I canali `forward:<id>` non
