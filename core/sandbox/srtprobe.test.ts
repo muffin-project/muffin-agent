@@ -17,6 +17,30 @@ it.runIf(cap.ok)(
       await SandboxManager.waitForNetworkInitialization();
       const id = randomBytes(16).toString('base64url');
       if (perCmd) SandboxManager.registerCommandNetworkLists(id, { allowedDomains: perCmd });
+      const port = SandboxManager.getProxyPort();
+      const token = SandboxManager.getProxyAuthToken();
+      const user = perCmd ? `srt.${Buffer.from(id).toString('base64')}` : 'srt.x';
+      const h = spawnSync(
+        'curl',
+        [
+          '-sS',
+          '-m',
+          '8',
+          '-o',
+          '/dev/null',
+          '-w',
+          '%{http_code}',
+          '-x',
+          `http://localhost:${port}`,
+          '--proxy-user',
+          `${user}:${token}`,
+          'https://example.com/',
+        ],
+        { encoding: 'utf8' },
+      );
+      out.push(
+        `${label} HOST-SIDE: ${JSON.stringify(h.stdout)} ${JSON.stringify((h.stderr || '').slice(0, 160))}`,
+      );
       const w = await SandboxManager.wrapWithSandboxArgv(
         'curl -sS -m 8 -o /dev/null -w "%{http_code}" https://example.com/ 2>&1; echo " rc=$?"',
         undefined,
