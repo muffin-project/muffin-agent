@@ -64,6 +64,12 @@ export interface Reranker {
     candidates: RecallItem[],
     topK: number,
     jobId?: string,
+    /**
+     * Aborted when recall's time budget runs out. The reranker must stop its
+     * model call on it, not only be abandoned: an abandoned request keeps
+     * spending on the light lane for as long as the provider takes.
+     */
+    signal?: AbortSignal,
   ): Promise<RerankOutcome>;
 }
 
@@ -88,8 +94,20 @@ REGOLE:
 
 Rispondi SOLO con JSON: {"order":[3,1,7]}`;
 
+/**
+ * After a call ran out of recall's budget, skip the model for this long.
+ *
+ * A light lane that took more than the budget once (a free route queued behind
+ * others: median 22 s in the 2026-12-01 measurement) will do it again on the
+ * next search; paying the full budget on every `memory_search` for an order
+ * that never arrives is the wait this exists to stop. A probe every few minutes
+ * finds out when the lane is fast again.
+ */
+export const RERANK_COOLDOWN_MS = 5 * 60_000;
+
 export class LlmReranker implements Reranker {
   readonly id: string;
+  private slowUntil = 0;
   constructor(
     private readonly provider: Provider,
     private readonly model: string,
@@ -102,6 +120,7 @@ export class LlmReranker implements Reranker {
     candidates: RecallItem[],
     topK: number,
     jobId?: string,
+    signal?: AbortSignal,
   ): Promise<RerankOutcome> {
     const asIs = (why: string, usage?: RerankOutcome['usage']): RerankOutcome => ({
       items: candidates.slice(0, topK),
@@ -111,6 +130,11 @@ export class LlmReranker implements Reranker {
     });
     if (candidates.length < RERANK_MIN_CANDIDATES)
       return asIs('troppo pochi candidati per pagare una chiamata');
+    const now = Date.now();
+    if (now < this.slowUntil)
+      return asIs(
+        `saltato: l'ultima chiamata ha superato il budget, riprovo fra ${Math.ceil((this.slowUntil - now) / 1000)}s`,
+      );
 
     const listing = candidates
       .map((c, i) => `[${i}] (${c.source}) ${c.text.replace(/\s+/g, ' ').slice(0, 300)}`)
@@ -151,6 +175,7 @@ export class LlmReranker implements Reranker {
           : { thinking: 'off' as const }),
         temperature: 0,
         stream: false,
+        ...(signal === undefined ? {} : { signal }),
         // Attribution only: the light lane copies it into the spend row. It is
         // absent when recall is not a job's turn, which is most of the time.
         ...(jobId === undefined ? {} : { jobId }),
@@ -166,10 +191,14 @@ export class LlmReranker implements Reranker {
       // is a worse answer, not no answer. Ma peggiore va **detto**: chi legge
       // `strategies` deve poter distinguere «riordinato dal modello» da
       // «l'ordine è quello di prima».
+      if (signal?.aborted) this.slowUntil = Date.now() + RERANK_COOLDOWN_MS;
       return asIs(
         `il modello non ha risposto: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+
+    // Settled after the budget already gave up on it (provider ignored the abort or answered late): same lane, same verdict.
+    if (signal?.aborted) this.slowUntil = Date.now() + RERANK_COOLDOWN_MS;
 
     const order = parseOrder(text, candidates.length);
     if (order.length === 0) return asIs('risposta del modello non leggibile come un ordine', usage);
