@@ -21,10 +21,11 @@ import { formatExecOutcome, sandboxAssente, shellInvocation } from './shell.js';
  *    **sola** cartella del progetto scrivibile, rete spenta (i domini per
  *    progetto sono F4), e nessun retry non contenuto.
  *  - **Con quale rete di sicurezza**: `reversible: 'undoable'` + `checkpointRoot`.
- *    Il loop prende il git ombra del progetto **prima** di eseguire, e se non ci
- *    riesce non esegue (`agent/loop/tool-call.ts`, ramo `draft`): è il patto del
- *    journal — *un checkpoint che non si può prendere è un effetto che non deve
- *    avvenire* — portato da un file a una cartella. `/annulla` lo disfa.
+ *    Il loop prende il git ombra del progetto **prima** di eseguire; se non ci
+ *    riesce — o se su questo host il confine non tiene (`autoAllowBlocker`) —
+ *    **chiede** all'owner con una card che dice perché (senza canale interattivo
+ *    il comando non parte). È il patto del journal — *senza copia, niente auto-
+ *    allow* — portato da un file a una cartella. `/annulla` lo disfa.
  *  - **Per chi**: il kernel lo giudica come ogni `draft`; un principal
  *    `system`/`agent` (routine, job) resta `ask` in coda perché `risk: 'high'`
  *    (`core/policy/decide.ts`, ADR-0074). Nessuna routine esegue da sola.
@@ -55,7 +56,7 @@ export const projectRunSpec: ToolSpec = {
     'Run a non-interactive shell command INSIDE a project the owner granted for commands. Use it when you work ' +
     'in such a project: tests, build, lint, codegen, git read-only. Not for anything outside one (use shell_run ' +
     'or shell_run_write there, which ask), nor for editing a single file (fs_edit / fs_write), nor for the ' +
-    'network (it is off). It runs without asking: it is sandboxed, writes only inside that project, has no ' +
+    'network (it is off). It runs without asking when a checkpoint can be taken (otherwise the owner is asked): it is sandboxed, writes only inside that project, has no ' +
     'network, and every call takes a checkpoint first so the owner can undo it with /annulla. `cwd` is required ' +
     'and must be an absolute path inside such a project. A pipeline fails if any stage fails and a ' +
     'sequence stops at the first failing command. The working directory does not persist between calls. ' +
@@ -128,8 +129,29 @@ export function projectForExec(registry: ProjectRegistry, args: unknown): Projec
   return hit;
 }
 
-export function makeProjectRunTool(executor: WriteExec, registry: ProjectRegistry): RegisteredTool {
+/**
+ * Dove il confine non tiene ancora, `project_run` chiede invece di partire.
+ * Su Linux il sandbox nega `socket(AF_UNIX, …)` con un filtro seccomp verificato
+ * dall'autotest; su macOS Seatbelt oggi non lo fa, e un comando che raggiunge un
+ * socket locale (il gateway di Muffin, il demone di un altro progetto) esce dal
+ * recinto che l'auto-allow presuppone. Quando il blocco esiste anche lì, questa
+ * è l'**unica** riga da cambiare (ADR-0117, rischi residui).
+ */
+export function afUnixBlockMissing(
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  return platform === 'linux'
+    ? undefined
+    : `su ${platform === 'darwin' ? 'macOS' : platform} il sandbox non blocca ancora i socket locali (AF_UNIX): un comando potrebbe uscire dal recinto`;
+}
+
+export function makeProjectRunTool(
+  executor: WriteExec,
+  registry: ProjectRegistry,
+  platform: NodeJS.Platform = process.platform,
+): RegisteredTool {
   return {
+    autoAllowBlocker: () => afUnixBlockMissing(platform),
     capability: projectExecCapability.id,
     spec: projectRunSpec,
     throwTier: 0,

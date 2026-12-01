@@ -312,7 +312,7 @@ export async function runTool(
     { [ATTR.capability]: capability, [ATTR.taint]: snapshot.currentTaint() },
     span,
   );
-  const decision = hooks?.decided ?? snapshot.check(capability, resource, args);
+  let decision = hooks?.decided ?? snapshot.check(capability, resource, args);
   decisionSpan.setAttributes({
     [ATTR.policyEffect]: decision.effect,
     ...(decision.effect === 'deny' ? { [ATTR.policyDenyCode]: decision.code } : {}),
@@ -346,6 +346,79 @@ export async function runTool(
   // `core/policy/decide.ts`'s own `switch (decl.risk)` already gets for free
   // from its non-void return type; this one needs to say so, because `ask`'s
   // approved path does not return here, it falls through to execution below.
+  /**
+   * **Un comando in un progetto concesso (ADR-0117, D-3).** Non c'è un file da
+   * fotografare: c'è un albero, e il suo checkpoint è il git ombra
+   * (`core/checkpoint`). Il comando parte da solo **solo** con la foto in mano.
+   * Se la foto non si può prendere — radice non risolta, processo che non sa
+   * fotografare, foto fallita — il verdetto **scala a `ask`**: l'owner vede
+   * perché e decide lui se eseguire senza rete (D-3, decisione del 01/12/2026).
+   * Non c'è nessun canale interattivo? Lo stesso ramo `ask` solleva
+   * `ApprovalRequired`, quindi il comando non parte: rifiuta solo qui.
+   * Su una ripresa dopo approvazione non si rifotografa: l'owner ha già detto sì
+   * sapendo che la rete mancava.
+   */
+  let treeCheckpointed = false;
+  if (decision.effect === 'draft' && tool.checkpointRoot !== undefined) {
+    const manca = (perche: string): Decision => ({
+      effect: 'ask',
+      ask: {
+        audience: 'owner',
+        prompt: `"${capability}" parte da sola solo con un checkpoint del progetto, e non l'ho potuto prendere: ${perche}. Eseguo lo stesso, senza /annulla per questo comando?`,
+      },
+    });
+    const bloccato = tool.autoAllowBlocker?.();
+    if (replay !== undefined) {
+      decision = manca('già chiesto');
+    } else if (bloccato !== undefined) {
+      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'host_blocker_asking' });
+      decision = {
+        effect: 'ask',
+        ask: {
+          audience: 'owner',
+          prompt: `"${capability}" non parte da solo su questo host: ${bloccato}. Eseguo questo comando?`,
+        },
+      };
+    } else {
+      let radice: string | undefined;
+      let motivo: string | undefined;
+      try {
+        radice = tool.checkpointRoot(args, ctx);
+      } catch (error) {
+        motivo = error instanceof Error ? error.message : String(error);
+      }
+      if (radice !== undefined) {
+        if (deps.checkpointAt === undefined) {
+          motivo = 'questo processo non sa prendere il checkpoint di un progetto';
+        } else {
+          try {
+            const esito = await deps.checkpointAt(radice, {
+              turnId: ctx.turnId,
+              callId: call.id,
+              capability,
+            });
+            if (!esito.ok) {
+              motivo = `${radice}: ${esito.reason}: ${esito.detail}`;
+            } else {
+              if (esito.skipped.length > 0) {
+                span.setAttributes({ 'muffin.checkpoint.skipped_files': esito.skipped.length });
+                treeNote = `[checkpoint: ${esito.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+              }
+              span.setAttributes({ 'muffin.policy.undo_window_s': decision.undo.windowSeconds });
+              treeCheckpointed = true;
+            }
+          } catch (error) {
+            motivo = `${radice}: ${error instanceof Error ? error.message : String(error)}`;
+          }
+        }
+      }
+      if (!treeCheckpointed) {
+        span.setAttributes({ 'muffin.policy.tree_checkpoint': 'failed_asking' });
+        decision = manca(motivo ?? 'motivo sconosciuto');
+      }
+    }
+  }
+
   if (replay !== undefined && decision.effect !== 'ask' && decision.effect !== 'deny') {
     span.end({ status: 'error', error: 'approval_policy_changed' });
     emitToolEnd(true);
@@ -385,67 +458,7 @@ export async function runTool(
        * mai eseguendo lo stesso — perché eseguire senza copia è precisamente
        * trasformare `draft` in `allow`, che è il difetto da cui si veniva.
        */
-      if (tool.checkpointRoot !== undefined) {
-        /**
-         * **Un comando in un progetto concesso (ADR-0117, D-3).** Non c'è un file
-         * da fotografare: c'è un albero, e il suo checkpoint è il git ombra
-         * (`core/checkpoint`). Stessa frase del ramo per-file qui sotto —
-         * *un checkpoint che non si può prendere è un effetto che non deve
-         * avvenire* — quindi se la radice non si risolve, se questo processo
-         * non sa fotografare, o se la foto fallisce, **il comando non parte**:
-         * l'auto-allow esiste solo finché esiste la rete sotto di lui.
-         */
-        const rifiuta = (perche: string, codice: string) => {
-          span.end({ status: 'error', error: codice });
-          emitToolEnd(true);
-          return {
-            type: 'tool_result' as const,
-            toolCallId: call.id,
-            content: `Non eseguito: ${perche}`,
-            isError: true as const,
-          };
-        };
-        let radice: string;
-        try {
-          radice = tool.checkpointRoot(args, ctx);
-        } catch (error) {
-          return rifiuta(
-            error instanceof Error ? error.message : String(error),
-            'draft_tree_root_unresolved',
-          );
-        }
-        if (deps.checkpointAt === undefined) {
-          return rifiuta(
-            `"${capability}" parte da sola solo con un checkpoint del progetto, e questo processo non lo sa prendere.`,
-            'draft_tree_unavailable',
-          );
-        }
-        let esito: Awaited<ReturnType<NonNullable<typeof deps.checkpointAt>>>;
-        try {
-          esito = await deps.checkpointAt(radice, {
-            turnId: ctx.turnId,
-            callId: call.id,
-            capability,
-          });
-        } catch (error) {
-          return rifiuta(
-            `non ho potuto prendere il checkpoint di ${radice} (${error instanceof Error ? error.message : String(error)}). Senza copia non si torna indietro.`,
-            'draft_tree_checkpoint_failed',
-          );
-        }
-        if (!esito.ok) {
-          return rifiuta(
-            `non ho potuto prendere il checkpoint di ${radice} (${esito.reason}: ${esito.detail}). Senza copia non si torna indietro: il comando non parte da solo.`,
-            'draft_tree_checkpoint_failed',
-          );
-        }
-        if (esito.skipped.length > 0) {
-          span.setAttributes({ 'muffin.checkpoint.skipped_files': esito.skipped.length });
-          treeNote = `[checkpoint: ${esito.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
-        }
-        span.setAttributes({ 'muffin.policy.undo_window_s': decision.undo.windowSeconds });
-        break; // checkpoint dell'albero preso: si esegue, come 'allow'
-      }
+      if (treeCheckpointed) break; // checkpoint dell'albero già preso sopra: si esegue, come 'allow'
       if (!deps.undo) {
         // Nessun journal cablato su questa superficie. Non è un caso di
         // produzione — `buildRuntime` lo passa sempre — ma un default che

@@ -58,6 +58,10 @@ legge dal disco entra a `DISK_TIER` (2) e il taint governa l'**uscita**, non la 
 rete (o solo i domini del grant, D-5), (c) scrive solo nel progetto, e (d) un
 **checkpoint prima del comando** lo rende annullabile (`/annulla`). Regola del journal:
 *se il checkpoint non si può prendere, il comando non parte in auto-allow: chiede.*
+**Chiede davvero (revisione dell'owner, 01/12/2026):** il verdetto scala a `ask` con una
+card che dice perché la foto manca; se non c'è un canale interattivo la domanda non ha a
+chi arrivare e il comando non parte (`ApprovalRequired`). Il «rifiuto» secco della prima
+bozza (F3) è tolto.
 Principal `system`/`agent` (routine, job) restano `ask` in coda (ADR-0074). Fuori da
 un progetto, in un progetto `read`, o con `exec: none`: invariato.
 
@@ -133,7 +137,7 @@ type HarnessEvent =
 
 - **Prompt injection da repo/pagina/PDF:** contenuta da sandbox, checkpoint e taint sul gate egress; test di accettazione per slice con un repo ostile (hook, rete, voce dell'owner).
 - **Esfiltrazione verso domini concessi** (github.com accetta dati): per questo l'auto-allow **con rete** resta vincolato al taint del turno (F4), mentre senza rete è sempre ammesso.
-- **Socket AF_UNIX su macOS** (ssh-agent, docker.sock): da negare nel profilo Seatbelt prima che l'auto-allow si accenda su macOS; oggi il filtro verificato c'è solo su Linux. Finché non c'è, **su macOS `sys.project.exec` degrada ad `ask`**.
+- **Socket AF_UNIX su macOS** (ssh-agent, docker.sock): da negare nel profilo Seatbelt prima che l'auto-allow si accenda su macOS; oggi il filtro verificato c'è solo su Linux. Finché non c'è, **su macOS `sys.project.exec` degrada ad `ask`** — imposto nel codice (`afUnixBlockMissing` in `agent/tools/project-exec.ts` → `autoAllowBlocker` → il loop scala a `ask` mostrando la ragione); quando Seatbelt avrà il blocco, è quella l'unica riga da cambiare.
 - **`sandbox-exec` è deprecato** (man page) ma usato da tutto il campo; il piano B (container/VM) resta documentato.
 - **Modelli deboli:** il coding richiede la corsia `main`; un modello troppo piccolo viene rifiutato con un messaggio chiaro.
 

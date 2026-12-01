@@ -544,6 +544,13 @@ export type RegisteredTool = {
    * Lancia quando la chiamata non sta in nessun progetto che lo consente.
    */
   checkpointRoot?: (args: Record<string, unknown>, ctx: ToolContext) => string;
+  /**
+   * Una ragione per cui **su questo host** la corsia non può partire da sola,
+   * anche se il kernel dice `draft` (ADR-0117 D-3: l'auto-allow vale solo dove
+   * il confine tiene). `undefined` = il confine tiene. Con una ragione il loop
+   * scala il verdetto a `ask` e mostra la ragione all'owner.
+   */
+  autoAllowBlocker?: () => string | undefined;
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };

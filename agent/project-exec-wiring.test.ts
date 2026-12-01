@@ -18,6 +18,7 @@ import { type ContestoComandi, eseguiComando } from './comandi.js';
 import { type LoopDeps, runTurn } from './loop.js';
 import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
+import { afUnixBlockMissing } from './tools/project-exec.js';
 
 /**
  * F3 (ADR-0117, D-3) attraversa il loop vero: un comando in un progetto
@@ -114,27 +115,36 @@ async function turn(
   name: string,
   script: ChatResult[],
   principal: Principal = owner,
+  answer: 'allow' | 'deny' | 'unavailable' = 'deny',
 ) {
   const asked: string[] = [];
+  const prompts: string[] = [];
   const provider = new Scripted(script);
   const d: LoopDeps = {
     ...deps,
     provider,
     approve: async (req) => {
       asked.push(req.capability);
-      return 'deny';
+      prompts.push(req.prompt);
+      return answer;
     },
   };
-  const result = await runTurn(d, {
-    principal,
-    tenant: 'host',
-    surface: 'cli',
-    session: d.sessions.open(name),
-    text: 'pulisci',
-  });
+  let result: Awaited<ReturnType<typeof runTurn>> | undefined;
+  let lanciato: unknown;
+  try {
+    result = await runTurn(d, {
+      principal,
+      tenant: 'host',
+      surface: 'cli',
+      session: d.sessions.open(name),
+      text: 'pulisci',
+    });
+  } catch (e) {
+    lanciato = e; // nessun canale interattivo: ApprovalRequired risale
+  }
   // Ciò che il modello ha visto tornare dai tool (il rifiuto compare qui).
   const text = JSON.stringify(provider.calls.map((c) => c.messages));
-  return { result, asked, text };
+  return { result, asked, prompts, text, lanciato };
 }
 
 const run = (project: string, cwd?: string) =>
@@ -154,7 +164,7 @@ describe('F3: project_run attraversa il loop', () => {
     const anteprima = await eseguiComando('/annulla', c);
     expect(anteprima.testo).toContain('rimesso: a.txt');
     expect(anteprima.testo).toContain('tolto: nato-dal-comando.txt');
-    await eseguiComando(`/annulla conferma ${result.turnId}`, c);
+    await eseguiComando(`/annulla conferma ${result?.turnId}`, c);
     for (const f of ['a.txt', 'b.txt', 'c.txt']) {
       expect(readFileSync(join(w.project, f), 'utf8')).toBe(`${f}\n`);
     }
@@ -199,26 +209,82 @@ describe('F3: project_run attraversa il loop', () => {
     expect(w.ran).toEqual([]);
   });
 
-  it('il checkpoint non si riesce a prendere → il comando NON parte (D-3: senza rete niente auto-allow)', async () => {
+  it("il checkpoint non si riesce a prendere → CHIEDE, con il motivo; no dell'owner = non parte", async () => {
     const w = world();
     const deps: LoopDeps = {
       ...w.runtime.deps,
       tools: w.tools,
       checkpointAt: async () => ({ ok: false, reason: 'too_large', detail: 'troppi file' }),
     };
-    const { text } = await turn(deps, 'pe-5', [run(w.project)]);
+    const { asked, prompts, text } = await turn(deps, 'pe-5', [run(w.project)]);
+    expect(asked).toEqual(['sys.project.exec']);
+    expect(prompts[0]).toContain('troppi file');
     expect(w.ran).toEqual([]);
-    expect(text).toContain('il comando non parte da solo');
+    expect(text).toContain('rifiutato');
     expect(existsSync(join(w.project, 'a.txt'))).toBe(true);
   });
 
-  it('un processo che non sa fare checkpoint non esegue (se si toglie il cablaggio, rosso)', async () => {
+  it("il checkpoint non si riesce a prendere e l'owner dice sì → parte, senza /annulla", async () => {
+    const w = world();
+    const deps: LoopDeps = {
+      ...w.runtime.deps,
+      tools: w.tools,
+      checkpointAt: async () => ({ ok: false, reason: 'too_large', detail: 'troppi file' }),
+    };
+    const { asked } = await turn(deps, 'pe-5b', [run(w.project)], owner, 'allow');
+    expect(asked).toEqual(['sys.project.exec']);
+    expect(w.ran).toEqual(['exec']);
+  });
+
+  it('senza canale interattivo la domanda non ha a chi arrivare: non parte', async () => {
+    const w = world();
+    const deps: LoopDeps = {
+      ...w.runtime.deps,
+      tools: w.tools,
+      checkpointAt: async () => ({ ok: false, reason: 'too_large', detail: 'troppi file' }),
+    };
+    const { result, lanciato } = await turn(deps, 'pe-5c', [run(w.project)], owner, 'unavailable');
+    expect(lanciato).toBeUndefined();
+    expect(result?.stopped).toBe('ask'); // il turno si ferma sulla domanda, non esegue
+    expect(w.ran).toEqual([]);
+  });
+
+  it('un processo che non sa fare checkpoint chiede (se si toglie il cablaggio, rosso)', async () => {
     const w = world();
     const { checkpointAt: _tolto, ...senza } = w.runtime.deps;
     const deps: LoopDeps = { ...senza, tools: w.tools };
-    const { text } = await turn(deps, 'pe-6', [run(w.project)]);
+    const { asked, prompts } = await turn(deps, 'pe-6', [run(w.project)]);
+    expect(asked).toEqual(['sys.project.exec']);
+    expect(prompts[0]).toContain('non sa prendere il checkpoint');
     expect(w.ran).toEqual([]);
-    expect(text).toContain('non lo sa prendere');
+  });
+
+  it('su macOS, senza il blocco AF_UNIX, CHIEDE anche con il checkpoint pronto', async () => {
+    const w = world();
+    const tools = w.tools.map((t) =>
+      t.spec.name === 'project_run'
+        ? { ...t, autoAllowBlocker: () => afUnixBlockMissing('darwin') }
+        : t,
+    );
+    const deps: LoopDeps = { ...w.runtime.deps, tools };
+    const { asked, prompts } = await turn(deps, 'pe-mac', [run(w.project)]);
+    expect(asked).toEqual(['sys.project.exec']);
+    expect(prompts[0]).toContain('macOS');
+    expect(prompts[0]).toContain('AF_UNIX');
+    expect(w.ran).toEqual([]);
+    // e se l'owner dice sì, parte
+    const w2 = world();
+    const tools2 = w2.tools.map((t) =>
+      t.spec.name === 'project_run'
+        ? { ...t, autoAllowBlocker: () => afUnixBlockMissing('darwin') }
+        : t,
+    );
+    await turn({ ...w2.runtime.deps, tools: tools2 }, 'pe-mac2', [run(w2.project)], owner, 'allow');
+    expect(w2.ran).toEqual(['exec']);
+  });
+
+  it("su Linux il blocco c'è: nessuna ragione per chiedere", () => {
+    expect(afUnixBlockMissing('linux')).toBeUndefined();
   });
 
   it('una routine (principal system) non esegue da sola: resta in coda', async () => {
