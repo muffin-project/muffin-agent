@@ -48,6 +48,7 @@ import { makeSnapshot } from './permissions.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
+import { recentEventsBlock, routineMayRecallOwnerMemory } from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
 import {
@@ -647,7 +648,7 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
-    if (deps.memory) {
+    if (deps.memory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
         { [ATTR.operationName]: 'memory.recall' },
@@ -686,6 +687,10 @@ async function runClaimedTurn(
         });
         const rendered = renderForPrompt(result);
         if (rendered !== '') recalled.push({ type: 'text', text: rendered });
+        // Una routine all'owner riceve anche gli eventi importanti recenti, che il
+        // recall (guidato dal testo del compito) non può vedere. Vedi routine-context.ts.
+        const events = await recentEventsBlock(deps, input, now());
+        if (events !== null) recalled.push(events);
         recallSpan.end();
       } catch (error) {
         // Recall is an improvement, not a precondition: a turn without memory is

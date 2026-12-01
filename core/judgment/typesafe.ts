@@ -66,6 +66,9 @@ const domandaSdk = (q: JudgmentQuestion): Question => {
       ...(criteria === undefined ? {} : { criteria }),
     };
   }
+  if (q.kind === 'score') {
+    return { type: 'score', instructions: q.question, criteria: [...q.rubric] as const };
+  }
   return { type: 'choice', instructions: q.question, criteria: { ...q.options } };
 };
 
@@ -73,11 +76,19 @@ const rispostaDi = (answer: {
   type: string;
   noul?: number;
   choice?: string;
+  score?: number;
   confidence?: number;
   probabilities?: Record<string, number>;
 }): JudgmentAnswer => {
   if (answer.type === 'noul' && typeof answer.noul === 'number') {
     return { kind: 'noul', probability: answer.noul };
+  }
+  if (
+    answer.type === 'score' &&
+    typeof answer.score === 'number' &&
+    typeof answer.confidence === 'number'
+  ) {
+    return { kind: 'score', score: answer.score, confidence: answer.confidence };
   }
   if (
     answer.type === 'choice' &&
@@ -141,6 +152,7 @@ export class TypeSafePort implements SystemOnePort {
           type: string;
           noul?: number;
           choice?: string;
+          score?: number;
           confidence?: number;
           probabilities?: Record<string, number>;
         },

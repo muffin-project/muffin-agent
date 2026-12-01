@@ -358,6 +358,17 @@ export const ConfigSchema = z.object({
       timeoutMs: z.number().int().positive().optional(),
       /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
       maxRetries: z.number().int().min(0).max(5).optional(),
+      /**
+       * Segnali tipizzati sugli **eventi recenti importanti** (ADR-0116 §6, D1):
+       * routine o singolare, peso emotivo, delicato, filo aperto — per le
+       * routine che parlano all'owner. **Spento per assenza e va acceso a
+       * parte**, perché è un flusso diverso da quello del shadow sugli ask:
+       * qui parte dalla macchina la frase di un fatto della memoria
+       * dell'owner (redatta) più i conteggi della sua linea di base, verso lo
+       * stesso provider. Senza questo campo le routine ricevono comunque
+       * l'elenco datato degli eventi importanti, solo senza stime.
+       */
+      eventSignals: z.boolean().optional(),
     })
     .optional(),
   // No `budget` here, deliberately. The caps are a rail, so they live inside the
