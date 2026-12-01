@@ -102,11 +102,13 @@ describe.runIf(sandboxCap.ok)(
         writeScope: [cwd],
         allowedDomains: ['example.com'],
       });
-      const { execSync } = await import('node:child_process');
+      const { exec } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const execP = promisify(exec);
       const port = (logs.join('\n').match(/listening on localhost:(\d+)/) ?? [])[1];
-      const sh = (c: string) => {
+      const sh = async (c: string) => {
         try {
-          return execSync(c, { encoding: 'utf8', timeout: 15000, stdio: ['pipe', 'pipe', 'pipe'] });
+          return (await execP(c, { timeout: 15000 })).stdout;
         } catch (e) {
           return `ERR ${String((e as { message?: string }).message).slice(0, 300)}`;
         }
