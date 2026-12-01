@@ -112,6 +112,11 @@ export type ToolContext = {
    * percorso. Non chiude la finestra per magia — la rende una finestra sola.
    */
   effectPath?: string;
+  /**
+   * Come `effectPath`, per un tool che tocca **più file** in una chiamata
+   * (`resolveEffectPaths`): tutti i percorsi già risolti e fotografati.
+   */
+  effectPaths?: readonly string[];
   /** Canonical scope of an exact deferred approval being applied. */
   approvedScope?: string;
   /**
@@ -552,6 +557,13 @@ export type RegisteredTool = {
    * nessun undo (vedi il paragrafo sopra). `fs.ts` lo ignora, come faceva.
    */
   resolveEffectPath?: (args: Record<string, unknown>, ctx: ToolContext) => string;
+  /**
+   * Come `resolveEffectPath`, per una chiamata che tocca più file (`apply_patch`:
+   * creare, cambiare, spostare, togliere). Il loop fotografa **ogni** percorso
+   * prima di eseguire; se uno non si può fotografare, la chiamata non parte.
+   * Ha la precedenza su `resolveEffectPath`.
+   */
+  resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };
