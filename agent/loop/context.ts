@@ -278,6 +278,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
       m.role === 'assistant' && m.traceId !== undefined && undoneTraceIds.has(m.traceId);
     history.push({
       role: m.role as 'user' | 'assistant',
+      ...(m.role === 'assistant' && m.providerMetadata?.reasoning !== undefined
+        ? { providerMetadata: m.providerMetadata }
+        : {}),
       content: [
         {
           type: 'text' as const,

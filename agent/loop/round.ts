@@ -1332,6 +1332,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         // reinject as if it, too, had derived from the tainted content —
         // the ratchet, not the provenance rule.
         tier: snapshot.intrinsicTaint(),
+        // The model's own reasoning for this answer travels with it, so the next
+        // turn can hand it back (xAI Responses, ADR-0110). Only when the stored
+        // text IS what this response wrote: after a truncation the answer is a
+        // concatenation of several responses, and no single reasoning is its own.
+        ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
+          ? { providerMetadata: result.providerMetadata }
+          : {}),
       });
       if (deps.memory && memoryDoorOpen()) {
         deps.memory.store.addEpisode({
