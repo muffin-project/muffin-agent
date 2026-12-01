@@ -1,0 +1,138 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { AuxiliaryHealth } from '../../core/config/auxiliary.js';
+import {
+  type Config,
+  ConfigSchema,
+  DEFAULT_CONFIG,
+  writeSecret,
+} from '../../core/config/config.js';
+import type { RecallItem } from '../../core/memory/recall.js';
+import { buildAuxiliaryReranker } from './auxiliary.js';
+
+const xai = { kind: 'openai-compat', baseUrl: 'https://api.x.ai/v1', apiKeyRef: 'secret://xai' };
+const openrouter = {
+  kind: 'openai-compat',
+  baseUrl: 'https://openrouter.ai/api/v1',
+  apiKeyRef: 'secret://openrouter',
+};
+
+const homes: string[] = [];
+function home(): string {
+  const h = mkdtempSync(join(tmpdir(), 'muffin-aux-'));
+  homes.push(h);
+  return h;
+}
+afterEach(() => {
+  for (const h of homes.splice(0)) rmSync(h, { recursive: true, force: true });
+});
+
+const config = (over: Record<string, unknown> = {}): Config =>
+  ConfigSchema.parse({
+    ...DEFAULT_CONFIG,
+    provider: xai,
+    lightProvider: openrouter,
+    models: { main: 'grok-4.7', light: 'openrouter/free' },
+    ...over,
+  });
+
+const items = (n: number): RecallItem[] =>
+  Array.from({ length: n }, (_, i) => ({
+    kind: 'episode' as const,
+    id: i,
+    text: `frammento ${i}`,
+    trustTier: 0 as const,
+    source: 'tu',
+    score: 1 / (i + 1),
+  }));
+
+/** A chat-completions endpoint that records the model each request asked for. */
+function endpoint() {
+  const asked: string[] = [];
+  const fetch: typeof globalThis.fetch = async (_url, init) => {
+    if (init?.body === undefined)
+      return new Response(JSON.stringify({ data: [] }), { status: 200 });
+    asked.push(JSON.parse(String(init.body)).model);
+    return new Response(
+      JSON.stringify({
+        id: 'x',
+        model: asked.at(-1),
+        choices: [
+          {
+            index: 0,
+            finish_reason: 'stop',
+            message: { role: 'assistant', content: '{"order":[2,1,0]}' },
+          },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+      }),
+      { status: 200, headers: { 'content-type': 'application/json' } },
+    );
+  };
+  return { asked, fetch };
+}
+
+const deps = (h: string, fetch: typeof globalThis.fetch, notes: string[] = []) => ({
+  home: h,
+  health: new AuxiliaryHealth(60_000),
+  profileFor: () => undefined,
+  record: () => {},
+  onUnavailable: (line: string) => notes.push(line),
+  fetch,
+});
+
+describe('buildAuxiliaryReranker', () => {
+  it('auto asks the fast route first: the main model, not the free light one', async () => {
+    const h = home();
+    writeSecret('xai', 'k1', h);
+    writeSecret('openrouter', 'k2', h);
+    const { asked, fetch } = endpoint();
+    const reranker = buildAuxiliaryReranker(config(), deps(h, fetch));
+    const out = await reranker?.rerank('q', items(20), 3);
+    expect(asked).toEqual(['grok-4.7']);
+    expect(out?.reordered).toBe(true);
+    expect(reranker?.id).toBe('llm:grok-4.7');
+  });
+
+  it('a pinned light route is the only one asked', async () => {
+    const h = home();
+    writeSecret('xai', 'k1', h);
+    writeSecret('openrouter', 'k2', h);
+    const { asked, fetch } = endpoint();
+    const reranker = buildAuxiliaryReranker(
+      config({ auxiliary: { rerank: 'light' } }),
+      deps(h, fetch),
+    );
+    await reranker?.rerank('q', items(20), 3);
+    expect(asked).toEqual(['openrouter/free']);
+  });
+
+  it('off builds no reranker, so recall never calls a model', () => {
+    const { fetch } = endpoint();
+    expect(
+      buildAuxiliaryReranker(config({ auxiliary: { rerank: 'off' } }), deps(home(), fetch)),
+    ).toBeUndefined();
+  });
+
+  it('leaves out a route whose credential is missing, and says so once', async () => {
+    const h = home();
+    writeSecret('openrouter', 'k2', h); // no xai key
+    const { asked, fetch } = endpoint();
+    const notes: string[] = [];
+    const reranker = buildAuxiliaryReranker(config(), deps(h, fetch, notes));
+    await reranker?.rerank('q', items(20), 3);
+    expect(asked).toEqual(['openrouter/free']);
+    expect(notes).toHaveLength(1);
+    expect(notes[0]).toContain('grok-4.7');
+  });
+
+  it('with no credential anywhere, keeps the text order instead of throwing', async () => {
+    const { asked, fetch } = endpoint();
+    const reranker = buildAuxiliaryReranker(config(), deps(home(), fetch));
+    const out = await reranker?.rerank('q', items(20), 3);
+    expect(asked).toEqual([]);
+    expect(out?.reordered).toBe(false);
+  });
+});

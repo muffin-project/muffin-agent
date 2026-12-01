@@ -131,6 +131,36 @@ for it (or run `muffin fallback reset`). `muffin doctor` shows which link
 answered last and why the lane's own connection is paused.
 Spending on a fallback counts against the same budget caps.
 
+## Side jobs: `auxiliary`
+
+Rerank, compaction, extraction and the contradiction judge are side jobs, and
+each one can have its own model. You do not have to configure anything: the
+default for every job is `auto`, which is built from what you already set up —
+your light lane and its fallbacks, then your main lane and its fallbacks, with
+free routes (`openrouter/free`, `…:free`) last. Muffin never picks a provider
+you did not configure.
+
+```json
+{
+  "auxiliary": {
+    "rerank": "auto",
+    "judge": "main",
+    "extraction": "off",
+    "compaction": { "model": "grok-4.7", "provider": { "kind": "openai-compat", "baseUrl": "https://api.x.ai/v1", "apiKeyRef": "secret://xai" } }
+  }
+}
+```
+
+Each value is `auto`, `main`, `light`, `off`, or `{ "model", "provider"?, "fallbacks"?, "budgetMs"? }`
+(an explicit object uses only itself and its own fallbacks; with no `provider`
+it runs on the light lane's connection). `muffin doctor` prints one line per job
+showing where it resolves and what is missing. Today `rerank` is wired; `compaction`
+is accepted and validated, and takes effect when the compaction work lands.
+
+The rerank has a latency guard: it shares the recall budget (3 s; `budgetMs`
+changes it). A route that exceeds it is paused for 5 minutes and the next route is
+used; when all are paused, search keeps the full-text order and says so.
+
 ## Embedding selection
 
 Run `muffin model embed off` and restart the gateway to pause embedding

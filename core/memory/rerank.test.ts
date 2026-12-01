@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
+import {
+  type ChatCall,
+  type ChatResult,
+  type Provider,
+  ProviderError,
+} from '../../agent/providers/types.js';
 import type { RecallItem } from './recall.js';
-import { LlmReranker, RERANK_MIN_CANDIDATES } from './rerank.js';
+import { DEFAULT_COOLDOWN_MS, failoverReason } from '../../agent/providers/chain.js';
+import { AuxiliaryHealth } from '../config/auxiliary.js';
+import { GuardedReranker, LlmReranker, RERANK_MIN_CANDIDATES } from './rerank.js';
 
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
@@ -33,20 +40,7 @@ const items = (n: number): RecallItem[] =>
   }));
 
 describe('reranking', () => {
-  it('after a call outlives the budget, the next ones skip the model until the cooldown ends', async () => {
-    const provider = new Scripted(new Error('aborted'));
-    const reranker = new LlmReranker(provider, 'light');
-    const budget = new AbortController();
-    budget.abort('recall_budget');
-    await reranker.rerank('q', items(20), 3, undefined, budget.signal);
-    expect(provider.calls).toBe(1);
-    const next = await reranker.rerank('q', items(20), 3);
-    expect(provider.calls).toBe(1); // no second call
-    expect(next.reordered).toBe(false);
-    expect(next.why).toContain('saltato');
-  });
-
-  it('a failure that is not a budget abort does not start a cooldown', async () => {
+  it('a failure that is not a budget abort leaves the route usable', async () => {
     const provider = new Scripted(new Error('rete giù'));
     const reranker = new LlmReranker(provider, 'light');
     await reranker.rerank('q', items(20), 3);
@@ -232,5 +226,88 @@ describe('il rerank dice quanto è costato', () => {
       3,
     );
     expect(out.usage).toBeUndefined();
+  });
+});
+
+describe('GuardedReranker — the latency guard over the resolved routes', () => {
+  const route = (key: string, provider: Scripted) => ({
+    key,
+    reranker: new LlmReranker(provider, key),
+  });
+
+  it("a route that outlives recall's budget is paused and the next search uses the next route", async () => {
+    const slow = new Scripted(new Error('aborted'));
+    const fast = new Scripted('{"order":[2,1,0]}');
+    const reranker = new GuardedReranker(
+      [route('slow', slow), route('fast', fast)],
+      new AuxiliaryHealth(60_000),
+    );
+    const budget = new AbortController();
+    budget.abort('recall_budget');
+    await reranker.rerank('q', items(20), 3, undefined, budget.signal);
+    expect(slow.calls).toBe(1);
+    const next = await reranker.rerank('q', items(20), 3);
+    expect(slow.calls).toBe(1); // paused, not asked again
+    expect(fast.calls).toBe(1);
+    expect(next.reordered).toBe(true);
+    expect(reranker.id).toBe('llm:fast'); // `strategies` names the route that served
+  });
+
+  it('with every route paused, keeps the text order and says why', async () => {
+    const only = new Scripted(new Error('aborted'));
+    const reranker = new GuardedReranker([route('only', only)], new AuxiliaryHealth(60_000));
+    const budget = new AbortController();
+    budget.abort('recall_budget');
+    await reranker.rerank('q', items(20), 3, undefined, budget.signal);
+    const next = await reranker.rerank('q', items(20), 3);
+    expect(only.calls).toBe(1);
+    expect(next.reordered).toBe(false);
+    expect(next.items.map((i) => i.id)).toEqual([0, 1, 2]);
+    expect(next.why).toContain('saltato');
+  });
+
+  it('a plain failure does not pause the route', async () => {
+    const flaky = new Scripted(new Error('rete giù'));
+    const reranker = new GuardedReranker([route('flaky', flaky)], new AuxiliaryHealth(60_000));
+    await reranker.rerank('q', items(20), 3);
+    await reranker.rerank('q', items(20), 3);
+    expect(flaky.calls).toBe(2);
+  });
+
+  it('with no route at all, says so instead of pretending', async () => {
+    const out = await new GuardedReranker([], new AuxiliaryHealth(1)).rerank('q', items(20), 3);
+    expect(out.reordered).toBe(false);
+    expect(out.why).toContain('nessun modello');
+  });
+});
+
+describe("GuardedReranker — a fault of the route pauses it for the chain's own time (ADR-0110)", () => {
+  it('a 429 pauses the route, and a 500 pauses it for less than a quota', async () => {
+    let now = 0;
+    const health = new AuxiliaryHealth(300_000, () => now);
+    const limited = new Scripted(new ProviderError('429 Rate limit exceeded', true, 429));
+    const reranker = new GuardedReranker(
+      [{ key: 'free', reranker: new LlmReranker(limited, 'free', failoverReason) }],
+      health,
+      undefined,
+      (reason) => DEFAULT_COOLDOWN_MS[reason],
+    );
+    await reranker.rerank('q', items(20), 3);
+    await reranker.rerank('q', items(20), 3);
+    expect(limited.calls).toBe(1); // second search did not pay a failed round trip
+    now += 61_000; // rate limits are short by nature
+    await reranker.rerank('q', items(20), 3);
+    expect(limited.calls).toBe(2);
+  });
+
+  it('a malformed answer is not a route fault', async () => {
+    const odd = new Scripted('boh');
+    const reranker = new GuardedReranker(
+      [{ key: 'odd', reranker: new LlmReranker(odd, 'odd') }],
+      new AuxiliaryHealth(300_000),
+    );
+    await reranker.rerank('q', items(20), 3);
+    await reranker.rerank('q', items(20), 3);
+    expect(odd.calls).toBe(2);
   });
 });
