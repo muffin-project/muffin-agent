@@ -1,8 +1,15 @@
 import { describe, expect, it } from 'vitest';
-import { ambienteSection, MAX_VOCI_CWD, type IstanzaFacts } from './assemble.js';
+import { ambienteSection, type IstanzaFacts, MAX_VOCI_CWD } from './assemble.js';
 
 const QUANDO = new Date('2026-08-28T04:59:00Z');
-const base = { adesso: QUANDO, surface: 'cli', classe: 'owner' as const, model: 'qwen/qwen3.8-27b', profilo: 'consumer-local', timeZone: 'Europe/Rome' };
+const base = {
+  adesso: QUANDO,
+  surface: 'cli',
+  classe: 'owner' as const,
+  model: 'qwen/qwen3.8-27b',
+  profilo: 'consumer-local',
+  timeZone: 'Europe/Rome',
+};
 
 /**
  * Che momento è, e dove stai parlando.
@@ -15,7 +22,6 @@ const base = { adesso: QUANDO, surface: 'cli', classe: 'owner' as const, model: 
  * `todo` con scadenze e una persona che dice «posso riprendere qualcosa dopo
  * ore o giorni» non sapeva in che giorno fosse.
  */
-
 
 describe('la data entra nel contesto', () => {
   it('dice giorno della settimana, data, ora e fuso', () => {
@@ -57,13 +63,19 @@ describe('e la superficie pure', () => {
    * momento era insoddisfacibile: la regola c'era, il dato per applicarla no.
    */
   it('dice dove stai parlando, con la parola di una persona', () => {
-    expect(ambienteSection({ ...base, surface: 'cli', timeZone: 'Europe/Rome' })).toContain('un terminale');
-    expect(ambienteSection({ ...base, surface: 'telegram', timeZone: 'Europe/Rome' })).toContain('Telegram');
+    expect(ambienteSection({ ...base, surface: 'cli', timeZone: 'Europe/Rome' })).toContain(
+      'un terminale',
+    );
+    expect(ambienteSection({ ...base, surface: 'telegram', timeZone: 'Europe/Rome' })).toContain(
+      'Telegram',
+    );
   });
 
   /** Una superficie che ancora non esiste si nomina da sé, invece di sparire. */
   it('e una superficie che non conosce la chiama col suo nome', () => {
-    expect(ambienteSection({ ...base, surface: 'matrix', timeZone: 'Europe/Rome' })).toContain('matrix');
+    expect(ambienteSection({ ...base, surface: 'matrix', timeZone: 'Europe/Rome' })).toContain(
+      'matrix',
+    );
   });
 });
 
@@ -78,14 +90,28 @@ describe('dove sta, e perché non altrove', () => {
    * Qui si prova la proprietà che lo rende collocabile solo lì: **cambia**.
    */
   it('due istanti diversi danno due testi diversi', () => {
-    const a = ambienteSection({ ...base, adesso: new Date('2026-08-28T04:59:00Z'), surface: 'cli', timeZone: 'Europe/Rome' });
-    const b = ambienteSection({ ...base, adesso: new Date('2026-08-28T05:59:00Z'), surface: 'cli', timeZone: 'Europe/Rome' });
+    const a = ambienteSection({
+      ...base,
+      adesso: new Date('2026-08-28T04:59:00Z'),
+      surface: 'cli',
+      timeZone: 'Europe/Rome',
+    });
+    const b = ambienteSection({
+      ...base,
+      adesso: new Date('2026-08-28T05:59:00Z'),
+      surface: 'cli',
+      timeZone: 'Europe/Rome',
+    });
     expect(a).not.toBe(b);
   });
 
   /** È una sezione con la sua intestazione, come le altre della coda. */
   it('ed è una sezione, non una riga sciolta in mezzo al testo', () => {
-    expect(ambienteSection({ ...base, surface: 'cli', timeZone: 'Europe/Rome' }).startsWith('## Questo turno')).toBe(true);
+    expect(
+      ambienteSection({ ...base, surface: 'cli', timeZone: 'Europe/Rome' }).startsWith(
+        '## Questo turno',
+      ),
+    ).toBe(true);
   });
 });
 
@@ -124,11 +150,14 @@ describe('con chi stai parlando', () => {
 });
 
 describe('primo incontro', () => {
-  it('is a volatile owner-only instruction, not another durable profile', () => {
+  it('solo contesto, mai un imperativo: solo owner, mai gruppo', () => {
     const fresh = ambienteSection({ ...base, firstEncounter: true });
-    expect(fresh).toContain('primo incontro');
-    expect(fresh).toContain('al massimo una domanda');
-    expect(ambienteSection({ ...base, classe: 'group', firstEncounter: true })).not.toContain('primo incontro');
+    expect(fresh).toContain('primo scambio');
+    expect(fresh).not.toContain('presentati');
+    expect(fresh).not.toContain('domanda');
+    expect(ambienteSection({ ...base, classe: 'group', firstEncounter: true })).not.toContain(
+      'primo scambio',
+    );
   });
 });
 
@@ -165,7 +194,7 @@ describe('istanza (docs/evidence/orizzonte-del-turno-2026-09-03.md Parte 0)', ()
     expect(s).not.toContain('Istanza:');
   });
 
-  it("dice la working directory, le sue voci di primo livello, il provider, i job attivi e il RoT", () => {
+  it('dice la working directory, le sue voci di primo livello, il provider, i job attivi e il RoT', () => {
     const s = ambienteSection({ ...base, classe: 'owner', istanza });
     expect(s).toContain('Cartella di lavoro: /home/owner/progetti/muffin');
     expect(s).toContain('agent, cli, core, docs, package.json');
