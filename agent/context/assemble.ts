@@ -320,7 +320,7 @@ export function ambienteSection(a: {
   model: string;
   profilo: string;
   timeZone?: string;
-  /** True only until canonical owner memory contains its first active fact. */
+  /** True only when canonical owner memory has no active facts and the thread has no previous turns: this is the first real exchange. */
   firstEncounter?: boolean;
   /**
    * I fatti d'istanza di Parte 0. Assente = niente di nuovo aggiunto (i test
@@ -375,7 +375,7 @@ export function ambienteSection(a: {
   }
   if (a.firstEncounter && a.classe === 'owner') {
     righe.push(
-      '- È il primo incontro: non fingere di conoscere questa persona, presentati senza cataloghi di capability e fai al massimo una domanda umana utile al contesto. Ascolta la risposta: la memoria canonica la raccoglie normalmente.',
+      '- Non c’è ancora nulla in memoria su questa persona, e questo è il primo scambio del filo: non la conosci ancora. Se presentarti, chiedere qualcosa o semplicemente rispondere lo decidi tu, in base a cosa ti scrive e a che momento sta vivendo; ciò che ha chiesto viene prima.',
     );
   }
   return righe.join('\n');
