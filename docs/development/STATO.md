@@ -45,7 +45,7 @@ labeled `slice`, `follow-up` or `decisione`, with its claim or PR linked.
 | [WS-D Agentic foundations](https://github.com/muffin-project/muffin-agent/milestone/13) | Muffin lives in the computer: granted projects, checkpoints, exec lane, file tools v2, worktrees, publish, external harness | ADR-0117, `agentic-foundations-design.md` |
 | [WS-E Homelab and voice](https://github.com/muffin-project/muffin-agent/milestone/14) | Voice satellites, Home Assistant bridge; code in a separate repository, only ADRs here | `homelab-architecture.md` |
 | [Local inference and auxiliary models](https://github.com/muffin-project/muffin-agent/milestone/15) | Any OpenAI-compatible local endpoint, incl. a local System One; auxiliary models per task, `auto` from the user's setup | — |
-| [Activity UX](https://github.com/muffin-project/muffin-agent/milestone/16) | The owner always knows whether Muffin is working, on what, and when background work ends | the activity-state ADR (PR #1070) |
+| [Activity UX](https://github.com/muffin-project/muffin-agent/milestone/16) | The owner always knows whether Muffin is working, on what, and when background work ends | the activity-state ADR, number 0118 (PR #1070) |
 | [OSS and maintenance](https://github.com/muffin-project/muffin-agent/milestone/17) | Easy to contribute to, safe to maintain: triage, templates, security, release flow, handoff docs | `MAINTAINING.md` |
 
 Legacy issues keep their version milestones. A slice issue takes the workstream
@@ -118,12 +118,13 @@ ADR (a reversal is a new ADR). Open decisions are issues labeled
 | 2026-12-01 | Event signals through the typed judge are **off by default**, switched on in config; the owner's test environment keeps it on | [#1132](https://github.com/muffin-project/muffin-agent/issues/1132) |
 | 2026-12-01 | Auxiliary (light) models are a product-level choice: configurable per task, `auto` default from the user's providers, no model names in code | [#1133](https://github.com/muffin-project/muffin-agent/issues/1133), PR #1067 |
 | 2026-12-01 | The owner's Mac runs no local embedders or LLMs; a local System One may be tried | [#1108](https://github.com/muffin-project/muffin-agent/issues/1108) |
+| 2026-12-01 | ADR numbering clash: the activity-state ADR keeps 0118 (PR #1070); the auxiliary-models ADR becomes 0119 (PR #1067) | PRs #1067, #1070 |
 | 2026-12-01 | Free OpenRouter models may do mechanical work (tests, refactors, docs) under review; never sandbox, permissions or security | this file |
 
 ## Known pitfalls
 
 - **Closing keywords do not fire on `dev`.** `Closes #N` only acts on merges into the default branch (`main`). Close the issue by hand with a link to the merge until the proposal in the OSS milestone lands.
-- **ADR numbers:** take the next number by looking at every remote branch (`node docs/decisions/prossimo-numero.mjs`). Two open PRs currently both claim 0118.
+- **ADR numbers:** take the next number by looking at every remote branch (`node docs/decisions/prossimo-numero.mjs`). Two open PRs once both claimed 0118; the owner decided (2026-12-01) that the activity-state ADR (PR #1070) keeps 0118 and the auxiliary-models ADR (PR #1067) is 0119.
 - `AGENTS.md` has a word budget enforced by a test; put detail in the files it routes to.
 - Never commit personal data, tokens or owner state; fixtures are synthetic.
 
