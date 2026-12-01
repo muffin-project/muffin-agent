@@ -11,6 +11,10 @@ con l'abbonamento SuperGrok/X Premium resta fuori.
 ha deciso per il login xAI con OAuth (`muffin auth login xai`), accanto alla
 chiave API; la voce «Login con l'abbonamento» qui sotto resta come contesto.
 
+**Amendata il 2026-12-01 (A10):** l'anello xAI parla la Responses API invece
+di Chat Completions e il ragionamento cifrato viaggia anche fra un turno e
+l'altro; vedi «Emendamento A10» in fondo.
+
 ## Problema
 
 Il 2026-11-25 il piano ChatGPT dell'owner ha esaurito la quota
@@ -110,3 +114,53 @@ altro anello o lo mette in pausa, se un turno
 servito da un ripiego a consumo viene contabilizzato a $0, se lo stato su disco
 contiene un segreto, o se una corsia senza ripieghi smette di essere l'adapter
 nudo di prima.
+
+## Emendamento A10 (2026-12-01): xAI sulla Responses API, il ragionamento cifrato fra passaggi e fra turni
+
+Fonti lette il 2026-12-01 (docs.x.ai: *Reasoning · Encrypted reasoning content*,
+*Best practices guide · Use the Responses API*, *Troubleshooting reasoning*,
+*Prompt caching · What breaks caching*; platform.openai.com: *Reasoning models ·
+Keeping reasoning items in context*; openrouter.ai: *Limits*, *Free Models
+Router*).
+
+- **xAI.** La guida di xAI dice di usare `POST /v1/responses` con i modelli che
+  ragionano: Chat Completions è deprecata e non ha un campo per il ragionamento
+  cifrato, quindi ogni passaggio di tool e ogni turno ricomincia a pensare.
+  L'adapter per `api.x.ai` (`agent/providers/xai-responses.ts`) è senza stato,
+  come quello ChatGPT: `store: false` e `include: ["reasoning.encrypted_content"]`
+  a ogni richiesta (con `include` esplicito xAI non tiene nemmeno la traccia sul
+  server), la cronologia è nostra. Ogni `reasoning` di una risposta si conserva
+  **così com'è arrivato**, con tutti i suoi campi, e si rimanda prima della
+  risposta o della chiamata a cui apparteneva: un cifrato alterato è un 400
+  (`Could not decrypt the provided encrypted_content`), uno perso è un 200
+  silenzioso con risultati peggiori. `prompt_cache_key` e `x-grok-conv-id`
+  restano come prima; il ragionamento rimandato fa parte del prefisso in cache.
+- **Stessa regola dell'anello ChatGPT.** Il ragionamento cifrato appartiene
+  all'anello che l'ha prodotto: xAI lo lega al team della chiave e, se arriva da
+  un altro, lo ignora senza dirlo. Per questo `forLink` lo toglie quando serve un
+  altro anello, ed è lo stesso tag `reasoning.provider` (`xai-responses`) che
+  impedisce a OpenRouter di riceverlo come `reasoning_details`.
+- **Fra i turni.** Prima il `providerMetadata` viveva solo dentro un turno: la
+  storia riletta dal file di sessione era testo. La riga della risposta finale
+  porta ora il ragionamento di quella risposta (`SessionMessage.providerMetadata`,
+  scritto verbatim, senza redazione) e `assembleSemantic` lo rimette sul
+  messaggio dell'assistente. Solo se il testo salvato è quello che la risposta
+  ha scritto: dopo un troncamento la risposta è la somma di più risposte e
+  nessun ragionamento è suo.
+- **Sul filo di xAI.** Ruolo `system` per le istruzioni (primo elemento di
+  `input`), `user` per il testo di controllo dell'harness (xAI documenta solo
+  `system` e `user`), strumenti piatti senza namespace, `reasoning.effort` dalla
+  stessa politica di prima (`low` su grok-4.7, il cui default xAI è `high`).
+  L'audio in ingresso non è supportato su questa via e fallisce con un errore
+  esplicito invece di sparire.
+- **Il ripiego.** La catena di un'installazione che finisce su `openrouter/free`
+  (il router dei modelli gratuiti, `:free`) è già giusta: non serve credito per
+  i modelli `:free`, ma valgono i tetti di OpenRouter — 20 richieste al minuto e
+  50 al giorno, 1000 con almeno 10 crediti acquistati una volta (*Limits*) — e un
+  saldo negativo può dare 402 anche sui modelli gratuiti. Nessun codice cambia:
+  `muffin fallback add openrouter openrouter/free` lo scrive già.
+
+Falsificatore dell'emendamento: la richiesta successiva di una conversazione xAI
+con strumenti non contiene ogni `reasoning` della risposta precedente, intatto e
+prima del suo `function_call`; o un turno nuovo non porta il ragionamento
+dell'ultima risposta; o un anello diverso riceve ragionamento cifrato non suo.
