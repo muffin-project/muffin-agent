@@ -1,0 +1,45 @@
+name: close-on-dev-merge
+
+# GitHub closes `Closes #N` issues only for merges into the default branch
+# (`main`), and work here merges into `dev`. This closes them on merge to `dev`
+# with a comment linking the PR. Same keywords as GitHub: close(s|d), fix(es|ed),
+# resolve(s|d). Only issues of this repository are closed.
+#
+# `pull_request_target` so that merged PRs from forks get a write token. The job
+# never checks out or runs PR code; the PR body only reaches a shell variable.
+on:
+  pull_request_target:
+    types: [closed]
+    branches: [dev]
+
+permissions: {}
+
+jobs:
+  close:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: read
+    steps:
+      - name: Close issues referenced with a closing keyword
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          issues=$(printf '%s\n%s\n' "$PR_TITLE" "$PR_BODY" \
+            | grep -ioE '\b(close[sd]?|fix(e[sd])?|resolve[sd]?):?[[:space:]]+#[0-9]+\b' \
+            | grep -oE '[0-9]+$' | sort -un | head -n 20 || true)
+          for n in $issues; do
+            [ "$n" = "$PR_NUMBER" ] && continue
+            state=$(gh issue view "$n" --json state --jq .state 2>/dev/null || echo MISSING)
+            if [ "$state" = "OPEN" ]; then
+              gh issue close "$n" --reason completed \
+                --comment "Fixed on \`dev\` by #${PR_NUMBER} (merged). Closed automatically because closing keywords only act on the default branch."
+            fi
+          done

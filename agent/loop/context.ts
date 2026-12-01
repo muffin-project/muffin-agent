@@ -228,13 +228,17 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   //
   // The notice is loop-written, not owner-authored: it goes out marked
   // harness, so a continuation to a new lease archives it instead of replaying
-  // a stale count, and no synthetic line ever reads as the owner's words.
+  // a stale line, and no synthetic line ever reads as the owner's words.
+  //
+  // It carries NO count. It is the first message of the request, so any byte
+  // that changes between turns changes the prefix for everything after it; a
+  // number that grew by two every turn was exactly that. The text is constant.
   const announcement: Message | null =
     dropped > 0
       ? harnessMessage('user', [
           {
             type: 'text',
-            text: `[${dropped} messaggi precedenti di questa sessione non sono nel contesto. Se ti serve qualcosa di prima, cercalo in memoria invece di indovinare.]`,
+            text: '[Messaggi precedenti di questa sessione non sono nel contesto. Se ti serve qualcosa di prima, cercalo in memoria invece di indovinare.]',
           },
         ])
       : null;

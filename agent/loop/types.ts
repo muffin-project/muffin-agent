@@ -193,6 +193,25 @@ export const TOOL_RESULT_BUDGET_CHARS = 60_000;
 export const MAX_HISTORY_TURNS = 40;
 
 /**
+ * The window is cut in steps, not by one message per turn.
+ *
+ * Providers cache a prefix, and the history is part of it: "Never modify
+ * earlier messages — only append new ones. Any edit, removal, or reorder breaks
+ * the cache from that point onward" (xAI), "Summarization, compaction, or
+ * context truncation can change the prefix and reset cache reuse" (OpenAI).
+ * A sliding window that drops the two oldest messages after every exchange
+ * moves the first message of the request every turn, so once the window is
+ * full no turn can reuse anything past the system prompt (measured: fixture
+ * C of the 2026-12-01 live eval, prefix 73% → only tools+system).
+ *
+ * Past `MAX_HISTORY_TURNS` the oldest `HISTORY_CUT_STEP` messages go at once,
+ * then nothing moves for `HISTORY_CUT_STEP` more messages. The window therefore
+ * holds between `MAX_HISTORY_TURNS - HISTORY_CUT_STEP + 1` and
+ * `MAX_HISTORY_TURNS` messages; recall covers what fell off, as before.
+ */
+export const HISTORY_CUT_STEP = 20;
+
+/**
  * Re-attempts for a failure of the *transport* — 429, 502, a reset socket.
  *
  * A constant, and not `profile.recovery.length` as it used to be, because how
