@@ -39,10 +39,14 @@ Fields: **Status** (Todo, In Progress, Done), **Priority** (p0-p3, mirrors the l
 
 | View | Layout | Definition |
 |---|---|---|
-| Board | Board, columns by Status | all open items |
-| Roadmap | Roadmap, grouped by Milestone | all items |
-| Decisions for the owner | Table, sorted by Priority | `label:decisione is:open` |
-| By priority | Table, grouped by Priority | `is:open` |
+| Board by status | Board, columns by Status | `is:open` |
+| Roadmap by milestone | Roadmap | all items; group by Milestone |
+| Decisions for the owner | Table | `label:decisione is:open` |
+| Roadmap · Horizon, Stato del lavoro | Tables | older views, kept |
+
+Views are created with the `createProjectV2View` GraphQL mutation; grouping and
+sorting are set once in the Project's UI (the API sets only name, layout, filter
+and visible fields).
 
 ## Batching: one PR per coherent batch
 
