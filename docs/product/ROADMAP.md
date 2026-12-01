@@ -537,6 +537,8 @@ Revisit together rather than as unrelated polish:
 
 Current DAY-1 lineage: requirements B12, B13, C9. Dogfood decides which of these are product needs versus unnecessary machinery.
 
+The first bullet is now specified, with the rest of the thread shape, by [ADR-0116](../decisions/0116-il-filo-e-il-contesto.md): a compact digest with a callable handle to the full result, which stays in the transcript.
+
 ### Proactivity beyond explicit jobs
 
 ADR-0028's high-confidence posture remains the constraint. Revisit concrete detectors only after real memory/work data exists and usefulness/noise can be measured.
