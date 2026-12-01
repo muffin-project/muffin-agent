@@ -745,16 +745,11 @@ async function cmdInit(argv: string[]): Promise<number> {
     }
   }
 
-  // A local runtime needs no key from the owner, but `readSecret` at boot
-  // (agent/runtime.ts) still requires *something* to be on file for
-  // `provider.apiKeyRef` — an empty secret is a hard failure there, not a
-  // degrade. Writing this placeholder through the same `apiKey` option a real
-  // key travels through is not new secret-handling, just a harmless value
-  // flowing through the existing one; skipped whenever a real key already
-  // answers (fresh, stored, or the owner pasted one instead of going local).
-  if (localRuntime && !apiKey && !stored) {
-    apiKey = 'local-runtime-no-key-needed';
-  }
+  // A local runtime the owner chose needs no key: the config says `auth:
+  // 'none'` instead of pointing at a placeholder secret (which used to be
+  // written here just so boot found *something* on file). Skipped whenever a
+  // real key already answers (fresh, stored, or pasted instead of going local).
+  const localNoKey = localRuntime !== undefined && !apiKey && !stored;
 
   // Caught regardless of --provider: a pasted Telegram token is not a key for
   // any provider, so there is no reading of an explicit flag that should still
@@ -858,6 +853,7 @@ async function cmdInit(argv: string[]): Promise<number> {
       ...(mainModel ? { mainModel } : {}),
       ...(lightModel ? { lightModel } : {}),
       ...(apiKey ? { apiKey } : {}),
+      ...(localNoKey ? { auth: 'none' as const } : {}),
       // The interactive owner flow has one durable source of truth. `runInit`
       // keeps its home default for isolated programmatic fixtures and legacy API
       // callers; the public CLI must not create a competing copy.

@@ -813,7 +813,10 @@ describe('doctor names which secret store answered', () => {
     expect(c?.level).toBe('ok');
     expect(c?.detail).toContain('home');
     expect(c?.detail).toContain(
-      join(paths(dir).secrets, loadConfig(dir).provider.apiKeyRef.slice('secret://'.length)),
+      join(
+        paths(dir).secrets,
+        (loadConfig(dir).provider.apiKeyRef ?? '').slice('secret://'.length),
+      ),
     );
     // Never the value. The check counts characters precisely so it does not
     // have to print any of them.
@@ -827,7 +830,7 @@ describe('doctor names which secret store answered', () => {
     // successful migration is present.
     const dir = home();
     writeSecret(
-      loadConfig(dir).provider.apiKeyRef.slice('secret://'.length),
+      (loadConfig(dir).provider.apiKeyRef ?? '').slice('secret://'.length),
       'sk-never-called',
       dir,
       'persistent',

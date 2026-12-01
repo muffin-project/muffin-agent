@@ -50,6 +50,12 @@ export type InitOptions = {
   mainModel?: string;
   lightModel?: string;
   apiKey?: string;
+  /**
+   * `none`: the endpoint takes no key (a local runtime the owner chose). No
+   * secret is written or looked up, and the config says so explicitly instead
+   * of pointing at a placeholder secret. Ignored when a real `apiKey` is given.
+   */
+  auth?: 'none';
   /** Where `apiKey` is written. `persistent` survives `muffin uninstall`. */
   secretBackend?: SecretBackend;
   /**
@@ -218,10 +224,14 @@ export function runInit(options: InitOptions = {}): InitStep[] {
   // a stale reference with no value anywhere is KEPT as-is (missing step,
   // honest) rather than invented anew — inventing the new name is exactly
   // the silent credential loss this rule exists to prevent.
-  let riferimento: string;
+  let riferimento: string | undefined;
   let chiaveDettaglio: string;
   let chiaveOk = true;
-  if (apiKey) {
+  const senzaChiave = options.auth === 'none' && !apiKey && effProviderKind === 'openai-compat';
+  if (senzaChiave) {
+    riferimento = undefined;
+    chiaveDettaglio = 'nessuna — endpoint senza chiave (auth: none), niente segreto da custodire';
+  } else if (apiKey) {
     const backend = options.secretBackend ?? 'home';
     const at =
       backend === 'persistent'
@@ -270,10 +280,15 @@ export function runInit(options: InitOptions = {}): InitStep[] {
     ...prior,
     schemaVersion: CONFIG_SCHEMA_VERSION,
     provider: {
-      ...prior?.provider,
+      // The credential declaration is rebuilt below from what this run decided:
+      // a stale `apiKeyRef` must not survive next to `auth: 'none'`, nor the
+      // reverse.
+      ...(({ apiKeyRef: _ref, auth: _auth, ...rest }) => rest)(
+        prior?.provider ?? { kind: effProviderKind },
+      ),
       kind: effProviderKind,
       ...(effBaseUrl !== undefined ? { baseUrl: effBaseUrl } : {}),
-      apiKeyRef: riferimento,
+      ...(riferimento === undefined ? { auth: 'none' as const } : { apiKeyRef: riferimento }),
     },
     models: {
       ...prior?.models,

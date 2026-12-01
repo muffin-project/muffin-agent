@@ -1,103 +1,303 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { configuredProvider } from '../../agent/providers/configured.js';
-import { cmdFallback } from '../../cli/fallback.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { connectionProvider } from '../../agent/providers/configured.js';
+import { runDoctor } from '../../cli/doctor.js';
 import { runInit } from '../../cli/init.js';
-import { credentialPresent } from './chain-describe.js';
-import {
-  ConfigSchema,
-  FALLBACK_CHAIN_MAX,
-  InferenceProviderSchema,
-  inferenceChain,
-  loadConfig,
-  NO_AUTH_REF,
-  saveConfig,
-} from './config.js';
+import { credentialPresent, credentialRemedy } from './chain-describe.js';
+import { type Config, ConfigSchema, InferenceProviderSchema, loadConfig } from './config.js';
+import { endpointLocality } from './local-endpoint.js';
 import { linkId, linkLabel } from './provider-chain.js';
 
-const local = { kind: 'openai-compat', baseUrl: 'http://127.0.0.1:11434/v1', auth: 'none' };
+const OLLAMA = 'http://127.0.0.1:11434/v1';
 
-describe("a connection with auth: 'none' (local inference server)", () => {
-  it('parses without a key and carries the non-secret NO_AUTH_REF', () => {
-    const parsed = InferenceProviderSchema.parse(local);
-    expect(parsed.apiKeyRef).toBe(NO_AUTH_REF);
-    expect(parsed.auth).toBe('none');
+afterEach(() => vi.unstubAllEnvs());
+
+describe("auth: 'none' — the schema", () => {
+  it('accepts an openai-compat connection that declares it', () => {
+    expect(
+      InferenceProviderSchema.safeParse({ kind: 'openai-compat', baseUrl: OLLAMA, auth: 'none' })
+        .success,
+    ).toBe(true);
   });
 
-  it('refuses ambiguity: a key AND auth none, auth none on a native adapter, or no auth at all', () => {
-    expect(InferenceProviderSchema.safeParse({ ...local, apiKeyRef: 'secret://k' }).success).toBe(
+  it('never treats a missing key as "none": no apiKeyRef and no declaration is still an error', () => {
+    const parsed = InferenceProviderSchema.safeParse({ kind: 'openai-compat', baseUrl: OLLAMA });
+    expect(parsed.success).toBe(false);
+    expect(JSON.stringify(parsed.error?.issues)).toContain("auth: 'none'");
+    // A remote host is no different: the default is still "a key is required".
+    expect(
+      InferenceProviderSchema.safeParse({
+        kind: 'openai-compat',
+        baseUrl: 'https://api.example.com/v1',
+      }).success,
+    ).toBe(false);
+  });
+
+  it('refuses both at once, and refuses it for adapters whose identity is the key or the login', () => {
+    expect(
+      InferenceProviderSchema.safeParse({
+        kind: 'openai-compat',
+        baseUrl: OLLAMA,
+        auth: 'none',
+        apiKeyRef: 'secret://x',
+      }).success,
+    ).toBe(false);
+    expect(InferenceProviderSchema.safeParse({ kind: 'anthropic', auth: 'none' }).success).toBe(
       false,
     );
-    expect(InferenceProviderSchema.safeParse({ ...local, kind: 'anthropic' }).success).toBe(false);
-    expect(InferenceProviderSchema.safeParse({ kind: 'openai-compat' }).success).toBe(false);
-    // the shape a parsed config carries must reload
-    expect(InferenceProviderSchema.safeParse({ ...local, apiKeyRef: NO_AUTH_REF }).success).toBe(
-      true,
-    );
+    expect(
+      InferenceProviderSchema.safeParse({
+        kind: 'openai-chatgpt',
+        baseUrl: 'https://api.openai.com/v1',
+        auth: 'none',
+      }).success,
+    ).toBe(false);
   });
 
-  it('survives save → load, has a stable link identity, and a label without an account suffix', () => {
-    const home = mkdtempSync(join(tmpdir(), 'muffin-auth-none-'));
-    runInit({ home, provider: 'openai-compat', apiKey: 'unused-synthetic-key' });
-    const base = loadConfig(home);
-    saveConfig(
-      ConfigSchema.parse({
-        ...base,
-        fallbacks: { light: [{ provider: local, model: 'qwen3:1.7b' }] },
-      }),
-      home,
+  it('is explicit on a remote host too, and says so in the link identity', () => {
+    const remote = InferenceProviderSchema.parse({
+      kind: 'openai-compat',
+      baseUrl: 'https://llm.example.com/v1',
+      auth: 'none',
+    });
+    const keyed = InferenceProviderSchema.parse({
+      kind: 'openai-compat',
+      baseUrl: 'https://llm.example.com/v1',
+      apiKeyRef: 'secret://k',
+    });
+    expect(linkId({ provider: remote, model: 'm' })).not.toBe(
+      linkId({ provider: keyed, model: 'm' }),
     );
-    const link = inferenceChain(loadConfig(home), 'light')[1];
-    if (link === undefined) throw new Error('fallback link missing');
-    expect(link.provider.auth).toBe('none');
-    expect(linkId(link)).toBe(`openai-compat|http://127.0.0.1:11434/v1|${NO_AUTH_REF}|qwen3:1.7b`);
-    expect(linkLabel(link)).toBe('127.0.0.1:11434 · qwen3:1.7b');
-    expect(credentialPresent(link, home)).toBe(true);
-  });
-
-  it('builds an adapter with no secret on disk and reaches the endpoint', async () => {
-    const home = mkdtempSync(join(tmpdir(), 'muffin-auth-none-'));
-    runInit({ home, provider: 'openai-compat', apiKey: 'unused-synthetic-key' });
-    const config = ConfigSchema.parse({
-      ...loadConfig(home),
-      provider: local,
-      models: { main: 'qwen3:1.7b', light: 'qwen3:1.7b' },
-    });
-    const urls: string[] = [];
-    const fetch = (async (input: unknown, init?: RequestInit) => {
-      urls.push(new Request(input as string | Request, init).url);
-      return Response.json({
-        id: 'x',
-        model: 'qwen3:1.7b',
-        choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 1, completion_tokens: 1 },
-      });
-    }) as typeof globalThis.fetch;
-    const provider = configuredProvider(config, home, fetch, 'main');
-    await provider.chat({
-      model: 'qwen3:1.7b',
-      system: [{ type: 'text', text: 's' }],
-      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
-      maxOutputTokens: 8,
-      stream: false,
-    });
-    expect(urls).toEqual(['http://127.0.0.1:11434/v1/chat/completions']);
+    expect(linkLabel({ provider: remote, model: 'm' })).toContain('llm.example.com');
   });
 });
 
-describe('FALLBACK_CHAIN_MAX is one number, used by the schema and the CLI', () => {
-  it('muffin fallback stops at the schema bound', () => {
-    const home = mkdtempSync(join(tmpdir(), 'muffin-chain-max-'));
-    runInit({ home, provider: 'openai-compat', apiKey: 'unused-synthetic-key' });
-    const out: string[] = [];
-    const run = (...argv: string[]) => cmdFallback(home, argv, { out: (l) => out.push(l) });
-    for (let i = 0; i < FALLBACK_CHAIN_MAX; i++) {
-      expect(run('add', 'openrouter', `m/${i}`)).toBe(0);
+describe("auth: 'none' — the wire", () => {
+  async function capture(): Promise<{
+    url: string;
+    headers: () => Record<string, string | string[] | undefined>[];
+    close: () => Promise<void>;
+  }> {
+    const seen: Record<string, string | string[] | undefined>[] = [];
+    const server = createServer((req, res) => {
+      seen.push(req.headers);
+      req.resume();
+      req.on('end', () => {
+        res.setHeader('content-type', 'application/json');
+        res.end(
+          JSON.stringify({
+            id: 'x',
+            model: 'qwen',
+            choices: [
+              { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } },
+            ],
+            usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+          }),
+        );
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    const { port } = server.address() as AddressInfo;
+    return {
+      url: `http://127.0.0.1:${port}/v1`,
+      headers: () => seen,
+      close: () => new Promise((r) => server.close(() => r())),
+    };
+  }
+
+  it('sends no Authorization header and looks up no secret (empty home)', async () => {
+    const srv = await capture();
+    const home = mkdtempSync(join(tmpdir(), 'muffin-authnone-'));
+    try {
+      const provider = connectionProvider(
+        InferenceProviderSchema.parse({ kind: 'openai-compat', baseUrl: srv.url, auth: 'none' }),
+        home,
+      );
+      const r = await provider.chat({
+        model: 'qwen',
+        system: [{ type: 'text', text: 's' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        tools: [],
+        maxOutputTokens: 16,
+        stream: false,
+      });
+      expect(r.text).toBe('ok');
+      expect(srv.headers()).toHaveLength(1);
+      expect(srv.headers()[0]?.authorization).toBeUndefined();
+    } finally {
+      await srv.close();
+      rmSync(home, { recursive: true, force: true });
     }
-    expect(run('add', 'openrouter', 'm/over')).toBe(1);
-    expect(out.at(-1)).toContain(`${FALLBACK_CHAIN_MAX} ripieghi`);
-    expect(loadConfig(home).fallbacks?.main).toHaveLength(FALLBACK_CHAIN_MAX);
+  });
+
+  it('still sends the bearer when the connection names a key', async () => {
+    const srv = await capture();
+    const home = mkdtempSync(join(tmpdir(), 'muffin-authkey-'));
+    try {
+      const { writeSecret } = await import('./config.js');
+      vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+      writeSecret('local_k', 'synthetic-key', home, 'home');
+      const provider = connectionProvider(
+        InferenceProviderSchema.parse({
+          kind: 'openai-compat',
+          baseUrl: srv.url,
+          apiKeyRef: 'secret://local_k',
+        }),
+        home,
+      );
+      await provider.chat({
+        model: 'qwen',
+        system: [{ type: 'text', text: 's' }],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        tools: [],
+        maxOutputTokens: 16,
+        stream: false,
+      });
+      expect(srv.headers()[0]?.authorization).toBe('Bearer synthetic-key');
+    } finally {
+      await srv.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("auth: 'none' — init, doctor, chain", () => {
+  it('runInit writes the declaration and no secret at all', () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-init-none-'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+    try {
+      const steps = runInit({
+        home,
+        provider: 'openai-compat',
+        baseUrl: OLLAMA,
+        auth: 'none',
+        mainModel: 'qwen2.5:3b',
+        lightModel: 'qwen2.5:3b',
+      });
+      expect(steps.find((s) => s.name === 'api key')?.done).toBe(true);
+      const config = loadConfig(home);
+      expect(config.provider).toMatchObject({
+        kind: 'openai-compat',
+        baseUrl: OLLAMA,
+        auth: 'none',
+      });
+      expect(config.provider.apiKeyRef).toBeUndefined();
+      expect(readFileSync(join(home, 'config.json'), 'utf8')).not.toContain('apiKeyRef');
+      const secrets = (() => {
+        try {
+          return readdirSync(join(home, 'secrets'));
+        } catch {
+          return [];
+        }
+      })();
+      expect(secrets).toEqual([]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('re-running init with a key replaces the declaration (no stale auth: none next to a ref)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-init-flip-'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+    try {
+      runInit({ home, provider: 'openai-compat', baseUrl: OLLAMA, auth: 'none' });
+      runInit({
+        home,
+        provider: 'openai-compat',
+        baseUrl: 'https://proxy.example/v1',
+        apiKey: 'sk-test-flip',
+        force: true,
+      });
+      const config = loadConfig(home);
+      expect(config.provider.auth).toBeUndefined();
+      expect(config.provider.apiKeyRef).toMatch(/^secret:\/\//);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('doctor: a local key-less endpoint is ok, a public one is a warning', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-doctor-none-'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+    try {
+      runInit({ home, provider: 'openai-compat', baseUrl: OLLAMA, auth: 'none' });
+      let c = (await runDoctor(home)).checks.find((x) => x.name === 'auth: none');
+      expect(c?.level).toBe('ok');
+      runInit({
+        home,
+        provider: 'openai-compat',
+        baseUrl: 'https://llm.example.com/v1',
+        auth: 'none',
+        force: true,
+      });
+      c = (await runDoctor(home)).checks.find((x) => x.name === 'auth: none');
+      expect(c?.level).toBe('warn');
+      expect(c?.detail).toContain('llm.example.com');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('a key-less chain link has nothing missing and nothing to remedy', () => {
+    const link = {
+      provider: InferenceProviderSchema.parse({
+        kind: 'openai-compat',
+        baseUrl: OLLAMA,
+        auth: 'none',
+      }),
+      model: 'm',
+    };
+    expect(credentialPresent(link, '/nonexistent')).toBe(true);
+    expect(credentialRemedy(link)).toContain('auth: none');
+  });
+
+  it('the whole config validates with a key-less fallback link (ADR-0110 chain)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-chain-none-'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+    try {
+      runInit({
+        home,
+        provider: 'openai-compat',
+        baseUrl: 'https://openrouter.ai/api/v1',
+        apiKey: 'sk-or-x',
+      });
+      const raw = JSON.parse(readFileSync(join(home, 'config.json'), 'utf8')) as Config;
+      const withFallback = {
+        ...raw,
+        fallbacks: {
+          main: [
+            {
+              provider: { kind: 'openai-compat', baseUrl: OLLAMA, auth: 'none' },
+              model: 'qwen2.5:3b',
+            },
+          ],
+        },
+      };
+      expect(ConfigSchema.safeParse(withFallback).success).toBe(true);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('endpointLocality', () => {
+  it.each([
+    ['http://127.0.0.1:11434/v1', 'loopback'],
+    ['http://localhost:1234/v1', 'loopback'],
+    ['http://[::1]:8080/v1', 'loopback'],
+    ['http://host.docker.internal:11434/v1', 'loopback'],
+    ['http://192.168.1.20:8000/v1', 'private'],
+    ['http://10.0.0.5:8000/v1', 'private'],
+    ['http://gpu-box.local:11434/v1', 'private'],
+    ['http://gpu-box:11434/v1', 'private'],
+    ['https://api.openai.com/v1', 'remote'],
+    ['http://8.8.8.8/v1', 'remote'],
+    ['not a url', 'remote'],
+  ])('%s → %s', (url, expected) => {
+    expect(endpointLocality(url)).toBe(expected);
   });
 });

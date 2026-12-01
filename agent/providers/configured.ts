@@ -6,8 +6,8 @@ import {
   type InferenceProviderConfig,
   inferenceChain,
   readSecret,
-  usesNoAuth,
 } from '../../core/config/config.js';
+import { keyRefOf } from '../../core/config/key-ref.js';
 import {
   chainStateWatcher,
   linkId,
@@ -27,13 +27,6 @@ import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
 import { OpenAICompatProvider } from './openai-compat.js';
 import { type Provider, ProviderError } from './types.js';
 
-/**
- * What the OpenAI SDK is handed for a connection with `auth: 'none'`: the client
- * refuses to be built without a key, and every local server (Ollama, LM Studio,
- * llama.cpp, vLLM) ignores it. It is a constant, not a secret.
- */
-const NO_AUTH_PLACEHOLDER_KEY = 'none';
-
 /** One authenticated adapter for one connection — the only place adapters are chosen. */
 export function connectionProvider(
   selected: InferenceProviderConfig,
@@ -46,11 +39,17 @@ export function connectionProvider(
       fetch ? { fetch } : {},
     );
   }
-  const key = usesNoAuth(selected)
-    ? NO_AUTH_PLACEHOLDER_KEY
-    : isXaiLogin(selected)
-      ? xaiLoginToken(home, fetch)
-      : readSecret(selected.apiKeyRef, home);
+  const ref = keyRefOf(selected);
+  // `auth: 'none'` (openai-compat only, enforced by the schema): no secret is
+  // looked up and no bearer is sent. Absence of a ref is never read as "none".
+  const key =
+    selected.auth === 'none'
+      ? null
+      : ref === undefined
+        ? failMissingRef()
+        : isXaiLogin(selected)
+          ? xaiLoginToken(home, fetch)
+          : readSecret(ref, home);
   if (selected.kind === 'anthropic') {
     if (typeof key !== 'string') throw new Error('secret://xai_oauth is not an Anthropic key');
     return new AnthropicProvider(key, selected.baseUrl, fetch ? { fetch } : {});
@@ -65,6 +64,10 @@ export function connectionProvider(
       ...(fetch ? { fetch, metadataFetch: fetch } : {}),
     },
   );
+}
+
+function failMissingRef(): never {
+  throw new Error("connection has neither apiKeyRef nor auth: 'none'");
 }
 
 /** An xAI connection that authenticates with the xAI login instead of a key (ADR-0113). */

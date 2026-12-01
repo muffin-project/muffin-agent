@@ -57,27 +57,6 @@ export function promptVersion(config: Pick<Config, 'prompt'>): PromptVersion {
 export type ProviderKind = 'anthropic' | 'openai-compat' | 'openai-chatgpt';
 
 /**
- * The `apiKeyRef` a connection with `auth: 'none'` carries after parsing.
- *
- * It is not a secret and nothing resolves it: it exists so that the rest of the
- * code keeps one non-optional `apiKeyRef` (a link's identity, a label, the
- * chain-state key) instead of growing a second shape. Anything that would read a
- * secret asks `usesNoAuth` first. The precedent is `XAI_OAUTH_REF` and
- * `secret://chatgpt`: a connection whose credential is not a key file.
- */
-export const NO_AUTH_REF = 'auth:none';
-
-/**
- * A connection that needs no credential: a local server (Ollama, LM Studio,
- * llama.cpp, vLLM) or a LAN proxy. Declared by the owner (`auth: 'none'`), never
- * inferred from the URL: a wrong guess on a remote endpoint would send prompts
- * with no account to bill and no way to notice.
- */
-export function usesNoAuth(provider: { auth?: 'none' | undefined }): boolean {
-  return provider.auth === 'none';
-}
-
-/**
  * The schema is the type, not a copy of it.
  *
  * Parsing was a cast — `JSON.parse(...) as Config` — which meant a config missing
@@ -92,13 +71,21 @@ export const InferenceProviderSchema = z
     /** Explicit, never inferred from the URL: a wrong guess fails at the first call. */
     kind: z.enum(['anthropic', 'openai-compat', 'openai-chatgpt']),
     baseUrl: z.string().url().optional(),
-    /** `secret://name` — resolved through the secret store, never inlined here. */
+    /**
+     * `secret://name` — resolved through the secret store, never inlined here.
+     * Obbligatoria **a meno che** il collegamento dichiari `auth: 'none'`
+     * (vedi sotto): l'assenza non è mai un default silenzioso.
+     */
     apiKeyRef: z.string().min(1).optional(),
     /**
-     * `none` = the endpoint takes no credential (a local inference server).
-     * Then `apiKeyRef` must be absent (or the `NO_AUTH_REF` a parsed config
-     * carries): one connection, one way to authenticate.
-     * Only for `openai-compat`; Anthropic and ChatGPT always authenticate.
+     * `none` = questo endpoint non vuole una chiave (Ollama, llama.cpp,
+     * LM Studio, vLLM senza `--api-key`, un proxy di rete fidato): nessun
+     * header `Authorization` parte e nessun segreto viene cercato.
+     *
+     * È una dichiarazione **esplicita** dell'owner, mai dedotta dall'URL: un
+     * `baseUrl` remoto senza `apiKeyRef` e senza `auth: 'none'` resta un
+     * errore di config, come prima. Solo `openai-compat`: Anthropic e
+     * ChatGPT hanno un'identità che è la chiave o il login.
      */
     auth: z.literal('none').optional(),
     /**
@@ -171,23 +158,25 @@ export const InferenceProviderSchema = z
   })
   .superRefine((provider, ctx) => {
     if (provider.auth === 'none') {
-      // `NO_AUTH_REF` is what a parsed config carries, so a saved config reloads.
-      if (provider.apiKeyRef !== undefined && provider.apiKeyRef !== NO_AUTH_REF)
+      if (provider.apiKeyRef !== undefined) {
         ctx.addIssue({
           code: 'custom',
-          message: "`auth: 'none'` and `apiKeyRef` are mutually exclusive",
+          message: "auth: 'none' and apiKeyRef are mutually exclusive — pick one",
           path: ['auth'],
         });
-      if (provider.kind !== 'openai-compat')
+      }
+      if (provider.kind !== 'openai-compat') {
         ctx.addIssue({
           code: 'custom',
-          message: "`auth: 'none'` is only valid for an openai-compat endpoint",
+          message: "auth: 'none' is only for openai-compat endpoints",
           path: ['auth'],
         });
+      }
     } else if (provider.apiKeyRef === undefined) {
       ctx.addIssue({
         code: 'custom',
-        message: "`apiKeyRef` is required unless `auth` is 'none'",
+        message:
+          "apiKeyRef is required (secret://name) unless the connection declares auth: 'none'",
         path: ['apiKeyRef'],
       });
     }
@@ -213,8 +202,7 @@ export const InferenceProviderSchema = z
         path: ['kind'],
       });
     }
-  })
-  .transform((provider) => ({ ...provider, apiKeyRef: provider.apiKeyRef ?? NO_AUTH_REF }));
+  });
 
 /**
  * One extra link of a lane's provider chain (ADR-0110): a connection and the
@@ -531,6 +519,8 @@ export type Config = z.infer<typeof ConfigSchema>;
 
 export type InferenceLane = 'main' | 'light';
 export type InferenceProviderConfig = Config['provider'];
+
+export { keyRefOf } from './key-ref.js';
 
 /** Older/programmatic configurations use the same explicit connection on both lanes. */
 export function inferenceProvider(

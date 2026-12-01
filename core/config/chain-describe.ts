@@ -4,8 +4,8 @@ import {
   type InferenceLane,
   inferenceChain,
   locateSecret,
-  usesNoAuth,
 } from './config.js';
+import { keyRefOf } from './key-ref.js';
 import { type FailoverReason, linkId, linkLabel, readChainState } from './provider-chain.js';
 import { PROVIDERS, providerFor } from './providers.js';
 import { XAI_OAUTH_REF, XaiOAuthConnection } from './xai-oauth.js';
@@ -40,10 +40,11 @@ function when(epochMs: number): string {
 export function credentialRemedy(link: FallbackLink): string {
   const entry = providerFor(link.provider);
   if (link.provider.kind === 'openai-chatgpt') return 'muffin chatgpt login';
-  const name = link.provider.apiKeyRef.replace(/^secret:\/\//, '');
+  const ref = keyRefOf(link.provider);
+  if (ref === undefined) return 'nessuna credenziale: il collegamento dichiara auth: none';
+  const name = ref.replace(/^secret:\/\//, '');
   if (entry?.id === 'openrouter') return 'muffin auth login openrouter';
-  if (entry?.id === 'xai' && link.provider.apiKeyRef === XAI_OAUTH_REF)
-    return 'muffin auth login xai';
+  if (entry?.id === 'xai' && ref === XAI_OAUTH_REF) return 'muffin auth login xai';
   if (entry?.id === 'xai' && name === PROVIDERS.xai.secretName)
     return `muffin auth login xai (oppure muffin secret set ${name})`;
   return `muffin secret set ${name}`;
@@ -61,9 +62,10 @@ export function xaiLoginUsable(home: string): boolean {
 
 export function credentialPresent(link: FallbackLink, home: string): boolean {
   try {
-    if (usesNoAuth(link.provider)) return true;
-    if (link.provider.apiKeyRef === XAI_OAUTH_REF) return xaiLoginUsable(home);
-    return locateSecret(link.provider.apiKeyRef, home) !== null;
+    const ref = keyRefOf(link.provider);
+    if (ref === undefined) return true; // auth: none — nothing to be missing
+    if (ref === XAI_OAUTH_REF) return xaiLoginUsable(home);
+    return locateSecret(ref, home) !== null;
   } catch {
     return false;
   }

@@ -315,7 +315,7 @@ export class OpenAICompatProvider implements Provider {
      * OAuth access token that refreshes needs (xAI login, ADR-0113). A getter
      * that throws a `ProviderError` keeps its classification (see `wrap`).
      */
-    apiKey: string | (() => Promise<string>),
+    apiKey: string | (() => Promise<string>) | null,
     baseURL?: string,
     headers: Record<string, string> = {},
     opts: {
@@ -355,12 +355,16 @@ export class OpenAICompatProvider implements Provider {
     this.routingPinned = opts.routing?.only !== undefined || opts.routing?.order !== undefined;
     this.reasoningEffort = opts.reasoningEffort ?? speaksReasoningEffort(baseURL);
     this.reasoningDialect = opts.reasoningDialect;
+    // `null` = an endpoint that declared `auth: 'none'`: the SDK insists on a
+    // value, so it gets a placeholder, and the `Authorization` header is
+    // removed (`null` drops a default header) — no bearer ever leaves.
     this.client = new OpenAI({
-      apiKey,
+      apiKey: apiKey ?? 'no-auth',
       maxRetries: 0,
       ...(baseURL ? { baseURL } : {}),
       defaultHeaders: {
         ...headers,
+        ...(apiKey === null ? { Authorization: null } : {}),
         ...(opts.routerMetadata === true ? { 'X-OpenRouter-Metadata': 'enabled' } : {}),
       },
       ...(opts.fetch ? { fetch: opts.fetch } : {}),

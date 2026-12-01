@@ -1,7 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type FallbackLink, type InferenceLane, usesNoAuth } from './config.js';
+import type { FallbackLink, InferenceLane } from './config.js';
+import { keyRefOf } from './key-ref.js';
 import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
 import { PROVIDERS, providerFor } from './providers.js';
 
@@ -56,7 +57,7 @@ export function chainStatePath(home: string): string {
 /** Stable, secret-free identity: two accounts on one endpoint differ by secret reference. */
 export function linkId(link: FallbackLink): string {
   const p = link.provider;
-  return [p.kind, p.baseUrl ?? '', p.apiKeyRef, link.model].join('|');
+  return [p.kind, p.baseUrl ?? '', keyRefOf(p) ?? 'auth:none', link.model].join('|');
 }
 
 /** How the owner reads a link: catalog label (or host), model, and account when not the default. */
@@ -70,12 +71,9 @@ export function linkLabel(link: FallbackLink): string {
       // keep the kind
     }
   }
-  const ref = link.provider.apiKeyRef.replace(/^secret:\/\//, '');
+  const ref = (keyRefOf(link.provider) ?? '').replace(/^secret:\/\//, '');
   const account =
-    !usesNoAuth(link.provider) &&
-    entry !== null &&
-    ref !== entry.secretName &&
-    ref !== 'provider_api_key'
+    entry !== null && ref !== '' && ref !== entry.secretName && ref !== 'provider_api_key'
       ? ` (${ref})`
       : '';
   return `${name}${account} · ${link.model}`;

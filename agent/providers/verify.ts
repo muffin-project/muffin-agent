@@ -8,8 +8,8 @@ import {
   muffinHome,
   type ProviderKind,
   readSecret,
-  usesNoAuth,
 } from '../../core/config/config.js';
+import { keyRefOf } from '../../core/config/key-ref.js';
 import type { Thinking } from '../../core/config/thinking.js';
 import {
   CONSERVATIVE,
@@ -192,12 +192,9 @@ export async function verifyInferenceRoute(
     try {
       if (selectedConfig === undefined)
         throw new Error('selected inference provider is unavailable');
-      if (
-        selectedConfig.kind !== 'openai-chatgpt' &&
-        !usesNoAuth(selectedConfig) &&
-        !isXaiLogin(selectedConfig)
-      ) {
-        const key = readSecret(selectedConfig.apiKeyRef, opts.home);
+      const keyRef = keyRefOf(selectedConfig);
+      if (selectedConfig.kind !== 'openai-chatgpt' && !isXaiLogin(selectedConfig) && keyRef) {
+        const key = readSecret(keyRef, opts.home);
         if (!key)
           throw new ConfigError('secret file is empty', 'write it with `muffin secret set`');
         knownSecrets.push(key);
