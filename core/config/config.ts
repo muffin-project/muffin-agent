@@ -385,18 +385,47 @@ export const ConfigSchema = z.object({
    * non come stringhe libere.
    */
   judgment: z
-    .object({
-      provider: z.literal('typesafe'),
-      /** `secret://name` — risolto dal registro dei segreti, mai inline. */
-      apiKeyRef: z.string().min(1),
-      baseUrl: z.string().url().optional(),
-      /** Il modello richiesto; assente = il default dell'adapter. */
-      model: z.string().min(1).optional(),
-      /** Timeout per tentativo; assente = quello dell'adapter. */
-      timeoutMs: z.number().int().positive().optional(),
-      /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
-      maxRetries: z.number().int().min(0).max(5).optional(),
-    })
+    .discriminatedUnion('provider', [
+      z.object({
+        provider: z.literal('typesafe'),
+        /** `secret://name` — risolto dal registro dei segreti, mai inline. */
+        apiKeyRef: z.string().min(1),
+        baseUrl: z.string().url().optional(),
+        /** Il modello richiesto; assente = il default dell'adapter. */
+        model: z.string().min(1).optional(),
+        /** Timeout per tentativo; assente = quello dell'adapter. */
+        timeoutMs: z.number().int().positive().optional(),
+        /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
+        maxRetries: z.number().int().min(0).max(5).optional(),
+      }),
+      /**
+       * Un System One **locale** (MC-26): qualunque server compatibile OpenAI
+       * (Ollama, LM Studio, llama.cpp, vLLM, un proxy LiteLLM) che risponde a
+       * domande chiuse con decodifica vincolata da JSON schema. Stessa
+       * disciplina del giudice ospitato: spento per assenza, solo shadow, le
+       * probabilità sono segnali e non verità. Qui `baseUrl` e `model` sono
+       * obbligatori — non esiste un default sensato per «il tuo server» — e
+       * l'envelope non lascia la macchina se il server è su loopback.
+       *
+       * `auth: 'none'` (default di un server locale) oppure `apiKeyRef`. Non
+       * si deduce dall'URL: la dichiarazione è dell'owner.
+       */
+      z
+        .object({
+          provider: z.literal('openai-compat'),
+          baseUrl: z.string().url(),
+          model: z.string().min(1),
+          auth: z.literal('none').optional(),
+          apiKeyRef: z.string().min(1).optional(),
+          timeoutMs: z.number().int().positive().optional(),
+          /** Un interruttore specifico del server (es. `{"reasoning_effort":"none"}`), unito al corpo. */
+          extraBody: z.record(z.string(), z.unknown()).optional(),
+        })
+        .refine((j) => (j.auth === 'none') !== (j.apiKeyRef !== undefined), {
+          message: "declare exactly one of auth: 'none' or apiKeyRef",
+          path: ['auth'],
+        }),
+    ])
     .optional(),
   // No `budget` here, deliberately. The caps are a rail, so they live inside the
   // seal (`rot/budgets.json`, read by `core/rot/budgets.ts`) and this file — which

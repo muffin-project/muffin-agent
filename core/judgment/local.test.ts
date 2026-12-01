@@ -1,0 +1,149 @@
+import { describe, expect, it } from 'vitest';
+import { confidenceOf, judgeSchema, LocalJudgePort } from './local.js';
+import { JudgmentError, type JudgmentQuestion } from './port.js';
+
+const noul: JudgmentQuestion = {
+  id: 'secret-id-never-sent',
+  kind: 'noul',
+  question: 'Is it heavy?',
+  yes: 'a death',
+  no: 'a bar',
+};
+const choice: JudgmentQuestion = {
+  id: 'kind',
+  kind: 'choice',
+  question: 'Which?',
+  options: { loss: 'a loss', leisure: 'fun' },
+};
+
+type Seen = { url: string; headers: Headers; body: Record<string, any> };
+
+function server(reply: unknown, status = 200) {
+  const seen: Seen[] = [];
+  const fetch = (async (input: unknown, init?: RequestInit) => {
+    const req = new Request(input as string | Request, init);
+    seen.push({ url: req.url, headers: req.headers, body: (await req.json()) as Seen['body'] });
+    return status === 200
+      ? Response.json({
+          model: 'served-model',
+          choices: [
+            { message: { content: typeof reply === 'string' ? reply : JSON.stringify(reply) } },
+          ],
+          usage: { prompt_tokens: 120, completion_tokens: 9 },
+        })
+      : new Response('boom', { status });
+  }) as typeof globalThis.fetch;
+  return { seen, fetch };
+}
+
+const port = (
+  fetch: typeof globalThis.fetch,
+  over: Partial<ConstructorParameters<typeof LocalJudgePort>[0]> = {},
+) =>
+  new LocalJudgePort({
+    baseUrl: 'http://127.0.0.1:11434/v1/',
+    model: 'm',
+    apiKey: null,
+    fetch,
+    ...over,
+  });
+
+describe('LocalJudgePort', () => {
+  it('sends one schema-constrained request, no Authorization, no question id', async () => {
+    const s = server({
+      q1: { yes_percent: 90 },
+      q2: { option_percent: { loss: 80, leisure: 20 } },
+    });
+    const verdict = await port(s.fetch).judge({ state: { event: 'x' }, questions: [noul, choice] });
+    const req = s.seen[0];
+    expect(req?.url).toBe('http://127.0.0.1:11434/v1/chat/completions');
+    expect(req?.headers.get('authorization')).toBeNull();
+    expect(req?.body['response_format']).toMatchObject({
+      type: 'json_schema',
+      json_schema: { strict: true, schema: judgeSchema([noul, choice]) },
+    });
+    expect(req?.body['temperature']).toBe(0);
+    expect(JSON.stringify(req?.body)).not.toContain('secret-id-never-sent');
+    expect(req?.body['messages'][1].content).toContain('{"event":"x"}');
+    expect(verdict.answers['secret-id-never-sent']).toEqual({ kind: 'noul', probability: 0.9 });
+    expect(verdict.answers['kind']).toMatchObject({ kind: 'choice', choice: 'loss' });
+    expect(verdict).toMatchObject({
+      provider: 'openai-compat',
+      model: 'served-model',
+      usage: { inputTokens: 120, outputTokens: 9 },
+    });
+  });
+
+  it('sends a bearer only when it has a key, and merges extraBody last', async () => {
+    const s = server({ q1: { yes_percent: 10 } });
+    await port(s.fetch, { apiKey: 'k-1', extraBody: { reasoning_effort: 'none' } }).judge({
+      state: {},
+      questions: [noul],
+    });
+    expect(s.seen[0]?.headers.get('authorization')).toBe('Bearer k-1');
+    expect(s.seen[0]?.body['reasoning_effort']).toBe('none');
+  });
+
+  it('normalises a choice distribution and clamps percentages', async () => {
+    const s = server({
+      q1: { yes_percent: 250 },
+      q2: { option_percent: { loss: 30, leisure: 10 } },
+    });
+    const v = await port(s.fetch).judge({ state: {}, questions: [noul, choice] });
+    expect(v.answers['secret-id-never-sent']).toEqual({ kind: 'noul', probability: 1 });
+    const c = v.answers['kind'];
+    expect(c?.kind === 'choice' && c.probabilities['loss']).toBeCloseTo(0.75, 10);
+    expect(c?.kind === 'choice' && c.probabilities['leisure']).toBeCloseTo(0.25, 10);
+  });
+
+  it('turns every failure into a typed JudgmentError, never a repaired answer', async () => {
+    const q = [noul];
+    await expect(
+      port(server('not json').fetch).judge({ state: {}, questions: q }),
+    ).rejects.toMatchObject({
+      failure: { kind: 'api' },
+    });
+    await expect(
+      port(server({ q1: {} }).fetch).judge({ state: {}, questions: q }),
+    ).rejects.toMatchObject({
+      failure: { kind: 'api' },
+    });
+    await expect(
+      port(server({}, 500).fetch).judge({ state: {}, questions: q }),
+    ).rejects.toMatchObject({
+      failure: { kind: 'api', detail: 'HTTP 500' },
+    });
+    const refused = (async () => {
+      throw new Error('ECONNREFUSED');
+    }) as typeof globalThis.fetch;
+    await expect(port(refused).judge({ state: {}, questions: q })).rejects.toMatchObject({
+      failure: { kind: 'connection' },
+    });
+    const hang = ((_u: unknown, init?: RequestInit) =>
+      new Promise((_r, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(new Error('aborted')));
+      })) as typeof globalThis.fetch;
+    const err = await port(hang, { timeoutMs: 20 })
+      .judge({ state: {}, questions: q })
+      .catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(JudgmentError);
+    expect((err as JudgmentError).failure.kind).toBe('timeout');
+  });
+});
+
+describe('judgeSchema', () => {
+  it('uses only keywords llama.cpp compiles: integers, enums-by-property, required, no additionalProperties:true', () => {
+    const text = JSON.stringify(judgeSchema([noul, choice]));
+    for (const unsupported of ['pattern', 'oneOf', 'anyOf', '$ref', 'format', '"number"'])
+      expect(text).not.toContain(unsupported);
+    expect(text).not.toContain('"additionalProperties":true');
+  });
+});
+
+describe('confidenceOf', () => {
+  it('is 1 on a single peak and 0 when flat', () => {
+    expect(confidenceOf({ a: 1, b: 0 })).toBe(1);
+    expect(confidenceOf({ a: 0.5, b: 0.5 })).toBeCloseTo(0, 10);
+    expect(confidenceOf({ a: 0.9, b: 0.1 })).toBeGreaterThan(0.4);
+  });
+});
