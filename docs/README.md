@@ -60,6 +60,7 @@ unused manifest would be another source of drift.
 | How should installable capability grow around the core? | `docs/architecture/EXTENSIONS.md` |
 | How should the owner-run project become public/community-maintained? | `docs/project/OPEN-SOURCE-STRATEGY.md` |
 | How do public/current/historical claims stay honest outside this repo? | `docs/project/PUBLIC-NARRATIVE.md` |
+| In what order are the slices of the large workstreams done, and what does each depend on? Who is working is the GitHub claim, not this file. | `docs/development/PLAN.md` |
 | What is the current release boundary and where is live work observed? | `docs/STATUS.md` |
 | Why was an architectural choice made? | The relevant ADR in `docs/decisions/` |
 | What makes DAY-1 true? | `docs/status/day1/readiness-criteria.md` |

@@ -31,6 +31,12 @@ Verification follows the claim and blast radius, not diff size.
 A subagent's claim is not evidence; a module's existence does not prove production
 uses it. Prefer falsifying evidence; prove wiring when wiring is the guarantee.
 
+## One shared plan
+
+Read `docs/development/PLAN.md` before choosing work: one ordered plan for every
+agent. Claim slices on GitHub; update the row in the PR that lands it. No other
+plan has authority.
+
 ## Conventions that do not move
 
 Follow ADR-0020 for language: code, identifiers, commits and outward technical
