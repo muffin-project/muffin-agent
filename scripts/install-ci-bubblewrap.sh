@@ -14,9 +14,13 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-if dpkg-query -W bubblewrap >/dev/null 2>&1; then
-  apt-get purge -y bubblewrap
-fi
+# The distro bubblewrap stays installed. The pinned binary goes under
+# /usr/local (below), which precedes /usr/bin on the job PATH, so there is
+# nothing to remove. `apt-get purge bubblewrap` was needed when the pinned
+# build used --prefix=/usr; on the Ubuntu 26.04 image it cascades through
+# glycin/librsvg/gtk to google-chrome and microsoft-edge, makes apt upgrade the
+# firefox snap transitional package, and fails the whole job when the snap
+# store is unreachable (verifica, 2026-12-01).
 apt-get install -y --no-install-recommends \
   build-essential ca-certificates curl libcap-dev linux-libc-dev meson ninja-build \
   pkg-config ripgrep socat xz-utils

@@ -6,6 +6,9 @@ describe('CI bubblewrap attachment', () => {
     const install = readFileSync('scripts/install-ci-bubblewrap.sh', 'utf8');
     expect(install).toMatch(/^bash "\$here\/install\/bubblewrap.sh" build \/ \/usr\/local$/m);
     expect(install).not.toMatch(/^bash "\$here\/install\/bubblewrap.sh" build \/ \/$/m);
+    // Purging the distro package cascades into chrome/edge and a firefox snap
+    // upgrade on ubuntu-latest; the pinned /usr/local binary needs no removal.
+    expect(install).not.toMatch(/^\s*apt-get\s+(purge|remove)\b/m);
 
     const workflow = readFileSync('.github/workflows/ci.yml', 'utf8');
     expect(workflow).not.toContain('s|<BWRAP_BINARY>|/usr/bin/bwrap|');
