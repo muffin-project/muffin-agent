@@ -69,6 +69,8 @@ Two Telegram bots: the **test bot** may be dirtied; the **serious bot** starts e
 
 ## Deploy and verify (test bot)
 
+The test bot runs on the owner's Mac. If your session has no access to it (a cloud or other-machine session), you cannot do steps 2-4: leave the slice issue open, say "NOT_RUN: needs deploy and L3", and ask the owner for a deploy window as a concrete question.
+
 1. The slices are merged to `dev` (queue drained, or a chosen batch).
 2. On the Mac, for the **test** home: `muffin update --channel dev`. It builds and smoke-tests the new commit in `.releases/<sha>`, takes a backup, then swings the launcher symlink; the running tree is never modified. `muffin update --rollback` is the inverse. See [`INSTALL.md`](../user/INSTALL.md). Make sure the gateway runs the new release afterwards.
 3. `muffin status` and `muffin doctor` on that home: the version is the merged commit, providers resolve, nothing is flagged.
