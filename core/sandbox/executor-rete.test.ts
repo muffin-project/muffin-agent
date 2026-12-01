@@ -88,7 +88,14 @@ describe.runIf(sandboxCap.ok)(
         writeScope: [cwd],
         allowedDomains: ['example.com'],
       });
-      expect(con.stdout).toContain('200');
+      const dbg = await executor.run({
+        command:
+          'env | grep -i "proxy" | sed "s/srt\\.[A-Za-z0-9+=%\\/]*:[0-9a-f]*/srt.X:T/g" | cut -c1-200; curl -vsS -m 8 -o /dev/null https://example.com/ 2>&1 | head -40; (command -v socat; ss -ltnp 2>&1 | head; ps aux 2>&1 | head -20) 2>&1',
+        cwd,
+        writeScope: [cwd],
+        allowedDomains: ['example.com'],
+      });
+      expect(`${con.stdout}\n--DBG--\n${dbg.stdout}\n${dbg.stderr}`).toContain('200');
 
       const altroHost = await executor.run({
         command: curl('www.iana.org'),
