@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
@@ -11,7 +10,6 @@ import {
   type RotMigrateReport,
   readShippedBudgets,
 } from '../core/rot/migrate.js';
-import { findCurrentWorktreeRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import {
   applyIdentityMigration,
@@ -19,6 +17,7 @@ import {
   planIdentityMigration,
 } from './identity-migrate.js';
 import { promptLine } from './prompt.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 
 export function rotMigrateUsage(home: string): string {
   const user = displayInHome(home, 'user.md');
@@ -33,14 +32,8 @@ export function rotMigrateUsage(home: string): string {
 export const ROT_MIGRATE_USAGE = rotMigrateUsage(join(homedir(), '.muffin'));
 
 function shippedRotDir(moduleDir: string): string | null {
-  const packaged = join(moduleDir, '..', 'defaults', 'rot');
-  if (existsSync(join(packaged, 'budgets.json'))) return packaged;
-  const checkout = findCurrentWorktreeRoot(moduleDir);
-  if (checkout !== null) {
-    const fromCheckout = join(checkout, 'defaults', 'rot');
-    if (existsSync(join(fromCheckout, 'budgets.json'))) return fromCheckout;
-  }
-  return null;
+  const { sourceRoot } = resolveShippedDefaultSources(moduleDir, 'rot/budgets.json');
+  return sourceRoot === null ? null : join(sourceRoot, 'defaults', 'rot');
 }
 
 export function inspectRotBudgets(home: string): RotMigrateReport | null {

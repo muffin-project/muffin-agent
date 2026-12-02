@@ -22,8 +22,7 @@ import {
 import { ensurePrivateDir, isSelfOwned, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
 import { backupOwnerConfigFile } from '../core/rot/backup.js';
 import { sha256 } from '../core/rot/verify.js';
-import { findCurrentWorktreeRoot } from './git-root.js';
-import { findShippedDefaultsRoot } from './shipped-defaults-root.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
 
 /**
@@ -397,15 +396,12 @@ export function inspectAdoptDefaults(
   home: string,
   deps: Pick<AdoptDeps, 'checkoutRoot' | 'sourceRoot' | 'git'> = {},
 ): AdoptPlan {
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const checkoutRoot =
-    deps.checkoutRoot === undefined ? findCurrentWorktreeRoot(moduleDir) : deps.checkoutRoot;
-  const sourceRoot =
-    deps.sourceRoot !== undefined
-      ? deps.sourceRoot
-      : deps.checkoutRoot === undefined
-        ? findShippedDefaultsRoot(moduleDir, checkoutRoot)
-        : deps.checkoutRoot;
+  const resolved =
+    deps.checkoutRoot === undefined
+      ? resolveShippedDefaultSources(dirname(fileURLToPath(import.meta.url)))
+      : { checkoutRoot: deps.checkoutRoot, sourceRoot: deps.checkoutRoot };
+  const { checkoutRoot } = resolved;
+  const sourceRoot = deps.sourceRoot === undefined ? resolved.sourceRoot : deps.sourceRoot;
   return {
     checkoutRoot,
     sourceRoot,

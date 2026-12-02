@@ -84,10 +84,9 @@ import type { StatoSuperficie } from '../core/surface/salute.js';
 import { describeInterrupted, readTurnHealth, readUndelivered } from '../core/turns/store.js';
 import { Vault, type VaultAudit, type VaultStore } from '../core/vault/vault.js';
 import { credentialRemedy, describeChain } from './fallback.js';
-import { findCurrentWorktreeRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import { secretStoreHint } from './prompt.js';
-import { findShippedDefaultsRoot } from './shipped-defaults-root.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
 import { type BuildStamp, describeBuild } from './update.js';
 
@@ -702,16 +701,13 @@ export async function runDoctor(
   // sources, as do the sealed identity and the skills. See defaultsDriftCheck
   // below for the two opposite verdicts this can reach and why they must
   // never be confused.
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const checkoutRoot =
-    options.checkoutRoot !== undefined ? options.checkoutRoot : findCurrentWorktreeRoot(moduleDir);
-  const shippedRoot =
-    options.checkoutRoot !== undefined
-      ? options.checkoutRoot
-      : findShippedDefaultsRoot(moduleDir, checkoutRoot);
+  const { checkoutRoot, sourceRoot } =
+    options.checkoutRoot === undefined
+      ? resolveShippedDefaultSources(dirname(fileURLToPath(import.meta.url)))
+      : { checkoutRoot: options.checkoutRoot, sourceRoot: options.checkoutRoot };
   // `rot/identity.md` is the identity check's below (ADR-0112): its home
   // copy is no longer the foundation, so "HEAD moved on" is not drift there.
-  const drift = diagnoseDefaultsDrift(home, checkoutRoot, undefined, shippedRoot).filter(
+  const drift = diagnoseDefaultsDrift(home, checkoutRoot, undefined, sourceRoot).filter(
     (d) => d.path !== 'rot/identity.md',
   );
   if (drift.length === 0) {
