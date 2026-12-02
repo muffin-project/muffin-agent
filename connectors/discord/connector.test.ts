@@ -1,23 +1,23 @@
-import DatabaseCtor from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { parseMessage, principalFor, type ConnectorDeps, DiscordConnector } from './connector.js';
-import { ModelLane } from '../../core/turns/model-lane.js';
-import { DiscordInbox } from './inbox.js';
-import { runInit } from '../../cli/init.js';
-import { buildRuntime } from '../../agent/runtime.js';
 import type { LoopDeps } from '../../agent/loop.js';
-import { makeWaitTool } from '../../agent/tools/wait.js';
-import type { Provider } from '../../agent/providers/types.js';
 import { CONSERVATIVE } from '../../agent/profiles/profile.js';
+import type { Provider } from '../../agent/providers/types.js';
+import { buildRuntime } from '../../agent/runtime.js';
+import { makeWaitTool } from '../../agent/tools/wait.js';
+import { runInit } from '../../cli/init.js';
 import { type SubmitUpdate, UpdateRequestStore } from '../../core/maintenance/update-requests.js';
 import { SessionStore } from '../../core/session/store.js';
-import { TurnStore, type DeliveryState } from '../../core/turns/store.js';
+import { ModelLane } from '../../core/turns/model-lane.js';
+import { type DeliveryState, TurnStore } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
 import type { DiscordApi, DiscordMessage } from './api.js';
+import { type ConnectorDeps, DiscordConnector, parseMessage, principalFor } from './connector.js';
+import { DiscordInbox } from './inbox.js';
 
 /**
  * A real `TurnStore`, not a hand-rolled fake with `create: () => {}`.
@@ -60,8 +60,20 @@ const OWNER = '888000000000000001';
 
 describe('reading a MESSAGE_CREATE dispatch', () => {
   it('reads a plain DM', () => {
-    const parsed = parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' });
-    expect(parsed).toMatchObject({ channelId: '42', text: 'ciao', fromId: OWNER, messageId: '1', direct: true });
+    const parsed = parseMessage({
+      id: '1',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    });
+    expect(parsed).toMatchObject({
+      channelId: '42',
+      text: 'ciao',
+      fromId: OWNER,
+      messageId: '1',
+      direct: true,
+    });
   });
 
   it('carries the first attachment when there is one, text or not', () => {
@@ -89,29 +101,95 @@ describe('reading a MESSAGE_CREATE dispatch', () => {
   });
 
   it('skips what it cannot handle instead of guessing', () => {
-    expect(parseMessage({ id: '1', channel_id: '42', channel_type: 1, content: 'ciao' })).toBeNull(); // no author
-    expect(parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: '' })).toBeNull(); // no text, no attachment
-    expect(parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: '   ' })).toBeNull(); // whitespace only
     expect(
-      parseMessage({ id: '1', channel_id: '42', guild_id: '9', channel_type: 0, author: { id: OWNER, bot: false }, content: 'ciao' }),
+      parseMessage({ id: '1', channel_id: '42', channel_type: 1, content: 'ciao' }),
+    ).toBeNull(); // no author
+    expect(
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, bot: false },
+        content: '',
+      }),
+    ).toBeNull(); // no text, no attachment
+    expect(
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, bot: false },
+        content: '   ',
+      }),
+    ).toBeNull(); // whitespace only
+    expect(
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        guild_id: '9',
+        channel_type: 0,
+        author: { id: OWNER, bot: false },
+        content: 'ciao',
+      }),
     ).toBeNull(); // guild — out of scope for this slice
     expect(
-      parseMessage({ id: '1', channel_id: '42', channel_type: 3, author: { id: OWNER, bot: false }, content: 'ciao' }),
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        channel_type: 3,
+        author: { id: OWNER, bot: false },
+        content: 'ciao',
+      }),
     ).toBeNull(); // GROUP_DM (D1) — no guild_id either, but not a one-to-one DM
-    expect(parseMessage({ id: '1', channel_id: '42', author: { id: OWNER, bot: false }, content: 'ciao' })).toBeNull(); // channel_type absent — fail-closed, not assumed DM
-    expect(parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: true }, content: 'ciao' })).toBeNull(); // a bot, including this one
-    expect(parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, system: true }, content: 'ciao' })).toBeNull(); // Discord's own system messages
+    expect(
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        author: { id: OWNER, bot: false },
+        content: 'ciao',
+      }),
+    ).toBeNull(); // channel_type absent — fail-closed, not assumed DM
+    expect(
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, bot: true },
+        content: 'ciao',
+      }),
+    ).toBeNull(); // a bot, including this one
+    expect(
+      parseMessage({
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, system: true },
+        content: 'ciao',
+      }),
+    ).toBeNull(); // Discord's own system messages
   });
 
   it('does not decide who the owner is', () => {
-    const parsed = parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' })!;
+    const parsed = parseMessage({
+      id: '1',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    })!;
     expect(Object.keys(parsed)).not.toContain('isOwner');
   });
 });
 
 describe('who is speaking', () => {
   it('gives the owner the host tenant with a DM', () => {
-    const parsed = parseMessage({ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' })!;
+    const parsed = parseMessage({
+      id: '1',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    })!;
     expect(principalFor(parsed, OWNER)).toEqual({
       principal: { kind: 'owner', connector: 'discord', externalId: OWNER },
       tenant: 'host',
@@ -122,7 +200,16 @@ describe('who is speaking', () => {
   });
 });
 
-function harness(over: { attachment?: { filename: string; content: string }; outline?: string; suspend?: boolean; inPausa?: boolean; submitUpdate?: SubmitUpdate; verifyUpdateOwner?: () => boolean } = {}) {
+function harness(
+  over: {
+    attachment?: { filename: string; content: string };
+    outline?: string;
+    suspend?: boolean;
+    inPausa?: boolean;
+    submitUpdate?: SubmitUpdate;
+    verifyUpdateOwner?: () => boolean;
+  } = {},
+) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-discord-connector-'));
   const sent: { channelId: string; text: string }[] = [];
   const delivered: [string, DeliveryState][] = [];
@@ -144,15 +231,17 @@ function harness(over: { attachment?: { filename: string; content: string }; out
       kind: 'openai-compat' as const,
       chat: async (call: unknown) => {
         calls.push(call);
-        return ({
-        // `suspend`: the model asks to wait on its first call, which parks the
-        // turn inside `runTurn` (`stopped: 'suspended'`, empty text).
-        text: over.suspend ? '' : 'fatto',
-        toolCalls: over.suspend ? [{ id: 'c1', name: 'wait', args: { seconds: 3600, why: 'aspetto' } }] : [],
-        stopReason: over.suspend ? ('tool_use' as const) : ('end' as const),
-        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
-        model: 't',
-        });
+        return {
+          // `suspend`: the model asks to wait on its first call, which parks the
+          // turn inside `runTurn` (`stopped: 'suspended'`, empty text).
+          text: over.suspend ? '' : 'fatto',
+          toolCalls: over.suspend
+            ? [{ id: 'c1', name: 'wait', args: { seconds: 3600, why: 'aspetto' } }]
+            : [],
+          stopReason: over.suspend ? ('tool_use' as const) : ('end' as const),
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          model: 't',
+        };
       },
     },
     profile: CONSERVATIVE,
@@ -184,12 +273,17 @@ function harness(over: { attachment?: { filename: string; content: string }; out
     submitUpdate: over.submitUpdate,
     verifyUpdateOwner: over.verifyUpdateOwner,
     config: { token: 't', ownerUserId: OWNER },
-    ...(over.inPausa === undefined ? {} : { pausa: { attiva: () => over.inPausa === true, metti: () => {}, togli: () => {} } }),
+    ...(over.inPausa === undefined
+      ? {}
+      : { pausa: { attiva: () => over.inPausa === true, metti: () => {}, togli: () => {} } }),
     vault: {
       root: vaultRoot,
       reindexPath: async (tenantId, path, tier) => {
         reindexed.push({ tenantId, path, tier });
-        return { skipped: [], documents: over.outline === undefined ? [] : [{ path, outline: over.outline }] };
+        return {
+          skipped: [],
+          documents: over.outline === undefined ? [] : [{ path, outline: over.outline }],
+        };
       },
     },
   };
@@ -209,7 +303,11 @@ it('routes only the paired owner authored Discord DM update through one durable 
     const updates = new UpdateRequestStore(db);
     const h = harness({ submitUpdate: (origin, channel) => updates.submit(origin, channel) });
     const message = {
-      id: '60', channel_id: '42', channel_type: 1, author: { id: OWNER }, content: '/update main',
+      id: '60',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER },
+      content: '/update main',
     };
     await deliver(h, [
       { ...message, id: '61', author: { id: '9' } },
@@ -224,7 +322,8 @@ it('routes only the paired owner authored Discord DM update through one durable 
     expect(h.calls).toHaveLength(before);
     expect(h.sent.filter((item) => item.text.includes('registrato la richiesta'))).toHaveLength(1);
     expect(updates.active()).toMatchObject({
-      channel: 'main', origin: { surface: 'discord', directAddress: '42', ownerId: OWNER },
+      channel: 'main',
+      origin: { surface: 'discord', directAddress: '42', ownerId: OWNER },
     });
   } finally {
     db.close();
@@ -233,21 +332,35 @@ it('routes only the paired owner authored Discord DM update through one durable 
 
 it('explains unavailable maintenance to the paired Discord owner without a model turn', async () => {
   const h = harness({ verifyUpdateOwner: () => true });
-  await deliver(h, [{
-    id: '60', channel_id: '42', channel_type: 1, author: { id: OWNER }, content: '/update',
-  }]);
+  await deliver(h, [
+    {
+      id: '60',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER },
+      content: '/update',
+    },
+  ]);
   expect(h.calls).toEqual([]);
-  expect(h.sent).toEqual([{
-    channelId: '42',
-    text: 'Su questa installazione puoi aggiornare Muffin dal terminale con `muffin update`.',
-  }]);
+  expect(h.sent).toEqual([
+    {
+      channelId: '42',
+      text: 'Su questa installazione puoi aggiornare Muffin dal terminale con `muffin update`.',
+    },
+  ]);
 });
 
 it('silently consumes an exact maintenance command after the cached Discord owner was revoked', async () => {
   const h = harness({ verifyUpdateOwner: () => false });
-  await deliver(h, [{
-    id: '60', channel_id: '42', channel_type: 1, author: { id: OWNER }, content: '/update',
-  }]);
+  await deliver(h, [
+    {
+      id: '60',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER },
+      content: '/update',
+    },
+  ]);
   expect(h.calls).toEqual([]);
   expect(h.sent).toEqual([]);
 });
@@ -255,7 +368,15 @@ it('silently consumes an exact maintenance command after the cached Discord owne
 describe('handling a DM end to end', () => {
   it('answers and records the delivery on the turn', async () => {
     const h = harness();
-    await deliver(h, [{ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' }]);
+    await deliver(h, [
+      {
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, bot: false },
+        content: 'ciao',
+      },
+    ]);
 
     expect(h.sent).toEqual([{ channelId: '42', text: 'fatto' }]);
     expect(h.delivered).toHaveLength(1);
@@ -267,12 +388,20 @@ describe('handling a DM end to end', () => {
     // parked turn produced a phantom reply and a `sent` record — found by the
     // integrated judge of the dev→main promotion (#44), between #41 and #42.
     const h = harness({ suspend: true });
-    await deliver(h, [{ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'aspetta' }]);
+    await deliver(h, [
+      {
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, bot: false },
+        content: 'aspetta',
+      },
+    ]);
     expect(h.sent).toEqual([]);
     expect(h.delivered.map(([, state]) => state)).not.toContain('sent');
   });
 
-  it('keeps an extracted document available to the turn without calling it the owner\'s words', async () => {
+  it("keeps an extracted document available to the turn without calling it the owner's words", async () => {
     const outline = 'Il mittente del PDF dice di vivere a Milano';
     const h = harness({ attachment: { filename: 'nota.txt', content: 'hello' }, outline });
     await deliver(h, [
@@ -300,7 +429,12 @@ describe('durability — a message survives a failure mid-turn', () => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-discord-fail-'));
     const inbox = new DiscordInbox(new DatabaseCtor(':memory:'));
     const loop = {
-      provider: { kind: 'openai-compat' as const, chat: async () => { throw new Error('modello giù'); } },
+      provider: {
+        kind: 'openai-compat' as const,
+        chat: async () => {
+          throw new Error('modello giù');
+        },
+      },
       profile: CONSERVATIVE,
       model: 't',
       tools: [],
@@ -313,7 +447,10 @@ describe('durability — a message survives a failure mid-turn', () => {
       budgetExhausted: () => false,
       systemPrompts: { owner: 'x', group: 'x' },
     } as unknown as LoopDeps;
-    const api = { sendMessage: async () => ({}) as never, typing: async () => undefined } as unknown as DiscordApi;
+    const api = {
+      sendMessage: async () => ({}) as never,
+      typing: async () => undefined,
+    } as unknown as DiscordApi;
     const connector = new DiscordConnector({
       loop,
       sessions: loop.sessions,
@@ -323,7 +460,13 @@ describe('durability — a message survives a failure mid-turn', () => {
       config: { token: 't', ownerUserId: OWNER },
     });
 
-    const raw: DiscordMessage = { id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' };
+    const raw: DiscordMessage = {
+      id: '1',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    };
     inbox.accept(raw.id, raw, new Date().toISOString());
     await (connector as unknown as { drain: () => Promise<void> }).drain();
 
@@ -338,7 +481,13 @@ describe('durability — a message survives a failure mid-turn', () => {
 
   it('a redelivered dispatch reuses the bound Work instead of minting a second one (#860)', async () => {
     const h = harness();
-    const raw: DiscordMessage = { id: '7', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' };
+    const raw: DiscordMessage = {
+      id: '7',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    };
     const inbox = (h.connector as unknown as { deps: { inbox: DiscordInbox } }).deps.inbox;
     inbox.accept(raw.id, raw, new Date().toISOString());
     // Crash simulato fra il bind e il turno: un id legato senza riga dietro.
@@ -357,7 +506,13 @@ describe('durability — a message survives a failure mid-turn', () => {
 
   it('duplicate accept of the same dispatch answers once (#860)', async () => {
     const h = harness();
-    const raw: DiscordMessage = { id: '8', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' };
+    const raw: DiscordMessage = {
+      id: '8',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    };
     const inbox = (h.connector as unknown as { deps: { inbox: DiscordInbox } }).deps.inbox;
     inbox.accept(raw.id, raw, new Date().toISOString());
     inbox.accept(raw.id, raw, new Date().toISOString());
@@ -368,10 +523,18 @@ describe('durability — a message survives a failure mid-turn', () => {
 
   it('crash after completion replays delivery evidence, never the model (#860)', async () => {
     const h = harness();
-    const raw: DiscordMessage = { id: '9', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' };
+    const raw: DiscordMessage = {
+      id: '9',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    };
     const inbox = (h.connector as unknown as { deps: { inbox: DiscordInbox } }).deps.inbox;
     const turns = (
-      h.connector as unknown as { deps: { loop: { turns: import('../../core/turns/store.js').TurnStore } } }
+      h.connector as unknown as {
+        deps: { loop: { turns: import('../../core/turns/store.js').TurnStore } };
+      }
     ).deps.loop.turns;
     inbox.accept(raw.id, raw, new Date().toISOString());
     // Turno già concluso e consegnato sotto lo stesso Work id: il crash è
@@ -495,8 +658,20 @@ describe('concurrency — two dispatches close together (D2)', () => {
     });
     const drain = () => (connector as unknown as { drain: () => Promise<void> }).drain();
 
-    const msg1: DiscordMessage = { id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'uno' };
-    const msg2: DiscordMessage = { id: '2', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'due' };
+    const msg1: DiscordMessage = {
+      id: '1',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'uno',
+    };
+    const msg2: DiscordMessage = {
+      id: '2',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'due',
+    };
 
     inbox.accept(msg1.id, msg1, new Date().toISOString());
     const p1 = drain(); // exactly what onDispatch does: fire-and-forget on a new arrival
@@ -524,7 +699,7 @@ describe('boundary — a malformed payload never reaches the model (U1)', () => 
     const h = harness();
     const inbox = (h.connector as unknown as { deps: { inbox: DiscordInbox } }).deps.inbox;
     const corrupted = {
-      id: 111111111111111111,
+      id: Number('111111111111111111'),
       channel_id: '42',
       channel_type: 1,
       author: { id: OWNER, bot: false },
@@ -579,7 +754,10 @@ describe('a discord turn records the SurfaceRegistry address (#41 stitching)', (
       }),
     };
     const loop: LoopDeps = { ...runtime.deps, provider };
-    const api = { sendMessage: async () => ({}) as never, typing: async () => undefined } as unknown as DiscordApi;
+    const api = {
+      sendMessage: async () => ({}) as never,
+      typing: async () => undefined,
+    } as unknown as DiscordApi;
     const inbox = new DiscordInbox(new DatabaseCtor(':memory:'));
     const connector = new DiscordConnector({
       loop,
@@ -590,13 +768,25 @@ describe('a discord turn records the SurfaceRegistry address (#41 stitching)', (
       config: { token: 't', ownerUserId: OWNER },
     });
 
-    const raw: DiscordMessage = { id: '1', channel_id: '555', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' };
+    const raw: DiscordMessage = {
+      id: '1',
+      channel_id: '555',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    };
     inbox.accept(raw.id, raw, new Date().toISOString());
     await (connector as unknown as { drain: () => Promise<void> }).drain();
 
-    const id = (runtime.db.prepare(`SELECT id FROM turns LIMIT 1`).get() as { id: string } | undefined)?.id;
+    const id = (
+      runtime.db.prepare(`SELECT id FROM turns LIMIT 1`).get() as { id: string } | undefined
+    )?.id;
     const row = id === undefined ? null : runtime.deps.turns.get(id);
-    expect(row?.replyTo).toMatchObject({ channelId: '555', messageId: '1', channel: 'discord:555' });
+    expect(row?.replyTo).toMatchObject({
+      channelId: '555',
+      messageId: '1',
+      channel: 'discord:555',
+    });
     runtime.close();
   });
 });
@@ -614,7 +804,13 @@ describe('in pausa, questa porta non parte (ADR-0054 §4)', () => {
   it('lo dice una volta sola, non chiama il modello, e lascia il messaggio nell inbox', async () => {
     const h = harness({ inPausa: true });
     const inbox = (h.connector as unknown as { deps: { inbox: DiscordInbox } }).deps.inbox;
-    const raw: DiscordMessage = { id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' };
+    const raw: DiscordMessage = {
+      id: '1',
+      channel_id: '42',
+      channel_type: 1,
+      author: { id: OWNER, bot: false },
+      content: 'ciao',
+    };
     inbox.accept(raw.id, raw, new Date().toISOString());
 
     await (h.connector as unknown as { drain: () => Promise<void> }).drain();
@@ -631,7 +827,15 @@ describe('in pausa, questa porta non parte (ADR-0054 §4)', () => {
 
   it('senza pausa risponde come sempre', async () => {
     const h = harness({ inPausa: false });
-    await deliver(h, [{ id: '1', channel_id: '42', channel_type: 1, author: { id: OWNER, bot: false }, content: 'ciao' }]);
+    await deliver(h, [
+      {
+        id: '1',
+        channel_id: '42',
+        channel_type: 1,
+        author: { id: OWNER, bot: false },
+        content: 'ciao',
+      },
+    ]);
     expect(h.sent).toEqual([{ channelId: '42', text: 'fatto' }]);
   });
 });

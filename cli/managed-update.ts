@@ -37,7 +37,6 @@ const SYSTEMD_RUN = '/usr/bin/systemd-run';
 const SERVICE = `${SERVICE_NAME}.service`;
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
 
-
 const PROBE_MS = 2_000;
 
 type ManagedInstallation = {
