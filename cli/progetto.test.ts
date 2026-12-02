@@ -38,7 +38,7 @@ describe('muffin progetto', () => {
 
     expect(run(h, ['aggiungi', live, '--scrittura']).code).toBe(0);
     expect(run(h, ['aggiungi', missing]).code).toBe(0);
-    expect(run(h, ['aggiungi', alias, '--comandi']).code).toBe(0);
+    expect(run(h, ['aggiungi', alias, '--scrittura', '--comandi']).code).toBe(0);
     renameSync(missing, join(root, 'moved'));
     rmSync(alias, { recursive: true });
     symlinkSync(live, alias, 'dir');
