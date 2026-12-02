@@ -33,6 +33,7 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   const available = ordinary.filter((entry) => entry.copyFingerprint?.shipped != null);
   const missing = available.filter((entry) => entry.status === 'missing');
   const adoptable = available.filter((entry) => entry.status === 'adoptable');
+  const pendingCopies = ordinary.filter((entry) => entry.pendingCopy !== undefined);
   const kept = ordinary.filter(
     (entry) => entry.status === 'owner-modified' || entry.status === 'unknown',
   );
@@ -44,6 +45,11 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   if (adoptable.length > 0) {
     out(
       `Default aggiornabili, mai modificati da te: ${adoptable.map((entry) => entry.path).join(', ')}`,
+    );
+  }
+  if (pendingCopies.length > 0) {
+    out(
+      `Default già copiati con registrazione da completare: ${pendingCopies.map((entry) => entry.path).join(', ')}`,
     );
   }
   if (kept.length > 0) {
@@ -115,7 +121,9 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   } else {
     out(`Identità: ${identity.reason}`);
   }
-  const toAdopt = [...missing, ...adoptable].map((entry) => entry.path);
+  const toAdopt = [
+    ...new Set([...missing, ...adoptable, ...pendingCopies].map((entry) => entry.path)),
+  ];
   const writableBudgets = configReady && budgets?.writable ? budgets : null;
   const pendingBudgetWrite = writableBudgets?.budgetWrite !== undefined;
   const readyIdentity = writableBudgets !== null && identity?.kind === 'ready' ? identity : null;

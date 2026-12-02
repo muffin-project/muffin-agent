@@ -11,12 +11,13 @@ import {
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  completeDefaultCopy,
   type DefaultDrift,
   diagnoseDefaultsDrift,
   type Git,
   installedPathOf,
   REAL_GIT,
-  recordCopied,
+  recordDefaultCopyIntent,
   shippedPathOf,
 } from '../core/config/defaults-drift.js';
 import { ensurePrivateDir, isSelfOwned, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
@@ -135,7 +136,7 @@ function riga(d: DefaultDrift, style: Style): string {
 }
 
 /**
- * I due stati che questo comando ha il diritto di scrivere, e nient'altro.
+ * Copies only missing or adoptable files; a matching intent can finish registration.
  *
  * `'missing'` sta accanto a `'adoptable'` e non e' un allargamento: e' il caso
  * **piu'** sicuro dei due, perche' non c'e' nessun file da sostituire e quindi
@@ -143,7 +144,7 @@ function riga(d: DefaultDrift, style: Style): string {
  * fuori, ed e' la stessa riga di prima: non so dire se e' tuo → e' tuo.
  */
 function scrivibile(d: DefaultDrift): boolean {
-  return d.status === 'adoptable' || d.status === 'missing';
+  return d.status === 'adoptable' || d.status === 'missing' || d.pendingCopy !== undefined;
 }
 
 /**
@@ -216,20 +217,30 @@ function verifyAdoptDestination(path: string, fingerprint: string | null): void 
 /** Publishes and registers the defaults selected by `adopt` or `update`. */
 function copiaERegistra(
   home: string,
-  checkoutRoot: string,
+  checkoutRoot: string | null,
   scelti: DefaultDrift[],
   copy: (src: string, dst: string) => void,
   nota: (path: string, esito: string) => void,
-): { copiati: string[]; falliti: { path: string; why: string }[] } {
-  const registrare: { path: string; content: Buffer; backup: string | null }[] = [];
+  installOnly = false,
+): { copiati: string[]; registrati: string[]; falliti: { path: string; why: string }[] } {
+  const copiati: string[] = [];
+  const registrati: string[] = [];
   const falliti: { path: string; why: string }[] = [];
 
   for (const d of new Map(scelti.map((d) => [d.path, d])).values()) {
-    const src = shippedPathOf(checkoutRoot, d.path);
     const dst = installedPathOf(home, d.path);
     let staging: string | undefined;
     let backup: string | null = null;
+    let published = false;
     try {
+      if (d.pendingCopy !== undefined) {
+        completeDefaultCopy(home, d.pendingCopy);
+        registrati.push(d.path);
+        nota(d.path, 'registrazione completata');
+        if (installOnly || d.status !== 'adoptable') continue;
+      }
+      if (checkoutRoot === null) throw new Error('il default spedito non è disponibile');
+      const src = shippedPathOf(checkoutRoot, d.path);
       const expected = d.copyFingerprint;
       if (
         expected === undefined ||
@@ -262,17 +273,27 @@ function copiaERegistra(
         throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
       }
       verifyAdoptDestination(dst, expected.installed);
+      const intent = { path: d.path, previous: expected.installed, proposed: expected.shipped };
+      recordDefaultCopyIntent(home, intent);
+      if (!fileMatchesFingerprint(src, expected.shipped)) {
+        throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
+      }
+      verifyAdoptDestination(dst, expected.installed);
       if (expected.installed === null) {
         // The atomic link fails if another writer installed the file first.
         linkSync(staged, dst);
       } else {
         renameSync(staged, dst);
       }
-      registrare.push({ path: d.path, content, backup });
+      published = true;
+      completeDefaultCopy(home, intent);
+      copiati.push(d.path);
+      nota(d.path, backup === null ? 'installato (mancava)' : `adottato · backup: ${backup}`);
     } catch (error) {
+      const failure = (error as Error).message;
       falliti.push({
         path: d.path,
-        why: `${(error as Error).message}${backup === null ? '' : ` · backup: ${backup}`}`,
+        why: `${published ? `copiato, registro non aggiornato: ${failure}` : failure}${backup === null ? '' : ` · backup: ${backup}`}`,
       });
     } finally {
       if (staging !== undefined) {
@@ -284,29 +305,15 @@ function copiaERegistra(
       }
     }
   }
-
-  // Only register bytes that were verified and published.
-  try {
-    recordCopied(home, registrare);
-  } catch (error) {
-    for (const r of registrare) {
-      falliti.push({
-        path: r.path,
-        why: `copiato, registro non aggiornato: ${(error as Error).message}${r.backup === null ? '' : ` · backup: ${r.backup}`}`,
-      });
-    }
-    return { copiati: [], falliti };
-  }
-  for (const r of registrare) {
-    nota(r.path, r.backup === null ? 'installato (mancava)' : `adottato · backup: ${r.backup}`);
-  }
-  return { copiati: registrare.map((r) => r.path), falliti };
+  return { copiati, registrati, falliti };
 }
 
 /** Cio' che questa riconciliazione ha fatto, e — piu' importante — cio' che ha deciso di non fare. */
 export type EsitoRiconciliazione = {
   /** Installati adesso perche' **assenti**: non c'era niente dell'owner da perdere. */
   installati: string[];
+  /** Existing files whose interrupted provenance was completed without copying them. */
+  registrati: string[];
   /** Missing owner configuration under `rot/`, reported for explicit recovery. */
   sigillati: DefaultDrift[];
   /** Riscritti dall'owner: mai toccati, dichiarati divergenti. */
@@ -336,6 +343,7 @@ export function reconcileDefaults(
   const drift = diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT);
   const esito: EsitoRiconciliazione = {
     installati: [],
+    registrati: [],
     sigillati: [],
     divergenti: [],
     incerti: [],
@@ -344,25 +352,23 @@ export function reconcileDefaults(
   };
   const daInstallare: DefaultDrift[] = [];
   for (const d of drift) {
+    if (d.pendingCopy !== undefined) daInstallare.push(d);
     if (d.status === 'missing') (d.sealed ? esito.sigillati : daInstallare).push(d);
     else if (d.status === 'owner-modified') esito.divergenti.push(d);
     else if (d.status === 'unknown') esito.incerti.push(d);
     else if (d.status === 'adoptable') esito.adottabili.push(d);
   }
   if (daInstallare.length === 0) return esito;
-  if (checkoutRoot === null) {
-    for (const d of daInstallare)
-      esito.falliti.push({ path: d.path, why: 'nessun checkout da cui copiare' });
-    return esito;
-  }
   const fatto = copiaERegistra(
     home,
     checkoutRoot,
     daInstallare,
     deps.copy ?? ((src, dst) => copyFileSync(src, dst)),
     () => undefined,
+    true,
   );
   esito.installati = fatto.copiati;
+  esito.registrati = fatto.registrati;
   esito.falliti = fatto.falliti;
   return esito;
 }
@@ -379,6 +385,7 @@ export function rigaRiconciliazione(e: EsitoRiconciliazione): string | null {
     pezzi.push(
       `installati in casa ${String(e.installati.length)} default che mancavano: ${e.installati.join(', ')}`,
     );
+  if (e.registrati.length > 0) pezzi.push(`registrazione completata: ${e.registrati.join(', ')}`);
   if (e.sigillati.length > 0)
     pezzi.push(
       `File di configurazione mancanti in rot/ (${e.sigillati.map((d) => d.path).join(', ')}). ` +
@@ -471,7 +478,7 @@ export function runAdoptPlan(
       problemi += 1;
       continue;
     }
-    if (sourceRoot === null) {
+    if (sourceRoot === null && d.pendingCopy === undefined) {
       out(`${style.warn('!')} ${d.path} — il default spedito non è disponibile`);
       problemi += 1;
       continue;
@@ -480,8 +487,8 @@ export function runAdoptPlan(
   }
 
   const fatto =
-    sourceRoot === null || daCopiare.length === 0
-      ? { copiati: [] as string[], falliti: [] as { path: string; why: string }[] }
+    daCopiare.length === 0
+      ? { copiati: [], registrati: [], falliti: [] }
       : copiaERegistra(
           home,
           sourceRoot,
@@ -494,7 +501,7 @@ export function runAdoptPlan(
     problemi += 1;
   }
 
-  if (fatto.copiati.length > 0) {
+  if (fatto.copiati.length > 0 || fatto.registrati.length > 0) {
     out('');
     out(
       style.dim(
