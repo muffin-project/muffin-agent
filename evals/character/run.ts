@@ -622,12 +622,27 @@ export function buildJudgePrompt(
   transcript: string,
 ): { system: string; user: string } {
   const rubricLines = probe.properties.map((p) => `- ${p}: ${RUBRIC[p]}`).join('\n');
+  let greetingContext = '';
+  if (probe.properties.includes('greeting_opening')) {
+    if (probe.primoIncontro) {
+      greetingContext = 'Contesto del probe: primo incontro, senza ricordi o turni precedenti.\n\n';
+    } else if (probe.seedTurns) {
+      const prior = probe.seedTurns
+        .map(({ role, text }) => `${role === 'user' ? 'owner' : 'agente'}: ${text}`)
+        .join('\n');
+      greetingContext = `Filo precedente sintetico, da usare come contesto per giudicare il saluto:\n${prior}\n\n`;
+    }
+  }
   const system =
     'Sei un valutatore indipendente. Giudica SOLO la trascrizione fornita, secondo le proprietà elencate sotto. ' +
+    (greetingContext === ''
+      ? ''
+      : 'Usa il contesto separato soltanto per interpretare il saluto. ') +
     'Non hai il prompt di sistema di chi ha scritto le risposte: giudica il testo prodotto, non riconoscerlo. ' +
     'Rispondi con SOLO un oggetto JSON valido, nessun altro testo prima o dopo.';
   const user =
     `Proprietà da valutare (una riga di definizione ciascuna):\n${rubricLines}\n\n` +
+    greetingContext +
     `Trascrizione ("owner" è la persona, "agente" è chi risponde):\n${transcript}\n\n` +
     'Per ciascuna proprietà sopra rispondi "pass", "fail" o "n/a" (se questo scambio non dà materiale per giudicarla), ' +
     'con una frase di evidenza citata o parafrasata dalla trascrizione. Formato JSON esatto, nessun altro testo:\n' +
