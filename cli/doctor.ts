@@ -87,6 +87,7 @@ import { credentialRemedy, describeChain } from './fallback.js';
 import { findCurrentWorktreeRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import { secretStoreHint } from './prompt.js';
+import { findShippedDefaultsRoot } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
 import { type BuildStamp, describeBuild } from './update.js';
 
@@ -704,9 +705,13 @@ export async function runDoctor(
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const checkoutRoot =
     options.checkoutRoot !== undefined ? options.checkoutRoot : findCurrentWorktreeRoot(moduleDir);
+  const shippedRoot =
+    options.checkoutRoot !== undefined
+      ? options.checkoutRoot
+      : findShippedDefaultsRoot(moduleDir, checkoutRoot);
   // `rot/identity.md` is the identity check's below (ADR-0112): its home
   // copy is no longer the foundation, so "HEAD moved on" is not drift there.
-  const drift = diagnoseDefaultsDrift(home, checkoutRoot).filter(
+  const drift = diagnoseDefaultsDrift(home, checkoutRoot, undefined, shippedRoot).filter(
     (d) => d.path !== 'rot/identity.md',
   );
   if (drift.length === 0) {
