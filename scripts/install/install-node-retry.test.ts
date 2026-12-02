@@ -20,6 +20,7 @@ describe('install.sh Node download retries', () => {
 
   it('survives two HTTP 500s and still fails fast on a 404', async () => {
     let hits = 0;
+    let missingHits = 0;
     const server = createServer((req, res) => {
       if (req.url === '/flaky') {
         hits += 1;
@@ -27,6 +28,7 @@ describe('install.sh Node download retries', () => {
         res.end(hits <= 2 ? 'boom' : 'payload');
         return;
       }
+      missingHits += 1;
       res.statusCode = 404;
       res.end('nope');
     });
@@ -50,10 +52,9 @@ describe('install.sh Node download retries', () => {
       expect(ok.code).toBe(0);
       expect(ok.stdout).toBe('payload');
       expect(hits).toBe(3);
-      const t0 = Date.now();
       const missing = await run('/absent');
       expect(missing.code).not.toBe(0);
-      expect(Date.now() - t0).toBeLessThan(2000);
+      expect(missingHits).toBe(1);
     } finally {
       server.close();
     }

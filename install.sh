@@ -1074,11 +1074,9 @@ verify_node_tarball() {
   say "node checksum ok: $name"
 }
 
-# One network step per Node download. A mirror or the CDN can answer 5xx or
-# reset the connection for a moment; `--retry` covers timeouts and HTTP 408/429/
-# 500/502/503/504 (curl man page), so a blip is retried instead of failing a
-# first install. Deliberately only options old curls know (`--retry-all-errors`
-# needs 7.71): a 404 or a refused connection to a dead mirror still fails fast.
+# One network step per Node download. curl retries timeouts, HTTP 408/429/
+# 500/502/503/504 and connection refusals with a bounded attempt count.
+# Keep curl's transient-error policy so a 404 fails on the first attempt.
 # Integrity is unchanged: `verify_node_tarball` runs on whatever arrives.
 # BEGIN fetch_retry
 fetch_retry() {
