@@ -502,12 +502,23 @@ export class CheckpointStore {
         // The journal can carry an absolute alias such as macOS /var. Resolve
         // its parents, but keep the final entry: Git records a symlink itself.
         rel = relative(this.realRoot, join(realishPath(dirname(path)), basename(path)));
+        if (outside(rel)) {
+          // A legacy alias may enter the root before a replaced child directory
+          // points back outside. Such a path must not use the external journal.
+          for (let parent = dirname(path); ; parent = dirname(parent)) {
+            if (
+              !outside(relative(this.realRoot, parent)) ||
+              !outside(relative(this.realRoot, realishPath(parent)))
+            ) {
+              return { ok: false, detail: `il percorso ${path} ora esce dal workspace` };
+            }
+            if (dirname(parent) === parent) break;
+          }
+        }
       } catch {
         return { ok: false, detail: `non posso risolvere la copertura di ${path}` };
       }
       if (outside(rel)) {
-        if (!outside(relative(this.realRoot, path)))
-          return { ok: false, detail: `il percorso ${path} ora esce dal workspace` };
         journalOnly.add(path);
         continue;
       }

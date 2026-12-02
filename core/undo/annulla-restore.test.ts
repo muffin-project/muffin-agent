@@ -254,4 +254,40 @@ describe('undo with shadow Git and the per-file journal', () => {
     expect(journal.read('t')).not.toBeNull();
     expect(store.has('annulla-t')).toBe(false);
   });
+
+  it('refuses a path that entered through a workspace alias before leaving it', async ({
+    onTestFinished,
+  }) => {
+    const { base, home, workspace, journal, store } = setup(onTestFinished);
+    const alias = join(base, 'workspace-alias');
+    const folder = join(workspace, 'nested');
+    const external = join(base, 'outside');
+    symlinkSync(workspace, alias, 'dir');
+    mkdirSync(folder);
+    mkdirSync(external);
+    writeFileSync(join(folder, 'sample.txt'), 'original');
+    writeFileSync(join(external, 'sample.txt'), 'outside');
+    expect(
+      await store.before({
+        turnId: 'mixed',
+        callId: 'file',
+        cause: 'pre-turn',
+        mayStartTurn: true,
+      }),
+    ).toMatchObject({ ok: true });
+    journal.take('mixed', {
+      callId: 'file',
+      capability: 'fs.write',
+      path: join(alias, 'nested', 'sample.txt'),
+    });
+    rmSync(folder, { recursive: true });
+    symlinkSync(external, folder, 'dir');
+
+    const undo = await annulla(home, { turnId: 'mixed', yes: true });
+    expect(undo.code).toBe(1);
+    expect(undo.lines.some((line) => line.text.includes('ora esce dal workspace'))).toBe(true);
+    expect(readFileSync(join(external, 'sample.txt'), 'utf8')).toBe('outside');
+    expect(store.has('mixed')).toBe(true);
+    expect(store.has('annulla-mixed')).toBe(false);
+  });
 });
