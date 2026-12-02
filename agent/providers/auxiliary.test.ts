@@ -48,13 +48,37 @@ const items = (n: number): RecallItem[] =>
     score: 1 / (i + 1),
   }));
 
-/** A chat-completions endpoint that records the model each request asked for. */
+/** Inference fixtures that record the requested model on both provider wires. */
 function endpoint() {
   const asked: string[] = [];
-  const fetch: typeof globalThis.fetch = async (_url, init) => {
+  const fetch: typeof globalThis.fetch = async (url, init) => {
     if (init?.body === undefined)
       return new Response(JSON.stringify({ data: [] }), { status: 200 });
     asked.push(JSON.parse(String(init.body)).model);
+    const text = '{"order":[2,1,0]}';
+    if (new URL(String(url)).pathname === '/v1/responses') {
+      const completed = {
+        type: 'response.completed',
+        sequence_number: 1,
+        response: {
+          id: 'x',
+          object: 'response',
+          status: 'completed',
+          model: asked.at(-1),
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text, annotations: [] }],
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+        },
+      };
+      return new Response(`event: response.completed\ndata: ${JSON.stringify(completed)}\n\n`, {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    }
     return new Response(
       JSON.stringify({
         id: 'x',
@@ -63,7 +87,7 @@ function endpoint() {
           {
             index: 0,
             finish_reason: 'stop',
-            message: { role: 'assistant', content: '{"order":[2,1,0]}' },
+            message: { role: 'assistant', content: text },
           },
         ],
         usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },

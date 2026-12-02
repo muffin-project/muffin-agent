@@ -9,7 +9,7 @@ import type {
 import { redactText, scrubResourceEchoes } from '../../core/tracing/redact.js';
 import { ATTR, type AttributeValue } from '../../core/tracing/types.js';
 import type { ContinuableClass } from '../../core/turns/store.js';
-import { CAPABILITY_DISCOVERY_GUIDANCE } from '../capability-exposure.js';
+import { CAPABILITY_DISCOVERY_GUIDANCE, type SessionToolMenu } from '../capability-exposure.js';
 import { checkCompletion } from '../completion.js';
 import { minimalSystemPrompt, type TenantClass } from '../context/assemble.js';
 import { placeCacheBreakpoints } from '../context/cache-breakpoints.js';
@@ -184,6 +184,8 @@ export type RoundScope = TurnScope & {
   readonly doorRefusal: (decision: Decision) => Exclude<Decision, { effect: 'allow' }> | undefined;
   readonly refusalLabel: (refusal: Exclude<Decision, { effect: 'allow' }>) => string;
   readonly memoryDoorOpen: () => boolean;
+  /** The session's append-only tool menu (`SessionToolMenu`): also where the last request's menu is remembered. */
+  readonly toolMenu: SessionToolMenu;
 };
 
 /**
@@ -440,6 +442,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     execution,
     snapshot,
     toolContext,
+    toolMenu,
     turn,
     turnClass,
   } = scope;
@@ -654,6 +657,12 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         : previousToolSpecs.length !== toolSpecs.length ||
           toolSpecs.some((spec, index) => spec !== previousToolSpecs?.[index]);
     previousToolSpecs = toolSpecs;
+    // Against the previous request of the SESSION, not of the turn: the cache
+    // prefix does not know where a turn starts, and the break that cost 30
+    // points of hit rate was always between turns (the in-turn flag above reads
+    // `None` on a turn's first request, which is where it happened).
+    // The key avoids the word "session": the tracer redacts attributes whose name carries it.
+    const menuChangedSinceSession = toolMenu.menuChangedSinceLastRequest(toolSpecs);
     const chatSpan = deps.tracer.start(
       'muffin.chat_call',
       {
@@ -663,6 +672,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         ...(toolProjectionChanged === undefined
           ? {}
           : { 'muffin.chat_call.tool_projection_changed': toolProjectionChanged }),
+        ...(menuChangedSinceSession === undefined
+          ? {}
+          : {
+              'muffin.chat_call.tool_menu_changed_vs_previous_request': menuChangedSinceSession,
+            }),
         'muffin.chat_call.requested_max_output_tokens': call.maxOutputTokens,
         'muffin.chat_call.reasoning_requested_mode': call.reasoning?.mode ?? 'unset',
         ...(call.reasoning?.effort === undefined
@@ -1318,6 +1332,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         // reinject as if it, too, had derived from the tainted content —
         // the ratchet, not the provenance rule.
         tier: snapshot.intrinsicTaint(),
+        // The model's own reasoning for this answer travels with it, so the next
+        // turn can hand it back (xAI Responses, ADR-0110). Only when the stored
+        // text IS what this response wrote: after a truncation the answer is a
+        // concatenation of several responses, and no single reasoning is its own.
+        ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
+          ? { providerMetadata: result.providerMetadata }
+          : {}),
       });
       if (deps.memory && memoryDoorOpen()) {
         deps.memory.store.addEpisode({

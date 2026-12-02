@@ -1,0 +1,30 @@
+# Categories for GitHub's generated release notes (a PR lands in the first
+# category whose label it carries). See docs/development/MAINTAINING.md.
+changelog:
+  exclude:
+    labels:
+      - invalid
+      - duplicate
+      - wontfix
+  categories:
+    - title: Features and slices
+      labels:
+        - enhancement
+        - slice
+    - title: Fixes
+      labels:
+        - bug
+    - title: Security and hardening
+      labels:
+        - area:D-capability-security
+    - title: Documentation, research and decisions
+      labels:
+        - documentation
+        - research
+        - decisione
+    - title: Dependencies and CI
+      labels:
+        - dependencies
+    - title: Other changes
+      labels:
+        - "*"
