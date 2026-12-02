@@ -94,6 +94,7 @@ jobs:
         with:
           name: ledger-linux-node-${{ matrix.node }}
           path: ${{ runner.temp }}/ledger
+          overwrite: true
           retention-days: 14
           if-no-files-found: ignore
 
@@ -138,6 +139,7 @@ jobs:
           path: |
             ${{ runner.temp }}/ledger-unit
             ${{ runner.temp }}/ledger-acceptance
+          overwrite: true
           retention-days: 14
           if-no-files-found: ignore
 
@@ -182,6 +184,7 @@ jobs:
         with:
           name: e2e-preflight-report
           path: ${{ runner.temp }}/e2e-report
+          overwrite: true
           retention-days: 14
           if-no-files-found: ignore
 

@@ -159,3 +159,15 @@ describe('non-required workflows stay out of the gate and out of secrets', () =>
     expect(pullRequestBlock(text)).not.toMatch(/paths/);
   });
 });
+
+it.each([
+  ['ci.yml', 'accettazione-json-'],
+  ['extended.yml', 'ledger-linux-node-'],
+  ['extended.yml', 'ledger-macos'],
+  ['extended.yml', 'e2e-preflight-report'],
+])('%s replaces the previous %s artifact when a job is rerun', (file, artifact) => {
+  const step = workflow(file)
+    .split(/^ {6}- /m)
+    .find((steps) => steps.includes(`name: ${artifact}`));
+  expect(step).toMatch(/overwrite:\s*true/);
+});

@@ -154,10 +154,10 @@ The decision logic is `scripts/ci/release-gate.mjs`, unit-tested.
 
 `npm run prepare` runs `scripts/install-git-hooks.mjs`, which sets
 `core.hooksPath=.githooks` in a contributor clone so the pre-push hook needs no
-setup. It does nothing under CI, with `MUFFIN_SKIP_GIT_HOOKS` set, outside a git
-work tree, inside a `muffin update` release (`.releases/`), when the hook file
-is missing, or when `core.hooksPath` is already set by someone (husky, a global
-setting). It never fails the install. Opt out: `git config --unset core.hooksPath`.
+setup. It skips CI, `MUFFIN_SKIP_GIT_HOOKS`, release worktrees under `.releases/`,
+linked worktrees, checkouts without the shipped hook, and checkouts with
+existing default-path hooks or a configured `core.hooksPath`. It never fails
+the install. Opt out with `git config --unset core.hooksPath`.
 The hook has no bypass variable and is never skipped with `--no-verify`.
 
 ## How to change the CI safely

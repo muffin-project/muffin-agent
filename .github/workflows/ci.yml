@@ -397,6 +397,8 @@ jobs:
         with:
           name: accettazione-json-${{ matrix.shard }}
           path: ${{ runner.temp }}/accettazione.json
+          # A retried shard uses the same run ID and replaces only its report.
+          overwrite: true
           retention-days: 7
           if-no-files-found: ignore
 

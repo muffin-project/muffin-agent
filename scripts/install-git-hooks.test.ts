@@ -6,7 +6,15 @@ import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain ESM script run by `npm run prepare`
 import { decide } from './install-git-hooks.mjs';
 
-const base = { env: {}, root: '/r', topLevel: '/r', hasHook: true, hooksPath: null };
+const base = {
+  env: {},
+  root: '/r',
+  topLevel: '/r',
+  standalone: true,
+  hasDefaultHooks: false,
+  hasHook: true,
+  hooksPath: null,
+};
 
 describe('install-git-hooks decide', () => {
   it('installs in a plain contributor clone', () => {
@@ -27,6 +35,8 @@ describe('install-git-hooks decide', () => {
       },
     ],
     ['a missing hook file', { ...base, hasHook: false }],
+    ['a linked worktree', { ...base, standalone: false }],
+    ['an existing default-path hook', { ...base, hasDefaultHooks: true }],
     ['a hooksPath someone already chose', { ...base, hooksPath: '.husky' }],
   ])('does nothing for %s', (_name, state) => {
     expect(decide(state).install).toBe(false);
@@ -69,6 +79,45 @@ describe('install-git-hooks end to end', () => {
     try {
       expect(run(dir, { MUFFIN_SKIP_GIT_HOOKS: '1' })).toBe('');
       expect(run(dir)).toBe('.githooks');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves an existing hook in the default path', () => {
+    const dir = fixture();
+    try {
+      mkdirSync(join(dir, '.git/hooks'), { recursive: true });
+      writeFileSync(join(dir, '.git/hooks/pre-push'), '#!/bin/sh\n', { mode: 0o755 });
+      expect(run(dir)).toBe('');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('leaves shared Git configuration alone when run in a linked worktree', () => {
+    const dir = fixture();
+    const linked = join(dir, 'linked');
+    try {
+      execFileSync(
+        'git',
+        [
+          '-c',
+          'user.name=Fixture',
+          '-c',
+          'user.email=fixture@example.invalid',
+          'commit',
+          '--allow-empty',
+          '--no-gpg-sign',
+          '-qm',
+          'init',
+        ],
+        { cwd: dir },
+      );
+      execFileSync('git', ['worktree', 'add', '--detach', '--quiet', linked], { cwd: dir });
+      cpSync(join(dir, 'scripts'), join(linked, 'scripts'), { recursive: true });
+      cpSync(join(dir, '.githooks'), join(linked, '.githooks'), { recursive: true });
+      expect(run(linked)).toBe('');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
