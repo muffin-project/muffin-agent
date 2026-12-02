@@ -201,6 +201,7 @@ before the first workspace effect of a turn and one before each writing command;
 files over 5 MiB and `node_modules` are not covered, a workspace over
 100,000 files or 1 GiB is not checkpointed at all, and turns are forgotten after
 30 days or beyond the newest 300. Restored by `muffin undo` / `/annulla`.
+An undo refuses to overwrite a path omitted from the safety checkpoint.
 
 ## 4. Repository ↔ home boundary
 

@@ -91,9 +91,9 @@ function projectId(realRoot: string): string {
   return createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
 }
 
-/** Un nome di turno diventa un componente di ref sicuro. */
-function refName(turnId: string): string {
-  return turnId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+function snapshotRef(turnId: string, sha: string): string {
+  const turn = createHash('sha256').update(turnId).digest('hex');
+  return `refs/muffin-checkpoints/${turn}/${sha}`;
 }
 
 export type GitRunner = (
@@ -334,6 +334,7 @@ export class CheckpointStore {
       const rm = await this.git([
         'rm',
         '--cached',
+        '-f',
         '-q',
         '--ignore-unmatch',
         `--pathspec-from-file=${bigFile}`,
@@ -397,8 +398,7 @@ export class CheckpointStore {
     if (last !== undefined) {
       const lastTree = await this.git(['rev-parse', `${last.sha}^{tree}`]);
       if (lastTree.code === 0 && lastTree.stdout.trim() === tree) {
-        await this.pinRef(turnId, last.sha);
-        return { ok: true, sha: last.sha, created: false };
+        return this.pinSnapshot(turnId, last.sha, false);
       }
     }
     const commit = await this.git([
@@ -408,14 +408,21 @@ export class CheckpointStore {
       `muffin checkpoint ${cause} ${turnId}`,
     ]);
     if (commit.code !== 0) return failed(commit.stderr, commit.code);
-    const sha = commit.stdout.trim();
-    await this.pinRef(turnId, sha);
-    return { ok: true, sha, created: true };
+    return this.pinSnapshot(turnId, commit.stdout.trim(), true);
   }
 
-  /** Un ref per turno: è ciò che tiene vivi i commit, e ciò che la retention toglie. */
-  private async pinRef(turnId: string, sha: string): Promise<void> {
-    await this.git(['update-ref', `refs/muffin/${refName(turnId)}`, sha]);
+  // Each manifest snapshot is a separate commit. Pin each one so Git's
+  // garbage collector can still reach the first snapshot of a retained turn.
+  private async pinSnapshot(turnId: string, sha: string, created: boolean) {
+    const ref = await this.git(['update-ref', snapshotRef(turnId, sha), sha]);
+    return ref.code === 0 ? ({ ok: true, sha, created } as const) : failed(ref.stderr, ref.code);
+  }
+
+  private async dropSnapshotRefs(turnId: string, record: TurnRecord): Promise<void> {
+    const snapshots = new Set([record.first, ...record.calls.map((call) => call.sha)]);
+    for (const sha of snapshots) {
+      await this.git(['update-ref', '-d', snapshotRef(turnId, sha)]);
+    }
   }
 
   /** I turni che hanno un checkpoint, dal più recente. */
@@ -477,6 +484,16 @@ export class CheckpointStore {
           ok: false as const,
           detail: `non posso mettere da parte lo stato attuale (${staged.detail}): niente è stato toccato`,
         };
+      // The index represents the safety tree. A two-tree update preserves
+      // untracked files, including those omitted from staging by the size cap.
+      const readTree = ['read-tree', '-u', '-m'];
+      const trees = [staged.tree, rec.first];
+      const dryRun = await this.git([...readTree, '-n', ...trees]);
+      if (dryRun.code !== 0)
+        return {
+          ok: false as const,
+          detail: dryRun.stderr.trim().slice(0, 300) || 'read-tree -n',
+        };
       const safety = await this.commitTree(staged.tree, safetyTurnId, 'pre-undo');
       if (!safety.ok)
         return {
@@ -499,10 +516,7 @@ export class CheckpointStore {
         rec.first,
       ]);
       const changes = diff.code === 0 ? describeChanges(diff.stdout) : [];
-      // L'indice è appena stato scritto da `stage()` e coincide con lo stato
-      // attuale: `read-tree -u --reset` porta indice e albero di lavoro al
-      // target, togliendo ciò che il target non ha.
-      const rt = await this.git(['read-tree', '-u', '--reset', rec.first]);
+      const rt = await this.git([...readTree, ...trees]);
       if (rt.code !== 0)
         return { ok: false as const, detail: rt.stderr.trim().slice(0, 300) || 'read-tree' };
       return { ok: true as const, changes };
@@ -521,9 +535,11 @@ export class CheckpointStore {
       for (const [id] of keep.slice(0, Math.max(0, keep.length - this.limits.maxTurns)))
         drop.add(id);
       if (drop.size === 0) return { removed: 0 };
-      for (const id of drop) {
-        await this.git(['update-ref', '-d', `refs/muffin/${refName(id)}`]);
-        delete manifest.turns[id];
+      for (const [id, record] of entries) {
+        if (drop.has(id)) {
+          await this.dropSnapshotRefs(id, record);
+          delete manifest.turns[id];
+        }
       }
       manifest.lastGcAt = this.now().toISOString();
       this.writeManifest(manifest);
@@ -537,10 +553,11 @@ export class CheckpointStore {
   drop(turnId: string): Promise<void> {
     return this.serial(async () => {
       const manifest = this.readManifest();
-      if (manifest.turns[turnId] === undefined) return;
+      const record = manifest.turns[turnId];
+      if (record === undefined) return;
       delete manifest.turns[turnId];
       this.writeManifest(manifest);
-      await this.git(['update-ref', '-d', `refs/muffin/${refName(turnId)}`]);
+      await this.dropSnapshotRefs(turnId, record);
     });
   }
 

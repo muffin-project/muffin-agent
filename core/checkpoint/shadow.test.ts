@@ -165,6 +165,53 @@ describe('git ombra', () => {
     expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('2\n');
   });
 
+  it('refuses to overwrite a current file excluded from the safety checkpoint', async ({
+    onTestFinished,
+  }) => {
+    const { base, work, store } = setup({ limits: { maxFileBytes: 16 } });
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    const file = join(work, 'sample.txt');
+    writeFileSync(file, 'original\n');
+    expect(await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec' })).toMatchObject({
+      ok: true,
+    });
+    rmSync(file);
+    expect(await store.preview('t')).toMatchObject({ ok: true });
+
+    const oversized = 'new contents\n'.repeat(8);
+    writeFileSync(file, oversized);
+    expect(await store.restore('t', 'annulla-t')).toMatchObject({
+      ok: false,
+      detail: expect.stringContaining('sample.txt'),
+    });
+    expect(readFileSync(file, 'utf8')).toBe(oversized);
+    expect(store.has('annulla-t')).toBe(false);
+  });
+
+  it('restores a changed file while leaving an unrelated oversized file in place', async ({
+    onTestFinished,
+  }) => {
+    const { base, work, store } = setup({ limits: { maxFileBytes: 16 } });
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    const excluded = join(work, 'oversized.txt');
+    const changed = join(work, 'changed.txt');
+    writeFileSync(changed, 'original\n');
+    expect((await store.before({ turnId: 'original', callId: 'a', cause: 'pre-exec' })).ok).toBe(
+      true,
+    );
+    writeFileSync(excluded, 'small\n');
+    expect((await store.before({ turnId: 'second', callId: 'b', cause: 'pre-exec' })).ok).toBe(
+      true,
+    );
+
+    const oversized = 'new contents\n'.repeat(8);
+    writeFileSync(excluded, oversized);
+    writeFileSync(changed, 'changed\n');
+    expect(await store.restore('original', 'annulla-original')).toMatchObject({ ok: true });
+    expect(readFileSync(changed, 'utf8')).toBe('original\n');
+    expect(readFileSync(excluded, 'utf8')).toBe(oversized);
+  });
+
   it('retention: i turni oltre i giorni o oltre il tetto vengono dimenticati', async () => {
     let now = new Date('2026-01-01T00:00:00Z');
     const { work, store } = setup({ now: () => now, limits: { retentionDays: 30, maxTurns: 2 } });
@@ -184,6 +231,32 @@ describe('git ombra', () => {
         .map((t) => t.turnId)
         .sort(),
     ).toEqual(['r2', 'r3']);
+  });
+
+  it('retains the first snapshot of a multi-effect turn when pruning an older turn', async ({
+    onTestFinished,
+  }) => {
+    let now = new Date('2026-01-01T00:00:00Z');
+    const { base, work, store } = setup({ now: () => now, limits: { retentionDays: 2 } });
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    const file = join(work, 'sample.txt');
+    writeFileSync(file, 'old\n');
+    expect((await store.before({ turnId: 'old', callId: 'a', cause: 'pre-exec' })).ok).toBe(true);
+    now = new Date('2026-01-05T00:00:00Z');
+    writeFileSync(file, 'before turn\n');
+    expect((await store.before({ turnId: 'current', callId: 'b', cause: 'pre-exec' })).ok).toBe(
+      true,
+    );
+    writeFileSync(file, 'between effects\n');
+    expect((await store.before({ turnId: 'current', callId: 'c', cause: 'pre-exec' })).ok).toBe(
+      true,
+    );
+    writeFileSync(file, 'after turn\n');
+    expect(await store.prune()).toEqual({ removed: 1 });
+    expect(store.has('old')).toBe(false);
+    expect(await store.preview('current')).toMatchObject({ ok: true });
+    expect(await store.restore('current', 'annulla-current')).toMatchObject({ ok: true });
+    expect(readFileSync(file, 'utf8')).toBe('before turn\n');
   });
 
   it('un symlink nel workspace resta un symlink e non viene seguito', async () => {
