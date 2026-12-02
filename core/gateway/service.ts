@@ -156,7 +156,7 @@ export type GatewayDeps = {
   /** Read for the idle status line only — the scheduler owns the firing. */
   jobs: Pick<JobStore, 'list'>;
   /**
-   * Teardown, in the caller's order: surfaces before the runtime under them.
+   * Await surface teardown. Keep the claim's database open until `serve` ends.
    *
    * `remainingMs` is what is left of `drainBudgetMs` after the busy-wait below
    * has already spent some of it — not a second budget for the caller to
@@ -245,20 +245,25 @@ export class Gateway {
    * being asked anything, which is the "up but wedged" state this whole slice is
    * about. If ticking stops, the claim goes stale. The REPL does not then start
    * a second runtime (ADR-0103). A later `gateway run` may claim the row.
-   * ADR-0106 slice 1 changes the failed beat: an expired lease with no other
-   * holder is re-acquired in this process, with a new token. It is not handed
-   * to the REPL.
+   * ADR-0106 slice 1: a failed beat with nobody else on the row re-acquires
+   * in this process, with a new token, and does not hand the runtime to the
+   * REPL. A failed beat whose row names another live holder drains, outside
+   * that transaction.
    */
   tick(now: Date = this.now()): void {
     if (this.stopping) return; // see `drain`: clearInterval does not unqueue a fired callback
     if (!this.deps.lock.beat(now, this.state(now), this.pid)) {
       // `beat` is false when this pid no longer holds the current token: the
       // lease is past the hard horizon, or another acquisition owns the row.
-      // Those are different facts. The log line below still calls every false
-      // beat a theft, which is wrong for an expired row with no other holder
-      // (ADR-0106 slice 1 splits them and re-acquires only that case). Either
-      // way this process must not keep ticking on the old token.
-      this.deps.log('gateway: la sua rivendicazione è stata presa da un altro processo — esco');
+      // Those are different facts. Re-acquire only when `heldBy` names nobody.
+      // Either way this beat starts no new effect, and the run already inside
+      // `run()` is left to finish.
+      const renewed = this.deps.lock.reacquire(now, this.pid);
+      if (renewed.renewed) {
+        this.deps.log('gateway: lease scaduta, nessun altro detentore — ri-acquisisco');
+        return;
+      }
+      this.deps.log(`gateway: la riga è tenuta dal pid ${renewed.holder} — esco`);
       void this.drain('lock');
       return;
     }
@@ -338,6 +343,39 @@ export class Gateway {
     this.tickTimer = null;
     // The watchdog timer deliberately survives this line — see its declaration.
 
+    try {
+      let markFailed = false;
+      try {
+        // A short fenced write, outside the async wait. `taken_at` stays.
+        this.deps.lock.markDraining();
+      } catch (error) {
+        // A failed status write must not skip closing the connectors.
+        markFailed = true;
+        this.reportDrainFailure(error);
+      }
+      await this.closeAfterWork(reason);
+      // The CLI keeps the DB open through this final write. An earlier holder
+      // can only finish its own row; a failed teardown leaves no clean exit.
+      if (!markFailed) this.deps.lock.completeDrain(this.pid, this.now().toISOString(), reason);
+    } catch (error) {
+      this.reportDrainFailure(error);
+    } finally {
+      if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+      // `tick` and signal handlers call drain without awaiting it; settle
+      // `serve` even on failure so it can remove listeners and close the DB.
+      this.stopped?.();
+    }
+  }
+
+  private reportDrainFailure(error: unknown): void {
+    this.exitCode = 1;
+    this.deps.log(
+      `gateway: arresto incompleto — ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  private async closeAfterWork(reason: string): Promise<void> {
     this.deps.notify.stopping(STATUS.draining);
     this.deps.log(
       `gateway: ${reason} — drenaggio, nessun turno nuovo` +
@@ -361,22 +399,11 @@ export class Gateway {
       );
     }
 
-    // Only now: the ping had to outlive the wait above, not the process.
-    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-    this.watchdogTimer = null;
-
-    // The claim goes before the teardown: from here on there is no scheduler in
-    // this process, so a REPL starting now is right to start its own ticker.
-    this.deps.lock.release(this.pid);
     // Whatever is left of the one budget, not a fresh `drainBudgetMs`: the
     // busy-wait above may already have spent most or all of it, and `close`'s
     // own wait (a connector's in-flight request, `cli/gateway.ts`) has to fit
     // in what remains for the "fino a Xs" line above to stay true.
     await this.deps.close(Math.max(0, deadline - Date.now()));
-    // Every way out ends here, not only a signal: a claim taken over from under
-    // us also has to end `serve`, or the process stays up with no timers,
-    // scheduling nothing and reporting nothing.
-    this.stopped?.();
   }
 
   /**

@@ -1252,7 +1252,6 @@ export async function cmdGatewayRun(
       // comfortably inside `unit.ts`'s `TimeoutStopSec` margin.
       stopNotices?.();
       await stopSurfaces?.(remainingMs);
-      runtime.close();
     },
     log: (line) => process.stderr.write(`${line}\n`),
   });
@@ -1416,7 +1415,13 @@ export async function cmdGatewayRun(
       `supervisione: ${describeSupervision(process.env, process.platform)}\n`,
   );
 
-  return gateway.serve();
+  try {
+    return await gateway.serve();
+  } finally {
+    // Gateway publishes the fenced departure after connector drain and needs
+    // the still-open runtime connection for that final write.
+    runtime.close();
+  }
 }
 
 /**
