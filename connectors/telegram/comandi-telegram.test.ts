@@ -47,6 +47,7 @@ const msg = (id: number, over: { chatId: number; fromId: number; text: string; t
 function harness(
   comandi?: (riga: string, sessionId: string) => Promise<{ testo: string } | null>,
   maintenance: boolean | 'unavailable' = false,
+  verifyUpdateOwner?: () => boolean,
 ) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-ws-'));
@@ -120,6 +121,7 @@ function harness(
     config: { token: 't', ownerUserId: OWNER, ownerChatId: OWNER },
     ...(comandi ? { comandi } : {}),
     submitUpdate,
+    verifyUpdateOwner,
     // Come `cli/surface.ts`: senza registro i pulsanti non si mandano e la
     // leva di delega non si costruisce — l'harness deve dirlo come la produzione.
     ...(runtime.deps.approvals === undefined ? {} : { approvals: runtime.deps.approvals }),
@@ -155,6 +157,14 @@ it('explains unavailable maintenance in the owner DM without asking a model', as
   expect(h.turns).toEqual([]);
   expect(h.sent[0]?.text).toContain('muffin update');
   expect(h.menu.flat().some((command) => command.command === 'update')).toBe(false);
+});
+
+it('does not reply to a maintenance command from a stale Telegram binding', async () => {
+  const h = harness(undefined, 'unavailable', () => false);
+  await h.connector.run(h.controller.signal);
+  await deliver(h, [msg(578, { chatId: OWNER, fromId: OWNER, text: '/update' })]);
+  expect(h.turns).toEqual([]);
+  expect(h.sent).toEqual([]);
 });
 
 it('keeps edits, forwarded commands, group commands and another bot out of maintenance', async () => {

@@ -280,6 +280,7 @@ export type ConnectorDeps = {
    */
   comandi?: EseguiComando;
   submitUpdate?: SubmitUpdate | undefined;
+  verifyUpdateOwner?: ((ownerId: string, address: string) => boolean) | undefined;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.
@@ -3598,6 +3599,8 @@ export class TelegramConnector {
         this.staleOwnerDM(incoming.chatId, incoming.fromId)
       )
         return false;
+      if (this.deps.verifyUpdateOwner?.(String(incoming.fromId), String(incoming.chatId)) === false)
+        return true;
       const text = incoming.authoredUpdateText.trim().replace(/^\/update@[a-z0-9_]+/i, '/update');
       const reply = updateCommandReply(
         text,

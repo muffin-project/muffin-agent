@@ -102,7 +102,7 @@ export type ConnectorDeps = {
   inbox: DiscordInbox;
   api: DiscordApi;
   submitUpdate?: SubmitUpdate | undefined;
-  maintenanceCommands?: boolean | undefined;
+  verifyUpdateOwner?: ((ownerId: string, address: string) => boolean) | undefined;
   /** Where attachments land. Absent means the connector still answers, and says plainly that it cannot keep files. */
   vault?: {
     root: string;
@@ -310,7 +310,7 @@ export class DiscordConnector {
     this.port = discordPort(
       deps.api,
       deps.config.ownerUserId,
-      deps.maintenanceCommands === true || deps.submitUpdate !== undefined,
+      deps.verifyUpdateOwner !== undefined || deps.submitUpdate !== undefined,
     );
   }
 
@@ -700,7 +700,10 @@ export class DiscordConnector {
         : {
             command: async (ctx) => {
               const { authoredUpdateText } = incoming;
-              if (authoredUpdateText === undefined) return false;
+              if (authoredUpdateText === undefined || ctx.identity.principal.kind !== 'owner')
+                return false;
+              if (this.deps.verifyUpdateOwner?.(incoming.fromId, incoming.channelId) === false)
+                return true;
               const reply = updateCommandReply(
                 authoredUpdateText,
                 {
