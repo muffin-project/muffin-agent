@@ -347,14 +347,21 @@ export function rigaRiconciliazione(e: EsitoRiconciliazione): string | null {
   return pezzi.length > 0 ? pezzi.join(' · ') : null;
 }
 
-export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number {
-  const out = deps.out;
-  const style = deps.style ?? PLAIN;
+export function inspectAdoptDefaults(
+  home: string,
+  deps: Pick<AdoptDeps, 'checkoutRoot' | 'git'> = {},
+): { checkoutRoot: string | null; drift: DefaultDrift[] } {
   const checkoutRoot =
     deps.checkoutRoot !== undefined
       ? deps.checkoutRoot
       : findCheckoutRoot(dirname(fileURLToPath(import.meta.url)));
-  const drift = diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT);
+  return { checkoutRoot, drift: diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT) };
+}
+
+export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number {
+  const out = deps.out;
+  const style = deps.style ?? PLAIN;
+  const { checkoutRoot, drift } = inspectAdoptDefaults(home, deps);
 
   if (drift.length === 0) {
     // Stessa scelta di `cli/doctor.ts`: una riga dichiarata, non N righe mute.

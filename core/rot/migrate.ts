@@ -15,6 +15,7 @@ export type RotMigrateReport = {
   written: string[];
   /** Files that would be written; populated even on a preview (`apply: false`). */
   pendingWrite: string[];
+  pendingBudgetFields: string[];
   backedUp: string[];
   preserved: string[];
   notes: string[];
@@ -78,6 +79,7 @@ export function migrateRotHome(
       ownershipCommand: null,
       written,
       pendingWrite: [],
+      pendingBudgetFields: [],
       backedUp,
       preserved: [],
       notes: [`${join(home, 'rot')} non esiste`],
@@ -90,6 +92,7 @@ export function migrateRotHome(
       ownershipCommand,
       written,
       pendingWrite: [],
+      pendingBudgetFields: [],
       backedUp,
       preserved,
       notes: [
@@ -101,14 +104,15 @@ export function migrateRotHome(
   }
 
   const budgetsPath = join(home, 'rot', 'budgets.json');
+  let pendingBudgetFields: string[] = [];
   if (existsSync(budgetsPath) && shippedBudgets !== null) {
     const current = JSON.parse(readFileSync(budgetsPath, 'utf8')) as BudgetsFile;
-    const additions = Object.keys(shippedBudgets).filter((key) => !Object.hasOwn(current, key));
-    if (additions.length > 0) {
+    pendingBudgetFields = Object.keys(shippedBudgets).filter((key) => !Object.hasOwn(current, key));
+    if (pendingBudgetFields.length > 0) {
       pendingWrite.push('rot/budgets.json');
       if (current.quietHours !== undefined) preserved.push('rot/budgets.json quietHours');
       if (current.monthlyUsd !== undefined) preserved.push('rot/budgets.json caps');
-      const fields = additions.join(', ');
+      const fields = pendingBudgetFields.join(', ');
       if (apply) {
         const next: BudgetsFile = { ...shippedBudgets, ...current };
         const dest = backupOwnerConfigFile(home, budgetsPath, now);
@@ -143,6 +147,7 @@ export function migrateRotHome(
     ownershipCommand: null,
     written,
     pendingWrite,
+    pendingBudgetFields,
     backedUp,
     preserved,
     notes,

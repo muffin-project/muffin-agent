@@ -238,11 +238,25 @@ describe('muffin init infers the provider from the key — headless, no TTY requ
 });
 
 describe('the owner-facing command surface', () => {
+  it('routes migration preview and rejects a write request', () => {
+    const { dir, xdg } = scratchHome();
+    const env = { MUFFIN_HOME: dir, XDG_CONFIG_HOME: xdg };
+    const help = muffin(env, ['migrate', '--help']);
+    expect(help.code).toBe(0);
+    expect(help.out).toContain('Non scrive e non chiede conferma');
+
+    const apply = muffin(env, ['migrate', '--apply']);
+    expect(apply.code).toBe(78);
+    expect(apply.err).toContain('uso: muffin migrate');
+    expect(existsSync(join(dir, 'rot'))).toBe(false);
+  });
+
   it('keeps primary help small while the full control plane remains reachable', () => {
     const { dir, xdg } = scratchHome();
     const primary = muffin({ MUFFIN_HOME: dir, XDG_CONFIG_HOME: xdg }, ['--help']);
     expect(primary.code).toBe(0);
     expect(primary.out).toContain('muffin surface');
+    expect(primary.out).toContain('muffin migrate');
     expect(primary.out).not.toContain('muffin orientamento');
     expect(primary.out.split('\n').length).toBeLessThan(20);
 

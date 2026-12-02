@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -8,12 +9,14 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resolveIdentityLayers, SHIPPED_IDENTITY } from '../agent/context/identity.js';
 import { paths } from '../core/config/config.js';
+import { recordCopied } from '../core/config/defaults-drift.js';
 import { applyIdentityMigration, planIdentityMigration } from './identity-migrate.js';
 import { runInit } from './init.js';
+import { cmdMigrationPlan } from './migration-plan.js';
 import { runRotMigrate } from './rot-migrate.js';
 
 /**
@@ -229,5 +232,71 @@ describe('muffin rot migrate (identità)', () => {
     const home = freshHome();
     const r = await run(home, ['--force']);
     expect(r.code).toBe(78);
+  });
+});
+
+describe('muffin migrate', () => {
+  it('lists safe defaults, explicit writes and private preferences without changing the home', () => {
+    const home = freshHome();
+    const checkoutRoot = join(dirname(home), 'checkout');
+    const defaults = join(checkoutRoot, 'defaults');
+    mkdirSync(defaults, { recursive: true });
+    writeFileSync(join(defaults, 'untouched.md'), 'new default\n');
+    writeFileSync(join(defaults, 'custom.md'), 'new default\n');
+    writeFileSync(join(defaults, 'missing.md'), 'new default\n');
+    writeFileSync(join(home, 'untouched.md'), 'old default\n');
+    writeFileSync(join(home, 'custom.md'), 'owner version\n');
+    recordCopied(home, [
+      { path: 'untouched.md', content: Buffer.from('old default\n') },
+      { path: 'custom.md', content: Buffer.from('old default\n') },
+    ]);
+    const budgets = join(paths(home).rot, 'budgets.json');
+    const oldBudgets = JSON.parse(readFileSync(budgets, 'utf8'));
+    delete oldBudgets.unmetered;
+    oldBudgets.quietHours.timezone = 'America/Toronto';
+    writeFileSync(budgets, JSON.stringify(oldBudgets));
+    handEdit(home, '- Private preference fixture.\n');
+
+    const watched = [
+      budgets,
+      homeCopy(home),
+      paths(home).defaultsManifest,
+      join(home, 'untouched.md'),
+    ];
+    const before = watched.map((file) => readFileSync(file, 'utf8'));
+    const backups = join(home, 'backups');
+    const backupsBefore = readdirSync(backups).sort();
+    const out = vi.fn<(line: string) => void>();
+    const err = vi.fn<(line: string) => void>();
+    expect(cmdMigrationPlan(home, [], { out, err, checkoutRoot })).toBe(0);
+    expect(err).not.toHaveBeenCalled();
+    const text = out.mock.calls.flat().join('\n');
+
+    expect(text).toContain('Default mancanti installabili da muffin update: missing.md');
+    expect(text).toContain('Default aggiornabili, mai modificati da te: untouched.md');
+    expect(text).toContain('Default personalizzati o di origine incerta: custom.md');
+    expect(text).toContain('`muffin adopt <percorso>`');
+    expect(text).toContain('campi da aggiungere a rot/budgets.json (unmetered)');
+    expect(text).toContain('preferenze già attive');
+    expect(text).toContain('`muffin rot migrate`');
+    expect(text).not.toContain('Private preference fixture');
+    expect(watched.map((file) => readFileSync(file, 'utf8'))).toEqual(before);
+    expect(readdirSync(backups).sort()).toEqual(backupsBefore);
+    expect(existsSync(paths(home).user)).toBe(false);
+    expect(existsSync(join(home, 'missing.md'))).toBe(false);
+  });
+
+  it('does not offer an identity migration for a fully rewritten pact', () => {
+    const home = freshHome();
+    const rewritten = '# A fully rewritten fixture pact\n\n- Personal note.\n';
+    writeFileSync(homeCopy(home), rewritten);
+    const out = vi.fn<(line: string) => void>();
+    const err = vi.fn<(line: string) => void>();
+    expect(cmdMigrationPlan(home, [], { out, err, checkoutRoot: null })).toBe(0);
+    const text = out.mock.calls.flat().join('\n');
+    expect(text).toContain('il patto personalizzato resta attivo');
+    expect(text).not.toContain('`muffin rot migrate`');
+    expect(readFileSync(homeCopy(home), 'utf8')).toBe(rewritten);
+    expect(existsSync(paths(home).user)).toBe(false);
   });
 });

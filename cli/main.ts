@@ -73,6 +73,7 @@ import {
   cmdMemoryWhy,
   MEMORY_USAGE,
 } from './memory.js';
+import { cmdMigrationPlan, MIGRATION_PLAN_USAGE } from './migration-plan.js';
 import { cmdModel, MODEL_USAGE } from './model.js';
 import { cmdObserve, OBSERVE_USAGE } from './observe.js';
 import {
@@ -220,6 +221,7 @@ La chiave si incolla al prompt nascosto o arriva da stdin, mai da un argomento.`
   run: `uso: muffin run [--session ID] [--json] [--timeout SECONDI] [--image FILE]... <obiettivo>
 Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va dopo «--».`,
   update: UPDATE_USAGE,
+  migrate: MIGRATION_PLAN_USAGE,
   status: STATUS_USAGE,
   doctor: `uso: muffin doctor [--online] [--json]
   --online   prova anche i collegamenti ai provider (una chiamata minima ciascuno)
@@ -370,6 +372,11 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdRestore(rest);
     case 'update':
       return cmdUpdate(rest);
+    case 'migrate':
+      return cmdMigrationPlan(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+        err: (line) => process.stderr.write(`${line}\n`),
+      });
     case 'rot':
       return cmdRot(rest);
     case 'uninstall':

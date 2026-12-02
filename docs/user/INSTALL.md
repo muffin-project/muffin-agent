@@ -114,6 +114,21 @@ present. Muffin prepares that model on the first attachment that needs local
 transcription. That attachment may take longer while the model downloads. Run
 `muffin doctor` to see whether the local transcription tools are available.
 
+## Updating an existing installation
+
+`muffin update` installs newly shipped defaults that are missing from your
+installation. Run `muffin migrate` to see which existing defaults are eligible
+for adoption, which budget fields can be added, and whether your previous
+identity needs a decision. The overview is read-only and omits the text of
+your preferences.
+
+Follow the commands printed for changes you want. `muffin adopt` takes an
+explicit file or `--tutto`. `muffin rot migrate` previews the budget additions
+and any personal preferences eligible for `user.md`, then asks for confirmation
+on a terminal. It keeps existing budget values and the configured timezone.
+A rewritten identity stays active until you choose which preferences to carry
+forward.
+
 ## Linux shell containment
 
 Linux shell commands run only when Muffin's runtime checks confirm both that

@@ -87,6 +87,12 @@ export const COMMANDS: readonly CommandSpec[] = [
     primary: true,
   },
   {
+    name: 'migrate',
+    summary: 'mostra il piano per aggiornare i file di un’installazione esistente',
+    audience: 'owner',
+    primary: true,
+  },
+  {
     name: 'status',
     summary: 'in breve: versione, gateway, modelli, identità, ricerca, memoria',
     audience: 'owner',

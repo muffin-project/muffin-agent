@@ -5,7 +5,7 @@ import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { resolveIdentityLayers, USER_OVERLAY_TOKEN_BUDGET } from '../agent/context/identity.js';
-import { migrateRotHome, readShippedBudgets } from '../core/rot/migrate.js';
+import { migrateRotHome, type RotMigrateReport, readShippedBudgets } from '../core/rot/migrate.js';
 import { findCheckoutRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import {
@@ -36,6 +36,17 @@ function shippedRotDir(moduleDir: string): string | null {
     if (existsSync(join(fromCheckout, 'budgets.json'))) return fromCheckout;
   }
   return null;
+}
+
+export function inspectRotBudgets(
+  home: string,
+): { shippedDir: string; preview: RotMigrateReport } | null {
+  const shippedDir = shippedRotDir(dirname(fileURLToPath(import.meta.url)));
+  if (shippedDir === null) return null;
+  const preview = migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
+    apply: false,
+  });
+  return { shippedDir, preview };
 }
 
 export type RotMigrateDeps = {
@@ -69,17 +80,14 @@ export async function runRotMigrate(
     process.stderr.write(`${(error as Error).message}\nuso:\n${rotMigrateUsage(home)}\n`);
     return 78;
   }
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const shippedDir = shippedRotDir(moduleDir);
-  if (shippedDir === null) {
+  const budgetPlan = inspectRotBudgets(home);
+  if (budgetPlan === null) {
     process.stderr.write(
       'non trovo i default spediti (defaults/rot/budgets.json) né nel pacchetto né in un checkout.\n',
     );
     return 78;
   }
-  const preview = migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
-    apply: false,
-  });
+  const { shippedDir, preview } = budgetPlan;
   for (const line of preview.notes) out(line);
   if (preview.pendingWrite.length > 0) out(`da scrivere: ${preview.pendingWrite.join(', ')}`);
   if (!preview.writable) return 77;
