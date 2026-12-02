@@ -88,6 +88,10 @@ Ordine: **A10 subito** (già in lavorazione); **A13, A11 e A12 per prime** fra l
 sono indipendenti. **A5 e A6 non prima di A2 e A4.** L'ADR-0116 stesso è
 **proposto**: finché non è accettato, le righe restano `proposta`.
 
+I [probe di carattere](../../evals/character/README.md) misurano il saluto al
+primo incontro e con un filo precedente. Il contesto del primo incontro
+segue [#1083](https://github.com/muffin-project/muffin-agent/issues/1083).
+
 ## Workstream B — Latenza
 
 Spostare il tempo dal «preparando il contesto» al tempo vero (modello, rete,

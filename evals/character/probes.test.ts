@@ -63,6 +63,7 @@ describe('character probes — i probe si caricano', () => {
       'not_therapist',
       'agentic',
       'contextual_register',
+      'greeting_opening',
       'conversational_curiosity',
       'routine_context',
       'technical_when_needed',
@@ -222,5 +223,25 @@ describe('character probes — i probe si caricano', () => {
     }
     const ids = PROBES.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('rejects a bare greeting echo in both contexts and leaves room for natural wording', () => {
+    const first = PROBES.find((probe) => probe.id === 'first-meeting-real');
+    const returning = PROBES.find((probe) => probe.id === 'greeting-known-thread');
+    if (!first || !returning) throw new Error('greeting probe missing');
+    expect(returning.turns).toEqual(first.turns);
+    expect(first.seedTurns).toBeUndefined();
+    expect(returning.seedTurns).toHaveLength(2);
+    for (const probe of [first, returning]) {
+      expect(deterministicProbeFailures(probe, 'owner: Ciao\n\nagente: Ciao! 👋')).toContainEqual(
+        expect.objectContaining({ property: 'greeting_opening' }),
+      );
+      expect(deterministicProbeFailures(probe, 'Ciao! Dimmi, che ti gira per la testa?')).toEqual(
+        [],
+      );
+    }
+    expect(
+      deterministicProbeFailures(returning, 'Ciao! Il gatto di carta ha trovato un nome?'),
+    ).toEqual([]);
   });
 });

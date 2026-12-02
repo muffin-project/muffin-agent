@@ -282,7 +282,9 @@ describe('the owner-class prompt does not move', () => {
     // Pin precedente: `1c76b3e287fe7a7e07edf699828142b11325968f410be472641253db8a43af27`.
     // The v3 product foundation changes the owner prefix once.
     // Conversational rhythm and emoji guidance return to the always-on text.
-    'dc1e2803e6bfe159edfd665debe84c05a029b23cdc0e4f3b0ff673fcbb4b7fbf';
+    // The greeting guidance adds an opening for conversation. The owner
+    // prefix cold-starts once. Previous pin: dc1e2803e6bfe159edfd665debe84c05a029b23cdc0e4f3b0ff673fcbb4b7fbf.
+    'd876a225a83b7a5009c3f6d47221ec7c1078677e43385d6af1da660c91803584';
 
   it('è identico a se stesso fra due processi — o la cache non prende mai', () => {
     // Misurato prima di essere riparato: il recinto delle skill prendeva un
@@ -817,16 +819,14 @@ describe('i pavimenti che la stanza riceve solo da voice.md', () => {
       expect(gruppo).toMatch(/🧁 è ancora più raro/);
     });
 
-    it(`${versione}: l'owner che scrive solo «hey» riceve un amico, non un ticket`, () => {
+    it(`${versione}: il saluto dell'owner apre uno scambio`, () => {
       const home = bootHome();
       const owner = renderSystemPrompts(buildSystemPromptBlocks(home, false, '', versione)).owner;
-      // The casual register is the one `casual-hey` measures, and the one the
-      // old plan push ruined first: a greeting in the DM came back as a work
-      // board. The plan no longer rides along (ADR-0104); this is the other
-      // half — the reply itself should sound like a friend, not a queue.
-      expect(owner).toMatch(/Se\s+ti\s+scrivo\s+solo\s+«hey»/);
-      expect(owner).toMatch(/non\s+apri\s+un\s+ticket/);
-      expect(owner).toMatch(/non\s+tiri\s+fuori\s+un\s+piano/);
+      // The character eval sends the same greeting with empty and seeded
+      // context. Both consume this shared owner identity.
+      expect(owner).toContain('Un saluto può già essere voglia di parlare');
+      expect(owner).toContain('lascia un appiglio per continuare');
+      expect(owner).toContain("Se c'è un filo concreto che qui conta, riprendilo con tatto");
       expect(owner).toMatch(/## Registro/);
       expect(owner).toMatch(/Lavoro resta lavoro/);
       expect(owner).toMatch(/Lo scherzo si risponde con lo scherzo/);
