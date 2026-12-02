@@ -208,6 +208,24 @@ voce, secondo [H-D7](https://github.com/muffin-project/muffin-agent/issues/1129)
 Le scelte di deployment, integrazione e autorizzazione della voce sono in
 [architettura homelab](../design/homelab-architecture.md#decisioni-registrate).
 
+## Aggiornamenti dalle superfici
+
+1. [#664](https://github.com/muffin-project/muffin-agent/issues/664) porta lo
+   stesso updater su terminale, Telegram privato e Discord privato. Una
+   richiesta esplicita del proprietario autenticato usa il canale configurato
+   o indicato nella richiesta. Registra un solo aggiornamento in corso e
+   conserva l'esito durante il riavvio del gateway. I gruppi e gli altri
+   utenti restano fuori da questa autorità. Il deployment Docker segue il
+   contratto di [#765](https://github.com/muffin-project/muffin-agent/issues/765).
+2. [#602](https://github.com/muffin-project/muffin-agent/issues/602) usa il
+   percorso degli eventi di [#605](https://github.com/muffin-project/muffin-agent/issues/605).
+   Dopo il primo avvio verificato della nuova versione, Muffin invia un breve
+   messaggio su cosa cambia nell'uso quotidiano. Se non c'è una destinazione
+   privata raggiungibile, l'esito rimane disponibile alla prossima apertura.
+   Riavvio sullo stesso SHA, aggiornamento fallito e rollback hanno esiti
+   distinti. I test su Muffin Test verificano una sola notifica per passaggio
+   di versione e le regole del canale di destinazione.
+
 ## Il resto del lavoro
 
 Il piano non elenca tutto. I filoni con un ADR proprio (per esempio il gateway
