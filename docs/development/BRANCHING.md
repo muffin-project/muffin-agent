@@ -117,6 +117,9 @@ branch to include the current base before merge, so a base advance invalidates
 the old candidate checks. A successful head check is evidence for the tested
 PR composition, not for a later changed head.
 
+How the workflows are built, measured and what is proposed next:
+[CI.md](CI.md).
+
 Required checks are stable on every pull request: do not use trigger-level
 `paths` / `paths-ignore` on required workflows because an unstarted workflow
 can leave a required check pending. Use job-level conditions only when skipped

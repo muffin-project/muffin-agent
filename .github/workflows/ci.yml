@@ -60,7 +60,7 @@ permissions:
 jobs:
   # Public-contributor preflight. This runs before the expensive suite.
   dco:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -68,6 +68,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -94,7 +95,7 @@ jobs:
 
   verifica:
     needs: dco
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     steps:
       # `fetch-depth: 0` perché lo step di lint confronta contro la sha base
@@ -102,6 +103,7 @@ jobs:
       # esiste una merge-base da attraversare.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -154,7 +156,9 @@ jobs:
       # processa nessuno dei suoi file.
       - if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
         name: lint Biome (file cambiati rispetto alla base)
-        run: npx biome check --changed --since=${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }} --no-errors-on-unmatched
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+        run: npx biome check --changed --since="$BASE_SHA" --no-errors-on-unmatched
 
       # ADR-0078: ADR-0019 promised this check, but no CI implemented it. It
       # now runs in the required GitHub Actions `verifica` job:
@@ -201,7 +205,7 @@ jobs:
       - name: suite
         env:
           MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze'
-        run: npx vitest run --reporter=dot --reporter=json --outputFile.json=${{ runner.temp }}/suite.json --exclude 'docs/collegamenti*.test.ts' --exclude '**/.claude/**/*.test.ts'
+        run: npx vitest run --reporter=dot --reporter=github-actions --reporter=json --outputFile.json=${{ runner.temp }}/suite.json --exclude 'docs/collegamenti*.test.ts' --exclude '**/.claude/**/*.test.ts'
 
       # La seconda cintura. Il globalSetup ferma la run se una capacità
       # richiesta manca; questo step legge il report JSON e controlla che i
@@ -241,6 +245,18 @@ jobs:
           cat "$output"
           grep -F 'git_hooks_unprotected' "$output"
 
+      # The `dot` reporter prints no test names; the JSON report is the only
+      # place a failure is itemised. Keep it for a week on failure so a flake
+      # can be triaged (and counted) without re-running the job.
+      - if: failure()
+        name: report JSON della suite (solo su fallimento)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: verifica-suite-json
+          path: ${{ runner.temp }}/suite.json
+          retention-days: 7
+          if-no-files-found: ignore
+
   # -------------------------------------------------------------------------
   # Accettazione: il binario vero, contro un $HOME finto, senza un modello vero.
   #
@@ -254,7 +270,7 @@ jobs:
   # contesa), non prudenza generica: non toccarlo per risparmiare minuti.
   # -------------------------------------------------------------------------
   accettazione:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     needs: verifica
     # Preserve the base-branch condition and skip acceptance for draft PRs;
     # when a draft becomes ready, `ready_for_review` starts a fresh run. On
@@ -305,6 +321,7 @@ jobs:
       # storia da attraversare (stessa ragione di `install.yml`).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Scope gate (`scripts/ci/acceptance-scope.mjs`): la suite di
@@ -393,7 +410,7 @@ jobs:
         name: suite di accettazione
         env:
           MUFFIN_REQUIRE_CAPABILITIES: 'systemd-analyze'
-        run: npx vitest run --config vitest.acceptance.config.ts --reporter=dot --reporter=json --outputFile.json=${{ runner.temp }}/accettazione.json
+        run: npx vitest run --config vitest.acceptance.config.ts --reporter=dot --reporter=github-actions --reporter=json --outputFile.json=${{ runner.temp }}/accettazione.json
 
       # Secondo gate, e non un log informativo. Senza `|| true`: fallisce anche
       # su una riga `READY` dell'inventario senza uno scenario, o con uno
@@ -406,6 +423,15 @@ jobs:
         env:
           MUFFIN_ACCEPT_RESULTS: ${{ runner.temp }}/accettazione.json
         run: npx tsx evals/acceptance/report.ts
+
+      - if: failure() && steps.scope.outputs.run != 'false'
+        name: report JSON dell'accettazione (solo su fallimento)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: accettazione-json
+          path: ${{ runner.temp }}/accettazione.json
+          retention-days: 7
+          if-no-files-found: ignore
 
 # ---------------------------------------------------------------------------
 # Correzione, 2026-08-15, e il buco che ha scoperto

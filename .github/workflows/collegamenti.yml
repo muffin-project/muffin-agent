@@ -63,7 +63,7 @@ permissions:
 
 jobs:
   collegamenti:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     # Dieci, e il lavoro di questo job è **un secondo e mezzo**: misurato il
     # 04/09/2026, `docs/collegamenti` chiude in 0,69s. Tutto il resto del run
     # è `checkout` + `setup-node` + `npm ci`, cioè
@@ -76,6 +76,8 @@ jobs:
     steps:
       # Keep these pins aligned with ci.yml; verify the upstream commit before updating.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
