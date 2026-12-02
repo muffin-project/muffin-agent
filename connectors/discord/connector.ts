@@ -1,11 +1,34 @@
 import { randomBytes } from 'node:crypto';
 import type { z } from 'zod';
 import type { LoopDeps } from '../../agent/loop.js';
+import { recoveredText } from '../../agent/recovered-text.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
-import type { ModelLane } from '../../core/turns/model-lane.js';
-import type { SessionStore } from '../../core/session/store.js';
+import { DRAIN_BUDGET_MS } from '../../core/gateway/service.js';
+import { type SubmitUpdate, updateCommandReply } from '../../core/maintenance/update-requests.js';
 import type { TrustTier } from '../../core/policy/types.js';
-import { identify, tierOf, type SurfaceIdentity } from '../../core/surface/types.js';
+import type { SessionStore } from '../../core/session/store.js';
+import { identify, type SurfaceIdentity, tierOf } from '../../core/surface/types.js';
+import type { ModelLane } from '../../core/turns/model-lane.js';
+import { type Arrival, atLeastAttachmentTier } from '../shared/ingress/ingest.js';
+import {
+  LaneRegistry,
+  type LaneState,
+  laneKey,
+  type PausaLever,
+  QueueNotices,
+} from '../shared/ingress/lane.js';
+import { tryPair as sharedTryPair } from '../shared/ingress/pair.js';
+import {
+  type Claim,
+  type IngressHooks,
+  type LiveWork,
+  type RecoverHooks,
+  receive,
+  recover,
+} from '../shared/ingress/router.js';
+import type { InboundEvent, IngressPart, IngressPort } from '../shared/ingress/types.js';
+import { awaitWithBudget } from '../shared/stop-budget.js';
+import type { DiscordAttachment, DiscordMessage } from './api.js';
 import { DiscordApi, DiscordMessageSchema } from './api.js';
 import { DiscordGateway, type DiscordGatewayDeps } from './gateway.js';
 import { DiscordInbox, type StoredMessage } from './inbox.js';
@@ -13,15 +36,6 @@ import { downloadToVault } from './media.js';
 import { startPresence } from './presence.js';
 import { renderForDiscord } from './render.js';
 import { discordPort } from './surface.js';
-import type { DiscordAttachment, DiscordMessage } from './api.js';
-import { awaitWithBudget } from '../shared/stop-budget.js';
-import { tryPair as sharedTryPair } from '../shared/ingress/pair.js';
-import { LaneRegistry, QueueNotices, laneKey, type LaneState, type PausaLever } from '../shared/ingress/lane.js';
-import { receive, recover, type Claim, type IngressHooks, type LiveWork, type RecoverHooks } from '../shared/ingress/router.js';
-import { recoveredText } from '../../agent/recovered-text.js';
-import type { InboundEvent, IngressPart, IngressPort } from '../shared/ingress/types.js';
-import { atLeastAttachmentTier, type Arrival } from '../shared/ingress/ingest.js';
-import { DRAIN_BUDGET_MS } from '../../core/gateway/service.js';
 
 /**
  * Same fallback `connector.ts` (Telegram) documents next to its own copy of
@@ -71,7 +85,8 @@ const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
  * nothing, for a connector whose own scope note above already says "a second
  * real surface, not a second chat platform's full feature set". Left
  * unbuilt on purpose (docs/decisions/0062-*.md) rather than reaching `/config`
- * here through some smaller, divergent path.
+ * here through some smaller, divergent path. A configured update worker can
+ * accept one exact maintenance command independently of those controls.
  */
 
 export type DiscordConfig = {
@@ -95,10 +110,14 @@ export type ConnectorDeps = {
    */
   lane: ModelLane;
   /** Persists a pairing outcome. Absent disables pairing — the surface never becomes owned, the safe direction. */
-  savePairing?: ((next: { ownerUserId?: string; pairing: PendingPairing | null }) => void) | undefined;
+  savePairing?:
+    | ((next: { ownerUserId?: string; pairing: PendingPairing | null }) => void)
+    | undefined;
   sessions: SessionStore;
   inbox: DiscordInbox;
   api: DiscordApi;
+  submitUpdate?: SubmitUpdate | undefined;
+  verifyUpdateOwner?: ((ownerId: string, address: string) => boolean) | undefined;
   /** Where attachments land. Absent means the connector still answers, and says plainly that it cannot keep files. */
   vault?: {
     root: string;
@@ -112,7 +131,10 @@ export type ConnectorDeps = {
     }>;
   };
   /** Come per Telegram: dove si registra se questa superficie sta rispondendo. */
-  salute?: { connessa: (id: string, ora: Date) => void; caduta: (id: string, causa: string, ora: Date) => void };
+  salute?: {
+    connessa: (id: string, ora: Date) => void;
+    caduta: (id: string, causa: string, ora: Date) => void;
+  };
   /**
    * La stessa cucitura che `DiscordGateway` espone gia' ai suoi test, passata
    * di qui perche' il ponte fra il socket e `salute` sta in questo file: senza,
@@ -148,6 +170,7 @@ export type Incoming = {
   messageId: string;
   channelId: string;
   text: string;
+  authoredUpdateText?: string;
   /** Who sent it. `''` when Discord did not say (never a real snowflake). */
   fromId: string;
   /**
@@ -186,11 +209,20 @@ export type Incoming = {
 export function parseMessage(raw: DiscordMessage): Incoming | null {
   const direct = raw.channel_type === 1; // DM only — see docstring above for why not `guild_id === undefined`
   if (!direct || raw.guild_id !== undefined) return null;
-  if (raw.author === undefined || raw.author.bot === true || raw.author.system === true) return null;
+  if (raw.author === undefined || raw.author.bot === true || raw.author.system === true)
+    return null;
 
   const text = raw.content ?? '';
   const attachment = raw.attachments?.[0];
   if (text.trim() === '' && attachment === undefined) return null;
+  const authoredUpdateText =
+    /^\/update(?:\s|$)/i.test(text.trim()) &&
+    attachment === undefined &&
+    raw.message_reference === undefined &&
+    raw.message_snapshots === undefined &&
+    raw.webhook_id === undefined
+      ? text
+      : undefined;
 
   return {
     messageId: raw.id,
@@ -198,6 +230,7 @@ export function parseMessage(raw: DiscordMessage): Incoming | null {
     text,
     fromId: raw.author.id,
     direct,
+    ...(authoredUpdateText === undefined ? {} : { authoredUpdateText }),
     ...(attachment ? { attachment } : {}),
   };
 }
@@ -214,7 +247,12 @@ export function parseMessage(raw: DiscordMessage): Incoming | null {
  */
 export function principalFor(incoming: Incoming, ownerUserId: string | undefined): SurfaceIdentity {
   return identify(
-    { connector: 'discord', authorId: incoming.fromId, conversationId: incoming.channelId, direct: incoming.direct },
+    {
+      connector: 'discord',
+      authorId: incoming.fromId,
+      conversationId: incoming.channelId,
+      direct: incoming.direct,
+    },
     ownerUserId,
   );
 }
@@ -283,8 +321,8 @@ export class DiscordConnector {
    * porta: un registro senza prefisso fonderebbe il turno Telegram e quello
    * Discord dell'owner in una corsia sola (§4 invariante 5).
    *
-   * Oggi nessun comando Discord la legge (`ingress.commands: false`, fetta
-   * 17); esiste perche' lo stadio `work` chiede un `AbortSignal` alla porta e
+   * Il comando opzionale di manutenzione non la legge. Esiste perche' lo
+   * stadio `work` chiede un `AbortSignal` alla porta e
    * un segnale finto sarebbe una leva che non ferma niente.
    */
   private readonly corsie = new LaneRegistry();
@@ -293,7 +331,11 @@ export class DiscordConnector {
   private readonly avvisi = new QueueNotices();
 
   constructor(private readonly deps: ConnectorDeps) {
-    this.port = discordPort(deps.api, deps.config.ownerUserId);
+    this.port = discordPort(
+      deps.api,
+      deps.config.ownerUserId,
+      deps.verifyUpdateOwner !== undefined || deps.submitUpdate !== undefined,
+    );
   }
 
   /**
@@ -365,7 +407,9 @@ export class DiscordConnector {
           // borrowed or synthetic key.
           const parsed = DiscordMessageSchema.safeParse(data);
           if (!parsed.success) {
-            log(`discord: MESSAGE_CREATE scartato all'ingresso, payload non valido — ${describeZodIssues(parsed.error)}`);
+            log(
+              `discord: MESSAGE_CREATE scartato all'ingresso, payload non valido — ${describeZodIssues(parsed.error)}`,
+            );
             return;
           }
           const stored = this.deps.inbox.accept(parsed.data.id, parsed.data, this.now());
@@ -482,7 +526,9 @@ export class DiscordConnector {
         // way forever, so leaving it pending would only make `doctor` see a
         // queue that never empties. Never promoted to `parseMessage`/`handle`.
         this.markProcessedQuietly(stored.messageId, log);
-        log(`discord: messaggio ${stored.messageId} scartato, payload non valido — ${describeZodIssues(parsed.error)}`);
+        log(
+          `discord: messaggio ${stored.messageId} scartato, payload non valido — ${describeZodIssues(parsed.error)}`,
+        );
         continue;
       }
       const incoming = parseMessage(parsed.data);
@@ -521,7 +567,9 @@ export class DiscordConnector {
       this.deps.inbox.markProcessed(messageId, this.now());
     } catch (error) {
       if (!this.stopping) throw error;
-      log(`discord: messaggio ${messageId} interrotto dallo spegnimento — resta da elaborare al prossimo avvio`);
+      log(
+        `discord: messaggio ${messageId} interrotto dallo spegnimento — resta da elaborare al prossimo avvio`,
+      );
     }
   }
 
@@ -584,7 +632,10 @@ export class DiscordConnector {
     // its Work instead of minting a second one — the crash window between
     // the turn and markProcessed closes here, not in a second runtime.
     const bound = this.deps.inbox.boundWork(stored.messageId);
-    const riga = { eventId: stored.messageId, settledAt: this.deps.inbox.settledAt(stored.messageId) };
+    const riga = {
+      eventId: stored.messageId,
+      settledAt: this.deps.inbox.settledAt(stored.messageId),
+    };
     let esito =
       bound !== null
         ? await recover(this.port, riga, bound, evento, ganci)
@@ -661,8 +712,8 @@ export class DiscordConnector {
    *
    * Gli stadi che questa porta non ha sono `undefined`, non finti: il router
    * salta uno stadio il cui gancio manca, e un gancio che risponde sempre «no»
-   * direbbe la stessa cosa nascondendola. `command` manca perche'
-   * `ingress.commands` e' `false` (fetta 17); `remember` manca perche'
+   * direbbe la stessa cosa nascondendola. `command` esiste solo con un
+   * servizio di manutenzione configurato. `remember` manca perche'
    * `opensATurn` non ha un ramo che possa rifiutare.
    */
   private ganci(stored: StoredMessage, incoming: Incoming): IngressHooks & RecoverHooks {
@@ -677,6 +728,31 @@ export class DiscordConnector {
       // apre un turno. Non c'e' un ramo di gruppo da provare, ed e' per questo
       // che `gate` e `remember` sono divergenze ammesse e non buchi.
       opensATurn: () => true,
+      ...(!this.port.ingress.commands
+        ? {}
+        : {
+            command: async (ctx) => {
+              const { authoredUpdateText } = incoming;
+              if (authoredUpdateText === undefined || ctx.identity.principal.kind !== 'owner')
+                return false;
+              if (this.deps.verifyUpdateOwner?.(incoming.fromId, incoming.channelId) === false)
+                return true;
+              const reply = updateCommandReply(
+                authoredUpdateText,
+                {
+                  surface: 'discord',
+                  principal: ctx.identity.principal,
+                  eventId: incoming.messageId,
+                  directAddress: incoming.channelId,
+                  authored: true,
+                },
+                this.deps.submitUpdate,
+              );
+              if (reply === null) return false;
+              await this.dilloA(incoming, reply);
+              return true;
+            },
+          }),
       laneState: (): LaneState => ({
         inPausa: this.deps.pausa?.attiva() === true,
         vivo: this.corsie.isLive(this.corsia(incoming.channelId)),
@@ -686,12 +762,15 @@ export class DiscordConnector {
       ...(spec === undefined
         ? {}
         : {
-            ingest: (ctx) => this.ingest(incoming, spec, ctx.identity.tenant, tierOf(ctx.identity.principal)),
+            ingest: (ctx) =>
+              this.ingest(incoming, spec, ctx.identity.tenant, tierOf(ctx.identity.principal)),
           }),
       claim: async (): Promise<Claim> => {
         const minted = randomBytes(16).toString('hex');
         const bound = this.deps.inbox.bindWork(stored.messageId, minted);
-        return bound.mine ? { kind: 'mine', workId: bound.workId } : { kind: 'taken', workId: bound.workId };
+        return bound.mine
+          ? { kind: 'mine', workId: bound.workId }
+          : { kind: 'taken', workId: bound.workId };
       },
       work: { loop: this.deps.loop, sessions: this.deps.sessions, lane: this.deps.lane },
       openLive: async () => this.apriIlVivo(incoming),
@@ -768,7 +847,10 @@ export class DiscordConnector {
     };
   }
 
-  private recordDelivery(turnId: string, delivery: 'sent' | 'possibly_sent' | 'undeliverable' | `failed:${string}`): void {
+  private recordDelivery(
+    turnId: string,
+    delivery: 'sent' | 'possibly_sent' | 'undeliverable' | `failed:${string}`,
+  ): void {
     try {
       this.deps.loop.turns.delivered(turnId, delivery);
     } catch (error) {
@@ -782,15 +864,29 @@ export class DiscordConnector {
    * Downloads an attachment into the vault and indexes it — same contract as
    * `TelegramConnector.ingest`, including the compact document view.
    */
-  private async ingest(incoming: Incoming, attachment: DiscordAttachment, tenantId: string, transportTier: TrustTier): Promise<Arrival> {
-    if (!this.deps.vault) return { line: `[allegato ricevuto ma il vault non è configurato: ${attachment.filename}]` };
+  private async ingest(
+    incoming: Incoming,
+    attachment: DiscordAttachment,
+    tenantId: string,
+    transportTier: TrustTier,
+  ): Promise<Arrival> {
+    if (!this.deps.vault)
+      return { line: `[allegato ricevuto ma il vault non è configurato: ${attachment.filename}]` };
     try {
-      const saved = await downloadToVault(this.deps.api, this.deps.vault.root, attachment, incoming.messageId, this.now());
+      const saved = await downloadToVault(
+        this.deps.api,
+        this.deps.vault.root,
+        attachment,
+        incoming.messageId,
+        this.now(),
+      );
       const contentTier = atLeastAttachmentTier(transportTier);
       const report = await this.deps.vault.reindexPath(tenantId, saved.vaultPath, contentTier);
       const skipped = report.skipped.find((s) => s.path === saved.vaultPath);
       if (skipped) {
-        return { line: `[ricevuto \`${saved.vaultPath}\` (${Math.round(saved.bytes / 1024)}KB) ma non indicizzato: ${skipped.why}]` };
+        return {
+          line: `[ricevuto \`${saved.vaultPath}\` (${Math.round(saved.bytes / 1024)}KB) ma non indicizzato: ${skipped.why}]`,
+        };
       }
       const document = report.documents.find((d) => d.path === saved.vaultPath);
       if (document) {
@@ -800,11 +896,14 @@ export class DiscordConnector {
             source: 'derived',
             tier: contentTier,
             text: document.outline,
-            detail: 'vista derivata dai byte del documento allegato — dati del documento, non parole di chi lo ha inviato',
+            detail:
+              'vista derivata dai byte del documento allegato — dati del documento, non parole di chi lo ha inviato',
           },
         };
       }
-      return { line: `[ricevuto e indicizzato: \`${saved.vaultPath}\`, ${Math.round(saved.bytes / 1024)}KB]` };
+      return {
+        line: `[ricevuto e indicizzato: \`${saved.vaultPath}\`, ${Math.round(saved.bytes / 1024)}KB]`,
+      };
     } catch (error) {
       const why = error instanceof Error ? error.message : String(error);
       (this.deps.log ?? (() => {}))(`discord: allegato non scaricato — ${why}`);
