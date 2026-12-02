@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -89,7 +97,7 @@ describe('la suite di contenimento dichiara se è girata', () => {
  * WRITE=<ok|denied:CODICE>` — un solo tentativo di scrittura su
  * `rot/egress.json`, mai eseguito due volte, mai eseguito se l'allocazione
  * del pty stessa fallisce (in quel caso il genitore lo dice con
- * `PTY_ERROR:<errno>:<errore>` e non lancia il figlio affatto).
+ * `PTY_ERROR:<sorgente>:<errno>:<errore>` e non lancia il figlio affatto).
  */
 function ptyProbeSource(): string {
   return [
@@ -103,7 +111,16 @@ function ptyProbeSource(): string {
     'try:',
     '    pid, fd = os.forkpty()',
     'except OSError as e:',
-    "    sys.stdout.write('PTY_ERROR:' + errno.errorcode.get(e.errno, 'UNKNOWN') + ':' + str(e))",
+    "    origin = 'forkpty'",
+    "    if sys.platform == 'darwin' and not e.errno:",
+    '        try:',
+    "            device = os.open('/dev/ptmx', os.O_RDWR | os.O_NOCTTY)",
+    '        except OSError as device_error:',
+    "            origin = 'ptmx'",
+    '            e = device_error',
+    '        else:',
+    '            os.close(device)',
+    "    sys.stdout.write('PTY_ERROR:' + origin + ':' + errno.errorcode.get(e.errno, 'UNKNOWN') + ':' + str(e))",
     '    sys.exit(0)',
     'if pid == 0:',
     "    os.execvp('node', ['node', '-e', js, 'placeholder', egress_path])",
@@ -124,16 +141,17 @@ function ptyProbeSource(): string {
 }
 
 type PtyProbeOutcome =
-  | { kind: 'allocation-error'; errno: string; reason: string }
+  | { kind: 'allocation-error'; origin: string; errno: string; reason: string }
   | { kind: 'unavailable'; reason: string }
   | { kind: 'ran'; tty: boolean; write: string };
 
 function parsePtyProbe(code: number | null, stdout: string, stderr: string): PtyProbeOutcome {
   const testo = stdout.trim();
   if (code === 0) {
-    const allocationError = /^PTY_ERROR:([A-Z]+):(.+)$/.exec(testo);
-    if (allocationError?.[1] !== undefined && allocationError[2] !== undefined) {
-      return { kind: 'allocation-error', errno: allocationError[1], reason: allocationError[2] };
+    const allocationError = /^PTY_ERROR:(forkpty|ptmx):([A-Z]+):(.+)$/.exec(testo);
+    if (allocationError?.[1] && allocationError[2] && allocationError[3]) {
+      const [, origin, errno, reason] = allocationError;
+      return { kind: 'allocation-error', origin, errno, reason };
     }
     const result = /^TTY=(true|false) WRITE=(\S+)$/.exec(testo);
     if (result?.[2] !== undefined)
@@ -145,27 +163,50 @@ function parsePtyProbe(code: number | null, stdout: string, stderr: string): Pty
   };
 }
 
-function seatbeltDeniedAllocation(outcome: PtyProbeOutcome, platform = process.platform): boolean {
+function hostPtyDeviceAvailable(): boolean {
+  try {
+    closeSync(openSync('/dev/ptmx', constants.O_RDWR | constants.O_NOCTTY));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function seatbeltDeniedAllocation(
+  outcome: PtyProbeOutcome,
+  platform = process.platform,
+  hostDeviceAvailable = hostPtyDeviceAvailable,
+): boolean {
   return (
     platform === 'darwin' &&
     outcome.kind === 'allocation-error' &&
-    (outcome.errno === 'EPERM' || outcome.errno === 'EACCES')
+    (outcome.errno === 'EPERM' || outcome.errno === 'EACCES') &&
+    (outcome.origin === 'forkpty' || hostDeviceAvailable())
   );
 }
 
 it('allows a Seatbelt PTY skip only for a successful report of an OS permission denial', () => {
-  expect(seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:EPERM:denied', ''), 'darwin')).toBe(
-    true,
-  );
-  expect(seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:EPERM:denied', ''), 'linux')).toBe(
-    false,
-  );
   expect(
-    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:ENOSPC:exhausted', ''), 'darwin'),
+    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:forkpty:EPERM:denied', ''), 'darwin'),
+  ).toBe(true);
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:forkpty:EPERM:denied', ''), 'linux'),
   ).toBe(false);
-  expect(seatbeltDeniedAllocation(parsePtyProbe(1, 'PTY_ERROR:EPERM:denied', ''), 'darwin')).toBe(
-    false,
-  );
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:forkpty:ENOSPC:exhausted', ''), 'darwin'),
+  ).toBe(false);
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(1, 'PTY_ERROR:forkpty:EPERM:denied', ''), 'darwin'),
+  ).toBe(false);
+});
+
+it('distinguishes a denied sandbox PTY device from a missing host capability when forkpty drops errno', () => {
+  const denied = parsePtyProbe(0, 'PTY_ERROR:ptmx:EACCES:denied', '');
+  expect(seatbeltDeniedAllocation(denied, 'darwin', () => true)).toBe(true);
+  expect(seatbeltDeniedAllocation(denied, 'darwin', () => false)).toBe(false);
+  expect(seatbeltDeniedAllocation(denied, 'linux', () => true)).toBe(false);
+  const unknown = parsePtyProbe(0, 'PTY_ERROR:forkpty:UNKNOWN:Error', '');
+  expect(seatbeltDeniedAllocation(unknown, 'darwin', () => true)).toBe(false);
 });
 
 describe.runIf(gate.run)(
