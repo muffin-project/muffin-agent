@@ -9,6 +9,7 @@ import {
   prepareSoftwareUpdate,
   readSoftwareUpdateIntent,
   scanActivatedSoftwareUpdates,
+  UPDATE_WITHOUT_DETAILS,
 } from '../core/gateway/software-update.js';
 import type { LoopDeps } from './loop.js';
 import type { ChatCall } from './providers/types.js';
@@ -96,6 +97,17 @@ it('does not ask the model to invent release changes with no notes', async () =>
   const { home, cwd } = fixture();
   const runtime = buildRuntime(home, cwd);
   try {
+    const deps: LoopDeps = {
+      ...runtime.deps,
+      prepareTurn: undefined,
+      budgetExhausted: () => true,
+      provider: {
+        kind: 'openai-compat',
+        async chat() {
+          throw new Error('there is no model call for a deterministic update confirmation');
+        },
+      },
+    };
     expect(
       await enqueueSoftwareUpdateSummary(
         {
@@ -108,10 +120,27 @@ it('does not ask the model to invent release changes with no notes', async () =>
         },
         'telegram',
         () => true,
-        runtime.deps,
+        deps,
       ),
-    ).toBe('pending-notes');
-    expect(runtime.db.prepare('SELECT id FROM turns').all()).toEqual([]);
+    ).toBe('queued');
+    const row = runtime.db.prepare('SELECT id FROM turns').get() as { id: string };
+    const notices: string[] = [];
+    const run = makeLaneRunner(deps, async (turn, text) =>
+      deliverSoftwareUpdateSummary(
+        deps.turns,
+        turn.id,
+        'telegram',
+        text,
+        async (_channel, sent) => {
+          notices.push(sent);
+          return { delivered: true };
+        },
+      ),
+    );
+    expect(await run(row.id)).toEqual({ stopped: 'answered' });
+    expect(notices).toEqual([UPDATE_WITHOUT_DETAILS]);
+    expect(deps.turns.get(row.id)).toMatchObject({ delivery: 'sent', counters: { iterations: 0 } });
+    expect(await run(row.id)).toEqual({ refused: 'delivery already reconciled' });
   } finally {
     runtime.close();
   }

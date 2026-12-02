@@ -15,11 +15,7 @@ export function isSoftwareUpdateDestination(channel: unknown): channel is 'teleg
   return channel === 'telegram' || channel === 'discord';
 }
 
-export type SoftwareUpdateWake =
-  | 'queued'
-  | 'already-queued'
-  | 'pending-destination'
-  | 'pending-notes';
+export type SoftwareUpdateWake = 'queued' | 'already-queued' | 'pending-destination';
 
 /** Deliver once with an explicit uncertainty state if the transport is interrupted. */
 export async function deliverSoftwareUpdateSummary(
@@ -56,7 +52,7 @@ export async function enqueueSoftwareUpdateSummary(
 ): Promise<SoftwareUpdateWake> {
   const occurrenceId = `software-update-${sha256(`${intent.previous}:${intent.current}`)}`;
   if (deps.turns.get(occurrenceId) !== null) return 'already-queued';
-  if (intent.subjects?.some((subject) => subject.length > 0) !== true) return 'pending-notes';
+  const hasDetails = intent.subjects?.some((subject) => subject.length > 0) === true;
   if (!isSoftwareUpdateDestination(destination) || !reachable(destination))
     return 'pending-destination';
 
@@ -81,7 +77,7 @@ export async function enqueueSoftwareUpdateSummary(
         id: 'muffin-update-summary',
         matches: (candidate) => candidate.kind === 'software.updated',
         action: (candidate) => ({
-          mode: 'agent',
+          mode: hasDetails ? 'agent' : 'deterministic',
           run: () => {
             if (deps.turns.get(candidate.occurrenceId) !== null) return 'already-queued';
             const evidence = fence(
@@ -95,7 +91,10 @@ export async function enqueueSoftwareUpdateSummary(
               tenant: 'host',
               surface: UPDATE_SUMMARY_SURFACE,
               session: deps.sessions.open(candidate.occurrenceId),
-              replyTo: { channel: destination },
+              replyTo: {
+                channel: destination,
+                ...(hasDetails ? {} : { updateDetailsUnavailable: true }),
+              },
               inputOrigin: 'external',
               contentTaint: 3,
               authoredText: '',
@@ -112,6 +111,11 @@ export async function enqueueSoftwareUpdateSummary(
         }),
       },
     ],
-    { mode: 'deterministic', run: () => 'pending-notes' },
+    {
+      mode: 'deterministic',
+      run: () => {
+        throw new Error('software update rule did not match');
+      },
+    },
   );
 }

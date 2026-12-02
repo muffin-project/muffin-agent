@@ -17,13 +17,15 @@ const MAX_SUBJECTS = 10;
 const MAX_SUBJECT_LENGTH = 180;
 const MAX_RECEIPT_BYTES = 16_384;
 export const UPDATE_SUMMARY_SURFACE = 'software-update';
+export const UPDATE_WITHOUT_DETAILS =
+  'Muffin si è aggiornato. Al momento non ho dettagli verificabili sulle modifiche.';
 const fullSha = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/);
 const receiptSchema = z.strictObject({
   previous: fullSha,
   current: fullSha,
   channel: z.enum(['dev', 'main']),
   count: z.number().int().nonnegative().nullable(),
-  subjects: z.array(z.string().max(MAX_SUBJECT_LENGTH)).max(MAX_SUBJECTS).nullable(),
+  subjects: z.array(z.string().max(MAX_SUBJECT_LENGTH)).max(MAX_SUBJECTS).nullable().catch(null),
   activatedAt: z.iso.datetime().optional(),
 });
 

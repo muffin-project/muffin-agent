@@ -1,3 +1,7 @@
+import {
+  isSoftwareUpdateSummary,
+  UPDATE_WITHOUT_DETAILS,
+} from '../../core/gateway/software-update.js';
 import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import type {
@@ -447,6 +451,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     turnClass,
   } = scope;
 
+  const updateConfirmationOnly =
+    isSoftwareUpdateSummary(record) && record.replyTo?.updateDetailsUnavailable === true;
   let previousToolSpecs: NonNullable<ChatCall['tools']> | undefined;
 
   while (true) {
@@ -467,7 +473,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // the hard horizon, or a genuine crash-and-reclaim elsewhere) discovers
     // it here, before the next model call rather than after it.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
-    if (deps.budgetExhausted(input.tenant)) {
+    if (!updateConfirmationOnly && deps.budgetExhausted(input.tenant)) {
       return finish(scope, 'budget', 'Budget esaurito: mi fermo prima di spendere altro.');
     }
     // An abort discovered here — e.g. the owner stopped during a retry wait,
@@ -519,6 +525,17 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     if (replyRefusal !== undefined) {
       turn.setAttributes({ 'muffin.reply.refused': refusalLabel(replyRefusal) });
       return finish(scope, 'answered', replyRefusedText(replyRefusal));
+    }
+    if (updateConfirmationOnly) {
+      deps.sessions.append(input.session, {
+        role: 'assistant',
+        content: UPDATE_WITHOUT_DETAILS,
+        surface: record.surface,
+        createdAt: now().toISOString(),
+        traceId: record.id,
+        tier: snapshot.currentTaint(),
+      });
+      return finish(scope, 'answered', UPDATE_WITHOUT_DETAILS, 'software_update_without_details');
     }
     // `/steer` (ADR-0054 §2): l'owner ha corretto il turno mentre girava. Il
     // confine sicuro è **qui** — i tool del giro prima hanno finito, il

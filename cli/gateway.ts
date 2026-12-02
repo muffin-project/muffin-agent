@@ -1463,8 +1463,6 @@ export async function cmdGatewayRun(
       process.stderr.write(
         'aggiornamento attivo: riepilogo in attesa di una destinazione privata dell’owner\n',
       );
-    } else if (result === 'pending-notes') {
-      process.stderr.write('aggiornamento attivo: nessun dettaglio verificabile da riassumere\n');
     } else if (result === 'unreadable') {
       process.stderr.write('aggiornamento: riepilogo in attesa di verifica della ricevuta\n');
     }
