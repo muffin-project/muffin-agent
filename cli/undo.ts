@@ -7,7 +7,7 @@ import {
   withUndoLock,
 } from '../core/undo/annulla.js';
 import { UndoJournal } from '../core/undo/journal.js';
-import { restoreJournalTurn, undoOfId } from '../core/undo/restore-turn.js';
+import { journalUndoBlocker, restoreJournalTurn, undoOfId } from '../core/undo/restore-turn.js';
 
 export { undoOfId };
 
@@ -120,6 +120,11 @@ scegli tu: disfare quello sbagliato non si disfà.
   }
 
   const entry = journal.read(bersaglio);
+  const blocker = journalUndoBlocker(home, bersaglio, entry);
+  if (blocker !== null) {
+    process.stderr.write(blocker);
+    return 1;
+  }
   if (entry === null) {
     process.stderr.write(`nessun turno "${bersaglio}" nel registro di undo.\n`);
     return 1;

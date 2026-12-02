@@ -4,6 +4,7 @@ import { paths } from '../config/config.js';
 import { acquireSqliteMutex } from '../lock/sqlite-mutex.js';
 import { type UndoEntry, UndoJournal } from './journal.js';
 import {
+  journalUndoBlocker,
   marcaDisfatto,
   restoreJournalTurn,
   saveJournalSafety,
@@ -121,7 +122,10 @@ async function annullaLocked(home: string, req: UndoRequest): Promise<AnnullaRes
   const matches =
     exact === undefined ? all.filter((c) => c.turnId.startsWith(req.turnId)) : [exact];
   if (matches.length === 0) {
-    err(`nessun turno "${req.turnId}" nel registro di undo.\n`);
+    err(
+      journalUndoBlocker(home, req.turnId, null) ??
+        `nessun turno "${req.turnId}" nel registro di undo.\n`,
+    );
     return { code: 1, lines };
   }
   if (matches.length > 1) {
@@ -130,6 +134,13 @@ async function annullaLocked(home: string, req: UndoRequest): Promise<AnnullaRes
   }
   const target = matches[0] as Candidate;
   const { turnId } = target;
+  if (target.store === null) {
+    const blocker = journalUndoBlocker(home, turnId, target.entry);
+    if (blocker !== null) {
+      err(blocker);
+      return { code: 1, lines };
+    }
+  }
   const snapshots = target.entry?.snapshots ?? [];
   const snapshotPaths = [...new Set(snapshots.map((s) => s.path))];
 

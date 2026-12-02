@@ -182,11 +182,10 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
     // l'anteprima e la conferma non viene disfatto al posto dell'altro.
     case 'annulla': {
       const [verbo, quale] = arg.split(/\s+/).filter((p) => p !== '');
-      const ultimo = ultimoDisfacibile(ctx.home);
-      if (ultimo === null) return { testo: 'niente da disfare.' };
+      const turnId = quale ?? ultimoDisfacibile(ctx.home)?.turnId;
+      if (turnId === undefined) return { testo: 'niente da disfare.' };
       if (verbo !== undefined && verbo !== 'conferma')
         return { testo: '/annulla — mostra cosa tornerebbe; /annulla conferma — lo fa.' };
-      const turnId = quale ?? ultimo.turnId;
       const esito = await annulla(ctx.home, { turnId, yes: verbo === 'conferma' });
       const testo = esito.lines
         .map((l) => l.text)
@@ -196,7 +195,7 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
         testo:
           verbo === 'conferma'
             ? testo
-            : `${testo.replace('aggiungi --yes per procedere.', `per farlo: /annulla conferma ${ultimo.turnId}`)}`,
+            : `${testo.replace('aggiungi --yes per procedere.', `per farlo: /annulla conferma ${turnId}`)}`,
       };
     }
 

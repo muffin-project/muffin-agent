@@ -22,6 +22,7 @@ export type Checkpointer = {
     turnId: string;
     callId: string;
     capability: string;
+    mayStartTurn: boolean;
   }) => Promise<CheckpointOutcome>;
 };
 

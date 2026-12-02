@@ -1,14 +1,17 @@
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runInit } from '../cli/init.js';
 import { cmdUndoAll } from '../cli/undo.js';
-import type { Checkpointer } from '../core/checkpoint/checkpointer.js';
-import { loadConfig } from '../core/config/config.js';
+import { type Checkpointer, makeCheckpointer } from '../core/checkpoint/checkpointer.js';
+import { CheckpointStore } from '../core/checkpoint/shadow.js';
+import { loadConfig, paths } from '../core/config/config.js';
 import type { Principal } from '../core/policy/types.js';
+import { annulla } from '../core/undo/annulla.js';
 import { aiuto, type ContestoComandi, eseguiComando } from './comandi.js';
-import { type LoopDeps, runTurn } from './loop.js';
+import { type LoopDeps, resumeTurn, runTurn } from './loop.js';
 import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
 
@@ -104,7 +107,140 @@ async function turn(deps: LoopDeps, name: string, script: ChatResult[], text: st
   return { result, provider };
 }
 
+function failFirstCheckpoint(w: ReturnType<typeof world>) {
+  let initFailed = false;
+  const store = new CheckpointStore(paths(w.home).checkpoints, w.workspace, {
+    git: async (args, opts) => {
+      if (!initFailed && args.includes('init')) {
+        initFailed = true;
+        return { code: 1, stdout: '', stderr: 'synthetic init failure' };
+      }
+      const result = spawnSync('git', args, { ...opts, encoding: 'utf8' });
+      return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+    },
+  });
+  return {
+    store,
+    deps: { ...w.runtime.deps, tools: w.tools, checkpoints: makeCheckpointer(store) },
+  };
+}
+
 describe('git ombra: attraversa il loop', () => {
+  it('uses the earliest per-file image when a second write follows a failed first checkpoint', async () => {
+    const w = world();
+    const { deps, store } = failFirstCheckpoint(w);
+    const { result } = await turn(
+      deps,
+      'cp-file-first-failure',
+      [
+        call('z-first', 'fs_write', { path: 'a.txt', content: 'first edit\n' }),
+        call('a-second', 'fs_write', { path: 'a.txt', content: 'second edit\n' }),
+      ],
+      'scrivi due volte',
+    );
+    const file = join(w.workspace, 'a.txt');
+    expect(readFileSync(file, 'utf8')).toBe('second edit\n');
+    expect(store.has(result.turnId)).toBe(false);
+    expect(deps.turns.recordedOutcomes(result.turnId).get('a-second')?.content).toContain(
+      'manca il checkpoint prima del primo effetto',
+    );
+    expect((await annulla(w.home, { turnId: result.turnId, yes: true })).code).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe('a.txt\n');
+  });
+
+  it('lets an approved shell run but refuses to report a full undo without its before-image', async () => {
+    const w = world();
+    const { deps, store } = failFirstCheckpoint(w);
+    const { result } = await turn(
+      deps,
+      'cp-shell-first-failure',
+      [
+        call('x1', 'shell_run_write', { command: 'rm a b c' }),
+        call('w1', 'fs_write', { path: 'a.txt', content: 'changed\n' }),
+      ],
+      'pulisci e riscrivi',
+    );
+    expect(w.ran).toEqual(['exec']);
+    expect(store.has(result.turnId)).toBe(false);
+    expect(deps.undo?.read(result.turnId)).not.toBeNull();
+    const done = await annulla(w.home, { turnId: result.turnId, yes: true });
+    expect(done).toMatchObject({ code: 1 });
+    expect(done.lines.map((l) => l.text).join('')).toContain('mancano copie per sys.shell.write');
+    expect(deps.undo?.read(result.turnId)).not.toBeNull();
+    expect(
+      deps.turns.effects({ turnId: result.turnId }).calls.every((r) => r.undoneAt === null),
+    ).toBe(true);
+    expect(readFileSync(join(w.workspace, 'a.txt'), 'utf8')).toBe('changed\n');
+    expect(existsSync(join(w.workspace, 'b.txt'))).toBe(false);
+  });
+
+  it('cannot create a first snapshot while replaying the only uncertain invocation', async () => {
+    const w = world();
+    const { deps, store } = failFirstCheckpoint(w);
+    const turnId = 'uncertain-file-write';
+    const args = { path: 'a.txt', content: 'changed\n' };
+    deps.turns.enqueue({
+      id: turnId,
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      sessionId: deps.sessions.open('cp-uncertain').id,
+      providerLease: {
+        model: deps.model,
+        checkpoint: [
+          { role: 'user', content: [{ type: 'text', text: 'scrivi' }] },
+          {
+            role: 'assistant',
+            content: [{ type: 'tool_use', id: 'w1', name: 'fs_write', input: args }],
+          },
+        ],
+      },
+      taint: 0,
+      counters: {
+        contextBuilt: true,
+        iterations: 1,
+        recoveriesUsed: 0,
+        transportRetriesLeft: 2,
+        truncationsUsed: 0,
+        toolCallsMade: 1,
+        nudgedForCompletion: false,
+        usage,
+        spentUsd: 0,
+        resumes: 0,
+      },
+    });
+    const file = join(w.workspace, 'a.txt');
+    deps.undo?.take(turnId, { callId: 'w1', capability: 'fs.write', path: file });
+    expect(
+      deps.turns.startToolCall(turnId, {
+        callId: 'w1',
+        tool: 'fs_write',
+        capability: 'fs.write',
+        rerunnable: true,
+        args,
+        effect: { row: 'host', reversible: 'undoable', resource: file, decision: 'draft' },
+      }),
+    ).toBe(true);
+    const missing = await store.before({
+      turnId,
+      callId: 'w1',
+      cause: 'pre-turn',
+      mayStartTurn: true,
+    });
+    expect(missing).toMatchObject({ ok: false, detail: 'synthetic init failure' });
+    writeFileSync(file, args.content);
+
+    expect(await resumeTurn({ ...deps, provider: new Scripted([]) }, turnId)).toMatchObject({
+      stopped: 'answered',
+    });
+    expect(deps.turns.recordedOutcomes(turnId).get('w1')?.content).toContain(
+      'manca il checkpoint prima del primo effetto',
+    );
+    expect(store.has(turnId)).toBe(false);
+    expect((await annulla(w.home, { turnId, yes: true })).code).toBe(0);
+    expect(readFileSync(file, 'utf8')).toBe('a.txt\n');
+  });
+
   it('un exec che cancella 3 file → /annulla li riporta (anteprima, poi conferma)', async () => {
     const w = world();
     const deps: LoopDeps = { ...w.runtime.deps, tools: w.tools };

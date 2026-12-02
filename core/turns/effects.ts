@@ -84,6 +84,19 @@ export type EffectRecord = {
 } & EffectMetadata;
 
 /**
+ * The durable intent identity, including in-flight and legacy rows. Undo
+ * needs these two columns even on a database older than D15's report fields.
+ */
+export function readEffectIntents(
+  db: Database.Database,
+  turnId: string,
+): readonly Pick<EffectRecord, 'callId' | 'capability'>[] {
+  return db
+    .prepare('SELECT call_id AS callId, capability FROM turn_tool_calls WHERE turn_id = ?')
+    .all(turnId) as Pick<EffectRecord, 'callId' | 'capability'>[];
+}
+
+/**
  * Cosa si sta guardando: un turno, o una giornata.
  *
  * Le due domande di D15, e nient'altro. `day` è una data `YYYY-MM-DD` nel fuso

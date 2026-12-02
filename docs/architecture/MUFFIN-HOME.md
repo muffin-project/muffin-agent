@@ -210,6 +210,9 @@ Operations on a workspace's shadow repository serialize across gateway and CLI
 processes, including checkpoint capture, preview and retention.
 Undo and redo also serialize across the Home from candidate selection through
 completion, including the per-file journal.
+If the first workspace effect lacks a shadow checkpoint, later effects cannot
+establish a pre-turn shadow state. Per-file undo remains available when the
+journal covers the recorded workspace effects.
 
 ## 4. Repository ↔ home boundary
 

@@ -36,7 +36,10 @@ describe('git ombra', () => {
     onTestFinished(() => rmSync(base, { recursive: true, force: true }));
     const file = join(work, 'sample.txt');
     writeFileSync(file, 'seed');
-    expect((await store.before({ turnId: 'seed', callId: '0', cause: 'pre-turn' })).ok).toBe(true);
+    expect(
+      (await store.before({ turnId: 'seed', callId: '0', cause: 'pre-turn', mayStartTurn: true }))
+        .ok,
+    ).toBe(true);
     writeFileSync(file, 'changed');
 
     let enter = () => {};
@@ -57,9 +60,9 @@ describe('git ombra', () => {
       },
     });
     const second = new CheckpointStore(join(base, 'checkpoints'), work, { git: gitInFixture });
-    const a = first.before({ turnId: 'a', callId: '1', cause: 'pre-turn' });
+    const a = first.before({ turnId: 'a', callId: '1', cause: 'pre-turn', mayStartTurn: true });
     await entered;
-    const b = second.before({ turnId: 'b', callId: '2', cause: 'pre-turn' });
+    const b = second.before({ turnId: 'b', callId: '2', cause: 'pre-turn', mayStartTurn: true });
     // Let the synchronous fixture runner finish all ready Git operations
     // while store A is paused after reading its manifest.
     await new Promise<void>((done) => setImmediate(done));
@@ -79,7 +82,10 @@ describe('git ombra', () => {
     const { base, work, store } = setup({ lockWaitMs: 0 });
     onTestFinished(() => rmSync(base, { recursive: true, force: true }));
     writeFileSync(join(work, 'sample.txt'), 'seed');
-    expect((await store.before({ turnId: 'seed', callId: '0', cause: 'pre-turn' })).ok).toBe(true);
+    expect(
+      (await store.before({ turnId: 'seed', callId: '0', cause: 'pre-turn', mayStartTurn: true }))
+        .ok,
+    ).toBe(true);
 
     const child = spawn(
       process.execPath,
@@ -102,7 +108,7 @@ describe('git ombra', () => {
         exited.then(() => 'exited before locking'),
       ]);
       expect(state).toBe('locked');
-      const next = { turnId: 'next', callId: '1', cause: 'pre-turn' } as const;
+      const next = { turnId: 'next', callId: '1', cause: 'pre-turn', mayStartTurn: true } as const;
       expect(await store.before(next)).toMatchObject({
         ok: false,
         reason: 'git_failed',
@@ -128,7 +134,12 @@ describe('git ombra', () => {
     writeFileSync(join(work, 'b.txt'), 'B\n');
     mkdirSync(join(work, 'sub'));
     writeFileSync(join(work, 'sub', 'c.txt'), 'C\n');
-    const cp = await store.before({ turnId: 't1', callId: 'c1', cause: 'pre-exec' });
+    const cp = await store.before({
+      turnId: 't1',
+      callId: 'c1',
+      cause: 'pre-exec',
+      mayStartTurn: true,
+    });
     expect(cp.ok).toBe(true);
     // "Il comando": cancella 3 file, ne crea uno e ne cambia un altro.
     rmSync(join(work, 'a.txt'));
@@ -148,7 +159,7 @@ describe('git ombra', () => {
   it('l’undo si disfa: il turno `annulla-…` riporta lo stato di prima dell’undo', async () => {
     const { work, store } = setup();
     writeFileSync(join(work, 'a.txt'), 'vecchio\n');
-    await store.before({ turnId: 't1', callId: 'c1', cause: 'pre-turn' });
+    await store.before({ turnId: 't1', callId: 'c1', cause: 'pre-turn', mayStartTurn: true });
     writeFileSync(join(work, 'a.txt'), 'nuovo\n');
     await store.restore('t1', 'annulla-t1');
     expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('vecchio\n');
@@ -159,15 +170,30 @@ describe('git ombra', () => {
   it('pre-turn: il primo effetto fotografa, i successivi riusano; pre-exec fotografa ancora', async () => {
     const { work, store } = setup();
     writeFileSync(join(work, 'a.txt'), '1\n');
-    const first = await store.before({ turnId: 't', callId: 'c1', cause: 'pre-turn' });
+    const first = await store.before({
+      turnId: 't',
+      callId: 'c1',
+      cause: 'pre-turn',
+      mayStartTurn: true,
+    });
     writeFileSync(join(work, 'a.txt'), '2\n');
-    const second = await store.before({ turnId: 't', callId: 'c2', cause: 'pre-turn' });
+    const second = await store.before({
+      turnId: 't',
+      callId: 'c2',
+      cause: 'pre-turn',
+      mayStartTurn: false,
+    });
     expect(first.ok && second.ok).toBe(true);
     if (first.ok && second.ok) {
       expect(second.created).toBe(false);
       expect(second.sha).toBe(first.sha);
     }
-    const third = await store.before({ turnId: 't', callId: 'c3', cause: 'pre-exec' });
+    const third = await store.before({
+      turnId: 't',
+      callId: 'c3',
+      cause: 'pre-exec',
+      mayStartTurn: false,
+    });
     if (first.ok && third.ok) expect(third.sha).not.toBe(first.sha);
     // L'undo del turno porta a prima del primo effetto, non al pre-exec.
     await store.restore('t', 'annulla-t');
@@ -182,7 +208,7 @@ describe('git ombra', () => {
     writeFileSync(join(work, 'dist', 'out.js'), 'out\n');
     mkdirSync(join(work, 'node_modules'));
     writeFileSync(join(work, 'node_modules', 'd.js'), 'dep\n');
-    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec' });
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
     rmSync(join(work, '.env'));
     rmSync(join(work, 'dist'), { recursive: true });
     rmSync(join(work, 'node_modules'), { recursive: true });
@@ -206,7 +232,12 @@ describe('git ombra', () => {
     );
     writeFileSync(join(work, '.gitattributes'), '* filter=x text eol=crlf\n');
     writeFileSync(join(work, 'a.txt'), 'riga\n');
-    const cp = await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    const cp = await store.before({
+      turnId: 't',
+      callId: 'c',
+      cause: 'pre-turn',
+      mayStartTurn: true,
+    });
     expect(cp.ok).toBe(true);
     writeFileSync(join(work, 'a.txt'), 'cambiata\n');
     await store.restore('t', 'annulla-t');
@@ -223,7 +254,12 @@ describe('git ombra', () => {
     writeFileSync(join(work, 'node_modules', 'x', 'i.js'), 'dep\n');
     writeFileSync(join(work, 'grosso.bin'), 'g'.repeat(500));
     writeFileSync(join(work, 'piccolo.txt'), 'p\n');
-    const cp = await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    const cp = await store.before({
+      turnId: 't',
+      callId: 'c',
+      cause: 'pre-turn',
+      mayStartTurn: true,
+    });
     expect(cp.ok).toBe(true);
     if (cp.ok) expect(cp.skipped).toEqual(['grosso.bin']);
     rmSync(join(work, 'node_modules'), { recursive: true });
@@ -237,7 +273,12 @@ describe('git ombra', () => {
 
     const { work: w2, store: s2 } = setup({ limits: { maxFiles: 3 } });
     for (let i = 0; i < 5; i++) writeFileSync(join(w2, `f${i}`), 'x');
-    const big = await s2.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    const big = await s2.before({
+      turnId: 't',
+      callId: 'c',
+      cause: 'pre-turn',
+      mayStartTurn: true,
+    });
     expect(big).toMatchObject({ ok: false, reason: 'too_large' });
   });
 
@@ -246,7 +287,9 @@ describe('git ombra', () => {
     writeFileSync(join(work, 'a.txt'), 'a\n');
     const senzaGit: GitRunner = async () => ({ code: 127, stdout: '', stderr: '' });
     const store = new CheckpointStore(join(base, 'cp2'), work, { git: senzaGit });
-    expect(await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' })).toMatchObject({
+    expect(
+      await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true }),
+    ).toMatchObject({
       ok: false,
       reason: 'git_unavailable',
     });
@@ -256,7 +299,7 @@ describe('git ombra', () => {
   it('un restore che non riesce a mettere da parte lo stato attuale non tocca niente', async () => {
     const { work, base, store } = setup();
     writeFileSync(join(work, 'a.txt'), '1\n');
-    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
     writeFileSync(join(work, 'a.txt'), '2\n');
     const rotto: GitRunner = async () => ({ code: 1, stdout: '', stderr: 'disco pieno' });
     const guasto = new CheckpointStore(join(base, 'checkpoints'), work, { git: rotto });
@@ -272,7 +315,9 @@ describe('git ombra', () => {
     onTestFinished(() => rmSync(base, { recursive: true, force: true }));
     const file = join(work, 'sample.txt');
     writeFileSync(file, 'original\n');
-    expect(await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec' })).toMatchObject({
+    expect(
+      await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true }),
+    ).toMatchObject({
       ok: true,
     });
     rmSync(file);
@@ -296,13 +341,21 @@ describe('git ombra', () => {
     const excluded = join(work, 'oversized.txt');
     const changed = join(work, 'changed.txt');
     writeFileSync(changed, 'original\n');
-    expect((await store.before({ turnId: 'original', callId: 'a', cause: 'pre-exec' })).ok).toBe(
-      true,
-    );
+    expect(
+      (
+        await store.before({
+          turnId: 'original',
+          callId: 'a',
+          cause: 'pre-exec',
+          mayStartTurn: true,
+        })
+      ).ok,
+    ).toBe(true);
     writeFileSync(excluded, 'small\n');
-    expect((await store.before({ turnId: 'second', callId: 'b', cause: 'pre-exec' })).ok).toBe(
-      true,
-    );
+    expect(
+      (await store.before({ turnId: 'second', callId: 'b', cause: 'pre-exec', mayStartTurn: true }))
+        .ok,
+    ).toBe(true);
 
     const oversized = 'new contents\n'.repeat(8);
     writeFileSync(excluded, oversized);
@@ -316,12 +369,12 @@ describe('git ombra', () => {
     let now = new Date('2026-01-01T00:00:00Z');
     const { work, store } = setup({ now: () => now, limits: { retentionDays: 30, maxTurns: 2 } });
     writeFileSync(join(work, 'a.txt'), '1\n');
-    await store.before({ turnId: 'vecchio', callId: 'c', cause: 'pre-turn' });
+    await store.before({ turnId: 'vecchio', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
     now = new Date('2026-03-01T00:00:00Z');
     for (const id of ['r1', 'r2', 'r3']) {
       writeFileSync(join(work, 'a.txt'), id);
       now = new Date(now.getTime() + 1000);
-      await store.before({ turnId: id, callId: 'c', cause: 'pre-turn' });
+      await store.before({ turnId: id, callId: 'c', cause: 'pre-turn', mayStartTurn: true });
     }
     const { removed } = await store.prune();
     expect(removed).toBe(2); // 'vecchio' per età, 'r1' per tetto
@@ -341,16 +394,33 @@ describe('git ombra', () => {
     onTestFinished(() => rmSync(base, { recursive: true, force: true }));
     const file = join(work, 'sample.txt');
     writeFileSync(file, 'old\n');
-    expect((await store.before({ turnId: 'old', callId: 'a', cause: 'pre-exec' })).ok).toBe(true);
+    expect(
+      (await store.before({ turnId: 'old', callId: 'a', cause: 'pre-exec', mayStartTurn: true }))
+        .ok,
+    ).toBe(true);
     now = new Date('2026-01-05T00:00:00Z');
     writeFileSync(file, 'before turn\n');
-    expect((await store.before({ turnId: 'current', callId: 'b', cause: 'pre-exec' })).ok).toBe(
-      true,
-    );
+    expect(
+      (
+        await store.before({
+          turnId: 'current',
+          callId: 'b',
+          cause: 'pre-exec',
+          mayStartTurn: true,
+        })
+      ).ok,
+    ).toBe(true);
     writeFileSync(file, 'between effects\n');
-    expect((await store.before({ turnId: 'current', callId: 'c', cause: 'pre-exec' })).ok).toBe(
-      true,
-    );
+    expect(
+      (
+        await store.before({
+          turnId: 'current',
+          callId: 'c',
+          cause: 'pre-exec',
+          mayStartTurn: true,
+        })
+      ).ok,
+    ).toBe(true);
     writeFileSync(file, 'after turn\n');
     expect(await store.prune()).toEqual({ removed: 1 });
     expect(store.has('old')).toBe(false);
@@ -365,7 +435,7 @@ describe('git ombra', () => {
     writeFileSync(join(base, 'fuori', 'segreto.txt'), 'S\n');
     symlinkSync(join(base, 'fuori'), join(work, 'ponte'));
     writeFileSync(join(work, 'a.txt'), '1\n');
-    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
     rmSync(join(work, 'ponte'));
     await store.restore('t', 'annulla-t');
     expect(readFileSync(join(base, 'fuori', 'segreto.txt'), 'utf8')).toBe('S\n');
@@ -375,7 +445,7 @@ describe('git ombra', () => {
   it('listCheckpointStores ritrova i workspace con un git ombra', async () => {
     const { base, work, store } = setup();
     writeFileSync(join(work, 'a.txt'), '1\n');
-    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn' });
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
     const found = listCheckpointStores(join(base, 'checkpoints'));
     expect(found).toHaveLength(1);
     expect(found[0]?.has('t')).toBe(true);

@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../checkpoint/shadow.js';
 import { paths } from '../config/config.js';
@@ -23,6 +24,50 @@ function setup(onTestFinished: (cleanup: () => void) => void) {
 }
 
 describe('undo with shadow Git and the per-file journal', () => {
+  it('refuses uncovered shell effects in legacy intent rows before restoring a journal', async ({
+    onTestFinished,
+  }) => {
+    const { home, workspace, journal } = setup(onTestFinished);
+    const file = join(workspace, 'note.txt');
+    writeFileSync(file, 'original');
+    journal.take('legacy', { callId: 'w1', capability: 'fs.write', path: file });
+    writeFileSync(file, 'changed');
+    const db = new Database(paths(home).db);
+    db.exec(`
+      CREATE TABLE turn_tool_calls (
+        turn_id TEXT, call_id TEXT, capability TEXT, PRIMARY KEY (turn_id, call_id)
+      );
+      INSERT INTO turn_tool_calls VALUES
+        ('legacy', 's1', 'sys.shell.write'), ('legacy', 'w1', 'fs.write');
+    `);
+    db.close();
+
+    const undo = await annulla(home, { turnId: 'legacy', yes: true });
+    expect(undo.code).toBe(1);
+    expect(undo.lines.map((l) => l.text).join('')).toContain('mancano copie per sys.shell.write');
+    expect(readFileSync(file, 'utf8')).toBe('changed');
+    expect(journal.read('legacy')).not.toBeNull();
+    expect(journal.read('annulla-legacy')).toBeNull();
+  });
+
+  it('keeps the journal and current bytes when the effect evidence cannot be read', async ({
+    onTestFinished,
+  }) => {
+    const { home, workspace, journal } = setup(onTestFinished);
+    const file = join(workspace, 'note.txt');
+    writeFileSync(file, 'original');
+    journal.take('unreadable', { callId: 'w1', capability: 'fs.write', path: file });
+    writeFileSync(file, 'changed');
+    writeFileSync(paths(home).db, 'unreadable fixture');
+
+    const undo = await annulla(home, { turnId: 'unreadable', yes: true });
+    expect(undo.code).toBe(1);
+    expect(undo.lines.map((l) => l.text).join('')).toContain('non posso verificare gli effetti');
+    expect(readFileSync(file, 'utf8')).toBe('changed');
+    expect(journal.read('unreadable')).not.toBeNull();
+    expect(journal.read('annulla-unreadable')).toBeNull();
+  });
+
   it('keeps the Home mutex through journal restore and serializes redo from the CLI', async ({
     onTestFinished,
   }) => {
@@ -31,9 +76,16 @@ describe('undo with shadow Git and the per-file journal', () => {
     const external = join(base, 'external.txt');
     writeFileSync(tracked, 'original');
     writeFileSync(external, 'original');
-    expect((await store.before({ turnId: 'mixed', callId: 'exec', cause: 'pre-exec' })).ok).toBe(
-      true,
-    );
+    expect(
+      (
+        await store.before({
+          turnId: 'mixed',
+          callId: 'exec',
+          cause: 'pre-exec',
+          mayStartTurn: true,
+        })
+      ).ok,
+    ).toBe(true);
     journal.take('mixed', { callId: 'file', capability: 'fs.write', path: external });
     writeFileSync(tracked, 'changed');
     writeFileSync(external, 'changed');
@@ -118,7 +170,12 @@ describe('undo with shadow Git and the per-file journal', () => {
     writeFileSync(tracked, 'original');
     writeFileSync(external, 'original');
     expect(
-      await store.before({ turnId: 'mixed', callId: 'exec', cause: 'pre-exec' }),
+      await store.before({
+        turnId: 'mixed',
+        callId: 'exec',
+        cause: 'pre-exec',
+        mayStartTurn: true,
+      }),
     ).toMatchObject({
       ok: true,
     });
@@ -158,7 +215,10 @@ describe('undo with shadow Git and the per-file journal', () => {
     const external = join(base, 'external.txt');
     writeFileSync(tracked, 'original');
     writeFileSync(external, 'original');
-    expect((await store.before({ turnId: 't', callId: 'exec', cause: 'pre-exec' })).ok).toBe(true);
+    expect(
+      (await store.before({ turnId: 't', callId: 'exec', cause: 'pre-exec', mayStartTurn: true }))
+        .ok,
+    ).toBe(true);
     journal.take('t', { callId: 'file', capability: 'fs.write', path: external });
     writeFileSync(tracked, 'changed');
     rmSync(external);
@@ -180,7 +240,10 @@ describe('undo with shadow Git and the per-file journal', () => {
     const { home, workspace, journal, store } = setup(onTestFinished);
     const file = join(workspace, 'sample.txt');
     writeFileSync(file, 'original\n'.repeat(8));
-    expect((await store.before({ turnId: 't', callId: 'file', cause: 'pre-turn' })).ok).toBe(true);
+    expect(
+      (await store.before({ turnId: 't', callId: 'file', cause: 'pre-turn', mayStartTurn: true }))
+        .ok,
+    ).toBe(true);
     journal.take('t', { callId: 'file', capability: 'fs.write', path: file });
     writeFileSync(file, 'changed');
     expect((await annulla(home, { turnId: 't', yes: true })).code).toBe(1);

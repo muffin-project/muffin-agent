@@ -400,10 +400,13 @@ export class CheckpointStore {
     turnId: string;
     callId: string;
     cause: CheckpointCause;
+    mayStartTurn: boolean;
   }): Promise<CheckpointOutcome> {
     return this.tryLock<CheckpointOutcome>(async () => {
       const manifest = this.readManifest();
       const existing = manifest.turns[info.turnId];
+      if (existing === undefined && info.mayStartTurn !== true)
+        return failed('manca il checkpoint prima del primo effetto del turno', 1);
       if (existing !== undefined && info.cause === 'pre-turn')
         return { ok: true, sha: existing.first, created: false, skipped: [] };
       const staged = await this.stage();

@@ -1,8 +1,12 @@
+import { statSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { CHECKPOINTED_CAPABILITIES } from '../checkpoint/checkpointer.js';
 import { paths } from '../config/config.js';
 import { migrate } from '../db/migrate.js';
 import { openDb } from '../db/open.js';
 import { MemoryStore } from '../memory/store.js';
+import { readEffectIntents } from '../turns/effects.js';
 import { TurnStore } from '../turns/store.js';
 import type { Snapshot, UndoEntry, UndoJournal } from './journal.js';
 
@@ -24,6 +28,35 @@ export function undoOfId(turnId: string): string {
   // Il journal tronca a 64 caratteri, e un id di turno è un uuid (36): il
   // prefisso ci sta. Il taglio qui è per non dipendere da quel fatto.
   return `annulla-${turnId.slice(0, 48)}`;
+}
+
+/** A journal-only undo must not mark a known unbacked workspace effect undone. */
+export function journalUndoBlocker(
+  home: string,
+  turnId: string,
+  entry: UndoEntry | null,
+): string | null {
+  const file = paths(home).db;
+  let db: Database.Database | undefined;
+  try {
+    // Older per-file journals can exist without a turns database.
+    if (statSync(file, { throwIfNoEntry: false }) === undefined) return null;
+    db = new Database(file, { readonly: true, fileMustExist: true, timeout: 0 });
+    const saved = entry?.snapshots ?? [];
+    const uncovered = readEffectIntents(db, turnId).filter(
+      (row) =>
+        CHECKPOINTED_CAPABILITIES.has(row.capability) &&
+        (row.capability === 'sys.shell.write' ||
+          !saved.some((s) => s.callId === row.callId && s.capability === row.capability)),
+    );
+    if (uncovered.length === 0) return null;
+    const capabilities = [...new Set(uncovered.map((row) => row.capability))].join(', ');
+    return `non posso disfare ${turnId}: mancano copie per ${capabilities}. Nessun file è stato modificato; il registro resta disponibile.\n`;
+  } catch {
+    return `non posso verificare gli effetti registrati di ${turnId}. Nessun file è stato modificato; il registro resta disponibile.\n`;
+  } finally {
+    db?.close();
+  }
 }
 
 /** Take one before-image per path. Retries keep the original before-image. */
