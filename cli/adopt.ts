@@ -10,7 +10,7 @@ import {
   recordCopied,
   shippedPathOf,
 } from '../core/config/defaults-drift.js';
-import { findCheckoutRoot } from './git-root.js';
+import { findCurrentWorktreeRoot } from './git-root.js';
 import { PLAIN, type Style } from './ui.js';
 
 /**
@@ -354,7 +354,7 @@ export function inspectAdoptDefaults(
   const checkoutRoot =
     deps.checkoutRoot !== undefined
       ? deps.checkoutRoot
-      : findCheckoutRoot(dirname(fileURLToPath(import.meta.url)));
+      : findCurrentWorktreeRoot(dirname(fileURLToPath(import.meta.url)));
   return { checkoutRoot, drift: diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT) };
 }
 

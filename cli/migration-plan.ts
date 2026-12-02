@@ -43,8 +43,10 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
     out(
       `Default aggiornabili, mai modificati da te: ${adoptable.map((entry) => entry.path).join(', ')}`,
     );
+  }
+  if (missing.length > 0 || adoptable.length > 0) {
     out(
-      '  Usa `muffin adopt <percorso>` per una scelta mirata. `muffin adopt --tutto` include anche i default mancanti.',
+      '  Usa `muffin adopt <percorso>` per un file o `muffin adopt --tutto` per tutti i default elencati sopra.',
     );
   }
   if (kept.length > 0) {

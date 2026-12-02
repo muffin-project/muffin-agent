@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { resolveIdentityLayers, USER_OVERLAY_TOKEN_BUDGET } from '../agent/context/identity.js';
 import { migrateRotHome, type RotMigrateReport, readShippedBudgets } from '../core/rot/migrate.js';
-import { findCheckoutRoot } from './git-root.js';
+import { findCurrentWorktreeRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import {
   applyIdentityMigration,
@@ -30,7 +30,7 @@ export const ROT_MIGRATE_USAGE = rotMigrateUsage(join(homedir(), '.muffin'));
 function shippedRotDir(moduleDir: string): string | null {
   const packaged = join(moduleDir, '..', 'defaults', 'rot');
   if (existsSync(join(packaged, 'budgets.json'))) return packaged;
-  const checkout = findCheckoutRoot(moduleDir);
+  const checkout = findCurrentWorktreeRoot(moduleDir);
   if (checkout !== null) {
     const fromCheckout = join(checkout, 'defaults', 'rot');
     if (existsSync(join(fromCheckout, 'budgets.json'))) return fromCheckout;
