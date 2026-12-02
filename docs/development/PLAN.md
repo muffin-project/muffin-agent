@@ -50,6 +50,9 @@ questo file e Git/GitHub divergono, vince Git/GitHub e la riga si corregge.
 
 Vocabolario chiuso: **proposta** (nessuna decisione ancora: serve l'owner o
 l'ADR), **deciso** (ADR accettato, nessun codice su `dev`), **su dev** (integrato).
+Il collaudo L3 si registra nelle issue delle slice. Il
+[collaudo del batch su Muffin Test](https://github.com/muffin-project/muffin-agent/issues/1156)
+è separato dall'integrazione.
 
 ## Livelli di test
 
@@ -68,10 +71,10 @@ verifica, scenario) è nell'ADR.
 
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
-| A13 | Traccia del cambio di menu rispetto all'ultima richiesta **della sessione**, hash per segmento e token attesi nel prefisso (**prima**: è la misura prima/dopo) | — | due turni con menu diverso → la traccia lo dice | proposta | — |
-| A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 | E12 | proposta | — |
-| A12 | Cronologia a gradini e annuncio senza contatore | A13 | E13 | proposta | — |
-| A14 | Latenza di `memory_search` (p90 12,7 s, massimo 149,6 s): tetto di tempo e degradazione detta | — | oltre il tetto → risposta parziale dichiarata | proposta | — |
+| A13 | Traccia del cambio di menu rispetto all'ultima richiesta **della sessione** integrata (#1058). Restano hash per segmento e token attesi nel prefisso | — | due turni con menu diverso → la traccia lo dice | proposta | #1084 |
+| A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 (traccia del menu) | E12 | su dev | #1058 |
+| A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
+| A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
 | A0 | Livelli di test e istanze: scenari E1…E11 come fixture; etichetta di servizio per istanza | — | un secondo servizio con home diversa parte senza toccare il primo | proposta | — |
 | A1 | Esiti e tempo nella storia | A12 | E1, E2 | proposta | — |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
@@ -79,18 +82,24 @@ verifica, scenario) è nell'ADR.
 | A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
 | A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, deciso), recinto e taint | A1, A2, A4 | E7 | proposta | — |
 | A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
-| A7 | Connessioni con nome, `fallback add` con endpoint, `auth:'none'`, tetto in tempo | — | modello locale come ripiego di `main` | proposta | — |
+| A7 | `auth:'none'` (#1071) e `fallback add local <modello> --url <endpoint>` (#1147) integrati. Restano connessioni con nome, opzioni generali per l'endpoint e un tetto in tempo per la catena | — | modello locale come ripiego di `main` | proposta | #1107 |
 | A8 | Strumento `react` e reazioni dell'owner come eventi tipizzati | — | reazione scelta dal modello, stessa chat | proposta | — |
 | A9 | Consegne tardive ancorate, contratto dei job, input segmentato | A5 | E3, E8, E10 | proposta | — |
-| A10 | xAI su Responses con reasoning cifrato — **subito**; **in lavorazione da un altro agente** (il numero della sua issue o PR va scritto nel claim appena esiste: oggi non c'è su GitHub) | — | tracce prima e dopo | deciso | — |
+| A10 | xAI su Responses con reasoning cifrato | — | tracce prima e dopo | su dev | #1063 |
 
-Ordine: **A10 subito** (già in lavorazione); **A13, A11 e A12 per prime** fra le altre (A14 in parallelo); poi A0 e A1; poi A2 e A4 in parallelo; poi A3, A5, A6; A7 e A8
-sono indipendenti. **A5 e A6 non prima di A2 e A4.** L'ADR-0116 stesso è
-**proposto**: finché non è accettato, le righe restano `proposta`.
+Il piano parte da A10, poi la traccia A13 e le modifiche A11 e A12 (A14 in
+parallelo). Seguono A0 e A1, A2 e A4 in parallelo, quindi A3, A5 e A6. A7 e
+A8 sono indipendenti. **A5 e A6 seguono A2 e A4.** L'ADR-0116 resta
+**proposto** per il disegno complessivo. La tabella indica le parti integrate.
 
-I [probe di carattere](../../evals/character/README.md) misurano il saluto al
-primo incontro e con un filo precedente. Il contesto del primo incontro
-segue [#1083](https://github.com/muffin-project/muffin-agent/issues/1083).
+Il reset del menu alla compattazione segue #1118. Per il recall restano
+l'annullamento della fetch dell'embedder (#1119) e la configurabilità di tempi
+e cooldown (#1145). Il limite della catena di ripieghi segue #1116.
+
+Il contesto del primo incontro (#1057) e i
+[probe di carattere](../../evals/character/README.md) per il saluto al primo
+incontro e con un filo precedente (#1189) sono su `dev`. Il collaudo segue
+[#1083](https://github.com/muffin-project/muffin-agent/issues/1083).
 
 ## Workstream B — Latenza
 
@@ -101,7 +110,7 @@ tool).
 |---|---|---|---|---|
 | B1 | xAI con `reasoning_effort`, tool di sola lettura in parallelo, stato onesto su Telegram | — | su dev | #1050 |
 | B2 | Cache del prefisso: sono **A13, A11, A12** e **A2** (menu stabile, finestra a gradini, filo append-only) | A13 | proposta | — |
-| B4 | Latenza di `memory_search`: è **A14** | — | proposta | — |
+| B4 | Latenza di `memory_search`: è **A14** | — | su dev | #1061 |
 | B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | proposta | — |
 
 B3 va riverificato su `dev` prima di partire: #1050 potrebbe averlo già
@@ -117,41 +126,42 @@ sono in [proattività e salienza](../design/proactivity-salience-design.md#decis
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
 | C1 | Eval harness con gli scenari di proattività e la baseline della fondazione v3 *prima* del meccanismo | A0 | proposta | — |
-| C2 | Segnali tipizzati per evento (routine/singolare, peso, delicato, filo aperto) in **shadow**, con la calibrazione per famiglia | C1; D1 dell'owner | proposta | — |
+| C2 | Segnali tipizzati per evento (routine/singolare, peso, delicato, filo aperto) in **shadow**, con la calibrazione per famiglia | C1; D1 dell'owner | proposta | #1090 |
 | C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | — |
 | C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; applica D6 e D9 | proposta | — |
-
-La routine al risveglio segue il supporto ai trigger a evento ([#1183](https://github.com/muffin-project/muffin-agent/issues/1183)).
 | C5 | ADR «la proattività è una considerazione del modello, i rail sono invarianti»; aggiornamento H3/H5 in `docs/product/COGNITIVE-DESIGN.md` | C4 | proposta | — |
+
+Il calcolo dei segnali per le routine private e le fixture di salienza di
+#1060 sono su `dev`. Restano la baseline complessiva di C1 (#1089) e la
+calibrazione per famiglia di C2 (#1157). La routine al risveglio segue il
+supporto ai trigger a evento ([#1183](https://github.com/muffin-project/muffin-agent/issues/1183)).
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
-coding su un progetto, poi pubblicazione. Supera ADR-0027 e aggiorna ADR-0091
-(serve un ADR). L'owner ha deciso il 01/12/2026 (D-1…D-7, nell'ADR «Muffin vive
-nel computer», #1064): coding loop proprio con delega dei lavori grossi;
+coding su un progetto, poi pubblicazione. L'ADR-0117 supera ADR-0027 e aggiorna
+ADR-0091. L'owner ha deciso il 01/12/2026 (D-1…D-7, #1064): coding loop proprio
+con delega dei lavori grossi;
 lettura della home senza segreti, scrittura solo nei progetti concessi;
 auto-allow dei comandi nei progetti concessi, in sandbox, con checkpoint;
 worktree di default; rete per progetto e card per push e PR, con il suo account
 GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
-Le righe `deciso` non hanno ancora codice su `dev` (F4, F7, F10, F12 non sono
-iniziate; F1, F2, F3, F5 hanno una PR aperta).
 
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
-| F0 | ADR «Muffin vive nel computer» con threat model | — | deciso | #1064 |
-| F1 | Progetti e grant | F0 | deciso | #1065 |
-| F2 | Checkpoint git ombra e annulla | F1 | deciso | #1056 |
-| F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1; #1014 | deciso | #1068 |
-| F4 | Rete per progetto | F3 | deciso | — |
-| F5 | Tool file v2 | F1 | deciso | #1055 |
+| F0 | ADR «Muffin vive nel computer» con threat model | — | su dev | #1064 |
+| F1 | Progetti e grant, diagnosi delle concessioni indisponibili (#1188) | F0 | su dev | #1065 |
+| F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
+| F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
+| F4 | Rete per progetto | F3 | deciso | #1148 |
+| F5 | Tool file v2 | F1 | su dev | #1055 |
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
 | F7 | Git host e worktree | F1 | deciso | — |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |
-| F10 | Pubblica: push e PR (#665) | F7 | deciso | — |
+| F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
-| F12 | Subagent e harness esterno | F11 | deciso | — |
+| F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
 
 Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → F9 → F8 → F4
@@ -167,11 +177,24 @@ alla chat di origine, notifiche quiete di default.
 
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
-| U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | in lavorazione | — |
+| U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | su dev | #1072 |
 | U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
-| U3 | Registro del lavoro staccato e avviso di fine | F8 | proposta | — |
-| U4 | Terminale: «N in sfondo» nel footer | U1, U3 | proposta | — |
-| U5 | Telegram: `disable_notification` sui messaggi non finali | — | proposta | — |
+| U3 | Registro del lavoro staccato e notifica di fine alla chat di origine | — | su dev | #1142 |
+| U4 | Contatore «N in corso · M aspetta te» al prompt successivo, dalla proiezione di U1 | U1 | su dev | #1143 |
+| U5 | Coda e preamboli Telegram silenziosi con `notifications: important\|all` (default `important`) | — | su dev | #1141 |
+
+Per completare il percorso del lavoro staccato restano i produttori F8/F12
+e la lettura del registro nelle viste di attività (#1112, #1113).
+
+## Inferenza locale e modelli ausiliari
+
+Il [tracker dell'inferenza locale](https://github.com/muffin-project/muffin-agent/issues/1179)
+segue `auth:'none'` (#1071), rilevamento e fallback locale (#1147), modelli
+ausiliari per compito (#1067) e giudice System One locale (#1149), tutti
+integrati. Il giudice locale è facoltativo e supporta il tipo `score` del
+contratto. Restano il confronto con il giudice ospitato (#1158) e la
+calibrazione di `score` (#1162). La [guida all'inferenza locale](../user/LOCAL-INFERENCE.md)
+descrive la configurazione.
 
 ## Workstream E — Homelab e voce
 
