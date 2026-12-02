@@ -72,15 +72,13 @@ or bypass a gate; if one fails, fix the cause.
   approve their own code. When in doubt, do not merge.
 - **Docs-only** changes need the required checks green and no independent
   review, but the same single merge owner as code.
-- **One merge owner, merge queue (owner decisions 2026-12-01).** No author
+- **One merge owner, merge queue.** No author
   merges to `dev`, not even docs. When a PR is green, leave it. The independent
-  reviewer agent is the only one that merges, one PR at a time, by adding the PR
+  reviewer agent is the only one that merges, through the queue, by adding the PR
   to the `dev` merge queue (`gh pr merge <number> --merge`, see `BRANCHING.md`).
   The queue rebuilds on the latest `dev`, re-runs the required checks and
   merges; nobody updates branches by hand or races for the up-to-date rule.
-  Verified live the same day: PR #1154 went through it.
-
-- **External contributors (owner decision 2026-12-01).** Agents may reply to
+- **External contributors.** Agents may reply to
   external contributors on GitHub for triage and PR status (what blocks a PR,
   how to update a branch, whether a claim is still live). They ask the owner
   first before any rejection, closing a contributor's PR or issue, or anything
