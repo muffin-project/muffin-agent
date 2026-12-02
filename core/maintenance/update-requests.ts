@@ -360,11 +360,14 @@ export function parseUpdateCommand(text: string): UpdateCommand | null {
 export function updateCommandReply(
   text: string,
   origin: UpdateOrigin,
-  submit: SubmitUpdate,
+  submit?: SubmitUpdate,
   attestedChannel?: UpdateChannel,
 ): string | null {
   const command = parseUpdateCommand(text);
   if (command === null || authenticate(origin) === null) return null;
+  if (submit === undefined) {
+    return 'Su questa installazione puoi aggiornare Muffin dal terminale con `muffin update`.';
+  }
   if (command.kind === 'invalid') return 'Usa /update main oppure /update dev.';
   const channel = command.channel ?? attestedChannel;
   if (channel === undefined)

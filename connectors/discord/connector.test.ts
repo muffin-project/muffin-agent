@@ -122,7 +122,7 @@ describe('who is speaking', () => {
   });
 });
 
-function harness(over: { attachment?: { filename: string; content: string }; outline?: string; suspend?: boolean; inPausa?: boolean; submitUpdate?: SubmitUpdate } = {}) {
+function harness(over: { attachment?: { filename: string; content: string }; outline?: string; suspend?: boolean; inPausa?: boolean; submitUpdate?: SubmitUpdate; maintenanceCommands?: boolean } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-discord-connector-'));
   const sent: { channelId: string; text: string }[] = [];
   const delivered: [string, DeliveryState][] = [];
@@ -182,6 +182,7 @@ function harness(over: { attachment?: { filename: string; content: string }; out
     inbox: new DiscordInbox(new DatabaseCtor(':memory:')),
     api,
     submitUpdate: over.submitUpdate,
+    maintenanceCommands: over.maintenanceCommands,
     config: { token: 't', ownerUserId: OWNER },
     ...(over.inPausa === undefined ? {} : { pausa: { attiva: () => over.inPausa === true, metti: () => {}, togli: () => {} } }),
     vault: {
@@ -228,6 +229,18 @@ it('routes only the paired owner authored Discord DM update through one durable 
   } finally {
     db.close();
   }
+});
+
+it('explains unavailable maintenance to the paired Discord owner without a model turn', async () => {
+  const h = harness({ maintenanceCommands: true });
+  await deliver(h, [{
+    id: '60', channel_id: '42', channel_type: 1, author: { id: OWNER }, content: '/update',
+  }]);
+  expect(h.calls).toEqual([]);
+  expect(h.sent).toEqual([{
+    channelId: '42',
+    text: 'Su questa installazione puoi aggiornare Muffin dal terminale con `muffin update`.',
+  }]);
 });
 
 describe('handling a DM end to end', () => {

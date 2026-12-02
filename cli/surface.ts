@@ -1664,6 +1664,7 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     lane,
     inbox,
     api,
+    maintenanceCommands: true,
     submitUpdate: ctx.submitUpdate,
     vault: discordVault(runtime, vaultRoot),
     salute,

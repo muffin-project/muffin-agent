@@ -3470,8 +3470,7 @@ export class TelegramConnector {
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
     if (
       name === 'update' &&
-      incoming.authoredUpdateText !== undefined &&
-      this.deps.submitUpdate !== undefined
+      incoming.authoredUpdateText !== undefined
     ) {
       const ownerChat = this.currentOwnerChat();
       if (
