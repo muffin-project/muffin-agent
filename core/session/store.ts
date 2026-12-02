@@ -58,6 +58,17 @@ export type SessionMessage = {
    * (an old row) from `traceId` instead of guessing — see that module.
    */
   tier?: TrustTier;
+  /**
+   * The provider's opaque continuation for this answer — encrypted reasoning
+   * the model gets back with the answer on the next turn (ADR-0110, A10).
+   * Written verbatim, never summarised or redacted: an altered ciphertext is a
+   * provider 400. Only the provider that produced it reads it, and the chain
+   * drops it when another link serves the call. Absent on every older row.
+   */
+  providerMetadata?: {
+    reasoning?: { provider: string; details?: unknown; content?: unknown };
+    link?: string;
+  };
 };
 
 export type SessionRef = {

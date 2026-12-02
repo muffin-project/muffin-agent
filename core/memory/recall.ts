@@ -1,8 +1,8 @@
 import type { TrustTier } from '../policy/types.js';
 import { EmbedderUnavailable } from './embed.js';
-import { isRequestPredicate, type FactOrigin } from './schema.js';
-import { fence } from './spotlight.js';
 import type { Reranker } from './rerank.js';
+import { type FactOrigin, isRequestPredicate } from './schema.js';
+import { fence } from './spotlight.js';
 import type { Fact, MemoryStore } from './store.js';
 import type { VectorIndex } from './vectors.js';
 
@@ -167,7 +167,9 @@ export function normaliseDate(raw: string | undefined, edge: 'start' | 'end'): s
     // a date that silently became a different date is the failure this whole
     // function exists to prevent.
     if (parsed.toISOString().slice(0, 10) !== text) return undefined;
-    return edge === 'start' ? parsed.toISOString() : new Date(parsed.getTime() + 86_400_000 - 1).toISOString();
+    return edge === 'start'
+      ? parsed.toISOString()
+      : new Date(parsed.getTime() + 86_400_000 - 1).toISOString();
   }
 
   const full = new Date(text);
@@ -205,7 +207,11 @@ export function checkTemporalWindow(
   resolved: { asOf?: string | undefined; since?: string | undefined; until?: string | undefined },
   now: string = new Date().toISOString(),
 ): TemporalWindowError | null {
-  if (resolved.since !== undefined && resolved.until !== undefined && resolved.since > resolved.until) {
+  if (
+    resolved.since !== undefined &&
+    resolved.until !== undefined &&
+    resolved.since > resolved.until
+  ) {
     return 'empty-window';
   }
   if (resolved.asOf !== undefined && resolved.asOf !== EVERY_INSTANT && resolved.asOf > now) {
@@ -315,7 +321,53 @@ export type RecallOptions = {
    * cut sentence is invent the rest.
    */
   neighbours?: number;
+  /**
+   * Time budget for the semantic half and the rerank together (default
+   * `RECALL_BUDGET_MS`). `null` removes it: for a person who typed the command
+   * and is waiting on purpose (`muffin memory search`), not for a turn.
+   */
+  budgetMs?: number | null;
 };
+
+/**
+ * How long the *optional* halves of a recall may take, in total.
+ *
+ * Full text is a local SQLite query (1–6 ms measured on the owner's 78 MB
+ * database, 1.3k episodes) and always runs. The semantic half (a call to an
+ * embedder, up to 30 s on the wire) and the model rerank (a light-lane call)
+ * are quality on top of it — and they sit inside a tool call the whole turn is
+ * waiting on. Measured on the owner's traces (live-eval 2026-12-01 §3): 73
+ * `memory_search` calls, median 2 s, p90 12.7 s, max 149.6 s, and the slow ones
+ * are exactly the calls that started a light-lane request (34 with one: median
+ * 3.6 s, p90 22.6 s; 39 without: median 1.65 s, max 18 s). Past the budget the
+ * half is dropped, the result says so in `strategies`, and the answer is the
+ * full-text order — a worse answer, never no answer, never a blocked turn.
+ */
+export const RECALL_BUDGET_MS = 3_000;
+
+/** `ok: false` means the budget ran out first; the work may still be running and its outcome is ignored. */
+async function withinBudget<T>(
+  budgetMs: number,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<{ ok: true; value: T } | { ok: false }> {
+  const abort = new AbortController();
+  let timer: NodeJS.Timeout | undefined;
+  const expired = new Promise<{ ok: false }>((resolve) => {
+    timer = setTimeout(() => {
+      abort.abort('recall_budget');
+      resolve({ ok: false });
+    }, budgetMs);
+    timer.unref?.();
+  });
+  const running = work(abort.signal);
+  // The loser of the race must not surface as an unhandled rejection later.
+  running.catch(() => {});
+  try {
+    return await Promise.race([running.then((value) => ({ ok: true as const, value })), expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 export type RecallDeps = {
   store: MemoryStore;
@@ -489,7 +541,7 @@ function selectForExpansion(facts: Fact[]): Fact[] {
   return kept.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
 }
 
-import { RERANK_MIN_CANDIDATES } from './rerank.js';
+import { RERANK_MIN_CANDIDATES, type RerankOutcome } from './rerank.js';
 
 export async function recall(
   deps: RecallDeps,
@@ -500,12 +552,17 @@ export async function recall(
   const limit = options.limit ?? 8;
   const strategies: string[] = [];
   const gaps: RecallGap[] = [];
+  // One deadline over the optional, awaited halves (semantic search, rerank).
+  const budgetMs = options.budgetMs === undefined ? RECALL_BUDGET_MS : options.budgetMs;
+  const deadline = budgetMs === null ? Number.POSITIVE_INFINITY : Date.now() + budgetMs;
+  const budgetLeft = (): number => deadline - Date.now();
   const ranked = new Map<string, { item: RecallItem; score: number }>();
   // A moved instant is a different recall, and a reader of `strategies` has to
   // be able to tell that it happened — the same argument that puts
   // `vector-non-configurato` there rather than leaving it inferable.
   const when = options.asOf;
-  if (when !== undefined) strategies.push(when === EVERY_INSTANT ? 'storia' : `as-of(${when.slice(0, 10)})`);
+  if (when !== undefined)
+    strategies.push(when === EVERY_INSTANT ? 'storia' : `as-of(${when.slice(0, 10)})`);
   // Retired evidence is in scope for exactly the two modes that asked for the
   // past. Under the default instant — now — it stays out, which is what
   // `superseded_at` is for.
@@ -569,22 +626,26 @@ export async function recall(
     );
   }
   textHits.forEach((hit, rank) => {
-    fuse(`episode:${hit.id}`, {
-      kind: 'episode',
-      id: hit.id,
-      text: hit.content,
-      trustTier: hit.trustTier,
-      source: episodeSource(hit.id, hit.trustTier, hit.createdAt, hit.connector),
-      score: 0,
-      surface: hit.connector,
-      ...(hit.turnId === null ? {} : { turnId: hit.turnId }),
-      ...episodeOrigin(hit.id),
-      // Retired evidence comes back only when the past was asked for, and it
-      // arrives marked. An episode that was withdrawn or a vault note that has
-      // since been edited is still true of *then*, and false of now; handing it
-      // over unmarked is the failure that `superseded_at` was added to avoid.
-      ...(hit.supersededAt === null ? {} : { expired: true }),
-    }, rank);
+    fuse(
+      `episode:${hit.id}`,
+      {
+        kind: 'episode',
+        id: hit.id,
+        text: hit.content,
+        trustTier: hit.trustTier,
+        source: episodeSource(hit.id, hit.trustTier, hit.createdAt, hit.connector),
+        score: 0,
+        surface: hit.connector,
+        ...(hit.turnId === null ? {} : { turnId: hit.turnId }),
+        ...episodeOrigin(hit.id),
+        // Retired evidence comes back only when the past was asked for, and it
+        // arrives marked. An episode that was withdrawn or a vault note that has
+        // since been edited is still true of *then*, and false of now; handing it
+        // over unmarked is the failure that `superseded_at` was added to avoid.
+        ...(hit.supersededAt === null ? {} : { expired: true }),
+      },
+      rank,
+    );
   });
 
   // --- half two: meaning -----------------------------------------------------
@@ -602,7 +663,24 @@ export async function recall(
     let vectorHits: Awaited<ReturnType<NonNullable<typeof deps.vectors>['search']>>;
     let searchFallita = false;
     try {
-      vectorHits = await deps.vectors.search(tenantId, query, limit * 2);
+      if (budgetMs === null) {
+        vectorHits = await deps.vectors.search(tenantId, query, limit * 2);
+      } else {
+        const index = deps.vectors;
+        const bounded = await withinBudget(budgetLeft(), () =>
+          index.search(tenantId, query, limit * 2),
+        );
+        if (!bounded.ok) {
+          // Not a failure of the embedder and not a store fault: the half did not
+          // fit the budget. Say that, with the number, so it is never read as
+          // "Ollama is down".
+          searchFallita = true;
+          strategies.push(`vector-non-disponibile(budget di ${budgetMs}ms superato)`);
+          vectorHits = [];
+        } else {
+          vectorHits = bounded.value;
+        }
+      }
     } catch (error) {
       searchFallita = true;
       // A missing embedder degrades recall; it must never take the turn down,
@@ -618,7 +696,11 @@ export async function recall(
       // una forma che non puo' portare l'URL dell'embedder.
       strategies.push(
         `vector-non-disponibile(${
-          error instanceof EmbedderUnavailable ? error.causa : error instanceof Error ? error.name : 'errore'
+          error instanceof EmbedderUnavailable
+            ? error.causa
+            : error instanceof Error
+              ? error.name
+              : 'errore'
         })`,
       );
       vectorHits = [];
@@ -666,24 +748,30 @@ export async function recall(
           // default instant (`when === undefined`) leaves the gate above
           // unchanged, so an ordinary "now" turn pays for none of this.
           if (when !== undefined && when !== EVERY_INSTANT) {
-            const inForceThen = deps.store.factsAsOf(tenantId, fact.subjectId, when).some((f) => f.id === fact.id);
+            const inForceThen = deps.store
+              .factsAsOf(tenantId, fact.subjectId, when)
+              .some((f) => f.id === fact.id);
             if (!inForceThen) return;
           }
           const successor = successorOf(deps.store, tenantId, fact);
-          fuse(`fact:${fact.id}`, {
-            kind: 'fact',
-            id: fact.id,
-            text: hit.text,
-            trustTier: fact.trustTier,
-            source: describeTier(fact.trustTier, fact.recordedAt),
-            score: 0,
-            validFrom: fact.validFrom,
-            validTo: fact.validTo,
-            expired: fact.expiredAt !== null,
-            predicate: fact.predicate,
-            ...(fact.origin === 'inferred' ? { origin: fact.origin } : {}),
-            ...(successor ? { replacedBy: { id: successor.id, text: factText(successor) } } : {}),
-          }, rank);
+          fuse(
+            `fact:${fact.id}`,
+            {
+              kind: 'fact',
+              id: fact.id,
+              text: hit.text,
+              trustTier: fact.trustTier,
+              source: describeTier(fact.trustTier, fact.recordedAt),
+              score: 0,
+              validFrom: fact.validFrom,
+              validTo: fact.validTo,
+              expired: fact.expiredAt !== null,
+              predicate: fact.predicate,
+              ...(fact.origin === 'inferred' ? { origin: fact.origin } : {}),
+              ...(successor ? { replacedBy: { id: successor.id, text: factText(successor) } } : {}),
+            },
+            rank,
+          );
           return;
         }
         // Episode. Provenance carries `connector`/`supersededAt` for the same
@@ -705,18 +793,27 @@ export async function recall(
         if (options.surface !== undefined && connector !== options.surface) return;
         if (options.since !== undefined && provenance.createdAt < options.since) return;
         if (options.until !== undefined && provenance.createdAt > options.until) return;
-        fuse(`episode:${hit.sourceId}`, {
-          kind: 'episode',
-          id: hit.sourceId,
-          text: hit.text,
-          trustTier: provenance.trustTier,
-          source: episodeSource(hit.sourceId, provenance.trustTier, provenance.createdAt, connector),
-          score: 0,
-          surface: connector,
-          ...(provenance.turnId == null ? {} : { turnId: provenance.turnId }),
-          ...episodeOrigin(hit.sourceId),
-          ...(provenance.supersededAt == null ? {} : { expired: true }),
-        }, rank);
+        fuse(
+          `episode:${hit.sourceId}`,
+          {
+            kind: 'episode',
+            id: hit.sourceId,
+            text: hit.text,
+            trustTier: provenance.trustTier,
+            source: episodeSource(
+              hit.sourceId,
+              provenance.trustTier,
+              provenance.createdAt,
+              connector,
+            ),
+            score: 0,
+            surface: connector,
+            ...(provenance.turnId == null ? {} : { turnId: provenance.turnId }),
+            ...episodeOrigin(hit.sourceId),
+            ...(provenance.supersededAt == null ? {} : { expired: true }),
+          },
+          rank,
+        );
       } catch {
         // Questo hit non entra nel risultato — non l'intera metà semantica.
         // Il conteggio, non l'errore per riga: `strategies` è una linea di
@@ -779,23 +876,27 @@ export async function recall(
 
       selectForExpansion(facts).forEach((fact, rank) => {
         const successor = successorOf(deps.store, tenantId, fact);
-        fuse(`fact:${fact.id}`, {
-          kind: 'fact',
-          id: fact.id,
-          text: factText(fact),
-          trustTier: fact.trustTier,
-          source: describeTier(fact.trustTier, fact.recordedAt),
-          score: 0,
-          validFrom: fact.validFrom,
-          validTo: fact.validTo,
-          // `activeFacts` never returns a retired fact, so this reads false
-          // there regardless; the other two selectors can, which is the mark
-          // the history mode exists to show.
-          expired: fact.expiredAt !== null,
-          ...(successor ? { replacedBy: { id: successor.id, text: factText(successor) } } : {}),
-          origin: fact.origin,
-          predicate: fact.predicate,
-        }, rank);
+        fuse(
+          `fact:${fact.id}`,
+          {
+            kind: 'fact',
+            id: fact.id,
+            text: factText(fact),
+            trustTier: fact.trustTier,
+            source: describeTier(fact.trustTier, fact.recordedAt),
+            score: 0,
+            validFrom: fact.validFrom,
+            validTo: fact.validTo,
+            // `activeFacts` never returns a retired fact, so this reads false
+            // there regardless; the other two selectors can, which is the mark
+            // the history mode exists to show.
+            expired: fact.expiredAt !== null,
+            ...(successor ? { replacedBy: { id: successor.id, text: factText(successor) } } : {}),
+            origin: fact.origin,
+            predicate: fact.predicate,
+          },
+          rank,
+        );
       });
     }
   }
@@ -823,14 +924,39 @@ export async function recall(
      * E anche la riga che toglie un episodio escluso dagli **anchor** del
      * vicinato: gli anchor si scelgono da `kept`, cioe da qui in giu.
      */
-    .filter((item) => !(item.kind === 'episode' && item.turnId !== undefined && esclusiSet.has(item.turnId)));
+    .filter(
+      (item) =>
+        !(item.kind === 'episode' && item.turnId !== undefined && esclusiSet.has(item.turnId)),
+    );
 
   // Rerank over a wider slice than we will keep: reordering the same eight
   // items it was already going to return buys nothing.
   let kept: RecallItem[];
   let rerankUsage: RecallResult['rerankUsage'];
   if (deps.reranker && fused.length >= RERANK_MIN_CANDIDATES) {
-    const outcome = await deps.reranker.rerank(query, fused.slice(0, limit * 5), limit, options.jobId);
+    const candidates = fused.slice(0, limit * 5);
+    const reranker = deps.reranker;
+    let outcome: RerankOutcome;
+    if (budgetMs === null) {
+      outcome = await reranker.rerank(query, candidates, limit, options.jobId);
+    } else if (budgetLeft() <= 0) {
+      outcome = {
+        items: candidates.slice(0, limit),
+        reordered: false,
+        why: `budget di ${budgetMs}ms già esaurito`,
+      };
+    } else {
+      const bounded = await withinBudget(budgetLeft(), (signal) =>
+        reranker.rerank(query, candidates, limit, options.jobId, signal),
+      );
+      outcome = bounded.ok
+        ? bounded.value
+        : {
+            items: candidates.slice(0, limit),
+            reordered: false,
+            why: `budget di ${budgetMs}ms superato, ordine del testo`,
+          };
+    }
     kept = outcome.items;
     // `strategies` promette di nominare «le metà che hanno davvero girato», e
     // qui diceva il falso: la riga finiva nell'elenco anche quando il rerank
@@ -876,7 +1002,13 @@ export async function recall(
     // `MAX_NEIGHBOUR_ANCHORS`.
     const anchors = kept.filter((item) => item.kind === 'episode').slice(0, MAX_NEIGHBOUR_ANCHORS);
     for (const anchor of anchors) {
-      for (const near of deps.store.episodeNeighbourhood(tenantId, anchor.id, k, includeSuperseded, escludi)) {
+      for (const near of deps.store.episodeNeighbourhood(
+        tenantId,
+        anchor.id,
+        k,
+        includeSuperseded,
+        escludi,
+      )) {
         const key = `episode:${near.id}`;
         if (already.has(key) || near.id === options.excludeEpisodeId) continue;
         already.add(key);
@@ -979,7 +1111,9 @@ function factText(fact: Fact): string {
  * dedup bookkeeping as a change of mind.
  */
 function successorOf(store: MemoryStore, tenantId: string, fact: Fact): Fact | null {
-  return fact.supersededBy !== null && fact.validTo !== null ? store.factById(tenantId, fact.supersededBy) : null;
+  return fact.supersededBy !== null && fact.validTo !== null
+    ? store.factById(tenantId, fact.supersededBy)
+    : null;
 }
 
 /**
@@ -989,7 +1123,8 @@ function successorOf(store: MemoryStore, tenantId: string, fact: Fact): Fact | n
  * only works if the boundary is unambiguous.
  */
 export function renderForPrompt(result: RecallResult): string {
-  if (result.items.length === 0 && result.gaps.length === 0 && result.pinnedOverflow === 0) return '';
+  if (result.items.length === 0 && result.gaps.length === 0 && result.pinnedOverflow === 0)
+    return '';
   const lines = result.items.map(
     (item) =>
       `- [${item.source}${temporalLabel(item)}` +
@@ -1040,11 +1175,20 @@ export function renderForPrompt(result: RecallResult): string {
 
 /** The taint the turn inherits from what was recalled: the maximum, always. */
 export function recallTaint(result: RecallResult): TrustTier {
-  return result.items.reduce<TrustTier>((max, item) => (item.trustTier > max ? item.trustTier : max), 0);
+  return result.items.reduce<TrustTier>(
+    (max, item) => (item.trustTier > max ? item.trustTier : max),
+    0,
+  );
 }
 
 function tierSpeaker(tier: TrustTier): string {
-  return tier === 0 ? 'tu' : tier === 1 ? 'contatto noto' : tier === 2 ? 'gruppo/sconosciuto' : 'web o tool esterno';
+  return tier === 0
+    ? 'tu'
+    : tier === 1
+      ? 'contatto noto'
+      : tier === 2
+        ? 'gruppo/sconosciuto'
+        : 'web o tool esterno';
 }
 
 function describeSource(who: string, when: string, surface?: string): string {
@@ -1060,7 +1204,12 @@ function describeSource(who: string, when: string, surface?: string): string {
  * built to preserve. Unknown role fails closed: absence of attribution can
  * never be promoted to owner speech.
  */
-function describeEpisodeSource(role: EpisodeRole | null, tier: TrustTier, when: string, surface?: string): string {
+function describeEpisodeSource(
+  role: EpisodeRole | null,
+  tier: TrustTier,
+  when: string,
+  surface?: string,
+): string {
   const who =
     role === 'agent'
       ? 'Muffin'
@@ -1092,7 +1241,9 @@ function describeTier(tier: TrustTier, when: string, surface?: string): string {
 function temporalLabel(item: RecallItem): string {
   const parts: string[] = [];
   if (item.validFrom || item.validTo) {
-    parts.push(`valido ${item.validFrom?.slice(0, 10) ?? '?'} → ${item.validTo?.slice(0, 10) ?? 'oggi'}`);
+    parts.push(
+      `valido ${item.validFrom?.slice(0, 10) ?? '?'} → ${item.validTo?.slice(0, 10) ?? 'oggi'}`,
+    );
   }
   // A request-type fact (`asked_to`, `asks_to`, `asks_for`, …) reaching this
   // function did not come from the model's own extraction of *this* turn —
@@ -1125,14 +1276,16 @@ function temporalLabel(item: RecallItem): string {
     // changed under them, which the old text was still true of when it was
     // recorded, so only a fact makes this distinction.
     parts.push(
-      item.kind === 'fact' && !item.validTo ? 'riga ritirata (duplicato)' : 'non più attuale — era vero prima',
+      item.kind === 'fact' && !item.validTo
+        ? 'riga ritirata (duplicato)'
+        : 'non più attuale — era vero prima',
     );
   }
   if (item.undone) {
     // D11: marcato, non escluso — la stessa scelta di `expired` sopra, e per
     // la stessa ragione. Il testo resta quello che l'agente ha detto davvero;
     // solo la lettura "questo è ancora sul disco" smette di essere implicita.
-    parts.push('disfatto con muffin undo — i file che descrive sono tornati com\'erano prima');
+    parts.push("disfatto con muffin undo — i file che descrive sono tornati com'erano prima");
   }
   return parts.length === 0 ? '' : `, ${parts.join(', ')}`;
 }

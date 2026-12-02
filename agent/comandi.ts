@@ -76,6 +76,12 @@ export type ContestoComandi = {
   onConfig?: (next: Config) => void;
   profilo: { name: string; thinking: Thinking };
   onThinking?: (t: Thinking) => void;
+  /**
+   * `/stato`: cosa sta facendo Muffin adesso (ADR-0118). Iniettato, come `model`:
+   * chi ha il database in mano lo costruisce (`core/activity`), qui arriva solo
+   * il testo. Assente dove non c'è un database da leggere.
+   */
+  attivita?: (() => string) | undefined;
   budget: {
     status: () => { monthUsd: number; monthlyCapUsd: number; exhausted: boolean };
     tenantTodayUsd: (t: string) => number;
@@ -116,6 +122,7 @@ export const COMANDI: readonly { nome: string; aiuto: string; soloTerminale?: bo
   },
   { nome: 'config', aiuto: 'set <chiave> <valore> — solo le poche manopole scrivibili da qui' },
   { nome: 'debug', aiuto: 'giri, token e millisecondi: on | off (da solo, inverte)' },
+  { nome: 'stato', aiuto: 'cosa sta facendo Muffin adesso: turni, attese, job e conferme aperte' },
   { nome: 'stop', aiuto: 'interrompe il turno in corso; quelli in coda restano' },
   { nome: 'steer', aiuto: '<testo> — corregge il turno in corso, al prossimo passo' },
   { nome: 'pause', aiuto: 'ferma job e turni in coda finché non riprendi' },
@@ -270,6 +277,9 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
             : ''),
       };
     }
+
+    case 'stato':
+      return { testo: ctx.attivita?.() ?? 'qui non so leggere cosa sta succedendo.' };
 
     case 'spend': {
       const s = ctx.budget.status();

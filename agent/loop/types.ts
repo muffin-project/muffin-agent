@@ -1,6 +1,7 @@
 import type { ApprovalStore } from '../../core/approvals/store.js';
 import type { ShadowJudge } from '../../core/judgment/shadow.js';
 import type { RecallDeps } from '../../core/memory/recall.js';
+import type { RecentEventsLimits, SignalAnnotator } from '../../core/memory/recent-events.js';
 import type { MemoryStore } from '../../core/memory/store.js';
 import type {
   CapabilityDecl,
@@ -112,6 +113,11 @@ export type ToolContext = {
    * percorso. Non chiude la finestra per magia — la rende una finestra sola.
    */
   effectPath?: string;
+  /**
+   * Come `effectPath`, per un tool che tocca **più file** in una chiamata
+   * (`resolveEffectPaths`): tutti i percorsi già risolti e fotografati.
+   */
+  effectPaths?: readonly string[];
   /** Canonical scope of an exact deferred approval being applied. */
   approvedScope?: string;
   /**
@@ -189,6 +195,25 @@ export const TOOL_RESULT_BUDGET_CHARS = 60_000;
  * mechanism for reaching further back — that is what it is for.
  */
 export const MAX_HISTORY_TURNS = 40;
+
+/**
+ * The window is cut in steps, not by one message per turn.
+ *
+ * Providers cache a prefix, and the history is part of it: "Never modify
+ * earlier messages — only append new ones. Any edit, removal, or reorder breaks
+ * the cache from that point onward" (xAI), "Summarization, compaction, or
+ * context truncation can change the prefix and reset cache reuse" (OpenAI).
+ * A sliding window that drops the two oldest messages after every exchange
+ * moves the first message of the request every turn, so once the window is
+ * full no turn can reuse anything past the system prompt (measured: fixture
+ * C of the 2026-12-01 live eval, prefix 73% → only tools+system).
+ *
+ * Past `MAX_HISTORY_TURNS` the oldest `HISTORY_CUT_STEP` messages go at once,
+ * then nothing moves for `HISTORY_CUT_STEP` more messages. The window therefore
+ * holds between `MAX_HISTORY_TURNS - HISTORY_CUT_STEP + 1` and
+ * `MAX_HISTORY_TURNS` messages; recall covers what fell off, as before.
+ */
+export const HISTORY_CUT_STEP = 20;
 
 /**
  * Re-attempts for a failure of the *transport* — 429, 502, a reset socket.
@@ -533,6 +558,13 @@ export type RegisteredTool = {
    * nessun undo (vedi il paragrafo sopra). `fs.ts` lo ignora, come faceva.
    */
   resolveEffectPath?: (args: Record<string, unknown>, ctx: ToolContext) => string;
+  /**
+   * Come `resolveEffectPath`, per una chiamata che tocca più file (`apply_patch`:
+   * creare, cambiare, spostare, togliere). Il loop fotografa **ogni** percorso
+   * prima di eseguire; se uno non si può fotografare, la chiamata non parte.
+   * Ha la precedenza su `resolveEffectPath`.
+   */
+  resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };
@@ -640,6 +672,14 @@ export type LoopDeps = {
    * verso del degrado è perdere dati di calibrazione, non sicurezza.
    */
   judgment?: ShadowJudge | undefined;
+  /**
+   * Segnali tipizzati sugli eventi recenti importanti, per le routine che
+   * parlano all'owner (`agent/loop/routine-context.ts`). Opzionale e spento
+   * per assenza: senza, il blocco degli eventi esce comunque, senza stime.
+   */
+  eventSignals?: SignalAnnotator | undefined;
+  /** Dimensione del blocco degli eventi recenti (`recentEvents` della configurazione). */
+  recentEvents?: RecentEventsLimits | undefined;
   /**
    * Bills a model call and returns what it cost. Absent in tests; absent in
    * production means the caps are decorative, which is why `doctor` reports it.

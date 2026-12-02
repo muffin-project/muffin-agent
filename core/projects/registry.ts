@@ -1,0 +1,270 @@
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { z } from 'zod';
+import { isSameOrNestedPath, realishPath } from '../config/workspace.js';
+
+/**
+ * Il registro dei progetti concessi (ADR-0117, D-2/D-3/D-4/D-5).
+ *
+ * Un progetto è una cartella che l'owner ha detto a Muffin di poter leggere o
+ * modificare. **Lo scrive solo l'owner** — `muffin progetto aggiungi` dalla CLI
+ * (ADR-0070: le impostazioni si cambiano da un comando, non dal modello) — e lo
+ * legge a ogni chiamata il confine dei tool file (`FsScope.roots`), così una
+ * revoca vale **dal comando successivo**, senza riavviare il gateway.
+ *
+ * Il file sta nella casa di Muffin (`~/.muffin/projects.json`), che nessun turno
+ * può scrivere (ADR-0059): né il modello né una pagina web possono concedersi un
+ * progetto. `exec`, `net` e `git` sono nello schema già da F1 — la loro
+ * applicazione arriva con F3 (esecuzione), F4 (rete), F7/F10 (git) — così un
+ * grant scritto oggi non cambia forma domani; finché non c'è l'applicazione, **non
+ * concedono niente** e il comando lo dice.
+ */
+
+export const PROJECTS_FILE = 'projects.json';
+
+const ProjectSchema = z
+  .object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/),
+    /** Cartella reale (symlink risolti) al momento della concessione. */
+    path: z.string().min(1),
+    access: z.enum(['read', 'write']),
+    exec: z.enum(['none', 'sandboxed']).default('none'),
+    net: z.array(z.string().min(1)).default([]),
+    git: z.enum(['none', 'local', 'publish']).default('none'),
+    origin: z.enum(['owner_cli', 'owner_telegram', 'approved_request']),
+    grantedAt: z.string(),
+    revokedAt: z.string().optional(),
+  })
+  .strict();
+
+const FileSchema = z
+  .object({ schemaVersion: z.literal(1), projects: z.array(ProjectSchema) })
+  .strict();
+
+export type Project = z.infer<typeof ProjectSchema>;
+export type ProjectInput = {
+  path: string;
+  access: 'read' | 'write';
+  name?: string;
+  exec?: Project['exec'];
+  net?: readonly string[];
+  git?: Project['git'];
+  origin?: Project['origin'];
+};
+
+/** Una radice che `FsScope` può usare oltre al workspace. */
+export type ScopeRoot = { path: string; access: 'read' | 'write'; id: string };
+
+export class ProjectError extends Error {
+  constructor(
+    message: string,
+    readonly remedy?: string,
+  ) {
+    super(message);
+    this.name = 'ProjectError';
+  }
+}
+
+/** Cartelle di sistema: mai concedibili in scrittura, e mai come radice. */
+const SYSTEM_DIRS = [
+  '/',
+  '/bin',
+  '/sbin',
+  '/usr',
+  '/etc',
+  '/var',
+  '/opt',
+  '/lib',
+  '/lib64',
+  '/boot',
+  '/dev',
+  '/proc',
+  '/sys',
+  '/System',
+  '/Library',
+  '/Applications',
+  '/private',
+];
+
+function slug(name: string): string {
+  const s = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 40);
+  return s === '' ? 'progetto' : s;
+}
+
+export class ProjectRegistry {
+  private cache: { key: string; projects: Project[] } | undefined;
+
+  constructor(
+    /** `<home>/projects.json`. */
+    private readonly file: string,
+    /** La casa di Muffin: mai concedibile, mai leggibile da un grant. */
+    private readonly muffinHome: string,
+    /** La home dell'utente (iniettabile per i test). */
+    private readonly userHome: string = homedir(),
+  ) {}
+
+  static forHome(muffinHome: string, userHome?: string): ProjectRegistry {
+    return new ProjectRegistry(join(muffinHome, PROJECTS_FILE), muffinHome, userHome);
+  }
+
+  /** Tutti i grant, anche revocati (storico). Un file illeggibile = nessun grant. */
+  all(): Project[] {
+    let key: string;
+    try {
+      const st = statSync(this.file);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return [];
+    }
+    if (this.cache?.key === key) return this.cache.projects;
+    let projects: Project[] = [];
+    try {
+      const parsed = FileSchema.safeParse(JSON.parse(readFileSync(this.file, 'utf8')));
+      // Fail-closed: un file corrotto o scritto da altri non concede niente.
+      if (parsed.success) projects = parsed.data.projects;
+    } catch {
+      projects = [];
+    }
+    this.cache = { key, projects };
+    return projects;
+  }
+
+  /** I grant vivi: non revocati e con la cartella ancora lì. */
+  active(): Project[] {
+    return this.all().filter((p) => p.revokedAt === undefined && existsSync(p.path));
+  }
+
+  /**
+   * Le radici per `FsScope`, **riconvalidate a ogni chiamata**: il path concesso
+   * deve ancora risolvere dentro se stesso (un symlink sostituito alla cartella
+   * dopo la concessione non allarga il grant) e non toccare la casa di Muffin per
+   * un grant di scrittura.
+   */
+  scopeRoots(): ScopeRoot[] {
+    const out: ScopeRoot[] = [];
+    for (const p of this.active()) {
+      if (realishPath(p.path) !== p.path) continue;
+      if (p.access === 'write' && isSameOrNestedPath(this.muffinHome, p.path)) continue;
+      out.push({ path: p.path, access: p.access, id: p.id });
+    }
+    return out;
+  }
+
+  /** Cartelle da non leggere mai attraverso un grant: la casa di Muffin. */
+  hardDeny(): string[] {
+    return [this.muffinHome];
+  }
+
+  add(input: ProjectInput): Project {
+    const raw = input.path.startsWith('~') ? join(this.userHome, input.path.slice(1)) : input.path;
+    if (!isAbsolute(raw) && !raw.startsWith('.')) {
+      throw new ProjectError(`percorso non valido: ${input.path}`);
+    }
+    const requested = resolve(raw);
+    if (!existsSync(requested) || !statSync(requested).isDirectory()) {
+      throw new ProjectError(
+        `${requested} non esiste, o non è una cartella.`,
+        'indica una cartella che c’è già',
+      );
+    }
+    const path = realishPath(requested);
+    const isHome = path === realishPath(this.userHome);
+
+    if (SYSTEM_DIRS.includes(path)) {
+      throw new ProjectError(`${path} è una cartella di sistema: non si concede.`);
+    }
+    if (isSameOrNestedPath(path, this.muffinHome)) {
+      throw new ProjectError(
+        `${path} è dentro l’installazione di Muffin (${this.muffinHome}): non è un progetto.`,
+        'dentro ~/.muffin ci sono memoria, sessioni e il sigillo',
+      );
+    }
+    if (input.access === 'write') {
+      if (isHome) {
+        throw new ProjectError(
+          'la home intera non si concede in scrittura: Muffin scrive solo nei progetti.',
+          'concedi la cartella del progetto, oppure la home in sola lettura (--lettura)',
+        );
+      }
+      if (isSameOrNestedPath(this.muffinHome, path)) {
+        throw new ProjectError(
+          `${path} contiene l’installazione di Muffin: non si concede in scrittura.`,
+        );
+      }
+    }
+    const domini = (input.net ?? []).map((d) => d.trim().toLowerCase()).filter((d) => d !== '');
+    for (const d of domini) {
+      if (!/^(\*\.)?[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(d) || d === '*') {
+        throw new ProjectError(
+          `dominio non valido: ${d}`,
+          'un nome di host, per esempio registry.npmjs.org',
+        );
+      }
+    }
+
+    const existing = this.all();
+    const vivo = existing.find((p) => p.revokedAt === undefined && p.path === path);
+    const now = new Date().toISOString();
+    const base = slug(input.name ?? (isHome ? 'home' : basename(path)));
+    let id = base;
+    for (let n = 2; existing.some((p) => p.id === id); n++) id = `${base}-${n}`;
+    const project: Project = {
+      id: vivo?.id ?? id,
+      path,
+      access: input.access,
+      exec: input.exec ?? 'none',
+      net: domini,
+      git: input.git ?? 'none',
+      origin: input.origin ?? 'owner_cli',
+      grantedAt: now,
+    };
+    // Una nuova concessione sulla stessa cartella sostituisce quella viva.
+    this.write([...existing.filter((p) => p !== vivo), project]);
+    return project;
+  }
+
+  /** Revoca per id o per nome cartella. Torna il grant revocato. */
+  revoke(idOrName: string): Project {
+    const existing = this.all();
+    const target = existing.find(
+      (p) => p.revokedAt === undefined && (p.id === idOrName || p.id === slug(idOrName)),
+    );
+    if (target === undefined) {
+      throw new ProjectError(
+        `nessun progetto concesso chiamato «${idOrName}».`,
+        '`muffin progetto` mostra la lista',
+      );
+    }
+    const revoked = { ...target, revokedAt: new Date().toISOString() };
+    this.write(existing.map((p) => (p === target ? revoked : p)));
+    return revoked;
+  }
+
+  private write(projects: Project[]): void {
+    mkdirSync(dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${JSON.stringify({ schemaVersion: 1, projects }, null, 2)}\n`, {
+      mode: 0o600,
+    });
+    renameSync(tmp, this.file);
+    try {
+      chmodSync(this.file, 0o600);
+    } catch {
+      // best effort
+    }
+    this.cache = undefined;
+  }
+}

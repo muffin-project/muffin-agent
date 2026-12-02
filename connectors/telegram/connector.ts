@@ -195,6 +195,11 @@ export type TelegramConfig = {
 export type ConnectorDeps = {
   loop: LoopDeps;
   /**
+   * Which messages ring the phone, read **at each send** so `/config set`
+   * takes effect without a restart (ADR-0118, U5). Absent means `important`.
+   */
+  notifications?: (() => 'important' | 'all' | undefined) | undefined;
+  /**
    * La ModelLane dell'execution owner di questo processo (#533), girata a
    * `runWork`: un turno in arrivo la prende prima di chiamare il modello,
    * sulla stessa istanza di scheduler, lane dei risvegli e turni inoltrati
@@ -1351,8 +1356,18 @@ export class TelegramConnector {
           this.canSendInterim(current, address.chatId)
         );
       },
+      // A conversational preamble is not the answer: no sound (ADR-0118, U5).
+      this.quiet(),
     );
   };
+
+  /**
+   * `important` (default) sends what is not the answer itself without sound;
+   * `all` keeps the platform default for every message.
+   */
+  private quiet(): boolean {
+    return (this.deps.notifications?.() ?? 'important') !== 'all';
+  }
 
   private questionText(question: { id: string; question: string }): string {
     // Telegram includes the original bot message on a native reply. The
@@ -3033,6 +3048,8 @@ export class TelegramConnector {
           chatId: incoming.chatId,
           replyTo: incoming.messageId,
           ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
+          // A queue/pause confirmation is not the answer: no sound (ADR-0118, U5).
+          ...(this.quiet() ? { silent: true } : {}),
         },
         presentationOfHtml(escapeHtml(testo)),
       );
