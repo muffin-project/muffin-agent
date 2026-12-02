@@ -58,6 +58,38 @@ const args = (repo: string, extra: Record<string, unknown> = {}) => ({
 });
 
 type Call = { file: string; args: string[] };
+function pullFacts(repo: string, extra: Record<string, unknown> = {}) {
+  return {
+    url: 'https://github.com/owner/repo/pull/7',
+    headRefName: 'feat/x',
+    headRefOid: git(repo, 'rev-parse', 'HEAD'),
+    headRepository: { name: 'repo' },
+    headRepositoryOwner: { login: 'owner' },
+    isCrossRepository: false,
+    baseRefName: 'main',
+    title: 'Aggiunge f0',
+    body: 'Perché serve.',
+    state: 'OPEN',
+    isDraft: true,
+    ...extra,
+  };
+}
+
+function repositoryFacts(
+  defaultBranch = 'main',
+  branchProtectionRule: { id: string } | null = null,
+) {
+  return {
+    data: {
+      repository: {
+        nameWithOwner: 'owner/repo',
+        defaultBranchRef: { name: defaultBranch },
+        ref: { branchProtectionRule },
+      },
+    },
+  };
+}
+
 function fakeRunner(
   repo: string,
   over: Partial<Record<string, { code: number; stdout?: string; stderr?: string }>> = {},
@@ -76,11 +108,14 @@ function fakeRunner(
     const o = over[key];
     if (o) return { code: o.code, stdout: o.stdout ?? '', stderr: o.stderr ?? '' };
     if (key === 'gh auth') return { code: 0, stdout: '', stderr: '' };
+    if (key === 'gh api graphql')
+      return { code: 0, stdout: JSON.stringify(repositoryFacts()), stderr: '' };
+    if (key === 'gh api --hostname') return { code: 0, stdout: '[]', stderr: '' };
     if (key === 'ls-remote') {
       const base = git(repo, 'rev-parse', 'refs/remotes/origin/main');
       return { code: 0, stdout: `${base}\trefs/heads/main\n`, stderr: '' };
     }
-    if (key === 'gh pr list') return { code: 0, stdout: '\n', stderr: '' };
+    if (key === 'gh pr list') return { code: 0, stdout: '[]', stderr: '' };
     if (key === 'push') return { code: 0, stdout: '', stderr: '' };
     if (key === 'gh pr create') {
       return { code: 0, stdout: 'https://github.com/owner/repo/pull/7\n', stderr: '' };
@@ -88,14 +123,7 @@ function fakeRunner(
     if (key === 'gh pr view') {
       return {
         code: 0,
-        stdout: JSON.stringify({
-          url: 'https://github.com/owner/repo/pull/7',
-          headRefName: 'feat/x',
-          headRefOid: git(repo, 'rev-parse', 'HEAD'),
-          baseRefName: 'main',
-          state: 'OPEN',
-          isDraft: true,
-        }),
+        stdout: JSON.stringify(pullFacts(repo)),
         stderr: '',
       };
     }
@@ -104,8 +132,12 @@ function fakeRunner(
   return { calls, runner };
 }
 
-function approvedContext(repo: string, registry: ProjectRegistry) {
-  return toolContext({ approvedScope: planPublish(registry, args(repo)).scope });
+function approvedContext(
+  repo: string,
+  registry: ProjectRegistry,
+  extra: Record<string, unknown> = {},
+) {
+  return toolContext({ approvedScope: planPublish(registry, args(repo, extra)).scope });
 }
 
 describe('git_publish: cosa si pubblica, e cosa mai', () => {
@@ -254,6 +286,8 @@ describe("git_publish: l'esecuzione", () => {
     expect(r.content).toContain('verificata su GitHub');
     expect(calls.map((c) => `${c.file} ${c.args[0]} ${c.args[1] ?? ''}`.trim())).toEqual([
       'gh auth status',
+      'gh api graphql',
+      'gh api --hostname',
       'gh pr list',
       'git ls-remote --exit-code',
       'git --no-replace-objects -c',
@@ -270,6 +304,8 @@ describe("git_publish: l'esecuzione", () => {
     expect(create?.args).toContain('--draft');
     expect(create?.args).toContain('--head');
     expect(create?.args).toContain('github.com/owner/repo');
+    const rulesRead = calls.find((c) => c.file === 'gh' && c.args[1] === '--hostname');
+    expect(rulesRead?.args).toContain('repos/owner/repo/rules/branches/feat%2Fx');
   });
 
   it('refuses if the remote no longer confirms the approved base', async () => {
@@ -346,7 +382,12 @@ describe("git_publish: l'esecuzione", () => {
   it("PR già aperta per il branch: aggiorna il push e non ne apre un'altra", async () => {
     const w = world();
     const { calls, runner } = fakeRunner(w.repo, {
-      'gh pr list': { code: 0, stdout: 'https://github.com/owner/repo/pull/7\n' },
+      'gh pr list': {
+        code: 0,
+        stdout: JSON.stringify([
+          pullFacts(w.repo, { headRefOid: git(w.repo, 'rev-parse', 'HEAD~1') }),
+        ]),
+      },
     });
     const r = await makeGitPublishTool(w.registry, runner).handler(
       args(w.repo),
@@ -354,6 +395,82 @@ describe("git_publish: l'esecuzione", () => {
     );
     expect(r.content).toContain('già aperta');
     expect(calls.some((c) => c.args[0] === 'pr' && c.args[1] === 'create')).toBe(false);
+  });
+
+  it.each([
+    { baseRefName: 'other-base' },
+    { title: 'another title' },
+    { body: 'another body' },
+    { isDraft: false },
+    { state: 'CLOSED' },
+    { headRepository: { name: 'fork' } },
+    { headRepositoryOwner: { login: 'other-owner' } },
+    { isCrossRepository: true },
+    { url: 'https://github.com/other-owner/repo/pull/7' },
+  ])('refuses mismatched open PR metadata before writing: %j', async (extra) => {
+    const w = world();
+    const { calls, runner } = fakeRunner(w.repo, {
+      'gh pr list': { code: 0, stdout: JSON.stringify([pullFacts(w.repo, extra)]) },
+    });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('diversi dalla card');
+    expect(calls.some((call) => call.args.includes('push') || call.args.includes('create'))).toBe(
+      false,
+    );
+  });
+
+  it.each([
+    { code: 1, stdout: '[]' },
+    { code: 0, stdout: '' },
+    { code: 0, stdout: '[{},{}]' },
+  ])('refuses an unverifiable open PR lookup before writing: %j', async (lookup) => {
+    const w = world();
+    const { calls, runner } = fakeRunner(w.repo, { 'gh pr list': lookup });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('determinare una sola PR aperta');
+    expect(calls.some((call) => call.args.includes('push') || call.args.includes('create'))).toBe(
+      false,
+    );
+  });
+
+  it('refuses a nonstandard remote default branch as the push destination', async () => {
+    const w = world({ branch: 'integration' });
+    const { calls, runner } = fakeRunner(w.repo, {
+      'gh api graphql': { code: 0, stdout: JSON.stringify(repositoryFacts('integration')) },
+    });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo, { base: 'main' }),
+      approvedContext(w.repo, w.registry, { base: 'main' }),
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('predefinito o protetto');
+    expect(calls.some((call) => call.file === 'git')).toBe(false);
+  });
+
+  it.each([
+    {
+      'gh api graphql': { code: 0, stdout: JSON.stringify(repositoryFacts('main', { id: 'BPR' })) },
+    },
+    { 'gh api --hostname': { code: 0, stdout: JSON.stringify([{ type: 'creation' }]) } },
+    { 'gh api --hostname': { code: 1, stdout: '' } },
+    { 'gh api graphql': { code: 1, stdout: '' } },
+  ])('refuses protected targets and unavailable protection evidence: %j', async (over) => {
+    const w = world();
+    const { calls, runner } = fakeRunner(w.repo, over);
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
+    expect(r.isError).toBe(true);
+    expect(calls.some((call) => call.file === 'git')).toBe(false);
   });
 
   it('se GitHub non conferma branch e base, non dice «aperta»', async () => {
@@ -377,18 +494,30 @@ describe("git_publish: l'esecuzione", () => {
     const { runner } = fakeRunner(w.repo, {
       'gh pr view': {
         code: 0,
-        stdout: JSON.stringify({
-          url: 'https://github.com/owner/repo/pull/7',
-          headRefName: 'feat/x',
-          headRefOid: 'a'.repeat(40),
-          baseRefName: 'main',
-        }),
+        stdout: JSON.stringify(pullFacts(w.repo, { headRefOid: 'a'.repeat(40) })),
       },
     });
     const r = await makeGitPublishTool(w.registry, runner).handler(
       args(w.repo),
       approvedContext(w.repo, w.registry),
     );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('Non darla per aperta');
+  });
+
+  it('requires exact PR metadata at readback even after a successful creation', async () => {
+    const w = world();
+    const { calls, runner } = fakeRunner(w.repo, {
+      'gh pr view': {
+        code: 0,
+        stdout: JSON.stringify(pullFacts(w.repo, { title: 'changed on GitHub' })),
+      },
+    });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
+    expect(calls.some((call) => call.args.includes('create'))).toBe(true);
     expect(r.isError).toBe(true);
     expect(r.content).toContain('Non darla per aperta');
   });

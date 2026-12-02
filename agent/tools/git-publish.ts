@@ -253,6 +253,7 @@ export type PublishPlan = {
   repo: string;
   branch: string;
   base: string;
+  defaultBase: boolean;
   baseHead: string;
   head: string;
   remoteUrl: string;
@@ -450,6 +451,7 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
     repo,
     branch,
     base,
+    defaultBase: a.base === undefined,
     baseHead,
     head,
     remoteUrl: url,
@@ -492,6 +494,70 @@ function safeRead(path: string): string {
 const ghFailure = (r: { stderr: string; stdout: string }) =>
   scrub(`${r.stderr}\n${r.stdout}`).trim().slice(0, 400);
 
+const pullFields =
+  'url,headRefName,headRefOid,headRepository,headRepositoryOwner,isCrossRepository,baseRefName,title,body,state,isDraft';
+const pullFactsSchema = z.object({
+  url: z.string(),
+  headRefName: z.string(),
+  headRefOid: z.string(),
+  headRepository: z.object({ name: z.string() }),
+  headRepositoryOwner: z.object({ login: z.string() }),
+  isCrossRepository: z.boolean(),
+  baseRefName: z.string(),
+  title: z.string(),
+  body: z.string(),
+  state: z.string(),
+  isDraft: z.boolean(),
+});
+const repositoryFactsSchema = z.object({
+  data: z.object({
+    repository: z.object({
+      nameWithOwner: z.string(),
+      defaultBranchRef: z.object({ name: z.string() }),
+      ref: z.object({ branchProtectionRule: z.object({ id: z.string() }).nullable() }).nullable(),
+    }),
+  }),
+});
+const branchRulesSchema = z.array(z.object({ type: z.string() }));
+const branchProtectionQuery = `query($owner: String!, $repo: String!, $branch: String!) {
+  repository(owner: $owner, name: $repo) {
+    nameWithOwner
+    defaultBranchRef { name }
+    ref(qualifiedName: $branch) { branchProtectionRule { id } }
+  }
+}`;
+
+function remoteJson(result: { code: number; stdout: string }): unknown {
+  if (result.code !== 0) return undefined;
+  try {
+    return JSON.parse(result.stdout);
+  } catch {
+    return undefined;
+  }
+}
+
+function pullNumber(url: string, plan: PublishPlan): string | undefined {
+  const parts = /^https:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)$/i.exec(url);
+  return parts?.[1]?.toLowerCase() === plan.owner.toLowerCase() &&
+    parts?.[2]?.toLowerCase() === plan.repo.toLowerCase()
+    ? parts[3]
+    : undefined;
+}
+
+function matchesPull(facts: z.infer<typeof pullFactsSchema>, plan: PublishPlan): boolean {
+  return (
+    facts.headRefName === plan.branch &&
+    facts.headRepository.name.toLowerCase() === plan.repo.toLowerCase() &&
+    facts.headRepositoryOwner.login.toLowerCase() === plan.owner.toLowerCase() &&
+    !facts.isCrossRepository &&
+    facts.baseRefName === plan.base &&
+    facts.title === plan.title &&
+    facts.body === plan.body &&
+    facts.state === 'OPEN' &&
+    facts.isDraft === plan.draft
+  );
+}
+
 export function makeGitPublishTool(
   registry: ProjectRegistry,
   runner: PublishRunner = realRunner,
@@ -530,6 +596,7 @@ export function makeGitPublishTool(
       }
       const cwd = plan.repoRoot;
       const repoArg = `github.com/${plan.owner}/${plan.repo}`;
+      const repoPath = `repos/${plan.owner}/${plan.repo}`;
       const t = 60_000;
 
       // gh first: don't push a branch we then cannot open a PR for.
@@ -546,6 +613,74 @@ export function makeGitPublishTool(
         };
       }
 
+      const repositoryResult = await runner(
+        'gh',
+        [
+          'api',
+          'graphql',
+          '--hostname',
+          'github.com',
+          '-f',
+          `query=${branchProtectionQuery}`,
+          '-f',
+          `owner=${plan.owner}`,
+          '-f',
+          `repo=${plan.repo}`,
+          '-f',
+          `branch=refs/heads/${plan.branch}`,
+        ],
+        { cwd, timeoutMs: t },
+      );
+      const repository = repositoryFactsSchema.safeParse(remoteJson(repositoryResult));
+      if (
+        !repository.success ||
+        repository.data.data.repository.nameWithOwner.toLowerCase() !==
+          `${plan.owner}/${plan.repo}`.toLowerCase()
+      ) {
+        return {
+          content:
+            'Impossibile verificare il repository e il branch di destinazione su GitHub. Nessun push eseguito.',
+          isError: true,
+          tier: 0,
+        };
+      }
+      const target = repository.data.data.repository;
+      if (plan.branch === target.defaultBranchRef.name || target.ref?.branchProtectionRule) {
+        return {
+          content: `GitHub indica ${plan.branch} come branch predefinito o protetto. Nessun push eseguito.`,
+          isError: true,
+          tier: 0,
+        };
+      }
+      if (plan.defaultBase && plan.base !== target.defaultBranchRef.name) {
+        return {
+          content:
+            'Il branch predefinito su GitHub è diverso da quello nella card. Aggiorna il riferimento locale e chiedi una nuova approvazione.',
+          isError: true,
+          tier: 0,
+        };
+      }
+      // This endpoint includes rules for branch names that do not yet exist.
+      const rulesResult = await runner(
+        'gh',
+        [
+          'api',
+          '--hostname',
+          'github.com',
+          `${repoPath}/rules/branches/${encodeURIComponent(plan.branch)}`,
+        ],
+        { cwd, timeoutMs: t },
+      );
+      const rules = branchRulesSchema.safeParse(remoteJson(rulesResult));
+      if (!rules.success || rules.data.length > 0) {
+        return {
+          content:
+            'Il branch di destinazione ha regole attive oppure GitHub non permette di verificarle. Nessun push eseguito.',
+          isError: true,
+          tier: 0,
+        };
+      }
+
       const exists = await runner(
         'gh',
         [
@@ -557,17 +692,32 @@ export function makeGitPublishTool(
           plan.branch,
           '--state',
           'open',
+          '--limit',
+          '2',
           '--json',
-          'url',
-          '--jq',
-          '.[0].url',
+          pullFields,
         ],
         { cwd, timeoutMs: t },
       );
-      const found = exists.code === 0 ? exists.stdout.trim() : '';
-      const already = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+$/.test(found)
-        ? found
-        : '';
+      const openPulls = z.array(pullFactsSchema).safeParse(remoteJson(exists));
+      if (!openPulls.success || openPulls.data.length > 1) {
+        return {
+          content:
+            'Impossibile determinare una sola PR aperta per questo branch. Nessun push eseguito.',
+          isError: true,
+          tier: 0,
+        };
+      }
+      const already = openPulls.data[0];
+      let number = already === undefined ? undefined : pullNumber(already.url, plan);
+      if (already !== undefined && (number === undefined || !matchesPull(already, plan))) {
+        return {
+          content:
+            'La PR esistente per il branch ha origine, base o metadati diversi dalla card. Nessun push eseguito.',
+          isError: true,
+          tier: 0,
+        };
+      }
 
       const baseRef = `refs/heads/${plan.base}`;
       const remote = await runner(
@@ -608,8 +758,7 @@ export function makeGitPublishTool(
         };
       }
 
-      let url = already;
-      if (url === '') {
+      if (already === undefined) {
         const create = await runner(
           'gh',
           [
@@ -636,52 +785,40 @@ export function makeGitPublishTool(
             tier: 3,
           };
         }
-        url = (create.stdout.match(/https:\/\/github\.com\/\S+\/pull\/\d+/) ?? [''])[0];
+        number = pullNumber(create.stdout.trim(), plan);
       }
 
       // Read it back: report what GitHub says, not what the output seemed to say.
-      const view = await runner(
-        'gh',
-        [
-          'pr',
-          'view',
-          url,
-          '--repo',
-          repoArg,
-          '--json',
-          'url,headRefName,headRefOid,baseRefName,state,isDraft',
-        ],
-        { cwd, timeoutMs: t },
-      );
-      let facts: {
-        url?: string;
-        headRefName?: string;
-        headRefOid?: string;
-        baseRefName?: string;
-        state?: string;
-        isDraft?: boolean;
-      } = {};
-      try {
-        facts = JSON.parse(view.stdout) as typeof facts;
-      } catch {
-        // fall through: reported as unverified
-      }
-      if (
-        view.code !== 0 ||
-        facts.headRefName !== plan.branch ||
-        facts.headRefOid !== plan.head ||
-        facts.baseRefName !== plan.base
-      ) {
+      if (number === undefined) {
         return {
-          content: `Push fatto, ma non sono riuscito a verificare la PR su GitHub (${url || 'nessun URL'}). Non darla per aperta: controlla il repository.`,
+          content: 'Push fatto, ma GitHub non ha restituito un riferimento verificabile alla PR.',
           isError: true,
           tier: 3,
         };
       }
+      const view = await runner(
+        'gh',
+        ['pr', 'view', number, '--repo', repoArg, '--json', pullFields],
+        { cwd, timeoutMs: t },
+      );
+      const verification = pullFactsSchema.safeParse(remoteJson(view));
+      if (
+        !verification.success ||
+        pullNumber(verification.data.url, plan) !== number ||
+        !matchesPull(verification.data, plan) ||
+        verification.data.headRefOid !== plan.head
+      ) {
+        return {
+          content: `Push fatto, ma non sono riuscito a verificare la PR #${number} su GitHub. Non darla per aperta: controlla il repository.`,
+          isError: true,
+          tier: 3,
+        };
+      }
+      const facts = verification.data;
       return {
         content:
-          `${already === '' ? 'PR aperta' : 'Branch aggiornato, PR già aperta'} (verificata su GitHub): ${facts.url ?? url}\n` +
-          `${plan.branch} → ${plan.base}, stato ${facts.state ?? '?'}${facts.isDraft === true ? ', bozza' : ''}.`,
+          `${already === undefined ? 'PR aperta' : 'Branch aggiornato, PR già aperta'} (verificata su GitHub): ${facts.url}\n` +
+          `${plan.branch} → ${plan.base}, stato ${facts.state}${facts.isDraft ? ', bozza' : ''}.`,
         tier: 3,
       };
     },

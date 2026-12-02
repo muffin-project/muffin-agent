@@ -90,6 +90,22 @@ function world(grant = ['--scrittura', '--git', 'publish']) {
   const ran: string[] = [];
   const runner: PublishRunner = async (file, a) => {
     ran.push(`${file} ${a.join(' ')}`);
+    if (a[0] === 'api' && a[1] === 'graphql') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          data: {
+            repository: {
+              nameWithOwner: 'owner/repo',
+              defaultBranchRef: { name: 'main' },
+              ref: null,
+            },
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (a[0] === 'api') return { code: 0, stdout: '[]', stderr: '' };
     if (file === 'git' && a[0] === 'ls-remote') {
       return {
         code: 0,
@@ -97,7 +113,7 @@ function world(grant = ['--scrittura', '--git', 'publish']) {
         stderr: '',
       };
     }
-    if (a[0] === 'pr' && a[1] === 'list') return { code: 0, stdout: '', stderr: '' };
+    if (a[0] === 'pr' && a[1] === 'list') return { code: 0, stdout: '[]', stderr: '' };
     if (a[0] === 'pr' && a[1] === 'create') {
       return { code: 0, stdout: 'https://github.com/owner/repo/pull/9\n', stderr: '' };
     }
@@ -108,7 +124,12 @@ function world(grant = ['--scrittura', '--git', 'publish']) {
           url: 'https://github.com/owner/repo/pull/9',
           headRefName: 'feat/x',
           headRefOid: git(repo, 'rev-parse', 'HEAD'),
+          headRepository: { name: 'repo' },
+          headRepositoryOwner: { login: 'owner' },
+          isCrossRepository: false,
           baseRefName: 'main',
+          title: 'Aggiunge nuovo.ts',
+          body: 'Serve a X.',
           state: 'OPEN',
           isDraft: true,
         }),

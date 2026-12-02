@@ -90,7 +90,8 @@ un principal `system`: `forbiddenForSystem` la copre con `outward.*`). La card m
 `resource` = l'oggetto esatto che il tool prepara insieme allo scope — repo, branch,
 HEAD, commit base, conteggio dei commit, diffstat, titolo e testo della PR. Il sì è
 legato allo stesso snapshot anche con risposta immediata o delega attiva. Prima del
-push il tool verifica il commit base con GitHub e spinge lo SHA approvato. Gira
+push il tool verifica su GitHub il commit base, il branch predefinito e le regole
+attive del destinatario. Spinge lo SHA approvato. Gira
 sull'host con le credenziali che l'owner ha già (`git` + credential helper, `gh auth`),
 mai nella sandbox e mai nel contesto; se `gh` non è collegato dice di fare `gh auth
 login`. Rifiutato a codice: nessun `--force`/`+refspec`/cancellazione/tag/`--mirror`;
@@ -102,10 +103,10 @@ sandbox ha scritto nel progetto, e quelle chiavi sarebbero codice o rete sull'ho
 credenziali); Git LFS rilevato negli attributi alla radice o in `info/attributes`;
 file dal nome di segreto in qualsiasi commit uscente (`.env`, chiavi, certificati:
 lo stesso elenco di D-2). Gli attributi si leggono con un limite e solo da file
-regolari. Hook disattivati e `--no-verify`. Dopo `gh pr
-create` la PR si **rilegge da GitHub** (branch, SHA del branch e nome del base devono
-coincidere) e si riporta
-quello, non l'output del comando. Il grant è `muffin progetto aggiungi <dir> --scrittura
+regolari. Hook disattivati e `--no-verify`. Se il branch ha già una PR aperta,
+il tool verifica prima del push che il repository di origine e i metadati
+corrispondano alla card. Dopo il push, `gh pr view` ricontrolla identità della PR,
+metadati e SHA di testa prima di confermare l'esito. Il grant è `muffin progetto aggiungi <dir> --scrittura
 --git publish`. Residuo: i commit del branch sono visibili a chi ha accesso al repo — la
 card mostra il diffstat, non ogni riga; il controllo sui nomi dei segreti non vede un
 segreto dentro un file con un nome innocuo.
