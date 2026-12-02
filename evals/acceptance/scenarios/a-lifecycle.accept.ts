@@ -695,9 +695,9 @@ describe('acceptance · A · doctor, backup', () => {
  *
  * What runs here instead is `runUpdate` itself — imported directly, the
  * exact function `cmdUpdate` calls — redirected at only the two inputs its
- * own doc comments already name as the test seam (`moduleDir`: "Tests point
- * this at a fake checkout"; `bindirs`: "tests point this at a throwaway
- * directory"). Nothing else is faked: `git` is the real default runner
+ * own doc comments already name as the test seam (`moduleDir` under the
+ * scratch checkout's compiled CLI and `bindirs` in a throwaway directory).
+ * Nothing else is faked: `git` is the real default runner
  * (real `spawnSync('git', …)`) against a real, throwaway checkout+origin
  * built with real git commands below; `npmCi` is the real default (`npm
  * ci`) against a real `package.json`+`package-lock.json` with zero
@@ -781,6 +781,8 @@ describe('acceptance · A6 · update: backup before swap', () => {
           writeFileSync(
             join(seedDir, 'dist', 'cli', 'main.js'),
             `process.stdout.write(${JSON.stringify(helpLine)});\nprocess.exit(0);\n`,
+            // The fixture commits dist; the updater's chmod must leave it clean.
+            { mode: 0o755 },
           );
           writeFileSync(
             join(seedDir, 'dist', 'core', 'db', 'migrate.js'),
@@ -799,16 +801,16 @@ describe('acceptance · A6 · update: backup before swap', () => {
         git(['init', '-q', '--initial-branch=main', seedDir], root);
         writeFileSync(
           join(seedDir, 'package.json'),
-          JSON.stringify({ name: 'scratch', version: '1.0.0', type: 'module' }),
+          JSON.stringify({ name: 'muffin-agent', version: '1.0.0', type: 'module' }),
         );
         writeFileSync(
           join(seedDir, 'package-lock.json'),
           JSON.stringify({
-            name: 'scratch',
+            name: 'muffin-agent',
             version: '1.0.0',
             lockfileVersion: 3,
             requires: true,
-            packages: { '': { name: 'scratch', version: '1.0.0' } },
+            packages: { '': { name: 'muffin-agent', version: '1.0.0' } },
           }),
         );
         writeSeedRelease('scratch v1 --help\n', 2);
@@ -837,7 +839,11 @@ describe('acceptance · A6 · update: backup before swap', () => {
 
         // --- the mechanism itself, real defaults, redirected at the two ----
         //     seams its own comments name for tests.
-        const result = runUpdate({ moduleDir: checkoutRoot, home: inst.home, bindirs: [bindir] });
+        const result = runUpdate({
+          moduleDir: join(checkoutRoot, 'dist', 'cli'),
+          home: inst.home,
+          bindirs: [bindir],
+        });
         if (result.code !== 0) {
           throw new Error(`runUpdate non è uscito 0:\n${JSON.stringify(result.steps, null, 2)}`);
         }
