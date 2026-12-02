@@ -17,6 +17,7 @@ import {
   selectSourcedProfile,
 } from '../agent/profiles/profile.js';
 import { audioAccettato, immagineAccettata } from '../agent/providers/modalita.js';
+import { discoverOpenAICompatModels } from '../agent/providers/models-discovery.js';
 import {
   speaksReasoningEffort,
   speaksXai,
@@ -32,6 +33,7 @@ import {
   type Config,
   type ConfigError,
   type InferenceLane,
+  inferenceChain,
   inferenceProvider,
   loadConfig,
   locateSecretAll,
@@ -922,6 +924,41 @@ export async function runDoctor(
         `collegamenti attivi: ${config.provider.apiKeyRef ?? 'auth: none'}, ${inferenceProvider(config, 'light').apiKeyRef ?? 'auth: none'}; altre credenziali restano disponibili per la selezione`,
       'verifica i collegamenti dal menu `muffin config`; elimina un segreto solo quando hai scelto di disconnettere quel provider',
     );
+  }
+  // A keyless server has no credential to inspect. Probe configured loopback
+  // and LAN endpoints with GET /models. Remote probes require --online.
+  if (config !== null) {
+    const asked = new Set<string>();
+    for (const lane of ['main', 'light'] as const) {
+      for (const link of inferenceChain(config, lane)) {
+        const baseUrl = link.provider.baseUrl;
+        if (link.provider.auth !== 'none' || baseUrl === undefined) continue;
+        if (!options.online && endpointLocality(baseUrl) === 'remote') continue;
+        const key = `${baseUrl}|${link.model}`;
+        if (asked.has(key)) continue;
+        asked.add(key);
+        const answer = await discoverOpenAICompatModels({ baseUrl, timeoutMs: 2_000 });
+        const name = `server locale (${lane})`;
+        if (answer.status === 'unreachable') {
+          warn(
+            name,
+            `${baseUrl} non risponde (${answer.detail}) — la catena salta questo anello`,
+            'avvia il server (ollama serve, lms server start, llama-server, vllm serve) o togli il collegamento',
+          );
+        } else if (answer.status === 'known' && !answer.models.includes(link.model)) {
+          warn(
+            name,
+            `${baseUrl} risponde ma non elenca \`${link.model}\` (${answer.models.length} modelli)`,
+            'scaricalo o caricalo sul server, oppure cambia modello con `muffin model`',
+          );
+        } else {
+          ok(
+            name,
+            `${baseUrl} risponde${answer.status === 'known' ? `, ${link.model} presente` : ''}`,
+          );
+        }
+      }
+    }
   }
   // The inference route, proven rather than parsed. Plain `doctor` stays
   // offline and cost-free: the probe performs one real minimal model request
