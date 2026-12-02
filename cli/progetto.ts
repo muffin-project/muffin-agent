@@ -25,19 +25,26 @@ export function applicazione(p: Project): string[] {
   return note;
 }
 
-function riga(p: Project): string {
-  const livello = p.access === 'write' ? 'lettura+scrittura' : 'sola lettura';
+function riga(
+  p: Project,
+  livello = p.access === 'write' ? 'lettura+scrittura' : 'sola lettura',
+): string {
   return `${p.id.padEnd(14)} ${livello.padEnd(18)} ${p.path}`;
 }
 
 function elenca(registry: ProjectRegistry, deps: ProgettoDeps): number {
-  const vivi = registry.active();
-  if (vivi.length === 0) {
+  const concessi = registry.all().filter((p) => p.revokedAt === undefined);
+  if (concessi.length === 0) {
     deps.out('nessun progetto concesso: Muffin lavora solo nel suo workspace.');
     deps.out('→ `muffin progetto aggiungi <cartella> --scrittura` per concederne uno.');
     return 0;
   }
-  for (const p of vivi) {
+  const disponibili = new Set(registry.scopeRoots().map((p) => p.id));
+  for (const p of concessi) {
+    if (!disponibili.has(p.id)) {
+      deps.out(riga(p, 'non disponibile'));
+      continue;
+    }
     deps.out(riga(p));
     for (const n of applicazione(p)) deps.out(`  · ${n}`);
   }

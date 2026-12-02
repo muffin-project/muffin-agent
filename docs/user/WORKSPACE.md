@@ -1,7 +1,7 @@
 # Where Muffin works
 
-A turn reads and writes inside one directory: its **workspace**. The default is
-`~/muffin-workspace`, a sibling of `~/.muffin` and never a child of it.
+A turn uses its **workspace** as the default directory for file operations. The
+default is `~/muffin-workspace`, a sibling of `~/.muffin` and never a child of it.
 
 The supervised gateway and `muffin run` cannot choose a workspace by standing in
 one: launchd starts the gateway inside the home, and `muffin run` forwards the
@@ -25,6 +25,23 @@ where that answer comes from. `muffin workspace clear` returns to the default.
 `muffin workspace set` refuses the install and anything inside it: `~/.muffin`
 holds memory, sessions and the seal, and no turn may write there. The command
 also refuses a path that does not exist or is not a directory.
+
+## Additional project grants
+
+The owner can grant file access to additional folders without changing the
+workspace. The grant is read-only by default. Add `--scrittura` when Muffin
+should also edit files in that project.
+
+```sh
+muffin progetto aggiungi ~/dev/example
+muffin progetto lista
+```
+
+The list keeps the grant ID and original path when a folder is missing or its
+path resolves elsewhere. It displays `non disponibile` until that path is
+available again or you revoke the grant. After moving a project, grant its new
+path explicitly and revoke the old grant with `muffin progetto revoca <id>`.
+Grants and revocations apply from the next file tool call.
 
 ## Shell commands still ask
 
