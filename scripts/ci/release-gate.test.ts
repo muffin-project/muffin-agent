@@ -19,7 +19,7 @@ const run = (
 });
 const green = contexts.map((name) => run(name));
 const extendedOk = [
-  { status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:05:00Z' },
+  { event: 'push', status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:05:00Z' },
 ];
 
 describe('release gate', () => {
@@ -61,11 +61,19 @@ describe('release gate', () => {
     ['no extended run', { required, checkRuns: green, extended: [] }],
     [
       'a failed extended run',
-      { required, checkRuns: green, extended: [{ status: 'completed', conclusion: 'failure' }] },
+      {
+        required,
+        checkRuns: green,
+        extended: [{ event: 'push', status: 'completed', conclusion: 'failure' }],
+      },
     ],
     [
       'an extended run still going',
-      { required, checkRuns: green, extended: [{ status: 'in_progress', conclusion: null }] },
+      {
+        required,
+        checkRuns: green,
+        extended: [{ event: 'push', status: 'in_progress', conclusion: null }],
+      },
     ],
     ['an empty required list', { required: [], checkRuns: green, extended: extendedOk }],
   ])('refuses %s', (_name, facts) => {
@@ -113,6 +121,14 @@ describe('release gate', () => {
         extended: extendedOk,
       }).ok,
     ).toBe(false);
+  });
+
+  it('refuses scheduled and manual extended runs as release evidence', () => {
+    const extended = [
+      { ...extendedOk[0], event: 'schedule' },
+      { ...extendedOk[0], event: 'workflow_dispatch' },
+    ];
+    expect(evaluate({ required, checkRuns: green, extended }).ok).toBe(false);
   });
 
   it('only accepts pre-release alpha tags; stable tags are the owner’s', () => {

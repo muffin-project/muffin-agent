@@ -9,7 +9,7 @@
 #   - it is on `dev`,
 #   - every check the `dev` ruleset requires concluded success (or skipped, the
 #     way a scope gate reports a no-op) on exactly that commit, and
-#   - the `extended` workflow succeeded on exactly that commit.
+#   - the `extended` workflow succeeded for the matching push to dev.
 # The required list is read from the ruleset, not copied here.
 #
 # `publish: true` then creates the pre-release at that commit. Publishing is a
@@ -78,8 +78,8 @@ jobs:
             --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]]' > "$RUNNER_TEMP/required.json"
           gh api --paginate "repos/$GH_REPO/commits/$SHA/check-runs?filter=latest&per_page=100" \
             --jq '.check_runs[] | {id, name, status, conclusion, integration_id: .app.id}' | jq -s '.' > "$RUNNER_TEMP/runs.json"
-          gh api "repos/$GH_REPO/actions/workflows/extended.yml/runs?head_sha=$SHA&per_page=20" \
-            --jq '[.workflow_runs[] | {status, conclusion, created_at}]' > "$RUNNER_TEMP/extended.json"
+          gh api "repos/$GH_REPO/actions/workflows/extended.yml/runs?head_sha=$SHA&event=push&branch=dev&per_page=20" \
+            --jq '[.workflow_runs[] | {event, status, conclusion, created_at}]' > "$RUNNER_TEMP/extended.json"
           jq -n --slurpfile r "$RUNNER_TEMP/required.json" --slurpfile c "$RUNNER_TEMP/runs.json" --slurpfile e "$RUNNER_TEMP/extended.json" \
             '{required: $r[0], checkRuns: $c[0], extended: $e[0]}' > "$RUNNER_TEMP/facts.json"
 
@@ -109,4 +109,8 @@ jobs:
           node --input-type=module -e "
             import { PRERELEASE_TAG } from './scripts/ci/release-gate.mjs';
             if (!PRERELEASE_TAG.test(process.env.TAG)) { console.error('::error::tag must look like v0.1.0-alpha.1'); process.exit(1); }"
-          gh release create "$TAG" --target "$SHA" --prerelease --generate-notes --title "$TAG"
+          # Create the ref explicitly. An existing tag must stop this job:
+          # gh release create --target alone uses an existing tag as-is.
+          gh api --method POST "repos/$GH_REPO/git/refs" \
+            -f ref="refs/tags/$TAG" -f sha="$SHA" >/dev/null
+          gh release create "$TAG" --verify-tag --prerelease --generate-notes --title "$TAG"

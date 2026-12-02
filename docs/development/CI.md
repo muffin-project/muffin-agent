@@ -141,10 +141,13 @@ Releases are pre-releases `v0.x.y-alpha.N` tagged on `dev` with GitHub-generated
 notes; promoting `dev` to `main` is the owner's act and is not automated.
 `release-gate.yml` accepts a commit only if it is on `dev`, every check the
 `dev` ruleset requires concluded success (or skipped, the way a scope gate
-reports a no-op) on exactly that commit, and `extended` succeeded on exactly
-that commit. The required list is read from the ruleset, so it cannot drift from
-it. With `publish`, a second job holding the only `contents: write` creates the
-pre-release, and refuses any tag that is not `v0.<minor>.<patch>-alpha.<n>`.
+reports a no-op) on exactly that commit, and `extended` succeeded for the
+matching push to `dev`. Rerun that push's workflow if needed. Manual and nightly
+runs can test a different ref and do not satisfy the gate. The required names
+and check sources come from the ruleset. With `publish`, a second job holding
+the only `contents: write` creates a new `v0.<minor>.<patch>-alpha.<n>` tag and
+its pre-release. If release creation fails after tagging, the owner can verify
+the existing tag points to the gated SHA and create the release for that tag.
 The decision logic is `scripts/ci/release-gate.mjs`, unit-tested.
 
 ## Local hook

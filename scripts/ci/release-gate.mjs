@@ -16,7 +16,7 @@ import { pathToFileURL } from 'node:url';
 const PASSING = new Set(['success', 'skipped', 'neutral']);
 
 /**
- * @param {{required: Array<{context: string, integration_id?: number|null}>, checkRuns: Array<{id: number, name: string, integration_id: number|null, status: string, conclusion: string|null}>, extended: Array<{status: string, conclusion: string|null, created_at?: string}>}} facts
+ * @param {{required: Array<{context: string, integration_id?: number|null}>, checkRuns: Array<{id: number, name: string, integration_id: number|null, status: string, conclusion: string|null}>, extended: Array<{event: string, status: string, conclusion: string|null, created_at?: string}>}} facts
  */
 export function evaluate(facts) {
   const reasons = [];
@@ -36,13 +36,12 @@ export function evaluate(facts) {
     else if (!PASSING.has(run.conclusion ?? ''))
       reasons.push(`required check "${name}" concluded ${run.conclusion}`);
   }
-  const ext = [...(facts.extended ?? [])].sort((a, b) =>
-    (b.created_at ?? '').localeCompare(a.created_at ?? ''),
-  )[0];
-  if (!ext)
-    reasons.push(
-      'no `extended` run exists for this commit (dispatch it, or wait for the push to dev)',
-    );
+  // Scheduled and manual runs can check out a different tree than their
+  // Actions head SHA. Only the push run uses the event SHA for every lane.
+  const ext = (facts.extended ?? [])
+    .filter((run) => run.event === 'push')
+    .sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? ''))[0];
+  if (!ext) reasons.push('no `extended` run exists for the push of this commit to dev');
   else if (ext.status !== 'completed') reasons.push(`the latest \`extended\` run is ${ext.status}`);
   else if (ext.conclusion !== 'success')
     reasons.push(`the latest \`extended\` run concluded ${ext.conclusion}`);
