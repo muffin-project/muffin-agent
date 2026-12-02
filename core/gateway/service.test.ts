@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { HARD_STALE_MULTIPLIER } from '../lock/durable.js';
@@ -24,6 +27,8 @@ import { EXIT_STOPPED, Gateway, STATUS } from './service.js';
 function harness(
   over: {
     runJob?: RunJob;
+    db?: DatabaseCtor.Database;
+    close?: () => Promise<void>;
     tickMs?: number;
     /** Pass an array to make it supervised: every datagram lands here. */
     sent?: string[];
@@ -37,7 +42,7 @@ function harness(
     wireStillOwner?: boolean;
   } = {},
 ) {
-  const db = new DatabaseCtor(':memory:');
+  const db = over.db ?? new DatabaseCtor(':memory:');
   /**
    * One clock for this whole world, anchored to the real now and moved by hand.
    *
@@ -94,6 +99,7 @@ function harness(
     jobs,
     close: () => {
       closed += 1;
+      return over.close?.();
     },
     log: (line) => logs.push(line),
     signals,
@@ -581,7 +587,7 @@ describe('ADR-0106 slice 1 — re-acquire, and the message', () => {
     expect(rowOf(h.db).exited_at).toBeNull();
   });
 
-  it('drains outside the transaction when another live holder owns the row, and does not publish drain on them', async () => {
+  it('drains outside the transaction without changing a successor with the same PID', async () => {
     let release!: () => void;
     const gate = new Promise<void>((resolve) => {
       release = resolve;
@@ -590,60 +596,78 @@ describe('ADR-0106 slice 1 — re-acquire, and the message', () => {
     const started = new Promise<void>((resolve) => {
       markStarted = resolve;
     });
-    let wroteDuringDrain = false;
+    const dir = mkdtempSync(join(tmpdir(), 'muffin-gateway-drain-'));
+    const file = join(dir, 'gateway.db');
+    const db = new DatabaseCtor(file);
+    const observer = new DatabaseCtor(file, { timeout: 0 });
     const h = harness({
+      db,
       wireStillOwner: true,
       runJob: async () => {
         markStarted();
         await gate;
-        h.db.prepare(`SELECT 1`).get();
-        wroteDuringDrain = true;
         return { stopped: 'answered', text: 'fatto', turnId: 'turn-test' };
       },
     });
     dueJob(h);
     const served = h.gateway.serve();
-    await started;
-    const ours = h.lock.ownHolderId();
-    h.advance(90_000 + STALE_AFTER_MS * HARD_STALE_MULTIPLIER + 5_000);
-    const other = new GatewayLock(h.db, () => true);
-    expect(other.claim(h.now(), 'in attesa', 9999)).not.toHaveProperty('held');
-    const winner = rowOf(h.db);
+    try {
+      await started;
+      const ours = h.lock.ownHolderId();
+      h.advance(90_000 + STALE_AFTER_MS * HARD_STALE_MULTIPLIER + 5_000);
+      const successor = new GatewayLock(observer, () => true);
+      expect(successor.claim(h.now(), 'in attesa', 4242)).not.toHaveProperty('held');
+      const winner = rowOf(observer);
 
-    await vi.waitFor(() => expect(h.logs.join('\n')).toContain('pid 9999'));
-    const during = rowOf(h.db);
-    expect(h.lock.ownHolderId()).toBe(ours);
-    expect(h.lock.isCurrentClaim(4242)).toBe(false);
-    expect(during.holder_id).not.toBe(ours);
-    expect(during.status).toBe('in attesa');
-    expect(during.taken_at).toBe(winner.taken_at);
-    expect(during.exit_reason).toBeNull();
-    expect(h.lock.markDraining()).toBe(0);
-    expect(h.logs.join('\n')).not.toContain('presa da un altro processo');
+      await vi.waitFor(() => expect(h.logs.join('\n')).toContain('la riga è tenuta dal pid 4242'));
+      expect(h.lock.ownHolderId()).toBe(ours);
+      expect(h.lock.isCurrentClaim(4242)).toBe(false);
+      expect(winner.holder_id).not.toBe(ours);
+      expect(h.lock.markDraining()).toBe(0);
+      expect(rowOf(observer)).toEqual(winner);
+      // `.immediate()` on the other connection would fail if drain held a writer.
+      expect(observer.transaction(() => 1).immediate()).toBe(1);
 
-    release();
-    expect(await served).toBe(0);
-    expect(wroteDuringDrain).toBe(true);
-    expect(h.delivered).toEqual([]);
-    expect(rowOf(h.db).status).toBe('in attesa');
+      release();
+      expect(await served).toBe(0);
+      expect(h.delivered).toEqual([]);
+      expect(rowOf(observer)).toEqual(winner);
+    } finally {
+      release();
+      h.signals.emit('SIGTERM');
+      await served;
+      observer.close();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('writes drenaggio with the fenced update and records the exit only when the process leaves', async () => {
-    const h = harness();
+    let finishClose!: () => void;
+    const close = new Promise<void>((resolve) => {
+      finishClose = resolve;
+    });
+    const h = harness({ close: () => close });
     h.gateway.start(h.now());
     const before = rowOf(h.db);
-    expect(h.lock.markDraining()).toBe(1);
+    const drained = h.gateway.drain('SIGTERM');
     const marked = rowOf(h.db);
+    const closing = h.closed();
+    h.advance(5_000);
+    finishClose();
+    await drained;
+
+    expect(closing).toBe(1);
+    expect(marked.pid).toBe(before.pid);
     expect(marked.status).toBe('drenaggio');
     expect(marked.taken_at).toBe(before.taken_at);
     expect(marked.exited_at).toBeNull();
 
-    await h.gateway.drain('SIGTERM');
     const after = rowOf(h.db);
     expect(after.status).toBe('drenaggio');
     expect(after.taken_at).toBe(before.taken_at);
     expect(after.pid).toBeNull();
-    expect(after.exited_at).not.toBeNull();
+    expect(after.exited_at).toBe(h.now().toISOString());
     expect(after.exit_reason).toBe('SIGTERM');
   });
 });

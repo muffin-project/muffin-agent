@@ -372,21 +372,19 @@ export class Gateway {
       );
     }
 
-    // Only now: the ping had to outlive the wait above, not the process.
-    if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-    this.watchdogTimer = null;
-
-    // The process is leaving. Same fence as the drain status: a row we no
-    // longer own is not stamped with our exit. A re-acquire never reaches here.
-    this.deps.lock.recordDeparture(this.now().toISOString(), reason);
-    // The claim goes before the teardown: from here on there is no scheduler in
-    // this process, so a REPL starting now is right to start its own ticker.
-    this.deps.lock.release(this.pid);
     // Whatever is left of the one budget, not a fresh `drainBudgetMs`: the
     // busy-wait above may already have spent most or all of it, and `close`'s
     // own wait (a connector's in-flight request, `cli/gateway.ts`) has to fit
     // in what remains for the "fino a Xs" line above to stay true.
-    await this.deps.close(Math.max(0, deadline - Date.now()));
+    try {
+      await this.deps.close(Math.max(0, deadline - Date.now()));
+    } finally {
+      if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+    }
+    // The CLI keeps the DB open through this final write, then closes it
+    // when `serve()` returns. An earlier holder can only finish its own row.
+    this.deps.lock.completeDrain(this.pid, this.now().toISOString(), reason);
     // Every way out ends here, not only a signal: a claim taken over from under
     // us also has to end `serve`, or the process stays up with no timers,
     // scheduling nothing and reporting nothing.

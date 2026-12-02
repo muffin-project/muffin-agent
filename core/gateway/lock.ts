@@ -118,7 +118,8 @@ export class GatewayLock {
       `UPDATE gateway_lock SET status = 'drenaggio' WHERE id = 1 AND holder_id = ?`,
     );
     this.exitInfo = db.prepare(
-      `UPDATE gateway_lock SET exited_at = ?, exit_reason = ? WHERE id = 1 AND holder_id = ?`,
+      `UPDATE gateway_lock SET pid = NULL, exited_at = ?, exit_reason = ?
+       WHERE id = 1 AND pid = ? AND holder_id = ?`,
     );
   }
 
@@ -172,15 +173,16 @@ export class GatewayLock {
   }
 
   /**
-   * The process is actually leaving. Same fence as `markDraining`. A
-   * re-acquire does not call this: the process did not leave.
+   * Publish completed teardown and release in the same fenced write. An
+   * earlier acquisition cannot clear its successor, even if a PID is reused.
    */
-  recordDeparture(at: string, reason: string): number {
+  completeDrain(pid: number, at: string, reason: string): number {
     const token = this.lock.ownHolderId();
     if (token === null) return 0;
-    return this.exitInfo.run(at, reason, token).changes;
+    return this.exitInfo.run(at, reason, pid, token).changes;
   }
 
+  /** Administrative release for a caller without the in-memory holder token. */
   release(pid: number = process.pid): void {
     this.lock.release(pid);
   }
@@ -248,23 +250,16 @@ export function readGateway(
 }
 
 /**
- * The last real exit, and only that. A live holder — including one that just
- * re-acquired an expired lease — is not an exit, even if an older
- * `exited_at` is still on the row. Missing columns (a home from before slice
- * 1) are "no recorded exit", not an error: this reader creates nothing, and
- * `doctor` opens the database readonly.
+ * Read the last published departure from a released row. An expired holder
+ * can still be draining, so lease liveness alone does not establish departure.
+ * Older homes can lack the columns and doctor opens the database read-only.
  */
-export function readGatewayDeparture(
-  db: Database.Database,
-  now: Date = new Date(),
-  alive: Liveness = holderLiveness(db),
-): { at: string; reason: string } | null {
-  if (readGateway(db, now, alive) !== null) return null;
+export function readGatewayDeparture(db: Database.Database): { at: string; reason: string } | null {
   let row: { exited_at: string | null; exit_reason: string | null } | undefined;
   try {
-    row = db.prepare(`SELECT exited_at, exit_reason FROM gateway_lock WHERE id = 1`).get() as
-      | { exited_at: string | null; exit_reason: string | null }
-      | undefined;
+    row = db
+      .prepare(`SELECT exited_at, exit_reason FROM gateway_lock WHERE id = 1 AND pid IS NULL`)
+      .get() as { exited_at: string | null; exit_reason: string | null } | undefined;
   } catch {
     return null;
   }

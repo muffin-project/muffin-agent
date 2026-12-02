@@ -153,8 +153,8 @@ That file is the schema. The columns on the current `dev` row are:
 | `since` | When this process acquired. Must not move on a beat. |
 | `status` | What the holder is doing, for `muffin gateway status` and `doctor`. |
 | `holder_id` | Fencing token for this acquisition (ADR-0035, amendment 3). |
-| `exited_at` | When this process actually left (ADR-0106 slice 1). Empty while it holds the row. |
-| `exit_reason` | Why that exit happened (`SIGTERM`, `lock`, …). `doctor` reads it only when no live holder remains. |
+| `exited_at` | When the gateway completed its drain (ADR-0106 slice 1). Written with `pid = NULL` in the same token-fenced update. |
+| `exit_reason` | Why the recorded departure happened (`SIGTERM`, `lock`, …). `doctor` reads it from a released row. |
 
 [ADR-0106](../decisions/0106-il-gateway-e-un-ruolo.md) still adds `mode`
 (`persistent` or `ephemeral`, slice 2) and `supervisor` (`systemd`, `launchd`,

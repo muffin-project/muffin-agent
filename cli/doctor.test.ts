@@ -1230,6 +1230,10 @@ describe('doctor asks whether a supervisor, not just a process, is behind the ga
     expect(liveGateway?.detail).not.toContain('non-uscito');
 
     const goneDb = new DatabaseCtor(paths(dir).db);
+    goneDb.prepare(`UPDATE gateway_lock SET taken_at = ? WHERE id = 1`).run('2000-01-01T00:00:00Z');
+    const expired = await runDoctor(dir, { supervisorProbes: { unitFileExists: () => false } });
+    expect(expired.checks.find((x) => x.name === 'gateway')?.detail).not.toContain('non-uscito');
+
     goneDb
       .prepare(`UPDATE gateway_lock SET pid = NULL, exited_at = ?, exit_reason = ? WHERE id = 1`)
       .run('2026-11-14T12:00:00.000Z', 'SIGTERM');
