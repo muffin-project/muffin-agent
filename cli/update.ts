@@ -41,6 +41,7 @@ import {
 import { isFullBuildSha, writeInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { readGateway } from '../core/gateway/lock.js';
 import {
+  type ActivatedSoftwareUpdate,
   prepareSoftwareUpdate,
   readSoftwareUpdateIntent,
 } from '../core/gateway/software-update.js';
@@ -504,12 +505,7 @@ function readMarker(checkoutRoot: string, name: 'current' | 'previous'): Release
   }
 }
 
-/** A flipped launcher alone is not activation: match the native release actually executing. */
-export function softwareUpdateAtBoot(
-  home: string,
-  moduleDir: string,
-  installedSha: () => string | null,
-) {
+function currentForwardUpdate(moduleDir: string): { previous: string; current: string } | null {
   const cliDir = realpathSync(moduleDir);
   const releases = dirname(dirname(dirname(cliDir)));
   if (basename(releases) !== '.releases') return null;
@@ -519,12 +515,39 @@ export function softwareUpdateAtBoot(
   if (
     previous === null ||
     current?.forwardFrom !== previous.sha ||
-    current.entry !== join(cliDir, 'main.js') ||
-    current.sha !== installedSha()
+    current.entry !== join(cliDir, 'main.js')
   ) {
     return null;
   }
-  return readSoftwareUpdateIntent(home, previous.sha, current.sha);
+  return { previous: previous.sha, current: current.sha };
+}
+
+/** A flipped launcher alone is not activation: match the native release actually executing. */
+export function softwareUpdateAtBoot(
+  home: string,
+  moduleDir: string,
+  installedSha: () => string | null,
+) {
+  const pair = currentForwardUpdate(moduleDir);
+  if (pair === null || pair.current !== installedSha()) return null;
+  return readSoftwareUpdateIntent(home, pair.previous, pair.current);
+}
+
+/** Status reads a historical activation from the receipt, never attests one. */
+export function currentActivatedUpdate(
+  home: string,
+  moduleDir: string,
+): ActivatedSoftwareUpdate | null {
+  try {
+    const pair = currentForwardUpdate(moduleDir);
+    if (pair === null) return null;
+    const receipt = readSoftwareUpdateIntent(home, pair.previous, pair.current);
+    return receipt?.activatedAt === undefined
+      ? null
+      : { ...receipt, activatedAt: receipt.activatedAt };
+  } catch {
+    return null;
+  }
 }
 
 /** Same tmp-then-rename idiom as `atomicSymlink`, for the plain bookkeeping file. */

@@ -39,11 +39,6 @@ export function softwareUpdateTurnId(
   return `software-update-${pair}`;
 }
 
-/** Only bare destinations are resolved by these adapters to the verified owner DM. */
-export function isSoftwareUpdateDestination(channel: unknown): channel is 'telegram' | 'discord' {
-  return channel === 'telegram' || channel === 'discord';
-}
-
 export function isSoftwareUpdateSummary(turn: {
   id: string;
   tenant: string;

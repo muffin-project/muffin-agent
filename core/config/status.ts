@@ -3,7 +3,7 @@ import DatabaseCtor from 'better-sqlite3';
 import { activityLine, collectActivity } from '../activity/snapshot.js';
 import { readGateway } from '../gateway/lock.js';
 import {
-  isSoftwareUpdateDestination,
+  type ActivatedSoftwareUpdate,
   scanActivatedSoftwareUpdates,
   softwareUpdateTurnId,
 } from '../gateway/software-update.js';
@@ -43,7 +43,7 @@ export type StatusReport = {
   aggiornamento?: {
     sha: string;
     activatedAt: string;
-    delivery: 'awaiting-private-destination';
+    delivery: 'pending-private-delivery';
   };
 };
 
@@ -59,6 +59,8 @@ export type StatusDeps = {
   /** Which channel contains this build; default: omit (no channel suffix). */
   channel?: () => string | null;
   now?: number;
+  /** Optional exact transition already attested by the local gateway. */
+  currentSoftwareUpdate?: () => ActivatedSoftwareUpdate | null;
   /**
    * One-line identity status. Required so this module stays free of `agent/`
    * imports; use `formatIdentityLine(resolveIdentityLayers(home))`.
@@ -208,18 +210,19 @@ function attivitaLine(home: string, now: number): string | undefined {
   }
 }
 
-function pendingUpdate(home: string, config: Config): StatusReport['aggiornamento'] {
-  const { default: selected, enabled } = config.surfaces;
-  if (isSoftwareUpdateDestination(selected) && enabled.includes(selected)) return undefined;
-
+function pendingUpdate(
+  home: string,
+  current: ActivatedSoftwareUpdate | null,
+): StatusReport['aggiornamento'] {
   let db: DatabaseCtor.Database | undefined;
   try {
     const { receipts } = scanActivatedSoftwareUpdates(home, null, 24);
-    if (receipts.length === 0) return undefined;
+    if (current === null && receipts.length === 0) return undefined;
 
     db = new DatabaseCtor(paths(home).db, { readonly: true, fileMustExist: true });
     const delivery = db.prepare('SELECT delivery FROM turns WHERE id = ?');
     receipts.sort((a, b) => b.activatedAt.localeCompare(a.activatedAt));
+    if (current !== null) receipts.unshift(current);
     for (const receipt of receipts) {
       const turn = delivery.get(softwareUpdateTurnId(receipt)) as
         | { delivery: DeliveryState }
@@ -228,7 +231,7 @@ function pendingUpdate(home: string, config: Config): StatusReport['aggiornament
       return {
         sha: receipt.current,
         activatedAt: receipt.activatedAt,
-        delivery: 'awaiting-private-destination',
+        delivery: 'pending-private-delivery',
       };
     }
     return undefined;
@@ -245,7 +248,7 @@ export function collectStatus(home: string, config: Config, deps: StatusDeps): S
   const channel = deps.channel?.() ?? null;
   const chain = describeChain(config, 'main', home, now);
   const attivita = attivitaLine(home, now);
-  const aggiornamento = pendingUpdate(home, config);
+  const aggiornamento = pendingUpdate(home, deps.currentSoftwareUpdate?.() ?? null);
   return {
     versione: channel === null ? deps.version : `${deps.version} · canale ${channel}`,
     home,
@@ -280,7 +283,7 @@ export function formatStatus(r: StatusReport): string[] {
       : [
           row(
             'aggiornamento',
-            `build ${r.aggiornamento.sha.slice(0, 7)} avviata · avviso in attesa di una destinazione privata`,
+            `build ${r.aggiornamento.sha.slice(0, 7)} avviata · avviso in attesa di consegna privata`,
           ),
         ]),
     '',

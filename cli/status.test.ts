@@ -123,15 +123,19 @@ describe('muffin status', () => {
     const before = readFileSync(path);
 
     expect(row(status(home).lines, 'aggiornamento')).toContain(
-      'build bbbbbbb avviata · avviso in attesa di una destinazione privata',
+      'build bbbbbbb avviata · avviso in attesa di consegna privata',
     );
     const report = JSON.parse(status(home, ['--json']).lines.join('\n')) as StatusReport;
     expect(report.aggiornamento).toEqual({
       sha: current,
       activatedAt: now.toISOString(),
-      delivery: 'awaiting-private-destination',
+      delivery: 'pending-private-delivery',
     });
     expect(readFileSync(path)).toEqual(before);
+
+    config.surfaces = { ...config.surfaces, default: 'telegram', enabled: ['cli', 'telegram'] };
+    saveConfig(config, home);
+    expect(row(status(home).lines, 'aggiornamento')).toContain('in attesa di consegna privata');
 
     const workspace = mkdtempSync(join(tmpdir(), 'muffin-status-update-workspace-'));
     roots.push(workspace);

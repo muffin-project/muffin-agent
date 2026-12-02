@@ -1,6 +1,5 @@
 import {
   type ActivatedSoftwareUpdate,
-  isSoftwareUpdateDestination,
   softwareUpdateTurnId,
   UPDATE_SUMMARY_SURFACE,
 } from '../core/gateway/software-update.js';
@@ -9,6 +8,12 @@ import type { Deliver } from '../core/scheduler/scheduler.js';
 import type { TurnStore } from '../core/turns/store.js';
 import { dispatchRuntimeEvent, type RuntimeEvent } from './automation.js';
 import { enqueueTurn, type LoopDeps } from './loop.js';
+
+// Only these bare addresses are verified by the surface adapters to mean an
+// owner DM. An explicit chat ID may be a room, even on a connected surface.
+export function isSoftwareUpdateDestination(channel: unknown): channel is 'telegram' | 'discord' {
+  return channel === 'telegram' || channel === 'discord';
+}
 
 export type SoftwareUpdateWake = 'queued' | 'already-queued' | 'pending-destination';
 

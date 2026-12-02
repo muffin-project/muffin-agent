@@ -11,7 +11,7 @@ import {
   type StatusReport,
 } from '../core/config/status.js';
 import { findCheckoutRoot, type GitRunner } from './git-root.js';
-import { describeBuild } from './update.js';
+import { currentActivatedUpdate, describeBuild } from './update.js';
 
 /**
  * `muffin status`: thin CLI adapter over `core/config/status.ts` (ADR-0114).
@@ -77,10 +77,12 @@ export function collectStatus(
   config: Config,
   deps: Pick<StatusDeps, 'version' | 'channel' | 'now'>,
 ): StatusReport {
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
   return collectStatusFromCore(home, config, {
     version: deps.version,
-    channel: deps.channel ?? (() => channelOf(dirname(fileURLToPath(import.meta.url)))),
+    channel: deps.channel ?? (() => channelOf(moduleDir)),
     identityLine,
+    currentSoftwareUpdate: () => currentActivatedUpdate(home, moduleDir),
     ...(deps.now === undefined ? {} : { now: deps.now }),
   });
 }

@@ -18,12 +18,14 @@ import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
 import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-socket.js';
 import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { GatewayLock } from '../core/gateway/lock.js';
+import { markSoftwareUpdateActivated } from '../core/gateway/software-update.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
   arrivalsSummary,
   atomicSymlink,
   channelLagNote,
   cmdUpdate,
+  currentActivatedUpdate,
   describeBuild,
   fetchFailureRemedy,
   findCheckoutRoot,
@@ -274,13 +276,18 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     const cliDir = dirname(entry);
     expect(softwareUpdateAtBoot(home, cliDir, () => previous)).toBeNull();
     expect(softwareUpdateAtBoot(home, dirname(f.installed), () => current)).toBeNull();
-    expect(softwareUpdateAtBoot(home, cliDir, () => current)).toEqual({
+    const receipt = softwareUpdateAtBoot(home, cliDir, () => current);
+    expect(receipt).toEqual({
       previous,
       current,
       channel: 'main',
       count: 1,
       subjects: ['Make startup simpler'],
     });
+    expect(currentActivatedUpdate(home, cliDir)).toBeNull();
+    if (receipt === null) throw new Error('test intent missing');
+    const activated = markSoftwareUpdateActivated(home, receipt, new Date('2026-12-02T15:00:00Z'));
+    expect(currentActivatedUpdate(home, cliDir)).toEqual(activated);
     expect(runUpdate(deps).code).toBe(0);
     expect(readdirSync(join(home, 'software-updates'))).toHaveLength(1);
 
@@ -288,6 +295,7 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
     expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry);
     expect(softwareUpdateAtBoot(home, cliDir, () => current)).toBeNull();
+    expect(currentActivatedUpdate(home, cliDir)).toBeNull();
   });
 
   it('builds a release worktree alongside, backs up, and flips the launcher without touching the main worktree', () => {
