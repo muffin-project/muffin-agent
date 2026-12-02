@@ -35,7 +35,9 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   const adoptable = available.filter((entry) => entry.status === 'adoptable');
   const pendingCopies = ordinary.filter((entry) => entry.pendingCopy !== undefined);
   const kept = ordinary.filter(
-    (entry) => entry.status === 'owner-modified' || entry.status === 'unknown',
+    (entry) =>
+      entry.pendingCopy === undefined &&
+      (entry.status === 'owner-modified' || entry.status === 'unknown'),
   );
 
   if (missing.length > 0) {
@@ -62,7 +64,7 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
     drift.length === 0 ||
     ordinary.some(
       (entry) =>
-        entry.status === 'unknown' ||
+        (entry.status === 'unknown' && entry.pendingCopy === undefined) ||
         ((entry.status === 'missing' || entry.status === 'adoptable') &&
           entry.copyFingerprint?.shipped == null),
     );

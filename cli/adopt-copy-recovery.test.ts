@@ -9,6 +9,7 @@ import {
   diagnoseDefaultsDrift,
   readDefaultsRegistry,
   recordCopied,
+  recordDefaultCopyIntent,
 } from '../core/config/defaults-drift.js';
 import { sha256 } from '../core/rot/verify.js';
 import { cmdAdopt, reconcileDefaults } from './adopt.js';
@@ -209,6 +210,39 @@ it('does not publish a file when the copy intent cannot be stored', async () => 
   expect(readFileSync(installed, 'utf8')).toBe('v1\n');
   expect(readFileSync(manifest)).toEqual(before);
 });
+
+it.each([true, false])(
+  'can register a published copy omitted by the active source (source present: %s)',
+  (hasSource) => {
+    const { home, checkoutRoot, manifest } = fixture();
+    const sourceRoot = hasSource ? checkoutRoot : null;
+    const content = 'shipped by the earlier release\n';
+    const intent = { path: 'retired.md', previous: null, proposed: sha256(content) };
+    recordDefaultCopyIntent(home, intent);
+    recordDefaultCopyIntent(home, { ...intent, path: 'never-published.md' });
+    const installed = join(home, intent.path);
+    writeFileSync(installed, content);
+    expect(readDefaultsRegistry(home)?.files.some((entry) => entry.path === intent.path)).toBe(
+      false,
+    );
+
+    const drift = diagnoseDefaultsDrift(home, null, undefined, sourceRoot);
+    expect(drift.find((entry) => entry.path === intent.path)?.pendingCopy).toEqual(intent);
+    expect(drift.find((entry) => entry.path === 'never-published.md')).toBeUndefined();
+
+    const copy = vi.fn();
+    expect(cmdAdopt(home, [intent.path], { checkoutRoot: null, sourceRoot, copy, out() {} })).toBe(
+      0,
+    );
+    expect(copy).not.toHaveBeenCalled();
+    expect(readFileSync(installed, 'utf8')).toBe(content);
+    const registry = JSON.parse(readFileSync(manifest, 'utf8'));
+    expect(registry.files).toContainEqual({ path: intent.path, sha256: intent.proposed });
+    expect(registry.files).toContainEqual({
+      pendingCopy: { ...intent, path: 'never-published.md' },
+    });
+  },
+);
 
 it('does not give a different owner edit the provenance of a pending copy', async () => {
   const { home, checkoutRoot, installed, shipped, manifest } = fixture();

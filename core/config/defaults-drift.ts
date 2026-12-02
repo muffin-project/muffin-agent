@@ -784,6 +784,18 @@ export function diagnoseDefaultsDrift(
     );
   }
 
+  // A published first install can have an intent without a regular registry
+  // entry. Keep it visible for metadata recovery even if this build omitted
+  // that default. An intent with no live destination does not add a candidate.
+  const known = new Set(entries.map((entry) => entry.path));
+  for (const row of registry?.unparsed ?? []) {
+    const intent = parseCopyIntent(row);
+    if (intent === undefined || known.has(intent.path)) continue;
+    if (!existsSync(installedPathOf(home, intent.path))) continue;
+    entries.push({ path: intent.path, failure: null });
+    known.add(intent.path);
+  }
+
   // One file's accident costs one line, never the report.
   //
   // `diagnoseOne` reads from disk, and a read can fail for reasons that have
