@@ -460,6 +460,16 @@ async function runClaimedTurn(
           : [],
       )
     : [];
+  // A short follow-up can refer to an earlier file without matching the catalogue's
+  // English edit description. Keep the existing journalled editor in the private
+  // owner's menu when they supplied text, subject to normal eligibility and policy.
+  const ownerEditTool =
+    turnClass === 'owner' &&
+    input.principal.kind === 'owner' &&
+    inputOrigin === 'owner' &&
+    input.authoredText?.trim()
+      ? ['fs_edit']
+      : [];
   const toolMenu = toolMenusFor(deps).for(input.session.id);
   const capabilityExposure = createCapabilityExposure({
     eligible: eligibleTools,
@@ -467,6 +477,7 @@ async function runClaimedTurn(
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
       ...DEFAULT_CORE_TOOL_NAMES,
+      ...ownerEditTool,
       ...resumedToolNames,
     ],
     ...(discoveryTool === undefined
