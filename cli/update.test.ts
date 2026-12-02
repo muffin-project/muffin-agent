@@ -258,15 +258,10 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     const { bindir } = seedLauncher(f.installed);
     const home = dir('muffin-update-notice-');
     const deps = {
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: (releaseDir: string) => {
-        const entry = join(releaseDir, 'dist', 'cli', 'main.js');
-        mkdirSync(dirname(entry), { recursive: true });
-        writeFileSync(entry, '// built fixture\n');
-        return ok();
-      },
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
