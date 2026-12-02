@@ -10,6 +10,12 @@ import { runTurn } from '../agent/loop.js';
 import { attachMcp, buildRuntime } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import {
+  enqueueSoftwareUpdateSummary,
+  isSoftwareUpdateDestination,
+  isSoftwareUpdateSummary,
+  type SoftwareUpdateWake,
+} from '../agent/software-update.js';
+import {
   type AttachStream,
   type LaneDeliver,
   makeLaneRunner,
@@ -35,6 +41,10 @@ import {
   Gateway,
   type GatewayDeps,
 } from '../core/gateway/service.js';
+import {
+  markSoftwareUpdateActivated,
+  scanActivatedSoftwareUpdates,
+} from '../core/gateway/software-update.js';
 import {
   checkSupervisor,
   realSupervisorProbes,
@@ -71,6 +81,7 @@ import {
   restartCommand,
   restartSupervisedGateway,
   run,
+  softwareUpdateAtBoot,
   waitForGatewayPid,
 } from './update.js';
 
@@ -1223,13 +1234,20 @@ export async function cmdGatewayRun(
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const installedShaAtBoot = readInstalledBuildSha(moduleDir);
   const codeShaAtBoot = installedShaAtBoot ?? describeBuild(moduleDir)?.sha ?? null;
+  let wakeSoftwareUpdate: (now: Date) => void = () => {};
   const envTickMs = tickMsFromEnv(process.env['MUFFIN_GATEWAY_TICK_MS']);
   const gateway = new Gateway({
     ...(envTickMs === undefined ? {} : { tickMs: envTickMs }),
     ...gatewayOverrides,
     lock,
     notify,
-    scheduler,
+    scheduler: {
+      isRunning: () => scheduler.isRunning(),
+      tick: (now, afterWork) => {
+        wakeSoftwareUpdate(now ?? new Date());
+        scheduler.tick(now, afterWork);
+      },
+    },
     turnLane,
     jobs: runtime.jobs,
     close: async (remainingMs) => {
@@ -1356,7 +1374,19 @@ export async function cmdGatewayRun(
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot
   // sequence, and the honest direction inside it is "undelivered", not "sent".
-  deliverFromLane = surfaces.deliver;
+  deliverFromLane = async (turn, text, recovered) => {
+    if (!isSoftwareUpdateSummary(turn)) return surfaces.deliver(turn, text, recovered);
+    const channel = turn.replyTo?.channel;
+    if (!isSoftwareUpdateDestination(channel) || runtime.defaultChannel() !== channel)
+      return 'deferred';
+    const result = await surfaces.deliverToChannel(channel, text, {
+      id: turn.id,
+      ...(recovered ? { recovered } : {}),
+    });
+    if (result.delivered) return;
+    if (result.status !== undefined) return result.status;
+    throw new Error(result.why);
+  };
   attachStreamFromLane = surfaces.attachStream;
   // The scheduler has been holding an indirection to this since before the
   // claim; from here on a due job reaches whatever is actually connected.
@@ -1402,6 +1432,53 @@ export async function cmdGatewayRun(
   // returns the lines to print alongside it, rather than trusting a snapshot
   // that predates this gateway's own two `attach*` calls.
   const exposureLines = runtime.recomputeExposure();
+
+  // The first serving tick happens after readiness and a successful claim.
+  // The same beat can pick up an owner destination configured after boot.
+  let updateReceiptCursor: string | null = null;
+  let updateWakeInFlight = false;
+  const reportedUpdateWaits = new Set<SoftwareUpdateWake | 'unreadable'>();
+  const reportUpdateWait = (result: SoftwareUpdateWake | 'unreadable') => {
+    if (reportedUpdateWaits.has(result)) return;
+    if (result === 'pending-destination') {
+      process.stderr.write(
+        'aggiornamento attivo: riepilogo in attesa di una destinazione privata dell’owner\n',
+      );
+    } else if (result === 'pending-notes') {
+      process.stderr.write('aggiornamento attivo: nessun dettaglio verificabile da riassumere\n');
+    } else if (result === 'unreadable') {
+      process.stderr.write('aggiornamento: riepilogo in attesa di verifica della ricevuta\n');
+    }
+    reportedUpdateWaits.add(result);
+  };
+  wakeSoftwareUpdate = (now) => {
+    if (updateWakeInFlight || installedShaAtBoot === null) return;
+    updateWakeInFlight = true;
+    void (async () => {
+      const intent = softwareUpdateAtBoot(home, moduleDir, () => installedShaAtBoot);
+      if (intent !== null) markSoftwareUpdateActivated(home, intent, now);
+      const page = scanActivatedSoftwareUpdates(home, updateReceiptCursor);
+      updateReceiptCursor = page.next;
+      if (page.unreadable) reportUpdateWait('unreadable');
+      for (const activated of page.receipts) {
+        if (!lock.isCurrentClaim()) return;
+        const result = await enqueueSoftwareUpdateSummary(
+          activated,
+          runtime.defaultChannel(),
+          (channel) => surfaces.registry.find(channel) !== null,
+          runtime.deps,
+        );
+        reportUpdateWait(result);
+        if (result === 'queued') break;
+      }
+    })()
+      .catch(() => {
+        reportUpdateWait('unreadable');
+      })
+      .finally(() => {
+        updateWakeInFlight = false;
+      });
+  };
 
   // Only when there is something to decide — see `reviewBootLine`.
   const review = reviewBootLine(runtime.db, CONSOLIDATION_TENANT);

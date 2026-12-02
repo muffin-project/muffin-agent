@@ -36,6 +36,7 @@ import {
   run,
   runningInContainerImage,
   runUpdate,
+  softwareUpdateAtBoot,
 } from './update.js';
 
 /**
@@ -249,6 +250,51 @@ describe('fetchFailureRemedy', () => {
 });
 
 describe('runUpdate — happy path (bootstrap: no prior release recorded)', () => {
+  it('attests the forward update only from its installed entry and matching build', () => {
+    const f = makeFixture();
+    const previous = sh('git', ['rev-parse', 'HEAD'], f.installed).trim();
+    pushNewVersion(f, 'Make startup simpler');
+    const current = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+    const { bindir } = seedLauncher(f.installed);
+    const home = dir('muffin-update-notice-');
+    const deps = {
+      moduleDir: f.installed,
+      home,
+      bindirs: [bindir],
+      npmCi: (releaseDir: string) => {
+        const entry = join(releaseDir, 'dist', 'cli', 'main.js');
+        mkdirSync(dirname(entry), { recursive: true });
+        writeFileSync(entry, '// built fixture\n');
+        return ok();
+      },
+      smokeTest: ok,
+      readNewSchemaVersion: () => 1,
+    };
+    expect(runUpdate({ ...deps, dryRun: true }).code).toBe(0);
+    expect(runUpdate({ ...deps, smokeTest: fail('smoke test failed') }).code).toBe(1);
+    expect(existsSync(join(home, 'software-updates'))).toBe(false);
+
+    expect(runUpdate(deps).code).toBe(0);
+    const entry = readlinkSync(join(bindir, 'muffin'));
+    const cliDir = dirname(entry);
+    expect(softwareUpdateAtBoot(home, cliDir, () => previous)).toBeNull();
+    expect(softwareUpdateAtBoot(home, dirname(f.installed), () => current)).toBeNull();
+    expect(softwareUpdateAtBoot(home, cliDir, () => current)).toEqual({
+      previous,
+      current,
+      channel: 'main',
+      count: 1,
+      subjects: ['Make startup simpler'],
+    });
+    expect(runUpdate(deps).code).toBe(0);
+    expect(readdirSync(join(home, 'software-updates'))).toHaveLength(1);
+
+    expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
+    expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry);
+    expect(softwareUpdateAtBoot(home, cliDir, () => current)).toBeNull();
+  });
+
   it('builds a release worktree alongside, backs up, and flips the launcher without touching the main worktree', () => {
     const f = makeFixture();
     pushNewVersion(f, 'v2');

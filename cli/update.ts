@@ -6,13 +6,14 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
@@ -39,6 +40,10 @@ import {
 } from '../core/gateway/control-socket.js';
 import { isFullBuildSha, writeInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { readGateway } from '../core/gateway/lock.js';
+import {
+  prepareSoftwareUpdate,
+  readSoftwareUpdateIntent,
+} from '../core/gateway/software-update.js';
 import {
   checkSupervisor,
   realSupervisorProbes,
@@ -476,7 +481,7 @@ export function atomicSymlink(target: string, linkPath: string): void {
   renameSync(tmp, linkPath);
 }
 
-type ReleaseMarker = { sha: string; entry: string };
+type ReleaseMarker = { sha: string; entry: string; forwardFrom?: string };
 
 function releasesDir(checkoutRoot: string): string {
   return join(checkoutRoot, '.releases');
@@ -497,6 +502,29 @@ function readMarker(checkoutRoot: string, name: 'current' | 'previous'): Release
   } catch {
     return null;
   }
+}
+
+/** A flipped launcher alone is not activation: match the native release actually executing. */
+export function softwareUpdateAtBoot(
+  home: string,
+  moduleDir: string,
+  installedSha: () => string | null,
+) {
+  const cliDir = realpathSync(moduleDir);
+  const releases = dirname(dirname(dirname(cliDir)));
+  if (basename(releases) !== '.releases') return null;
+  const checkout = dirname(releases);
+  const current = readMarker(checkout, 'current');
+  const previous = readMarker(checkout, 'previous');
+  if (
+    previous === null ||
+    current?.forwardFrom !== previous.sha ||
+    current.entry !== join(cliDir, 'main.js') ||
+    current.sha !== installedSha()
+  ) {
+    return null;
+  }
+  return readSoftwareUpdateIntent(home, previous.sha, current.sha);
 }
 
 /** Same tmp-then-rename idiom as `atomicSymlink`, for the plain bookkeeping file. */
@@ -1163,8 +1191,9 @@ function rollback(
   const bindirs = deps.bindirs ?? defaultBindirs();
   const owned = findOwnedLaunchers(checkoutRoot, bindirs);
   for (const link of owned) atomicSymlink(previous.entry, link);
-  if (current) writeMarker(checkoutRoot, 'previous', current); // toggle: a rollback of a rollback un-does itself
-  writeMarker(checkoutRoot, 'current', previous);
+  // A rollback or its inverse cannot activate an earlier forward update notice.
+  if (current) writeMarker(checkoutRoot, 'previous', { sha: current.sha, entry: current.entry });
+  writeMarker(checkoutRoot, 'current', { sha: previous.sha, entry: previous.entry });
   push(
     'rollback',
     `tornato a ${previous.sha.slice(0, 7)} (${previous.entry})` +
@@ -1418,18 +1447,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     }
   }
 
-  const bindirs = deps.bindirs ?? defaultBindirs();
-  const owned = findOwnedLaunchers(checkoutRoot, bindirs);
-  for (const link of owned) atomicSymlink(entry, link);
   const previousForMarker = currentOrBootstrap(checkoutRoot, gitRunner).marker;
-  writeMarker(checkoutRoot, 'previous', previousForMarker);
-  writeMarker(checkoutRoot, 'current', { sha: newSha, entry });
-  step(
-    'flip',
-    owned.length > 0
-      ? `launcher aggiornati verso ${entry}: ${owned.join(', ')}`
-      : `nessun launcher in PATH punta a questo checkout — .releases/current aggiornato comunque (${entry}); se lanci muffin da un altro punto, ripunta il link a mano`,
-  );
 
   /**
    * Cosa è appena entrato. `--no-merges` perché in questo repository i merge
@@ -1449,6 +1467,37 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
           .map((l) => l.trim())
           .filter((l) => l !== '')
       : null;
+  // The new process consumes this only if both installed markers and its own
+  // build agree. Persist first so an interruption after the flip can be recovered.
+  let forwardFrom: string | undefined;
+  try {
+    prepareSoftwareUpdate(home, {
+      previous: previousForMarker.sha,
+      current: newSha,
+      channel,
+      count: behindRes.status === 0 && Number.isSafeInteger(behind) && behind >= 0 ? behind : null,
+      subjects,
+    });
+    forwardFrom = previousForMarker.sha;
+  } catch {
+    step('avviso', 'non ho potuto preparare il riepilogo per il prossimo avvio', false);
+  }
+
+  const bindirs = deps.bindirs ?? defaultBindirs();
+  const owned = findOwnedLaunchers(checkoutRoot, bindirs);
+  for (const link of owned) atomicSymlink(entry, link);
+  writeMarker(checkoutRoot, 'previous', previousForMarker);
+  writeMarker(checkoutRoot, 'current', {
+    sha: newSha,
+    entry,
+    ...(forwardFrom === undefined ? {} : { forwardFrom }),
+  });
+  step(
+    'flip',
+    owned.length > 0
+      ? `launcher aggiornati verso ${entry}: ${owned.join(', ')}`
+      : `nessun launcher in PATH punta a questo checkout — .releases/current aggiornato comunque (${entry}); se lanci muffin da un altro punto, ripunta il link a mano`,
+  );
   step('novità', arrivalsSummary({ subjects, fallbackCount: behind }));
   lag();
 
