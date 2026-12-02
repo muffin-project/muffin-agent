@@ -96,7 +96,9 @@ describe('git ombra', () => {
          const db = new Database(process.argv[1]);
          db.exec('BEGIN IMMEDIATE');
          process.stdout.write('locked');
-         setInterval(() => {}, 1000);`,
+         // Keep the connection reachable until SIGKILL. A timer that only
+         // keeps the process alive allows SQLite's finalizer to release it.
+         setInterval(() => { if (!db.inTransaction) process.exit(1); }, 1000);`,
         join(store.dir, 'operation-lock.sqlite'),
       ],
       { stdio: ['ignore', 'pipe', 'inherit'] },
