@@ -11,10 +11,12 @@ import {
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { ensurePrivateDir, isSelfOwned, PRIVATE_FILE_MODE } from '../config/private-fs.js';
+import type { Principal } from '../policy/types.js';
 
 const MAX_SUBJECTS = 10;
 const MAX_SUBJECT_LENGTH = 180;
 const MAX_RECEIPT_BYTES = 16_384;
+export const UPDATE_SUMMARY_SURFACE = 'software-update';
 const fullSha = z.string().regex(/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/);
 const receiptSchema = z.strictObject({
   previous: fullSha,
@@ -27,6 +29,36 @@ const receiptSchema = z.strictObject({
 
 export type SoftwareUpdateIntent = z.infer<typeof receiptSchema>;
 export type ActivatedSoftwareUpdate = SoftwareUpdateIntent & { activatedAt: string };
+
+export function isSoftwareUpdateSummary(turn: {
+  id: string;
+  tenant: string;
+  principal: Principal;
+  surface: string;
+}): boolean {
+  return (
+    turn.tenant === 'host' &&
+    turn.principal.kind === 'system' &&
+    turn.principal.source === 'automation' &&
+    turn.surface === UPDATE_SUMMARY_SURFACE &&
+    /^software-update-[0-9a-f]{64}$/.test(turn.id)
+  );
+}
+
+function safeReceiptDirectory(home: string): string | null {
+  const directory = join(home, 'software-updates');
+  const leaf = lstatSync(directory, { throwIfNoEntry: false });
+  if (leaf === undefined) return null;
+  if (
+    !lstatSync(home).isDirectory() ||
+    !leaf.isDirectory() ||
+    (leaf.mode & 0o077) !== 0 ||
+    !isSelfOwned(directory)
+  ) {
+    throw new Error('registro degli aggiornamenti non privato');
+  }
+  return directory;
+}
 
 function receiptPath(home: string, previous: string, current: string): string {
   return join(
@@ -47,6 +79,7 @@ export function readSoftwareUpdateIntent(
     !fullSha.safeParse(current).success
   )
     return null;
+  if (safeReceiptDirectory(home) === null) return null;
   const file = receiptPath(home, previous, current);
   const entry = lstatSync(file, { throwIfNoEntry: false });
   if (!entry?.isFile() || entry.size > MAX_RECEIPT_BYTES || !isSelfOwned(file)) return null;
@@ -117,15 +150,9 @@ export function scanActivatedSoftwareUpdates(
   home: string,
   after: string | null,
 ): { receipts: ActivatedSoftwareUpdate[]; next: string | null; unreadable: boolean } {
-  let names: string[];
-  try {
-    names = readdirSync(join(home, 'software-updates')).sort();
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      return { receipts: [], next: null, unreadable: false };
-    }
-    throw error;
-  }
+  const directory = safeReceiptDirectory(home);
+  if (directory === null) return { receipts: [], next: null, unreadable: false };
+  const names = readdirSync(directory).sort();
   const first = after === null ? 0 : names.findIndex((name) => name > after);
   if (first === -1) return { receipts: [], next: null, unreadable: false };
 

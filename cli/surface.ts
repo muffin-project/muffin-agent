@@ -1644,7 +1644,19 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     // nessun codice di Discord leggeva ancora una `IngressPort`; dalla fetta
     // 15 il connettore la costruisce e la percorre.
     port: connector.ingressPort,
-    surface: discordSurface(api, ownerUserId),
+    surface: discordSurface(api, ownerUserId, () => {
+      try {
+        const current = loadConfig(home);
+        return (
+          ownerUserId !== undefined &&
+          current.surfaces.enabled.includes(DISCORD_ID) &&
+          discordOwner(loadSealedOwner(home), current.surfaces.discord).userId === ownerUserId &&
+          readSecret('secret://discord_token', home) === token
+        );
+      } catch {
+        return false;
+      }
+    }),
     start: avvia,
     // Fire-and-forget for the same reason Telegram's poller stop is. Stessa
     // ragione di Telegram: una sola gateway websocket per token, altrimenti

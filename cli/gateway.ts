@@ -10,9 +10,9 @@ import { runTurn } from '../agent/loop.js';
 import { attachMcp, buildRuntime } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import {
+  deliverSoftwareUpdateSummary,
   enqueueSoftwareUpdateSummary,
   isSoftwareUpdateDestination,
-  isSoftwareUpdateSummary,
   type SoftwareUpdateWake,
 } from '../agent/software-update.js';
 import {
@@ -22,7 +22,7 @@ import {
   NO_SURFACE,
 } from '../agent/turn-lane.js';
 import { startBackgroundNotices } from '../core/background/notify.js';
-import { ConfigError, paths } from '../core/config/config.js';
+import { ConfigError, loadConfig, paths } from '../core/config/config.js';
 import { ensurePrivateDir, tightenPrivateFile } from '../core/config/private-fs.js';
 import {
   askRaw,
@@ -42,6 +42,7 @@ import {
   type GatewayDeps,
 } from '../core/gateway/service.js';
 import {
+  isSoftwareUpdateSummary,
   markSoftwareUpdateActivated,
   scanActivatedSoftwareUpdates,
 } from '../core/gateway/software-update.js';
@@ -67,6 +68,7 @@ import {
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
 import { Pausa } from '../core/runtime/pausa.js';
+import { inQuietHours } from '../core/scheduler/proactivity.js';
 import { type Deliver, Scheduler } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
 import type { SaluteSuperfici } from '../core/surface/salute.js';
@@ -1173,6 +1175,7 @@ export async function cmdGatewayRun(
    * indirection is the seam B2's two-phase delivery attaches to.
    */
   let deliverFromLane: LaneDeliver = NO_SURFACE;
+  let softwareUpdateDestination: () => 'telegram' | 'discord' | null = () => null;
   /**
    * Late-bound for the same reason `deliverFromLane` is, immediately above:
    * the surfaces this call attaches to do not exist until `connectSurfaces`
@@ -1199,7 +1202,11 @@ export async function cmdGatewayRun(
   const turnLane = new TurnLane({
     turns: runtime.deps.turns,
     pendingReply: () =>
-      runtime.jobFires.pendingTelegramReply() ?? runtime.deps.turns.pendingOwnerQuestionFinal()?.id,
+      runtime.jobFires.pendingTelegramReply() ??
+      runtime.deps.turns.pendingOwnerQuestionFinal()?.id ??
+      (softwareUpdateDestination() === null
+        ? undefined
+        : runtime.deps.turns.pendingSoftwareUpdateDelivery()?.id),
     run: makeLaneRunner(
       runtime.deps,
       (turn, text, recovered) => deliverFromLane(turn, text, recovered),
@@ -1374,18 +1381,30 @@ export async function cmdGatewayRun(
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot
   // sequence, and the honest direction inside it is "undelivered", not "sent".
+  softwareUpdateDestination = () => {
+    if (inQuietHours(new Date(), runtime.quietHours)) return null;
+    try {
+      const { enabled, default: channel } = loadConfig(home).surfaces;
+      return isSoftwareUpdateDestination(channel) &&
+        enabled.includes(channel) &&
+        surfaces.registry.find(channel) !== null
+        ? channel
+        : null;
+    } catch {
+      return null;
+    }
+  };
   deliverFromLane = async (turn, text, recovered) => {
     if (!isSoftwareUpdateSummary(turn)) return surfaces.deliver(turn, text, recovered);
-    const channel = turn.replyTo?.channel;
-    if (!isSoftwareUpdateDestination(channel) || runtime.defaultChannel() !== channel)
-      return 'deferred';
-    const result = await surfaces.deliverToChannel(channel, text, {
-      id: turn.id,
-      ...(recovered ? { recovered } : {}),
-    });
-    if (result.delivered) return;
-    if (result.status !== undefined) return result.status;
-    throw new Error(result.why);
+    const channel = softwareUpdateDestination();
+    if (channel === null || !lock.isCurrentClaim()) return 'deferred';
+    return deliverSoftwareUpdateSummary(
+      runtime.deps.turns,
+      turn.id,
+      channel,
+      text,
+      surfaces.deliverToChannel,
+    );
   };
   attachStreamFromLane = surfaces.attachStream;
   // The scheduler has been holding an indirection to this since before the
@@ -1455,8 +1474,12 @@ export async function cmdGatewayRun(
     if (updateWakeInFlight || installedShaAtBoot === null) return;
     updateWakeInFlight = true;
     void (async () => {
-      const intent = softwareUpdateAtBoot(home, moduleDir, () => installedShaAtBoot);
-      if (intent !== null) markSoftwareUpdateActivated(home, intent, now);
+      try {
+        const intent = softwareUpdateAtBoot(home, moduleDir, () => installedShaAtBoot);
+        if (intent !== null) markSoftwareUpdateActivated(home, intent, now);
+      } catch {
+        reportUpdateWait('unreadable');
+      }
       const page = scanActivatedSoftwareUpdates(home, updateReceiptCursor);
       updateReceiptCursor = page.next;
       if (page.unreadable) reportUpdateWait('unreadable');

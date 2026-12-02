@@ -1,26 +1,18 @@
-import type { SoftwareUpdateIntent } from '../core/gateway/software-update.js';
+import {
+  type ActivatedSoftwareUpdate,
+  UPDATE_SUMMARY_SURFACE,
+} from '../core/gateway/software-update.js';
 import { fence } from '../core/memory/spotlight.js';
 import { sha256 } from '../core/rot/verify.js';
-import type { TurnRecord } from '../core/turns/store.js';
+import type { Deliver } from '../core/scheduler/scheduler.js';
+import type { TurnStore } from '../core/turns/store.js';
 import { dispatchRuntimeEvent, type RuntimeEvent } from './automation.js';
 import { enqueueTurn, type LoopDeps } from './loop.js';
-
-const UPDATE_SURFACE = 'software-update';
 
 // Only these bare addresses are verified by the surface adapters to mean an
 // owner DM. An explicit chat ID may be a room, even on a connected surface.
 export function isSoftwareUpdateDestination(channel: unknown): channel is 'telegram' | 'discord' {
   return channel === 'telegram' || channel === 'discord';
-}
-
-export function isSoftwareUpdateSummary(turn: TurnRecord): boolean {
-  return (
-    turn.tenant === 'host' &&
-    turn.principal.kind === 'system' &&
-    turn.principal.source === 'automation' &&
-    turn.surface === UPDATE_SURFACE &&
-    /^software-update-[0-9a-f]{64}$/.test(turn.id)
-  );
 }
 
 export type SoftwareUpdateWake =
@@ -29,9 +21,35 @@ export type SoftwareUpdateWake =
   | 'pending-destination'
   | 'pending-notes';
 
+/** Deliver once with an explicit uncertainty state if the transport is interrupted. */
+export async function deliverSoftwareUpdateSummary(
+  turns: TurnStore,
+  id: string,
+  destination: 'telegram' | 'discord',
+  text: string,
+  deliver: Deliver,
+): Promise<undefined | 'deferred' | 'possibly_sent'> {
+  if (!turns.claimSoftwareUpdateDelivery(id, destination)) return 'deferred';
+  try {
+    // The local fence proves this is the first attempt, even after model recovery.
+    const result = await deliver(destination, text.trim().slice(0, 1200), {
+      id,
+      singleAttempt: true,
+    });
+    if (result.delivered) return;
+    if (result.status === 'deferred') {
+      turns.delivered(id, 'pending');
+      return 'deferred';
+    }
+  } catch {
+    // A thrown send might have reached the remote service before the response was lost.
+  }
+  return 'possibly_sent';
+}
+
 /** Use the existing automation and durable Turn lane, never the updater's process. */
 export async function enqueueSoftwareUpdateSummary(
-  intent: SoftwareUpdateIntent & { activatedAt: string },
+  intent: ActivatedSoftwareUpdate,
   destination: string,
   reachable: (destination: string) => boolean,
   deps: LoopDeps,
@@ -75,7 +93,7 @@ export async function enqueueSoftwareUpdateSummary(
               id: candidate.occurrenceId,
               principal: { kind: 'system', source: 'automation' },
               tenant: 'host',
-              surface: UPDATE_SURFACE,
+              surface: UPDATE_SUMMARY_SURFACE,
               session: deps.sessions.open(candidate.occurrenceId),
               replyTo: { channel: destination },
               inputOrigin: 'external',

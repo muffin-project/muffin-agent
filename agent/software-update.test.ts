@@ -1,15 +1,20 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { runInit } from '../cli/init.js';
 import {
+  isSoftwareUpdateSummary,
   markSoftwareUpdateActivated,
   prepareSoftwareUpdate,
   readSoftwareUpdateIntent,
+  scanActivatedSoftwareUpdates,
 } from '../core/gateway/software-update.js';
+import type { LoopDeps } from './loop.js';
+import type { ChatCall } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
-import { enqueueSoftwareUpdateSummary, isSoftwareUpdateSummary } from './software-update.js';
+import { deliverSoftwareUpdateSummary, enqueueSoftwareUpdateSummary } from './software-update.js';
+import { makeLaneRunner } from './turn-lane.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -27,6 +32,9 @@ function fixture() {
 const previous = 'a'.repeat(40);
 const current = 'b'.repeat(40);
 const now = new Date('2026-12-02T15:00:00Z');
+
+const example =
+  'Ora Muffin riprende un aggiornamento interrotto senza rifare il lavoro già concluso.';
 
 it('holds for a private destination and resumes after restart as one canonical non-owner Turn', async () => {
   const { home, cwd } = fixture();
@@ -108,3 +116,146 @@ it('does not ask the model to invent release changes with no notes', async () =>
     runtime.close();
   }
 });
+
+it('retains older activated receipts after a newer install and refuses another Home’s receipt directory', () => {
+  const { home } = fixture();
+  const next = 'c'.repeat(40);
+  for (const [from, to] of [
+    [previous, current],
+    [current, next],
+  ] as const) {
+    prepareSoftwareUpdate(home, {
+      previous: from,
+      current: to,
+      channel: 'dev',
+      count: 1,
+      subjects: [example],
+    });
+    const intent = readSoftwareUpdateIntent(home, from, to);
+    if (intent === null) throw new Error('test intent missing');
+    markSoftwareUpdateActivated(home, intent, now);
+  }
+  const unbooted = 'd'.repeat(40);
+  prepareSoftwareUpdate(home, {
+    previous: next,
+    current: unbooted,
+    channel: 'dev',
+    count: 1,
+    subjects: [example],
+  });
+  expect(scanActivatedSoftwareUpdates(home, null).receipts.map((row) => row.current)).toEqual([
+    current,
+    next,
+  ]);
+
+  const other = fixture().home;
+  symlinkSync(join(home, 'software-updates'), join(other, 'software-updates'));
+  expect(() => scanActivatedSoftwareUpdates(other, null)).toThrow('non privato');
+  expect(() => readSoftwareUpdateIntent(other, previous, current)).toThrow('non privato');
+});
+
+it.each(['sent', 'possibly_sent'] as const)(
+  'renders without memory or tools and recovers private delivery as %s without replay',
+  async (delivery) => {
+    const { home, cwd } = fixture();
+    const first = buildRuntime(home, cwd);
+    const calls: ChatCall[] = [];
+    let turnId: string;
+    const intent = {
+      previous,
+      current,
+      channel: 'main' as const,
+      count: 1,
+      subjects: [example],
+      activatedAt: now.toISOString(),
+    };
+    try {
+      const deps: LoopDeps = {
+        ...first.deps,
+        prepareTurn: undefined,
+        memory: new Proxy(
+          {},
+          {
+            get: () => {
+              throw new Error('memory accessed');
+            },
+          },
+        ) as NonNullable<LoopDeps['memory']>,
+        istanza: () => {
+          throw new Error('instance context accessed');
+        },
+        provider: {
+          kind: 'openai-compat',
+          async chat(request) {
+            calls.push(request);
+            return {
+              text: example,
+              toolCalls: [],
+              stopReason: 'end',
+              usage: { inputTokens: 10, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0 },
+              model: deps.model,
+            };
+          },
+        },
+      };
+      expect(await enqueueSoftwareUpdateSummary(intent, 'discord', () => true, deps)).toBe(
+        'queued',
+      );
+      const row = first.db.prepare('SELECT id FROM turns').get() as { id: string };
+      turnId = row.id;
+      const renderWhileUnpaired = makeLaneRunner(deps, async () => 'deferred');
+      expect(await renderWhileUnpaired(turnId)).toEqual({ stopped: 'answered' });
+      expect(calls).toHaveLength(1);
+      expect(calls[0]?.tools?.length ?? 0).toBe(0);
+      expect(JSON.stringify(calls[0]?.system)).toContain(
+        'Summarize only the supplied release evidence',
+      );
+      expect(first.deps.turns.pendingSoftwareUpdateDelivery()?.id).toBe(turnId);
+    } finally {
+      first.close();
+    }
+
+    const second = buildRuntime(home, cwd);
+    try {
+      const pending = second.deps.turns.pendingSoftwareUpdateDelivery();
+      expect(pending?.id).toBe(turnId);
+      let attempts = 0;
+      const recover = makeLaneRunner(second.deps, (row, text) =>
+        deliverSoftwareUpdateSummary(
+          second.deps.turns,
+          row.id,
+          'telegram',
+          text,
+          async (channel, sent) => {
+            attempts += 1;
+            expect(channel).toBe('telegram');
+            expect(sent).toBe(example);
+            expect(second.deps.turns.get(row.id)?.delivery).toBe('possibly_sent');
+            if (delivery === 'possibly_sent') throw new Error('transport response was lost');
+            return { delivered: true };
+          },
+        ),
+      );
+      expect(await recover(turnId)).toEqual({ stopped: 'answered' });
+      expect(second.deps.turns.get(turnId)?.replyTo).toEqual({ channel: 'telegram' });
+      expect(second.deps.turns.get(turnId)?.delivery).toBe(delivery);
+      expect(second.deps.turns.pendingSoftwareUpdateDelivery()).toBeNull();
+      expect(await recover(turnId)).toEqual({ refused: 'delivery already reconciled' });
+      expect(
+        await deliverSoftwareUpdateSummary(
+          second.deps.turns,
+          turnId,
+          'discord',
+          example,
+          async () => {
+            throw new Error('a second delivery must never be attempted');
+          },
+        ),
+      ).toBe('deferred');
+      expect(second.deps.turns.get(turnId)?.delivery).toBe(delivery);
+      expect(attempts).toBe(1);
+    } finally {
+      second.close();
+    }
+  },
+);
