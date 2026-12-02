@@ -23,9 +23,9 @@ import { formatIdentityLine } from '../core/config/status.js';
 import { requestedWorkspace, resolveWorkspace } from '../core/config/workspace.js';
 import { migrate } from '../core/db/migrate.js';
 import { openDb } from '../core/db/open.js';
+import { buildJudgmentPort } from '../core/judgment/build.js';
 import { makeShadowJudge, type ShadowJudge } from '../core/judgment/shadow.js';
 import { JudgmentStore } from '../core/judgment/store.js';
-import { TypeSafePort } from '../core/judgment/typesafe.js';
 import { loadMcpRegistry } from '../core/mcp/registry.js';
 import {
   CONSOLIDATION_CAPABILITY,
@@ -1207,29 +1207,11 @@ export function buildRuntime(
   let judgment: ShadowJudge | undefined;
   let eventSignals: SignalAnnotator | undefined;
   if (config.judgment !== undefined) {
-    const chiave = (() => {
-      try {
-        return readSecret(config.judgment.apiKeyRef, home);
-      } catch {
-        return null;
-      }
-    })();
-    if (chiave === null) {
-      judgmentNotes.push(
-        '! system one: config presente ma il segreto manca — nessun giudizio shadow',
-      );
+    const built = buildJudgmentPort(config.judgment, home);
+    if ('note' in built) {
+      judgmentNotes.push(built.note);
     } else {
-      const port = new TypeSafePort({
-        apiKey: chiave,
-        ...(config.judgment.baseUrl === undefined ? {} : { baseUrl: config.judgment.baseUrl }),
-        ...(config.judgment.model === undefined ? {} : { model: config.judgment.model }),
-        ...(config.judgment.timeoutMs === undefined
-          ? {}
-          : { timeoutMs: config.judgment.timeoutMs }),
-        ...(config.judgment.maxRetries === undefined
-          ? {}
-          : { maxRetries: config.judgment.maxRetries }),
-      });
+      const { port } = built;
       judgment = makeShadowJudge({
         port,
         store: new JudgmentStore(db),
