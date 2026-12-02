@@ -1,4 +1,12 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -145,7 +153,7 @@ describe('muffin rot migrate (identità)', () => {
     expect(resolveIdentityLayers(home).mode).toBe('foundation+legacy-preferences');
   });
 
-  it('senza --apply non riscrive rot/budgets.json, anche se andrebbe riformattato', async () => {
+  it('senza --apply non aggiunge i campi budget mancanti', async () => {
     const home = freshHome();
     const budgets = join(paths(home).rot, 'budgets.json');
     writeFileSync(budgets, '{"schemaVersion":1,"monthlyUsd":80}\n');
@@ -154,6 +162,22 @@ describe('muffin rot migrate (identità)', () => {
     expect(r.code).toBe(0);
     expect(readFileSync(budgets, 'utf8')).toBe(before);
     expect(r.text).toMatch(/Niente scritto senza --apply|da scrivere: rot\/budgets\.json/);
+  });
+
+  it('does not ask to rewrite complete budgets for formatting alone', async () => {
+    const home = freshHome();
+    const budgets = join(paths(home).rot, 'budgets.json');
+    const before = JSON.stringify(JSON.parse(readFileSync(budgets, 'utf8')));
+    writeFileSync(budgets, before);
+    const backups = join(home, 'backups');
+    const backupsBefore = readdirSync(backups).sort();
+    const confirm = vi.fn(async () => 'sì');
+
+    expect((await run(home, [], confirm)).code).toBe(0);
+    expect(confirm).not.toHaveBeenCalled();
+    expect((await run(home, ['--apply'])).code).toBe(0);
+    expect(readFileSync(budgets, 'utf8')).toBe(before);
+    expect(readdirSync(backups).sort()).toEqual(backupsBefore);
   });
 
   it('--apply sposta le righe e attiva fondazione + user.md', async () => {

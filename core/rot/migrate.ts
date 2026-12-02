@@ -103,43 +103,22 @@ export function migrateRotHome(
   const budgetsPath = join(home, 'rot', 'budgets.json');
   if (existsSync(budgetsPath) && shippedBudgets !== null) {
     const current = JSON.parse(readFileSync(budgetsPath, 'utf8')) as BudgetsFile;
-    const next: BudgetsFile = { ...shippedBudgets, ...current };
-    // Re-assert owner operational fields so a spread of shipped defaults cannot
-    // overwrite them even if key order changes later.
-    if (current.monthlyUsd !== undefined) next.monthlyUsd = current.monthlyUsd;
-    if (current.perTenantDailyUsd !== undefined) next.perTenantDailyUsd = current.perTenantDailyUsd;
-    if (current.quietHours !== undefined) next.quietHours = current.quietHours;
-    if (current._comment !== undefined) next._comment = current._comment;
-    if (current.unmetered !== undefined) {
-      next.unmetered = current.unmetered;
-    } else if (shippedBudgets.unmetered !== undefined && next.unmetered === undefined) {
-      next.unmetered = shippedBudgets.unmetered;
-    }
-    const serialized = `${JSON.stringify(next, null, 2)}\n`;
-    const already = readFileSync(budgetsPath, 'utf8');
-    if (already !== serialized) {
+    const additions = Object.keys(shippedBudgets).filter((key) => !Object.hasOwn(current, key));
+    if (additions.length > 0) {
       pendingWrite.push('rot/budgets.json');
       if (current.quietHours !== undefined) preserved.push('rot/budgets.json quietHours');
       if (current.monthlyUsd !== undefined) preserved.push('rot/budgets.json caps');
+      const fields = additions.join(', ');
       if (apply) {
+        const next: BudgetsFile = { ...shippedBudgets, ...current };
         const dest = backupOwnerConfigFile(home, budgetsPath, now);
         if (dest !== null) backedUp.push(dest);
-        writeFileSync(budgetsPath, serialized, { encoding: 'utf8' });
+        writeFileSync(budgetsPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8' });
         written.push('rot/budgets.json');
-        if (current.unmetered === undefined && next.unmetered !== undefined) {
-          notes.push('aggiunto unmetered ai budget, conservati fuso e tetti già impostati');
-        } else {
-          notes.push(
-            'budget già completi dei campi additivi, o solo riformattati; fuso e tetti conservati',
-          );
-        }
-      } else if (current.unmetered === undefined && next.unmetered !== undefined) {
-        notes.push(
-          'rot/budgets.json sarebbe aggiornato (aggiunto unmetered; fuso e tetti restano). Niente scritto senza --apply.',
-        );
+        notes.push(`Campi aggiunti ai budget (${fields}). Fuso e tetti già impostati conservati.`);
       } else {
         notes.push(
-          'rot/budgets.json sarebbe solo riformattato; fuso e tetti restano. Niente scritto senza --apply.',
+          `Campi da aggiungere a rot/budgets.json (${fields}). Fuso e tetti restano. Niente scritto senza --apply.`,
         );
       }
     } else {
