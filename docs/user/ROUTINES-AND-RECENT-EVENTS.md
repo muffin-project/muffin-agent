@@ -1,0 +1,69 @@
+# Routines and what happened lately
+
+A routine (a scheduled job) runs without a conversation, so the memory recall
+that normally brings back relevant facts has only the routine's goal to go on.
+Something important that happened yesterday would not reach it. To close that
+gap, a routine that writes only to you receives a short, dated list of the
+important things that happened lately, whatever the goal says. The model reads
+the dates and decides what to do with it; Muffin applies no tone rule.
+
+It is on by default and needs no setup. Everything below is optional.
+
+## What it is
+
+- Facts Muffin stored as important (importance 2: «heavy», or 1: «notable»)
+  that came from you or from low-risk sources (trust tier 0 or 1). Facts
+  that came from the web or other untrusted sources (tier 2 or 3) are never
+  included.
+- Only for scheduled routines whose destination is provably you: the terminal,
+  or your own Telegram chat. A routine that posts to a group, a topic, another
+  chat, or a connector Muffin cannot place gets nothing from your private
+  memory, and its ordinary recall of your memory is skipped too.
+- Interactive conversations are unchanged.
+
+## Size: `recentEvents`
+
+How many facts enter the block. It is prompt size, not a judgment of what
+matters.
+
+```json
+{
+  "recentEvents": { "charged": 5, "notable": 5 }
+}
+```
+
+| field | default | meaning |
+| --- | --- | --- |
+| `charged` | 5 | most recent heavy facts (importance 2) |
+| `notable` | 5 | most recent notable facts (importance 1) |
+
+Each field is optional, `0` switches that band off, the maximum is 50. Heavy
+facts keep their place however many notable ones are newer.
+
+## Typed signals: `judgment.eventSignals` (off by default)
+
+With a `judgment` provider configured (System One, `judgment.provider`), Muffin
+can also attach four estimates to each listed event: routine or singular,
+emotional weight, delicate, open thread. They are hints for the model, never
+decisions, and the block works without them.
+
+They are **off unless you turn them on**, because this sends data out: for each
+listed event, the redacted sentence of the fact and counts of similar earlier
+facts go to the judgment provider, a different flow from the approval checks
+that `judgment` already covers. Enable it only if you accept that.
+
+```json
+{
+  "judgment": {
+    "provider": "typesafe",
+    "apiKeyRef": "secret://typesafe_api_key",
+    "eventSignals": true
+  }
+}
+```
+
+Leave `eventSignals` out (or `false`) and nothing leaves the machine for this
+feature. If the provider is slow or fails, the routine goes ahead without the
+estimates; it is never delayed more than a few seconds.
+
+See `docs/architecture/SECURITY.md` for the exact data flow.

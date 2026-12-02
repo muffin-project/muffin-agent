@@ -195,11 +195,27 @@ describe('muffin fallback add xai with the xAI login (ADR-0113)', () => {
       if (!request.url.startsWith('https://api.x.ai/')) {
         return new Response('{"error":{"message":"no credit"}}', { status: 402 });
       }
-      return Response.json({
-        id: 'r',
-        model: 'grok-4.7',
-        choices: [{ message: { content: 'ciao' }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      // xAI goes over the Responses API (A10): a stream ending in `response.completed`.
+      const completed = {
+        type: 'response.completed',
+        sequence_number: 1,
+        response: {
+          id: 'r',
+          status: 'completed',
+          model: 'grok-4.7',
+          output: [
+            {
+              type: 'message',
+              role: 'assistant',
+              content: [{ type: 'output_text', text: 'ciao', annotations: [] }],
+            },
+          ],
+          usage: { input_tokens: 1, output_tokens: 1 },
+        },
+      };
+      return new Response(`event: response.completed\ndata: ${JSON.stringify(completed)}\n\n`, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
       });
     }) as unknown as typeof globalThis.fetch;
     const provider = configuredProvider(config, home, fetch, 'main');
@@ -211,6 +227,6 @@ describe('muffin fallback add xai with the xAI login (ADR-0113)', () => {
       stream: false,
     });
     expect(result.text).toBe('ciao');
-    expect(seen.at(-1)).toBe('https://api.x.ai/v1/chat/completions Bearer xai-access-canary');
+    expect(seen.at(-1)).toBe('https://api.x.ai/v1/responses Bearer xai-access-canary');
   });
 });

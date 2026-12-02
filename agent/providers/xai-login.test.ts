@@ -49,13 +49,28 @@ function wire() {
   return { fetch, seen, answers };
 }
 
+// xAI goes over the Responses API (A10): the reply is a stream ending in `response.completed`.
 const completion = () =>
-  Response.json({
-    id: 'r',
-    model: 'grok-4.7',
-    choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
-    usage: { prompt_tokens: 1, completion_tokens: 1 },
-  });
+  new Response(
+    `event: response.completed\ndata: ${JSON.stringify({
+      type: 'response.completed',
+      sequence_number: 1,
+      response: {
+        id: 'r',
+        status: 'completed',
+        model: 'grok-4.7',
+        output: [
+          {
+            type: 'message',
+            role: 'assistant',
+            content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+          },
+        ],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      },
+    })}\n\n`,
+    { status: 200, headers: { 'content-type': 'text/event-stream' } },
+  );
 
 describe('an xAI connection on secret://xai_oauth (ADR-0113)', () => {
   it('refreshes a token about to expire before the request and sends the new one', async () => {
@@ -75,8 +90,8 @@ describe('an xAI connection on secret://xai_oauth (ADR-0113)', () => {
     await provider.chat(CALL);
     expect(seen.map((s) => `${s.url} ${s.authorization ?? ''}`.trim())).toEqual([
       'https://auth.x.ai/oauth2/token',
-      'https://api.x.ai/v1/chat/completions Bearer new-access',
-      'https://api.x.ai/v1/chat/completions Bearer new-access',
+      'https://api.x.ai/v1/responses Bearer new-access',
+      'https://api.x.ai/v1/responses Bearer new-access',
     ]);
     expect(seen[0]?.body?.get('refresh_token')).toBe('old-refresh');
   });

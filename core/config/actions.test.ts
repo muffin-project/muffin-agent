@@ -17,7 +17,7 @@ import {
 import { issueSettingsApproval } from './actions-approval.js';
 import { commit } from './actions-commit.js';
 import type { ActionContext, ChangePlan, PlanOutcome } from './actions-types.js';
-import { loadConfig } from './config.js';
+import { loadConfig, saveConfig } from './config.js';
 import { setConfigKnob } from './settings.js';
 
 const homes: string[] = [];
@@ -216,5 +216,29 @@ describe('registro unico — cancello widen (ADR-0114 / ADR-0058)', () => {
     );
     expect(written.ok).toBe(false);
     expect(loadConfig(dir).embedder?.enabled).not.toBe(false);
+  });
+});
+
+describe('registro unico — notifiche di Telegram (ADR-0118, U5)', () => {
+  it('surfaces.telegram.notifications: important | all, il resto è rifiutato, e senza Telegram dice perché', () => {
+    const dir = home();
+    const senza = setConfigKnob(dir, 'surfaces.telegram.notifications', 'all');
+    expect(senza.ok).toBe(false);
+    const config = loadConfig(dir);
+    saveConfig(
+      { ...config, surfaces: { ...config.surfaces, telegram: { ownerUserId: 1, ownerChatId: 1 } } },
+      dir,
+    );
+    expect(setConfigKnob(dir, 'surfaces.telegram.notifications', 'rumoroso').ok).toBe(false);
+    expect(setConfigKnob(dir, 'surfaces.telegram.notifications', 'all')).toMatchObject({
+      ok: true,
+      previous: 'important',
+      next: 'all',
+    });
+    expect(loadConfig(dir).surfaces.telegram?.notifications).toBe('all');
+    expect(setConfigKnob(dir, 'surfaces.telegram.notifications', 'important')).toMatchObject({
+      ok: true,
+      next: 'important',
+    });
   });
 });

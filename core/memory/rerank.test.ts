@@ -33,6 +33,34 @@ const items = (n: number): RecallItem[] =>
   }));
 
 describe('reranking', () => {
+  it('after a call outlives the budget, the next ones skip the model until the cooldown ends', async () => {
+    const provider = new Scripted(new Error('aborted'));
+    const reranker = new LlmReranker(provider, 'light');
+    const budget = new AbortController();
+    budget.abort('recall_budget');
+    await reranker.rerank('q', items(20), 3, undefined, budget.signal);
+    expect(provider.calls).toBe(1);
+    const next = await reranker.rerank('q', items(20), 3);
+    expect(provider.calls).toBe(1); // no second call
+    expect(next.reordered).toBe(false);
+    expect(next.why).toContain('saltato');
+  });
+
+  it('a failure that is not a budget abort does not start a cooldown', async () => {
+    const provider = new Scripted(new Error('rete giù'));
+    const reranker = new LlmReranker(provider, 'light');
+    await reranker.rerank('q', items(20), 3);
+    await reranker.rerank('q', items(20), 3);
+    expect(provider.calls).toBe(2);
+  });
+
+  it("hands recall's abort signal to the model call, so a budget stops the spend", async () => {
+    const provider = new Scripted('{"order":[1,0]}');
+    const abort = new AbortController();
+    await new LlmReranker(provider, 'light').rerank('q', items(20), 3, undefined, abort.signal);
+    expect(provider.seen[0]?.signal).toBe(abort.signal);
+  });
+
   it('does not pay for a model call on a small candidate set', async () => {
     const provider = new Scripted('{"order":[2,1,0]}');
     const reranked = (await new LlmReranker(provider, 'light').rerank('q', items(5), 3)).items;
@@ -73,7 +101,9 @@ describe('reranking', () => {
   });
 
   it('survives prose wrapped around the JSON', async () => {
-    const provider = new Scripted('Ecco l\'ordine che propongo:\n```json\n{"order":[9,2]}\n```\nSpero sia utile.');
+    const provider = new Scripted(
+      'Ecco l\'ordine che propongo:\n```json\n{"order":[9,2]}\n```\nSpero sia utile.',
+    );
     const reranked = (await new LlmReranker(provider, 'light').rerank('q', items(20), 2)).items;
     expect(reranked.map((i) => i.id)).toEqual([9, 2]);
   });
@@ -87,7 +117,7 @@ describe('reranking', () => {
     await new LlmReranker(at, 'light').rerank('q', items(RERANK_MIN_CANDIDATES), 3);
     expect(at.calls).toBe(1);
   });
-it('chiede un tetto che lascia spazio al reasoning — 200 token non bastano nemmeno a iniziare', async () => {
+  it('chiede un tetto che lascia spazio al reasoning — 200 token non bastano nemmeno a iniziare', async () => {
     // Il più piccolo dei tre tetti della corsia leggera, e quindi il primo a
     // morire contro un modello che ragiona: misurato il 27/08, l'estrazione con
     // 1500 tornava `stop=max_tokens` a 1502 token in uscita. Con 200 non c'è
@@ -108,13 +138,21 @@ it('chiede un tetto che lascia spazio al reasoning — 200 token non bastano nem
  */
 describe('il rerank dice se ha davvero riordinato', () => {
   it('riordinato dal modello: lo dichiara, senza motivo da dare', async () => {
-    const out = await new LlmReranker(new Scripted('{"order":[14,3,7]}'), 'light').rerank('q', items(20), 3);
+    const out = await new LlmReranker(new Scripted('{"order":[14,3,7]}'), 'light').rerank(
+      'q',
+      items(20),
+      3,
+    );
     expect(out.reordered).toBe(true);
     expect(out.why).toBeUndefined();
   });
 
   it('il modello lancia: torna RRF e dice perché', async () => {
-    const out = await new LlmReranker(new Scripted(new Error('rete giù')), 'light').rerank('q', items(20), 3);
+    const out = await new LlmReranker(new Scripted(new Error('rete giù')), 'light').rerank(
+      'q',
+      items(20),
+      3,
+    );
     expect(out.reordered).toBe(false);
     expect(out.why).toContain('rete giù');
     // E l'ordine di prima resta, che è il punto: peggiore, non assente.
@@ -122,13 +160,21 @@ describe('il rerank dice se ha davvero riordinato', () => {
   });
 
   it('risposta illeggibile: stessa cosa, motivo diverso', async () => {
-    const out = await new LlmReranker(new Scripted('non è affatto JSON'), 'light').rerank('q', items(20), 3);
+    const out = await new LlmReranker(new Scripted('non è affatto JSON'), 'light').rerank(
+      'q',
+      items(20),
+      3,
+    );
     expect(out.reordered).toBe(false);
     expect(out.why).toContain('non leggibile');
   });
 
   it('troppo pochi candidati: non è un fallimento, ed è comunque un non-riordino', async () => {
-    const out = await new LlmReranker(new Scripted('{"order":[2,1,0]}'), 'light').rerank('q', items(5), 3);
+    const out = await new LlmReranker(new Scripted('{"order":[2,1,0]}'), 'light').rerank(
+      'q',
+      items(5),
+      3,
+    );
     expect(out.reordered).toBe(false);
     expect(out.why).toContain('troppo pochi');
   });
@@ -146,16 +192,23 @@ describe('il rerank dice quanto è costato', () => {
   class Costoso extends Scripted {
     override async chat(request: ChatCall): Promise<ChatResult> {
       const base = await super.chat(request);
-      return { ...base, usage: { inputTokens: 812, outputTokens: 19, cacheReadTokens: 5, cacheWriteTokens: 0 } };
+      return {
+        ...base,
+        usage: { inputTokens: 812, outputTokens: 19, cacheReadTokens: 5, cacheWriteTokens: 0 },
+      };
     }
   }
 
   it('porta i token quando ha riordinato', async () => {
-    const out = await new LlmReranker(new Costoso('{"order":[14,3,7]}'), 'light').rerank('q', items(20), 3);
+    const out = await new LlmReranker(new Costoso('{"order":[14,3,7]}'), 'light').rerank(
+      'q',
+      items(20),
+      3,
+    );
     expect(out.usage).toEqual({ inputTokens: 812, outputTokens: 19, cacheReadTokens: 5 });
   });
 
-  it("li porta anche quando la risposta era illeggibile — è il caso in cui non vederli inganna", async () => {
+  it('li porta anche quando la risposta era illeggibile — è il caso in cui non vederli inganna', async () => {
     const out = await new LlmReranker(new Costoso('non è JSON'), 'light').rerank('q', items(20), 3);
     expect(out.reordered).toBe(false);
     expect(out.usage?.inputTokens).toBe(812);
@@ -164,12 +217,20 @@ describe('il rerank dice quanto è costato', () => {
   it('nessun uso quando la chiamata non è mai avvenuta', async () => {
     // Troppo pochi candidati: non è stato speso niente, e dire zero sarebbe
     // diverso da dire niente.
-    const out = await new LlmReranker(new Costoso('{"order":[2,1,0]}'), 'light').rerank('q', items(5), 3);
+    const out = await new LlmReranker(new Costoso('{"order":[2,1,0]}'), 'light').rerank(
+      'q',
+      items(5),
+      3,
+    );
     expect(out.usage).toBeUndefined();
   });
 
   it('se il modello lancia non si inventa un costo', async () => {
-    const out = await new LlmReranker(new Scripted(new Error('rete giù')), 'light').rerank('q', items(20), 3);
+    const out = await new LlmReranker(new Scripted(new Error('rete giù')), 'light').rerank(
+      'q',
+      items(20),
+      3,
+    );
     expect(out.usage).toBeUndefined();
   });
 });

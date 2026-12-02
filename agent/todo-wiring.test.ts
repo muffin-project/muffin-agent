@@ -537,6 +537,30 @@ describe("l'ambiente è davanti al modello, senza che nessuno lo chieda", () => 
     expect(p).toContain(String(new Date().getFullYear()));
   });
 
+  /**
+   * Il primo incontro è uno stato, non un copione: memoria senza fatti attivi
+   * E nessun turno precedente nel filo. Già al secondo turno dello stesso
+   * filo la riga sparisce, anche se la memoria è ancora vuota — è il caso
+   * del compito o del lutto che arriva dopo il «ciao».
+   */
+  it('il primo incontro compare solo al primo scambio del filo', async () => {
+    const home = bootHome();
+    const runtime = buildRuntime(home, workspace());
+    const provider = new Capturing([answer('eccomi'), answer('ok')]);
+    const deps: LoopDeps = { ...runtime.deps, provider };
+    const session = runtime.deps.sessions.open('primo-incontro');
+    const turn = (text: string) =>
+      runTurn(deps, { principal: owner, tenant: 'host', surface: 'cli', session, text });
+
+    await turn('Ciao');
+    await turn('Mi è morto il gatto');
+    runtime.close();
+
+    expect(prompt(provider.seen[0])).toContain('primo scambio');
+    expect(prompt(provider.seen[0])).not.toContain('presentati');
+    expect(prompt(provider.seen[1])).not.toContain('primo scambio');
+  });
+
   /** E la superficie è quella del turno, non una costante. */
   it('e la superficie è quella su cui si sta parlando davvero', async () => {
     const home = bootHome();

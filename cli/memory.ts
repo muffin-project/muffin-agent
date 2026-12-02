@@ -131,6 +131,8 @@ export async function cmdMemorySearch(
       ...(options.since ? { since: options.since } : {}),
       ...(options.until ? { until: options.until } : {}),
       ...(options.around ? { neighbours: options.around } : {}),
+      // A person typed this and is waiting on purpose: no turn is blocked.
+      budgetMs: null,
     });
     // Printed before the early return, because a gap is the answer to a
     // temporal question the memory cannot reach — and the run where it is the

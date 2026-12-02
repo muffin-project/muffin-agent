@@ -13,6 +13,7 @@ import { runTurn, type TurnDelta, type TurnEvent, type TurnResult } from '../age
 import { attachMcp, buildRuntime, type Runtime } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import { toolLine, toolPhrase } from '../agent/tool-phrase.js';
+import { collectActivity, footerCounter, formatActivity } from '../core/activity/snapshot.js';
 import { allowLabelFor, renderApprovalCardPlain, resolutionLine } from '../core/approvals/card.js';
 import { costUsd } from '../core/budget/pricing.js';
 import { paths } from '../core/config/config.js';
@@ -1016,7 +1017,18 @@ export async function runRepl(
         prompt: promptText,
         // Sul bordo: modello e sessione, cioè le due cose che l'intestazione
         // dice all'avvio e che dopo venti messaggi non sono più sullo schermo.
-        etichetta: style.dim(`${runtime.config.models.main} · ${session.id}`),
+        // ADR-0118 U4: più, se c'è altro in corso (un turno del gateway, un job,
+        // una conferma che aspetta) — è il «sta lavorando in background?» che
+        // l'owner non deve andare a chiedere con /stato.
+        etichetta: style.dim(
+          [
+            runtime.config.models.main,
+            session.id,
+            footerCounter(collectActivity(runtime.db, new Date())),
+          ]
+            .filter((parte) => parte !== '')
+            .join(' · '),
+        ),
         suggerimenti: 'invio spedisce · shift+invio va a capo · tab completa · /help',
         smorza: style.dim,
       });
@@ -1050,6 +1062,10 @@ export async function runRepl(
             runtime.deps.profile.thinking = t;
           },
           budget: runtime.budget,
+          attivita: () => {
+            const adesso = new Date();
+            return formatActivity(collectActivity(runtime.db, adesso), adesso);
+          },
           sessionId: session.id,
           verbosity,
           puoiUscire: true,
