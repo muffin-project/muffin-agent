@@ -72,6 +72,11 @@ describe('update command', () => {
     expect(updateCommandReply('/update', telegram, submit, 'dev')).toBeNull();
     expect(submit).toHaveBeenCalledWith(telegram, 'dev');
   });
+
+  it('only explains unsupported maintenance to an authenticated direct sender', () => {
+    expect(updateCommandReply('/update', telegram)).toContain('muffin update');
+    expect(updateCommandReply('/update', { ...telegram, authored: false })).toBeNull();
+  });
 });
 
 describe('maintenance receipt', () => {

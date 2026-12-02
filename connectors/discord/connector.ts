@@ -102,6 +102,7 @@ export type ConnectorDeps = {
   inbox: DiscordInbox;
   api: DiscordApi;
   submitUpdate?: SubmitUpdate | undefined;
+  maintenanceCommands?: boolean | undefined;
   /** Where attachments land. Absent means the connector still answers, and says plainly that it cannot keep files. */
   vault?: {
     root: string;
@@ -306,7 +307,11 @@ export class DiscordConnector {
   private readonly avvisi = new QueueNotices();
 
   constructor(private readonly deps: ConnectorDeps) {
-    this.port = discordPort(deps.api, deps.config.ownerUserId, deps.submitUpdate !== undefined);
+    this.port = discordPort(
+      deps.api,
+      deps.config.ownerUserId,
+      deps.maintenanceCommands === true || deps.submitUpdate !== undefined,
+    );
   }
 
   /**
@@ -690,13 +695,12 @@ export class DiscordConnector {
       // apre un turno. Non c'e' un ramo di gruppo da provare, ed e' per questo
       // che `gate` e `remember` sono divergenze ammesse e non buchi.
       opensATurn: () => true,
-      ...(this.deps.submitUpdate === undefined
+      ...(!this.port.ingress.commands
         ? {}
         : {
             command: async (ctx) => {
               const { authoredUpdateText } = incoming;
-              if (authoredUpdateText === undefined || this.deps.submitUpdate === undefined)
-                return false;
+              if (authoredUpdateText === undefined) return false;
               const reply = updateCommandReply(
                 authoredUpdateText,
                 {

@@ -46,13 +46,13 @@ const msg = (id: number, over: { chatId: number; fromId: number; text: string; t
 
 function harness(
   comandi?: (riga: string, sessionId: string) => Promise<{ testo: string } | null>,
-  maintenance = false,
+  maintenance: boolean | 'unavailable' = false,
 ) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-ws-'));
   runInit({ home, apiKey: 'sk-comandi-never-called' });
   const runtime = buildRuntime(home, workspace);
-  const updates = maintenance ? new UpdateRequestStore(runtime.db) : undefined;
+  const updates = maintenance === true ? new UpdateRequestStore(runtime.db) : undefined;
   const submitUpdate: SubmitUpdate | undefined =
     updates === undefined ? undefined : (origin, channel) => updates.submit(origin, channel);
 
@@ -146,6 +146,15 @@ it('reserves an original DM update request once without a model turn', async () 
     state: 'queued',
     origin: { surface: 'telegram', ownerId: String(OWNER), eventId: `1:${OWNER}:572` },
   });
+});
+
+it('explains unavailable maintenance in the owner DM without asking a model', async () => {
+  const h = harness(undefined, 'unavailable');
+  await h.connector.run(h.controller.signal);
+  await deliver(h, [msg(577, { chatId: OWNER, fromId: OWNER, text: '/update' })]);
+  expect(h.turns).toEqual([]);
+  expect(h.sent[0]?.text).toContain('muffin update');
+  expect(h.menu.flat().some((command) => command.command === 'update')).toBe(false);
 });
 
 it('keeps edits, forwarded commands, group commands and another bot out of maintenance', async () => {

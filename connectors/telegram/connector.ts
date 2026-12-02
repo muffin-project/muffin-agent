@@ -3590,11 +3590,7 @@ export class TelegramConnector {
     const command = comandoPerNoi(incoming.text, this.meUsername);
     if (command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
-    if (
-      command === 'update' &&
-      incoming.authoredUpdateText !== undefined &&
-      this.deps.submitUpdate !== undefined
-    ) {
+    if (command === 'update' && incoming.authoredUpdateText !== undefined) {
       const ownerChat = this.currentOwnerChat();
       if (
         ownerChat !== incoming.chatId ||

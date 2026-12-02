@@ -1071,7 +1071,7 @@ export async function runRepl(
       const line = esito.testo.trim();
       if (line === '') continue;
 
-      if (submitUpdate !== undefined && parseUpdateCommand(line) !== null) {
+      if (parseUpdateCommand(line) !== null) {
         const reply = updateCommandReply(
           line,
           {
