@@ -1,3 +1,5 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -59,6 +61,110 @@ async function failManifestWrite(
 
 const v2 = sha256('v2\n');
 const creditsV2 = (json: string): boolean => json.includes(`"sha256": "${v2}"`);
+
+const secondOwner = `
+  import { cmdAdopt, reconcileDefaults } from './cli/adopt.ts';
+  const [home, sourceRoot, path] = process.argv.slice(1);
+  if (path === 'new.md') {
+    const report = reconcileDefaults(home, sourceRoot);
+    for (const { why } of report.falliti) process.stdout.write(why + '\\n');
+    process.exitCode = report.falliti.length === 0 ? 0 : 1;
+  } else {
+    process.exitCode = cmdAdopt(home, [path], {
+      checkoutRoot: null, sourceRoot, out: (line) => process.stdout.write(line + '\\n'),
+    });
+  }
+`;
+
+it.each(['persona.md', 'new.md'])(
+  'serializes a competing release for %s during intent publication',
+  async (path) => {
+    const { home, checkoutRoot, installed, manifest } = fixture();
+    const otherRelease = join(checkoutRoot, 'next');
+    mkdirSync(join(otherRelease, 'defaults'), { recursive: true });
+    writeFileSync(join(otherRelease, 'defaults', path), 'v3\n');
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    const runSecond = () =>
+      spawnSync(
+        process.execPath,
+        ['--import', 'tsx', '--input-type=module', '-e', secondOwner, home, otherRelease, path],
+        {
+          encoding: 'utf8',
+          timeout: 15_000,
+        },
+      );
+    let concurrent: ReturnType<typeof runSecond> | undefined;
+    vi.mocked(renameSync).mockImplementation((from, to) => {
+      if (
+        to === manifest &&
+        concurrent === undefined &&
+        readFileSync(from, 'utf8').includes('"pendingCopy"')
+      ) {
+        // The old ledger was read and staged. Let a second release reach its
+        // own writer while the first cannot proceed to publication.
+        concurrent = runSecond();
+      }
+      fs.renameSync(from, to);
+    });
+
+    expect(cmdAdopt(home, ['persona.md'], { checkoutRoot, out() {} })).toBe(0);
+    expect(concurrent?.error).toBeUndefined();
+    expect(concurrent?.status).toBe(1);
+    expect(concurrent?.stdout).toContain('Un altro processo');
+    expect(readFileSync(installed, 'utf8')).toBe('v2\n');
+    expect(
+      readDefaultsRegistry(home)?.files.find((entry) => entry.path === 'persona.md')?.sha256,
+    ).toBe(v2);
+
+    const retried = runSecond();
+    expect(retried.error).toBeUndefined();
+    expect(retried.status).toBe(0);
+    expect(readFileSync(join(home, path), 'utf8')).toBe('v3\n');
+    const registry = readDefaultsRegistry(home)?.files;
+    expect(registry?.find((entry) => entry.path === 'persona.md')?.sha256).toBe(
+      path === 'persona.md' ? sha256('v3\n') : v2,
+    );
+    expect(registry?.find((entry) => entry.path === path)?.sha256).toBe(sha256('v3\n'));
+  },
+);
+
+it('allows a retry after the process holding the Home defaults lock is killed', async () => {
+  const { home, checkoutRoot, installed } = fixture();
+  const child = spawn(
+    process.execPath,
+    [
+      '--import',
+      'tsx',
+      '--input-type=module',
+      '-e',
+      `import { withDefaultsRegistryWrite } from './core/config/defaults-drift.ts';
+       withDefaultsRegistryWrite(process.argv[1], () => {
+         process.stdout.write('locked');
+         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15_000);
+       });`,
+      home,
+    ],
+    { stdio: ['ignore', 'pipe', 'inherit'] },
+  );
+  const exited = once(child, 'exit');
+  try {
+    const state = await Promise.race([
+      once(child.stdout, 'data').then(([chunk]) => String(chunk)),
+      exited.then(() => 'exited before locking'),
+    ]);
+    expect(state).toBe('locked');
+    child.kill('SIGKILL');
+    await exited;
+    expect(cmdAdopt(home, ['persona.md'], { checkoutRoot, out() {} })).toBe(0);
+    expect(readFileSync(installed, 'utf8')).toBe('v2\n');
+    expect(
+      readDefaultsRegistry(home)?.files.find((entry) => entry.path === 'persona.md')?.sha256,
+    ).toBe(v2);
+  } finally {
+    child.kill('SIGKILL');
+    await exited;
+  }
+});
 
 it('finishes interrupted default provenance on a same-release retry and credits it in the next release', async () => {
   const { home, checkoutRoot, installed, shipped, manifest } = fixture();

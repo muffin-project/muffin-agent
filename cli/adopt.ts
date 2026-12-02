@@ -11,14 +11,13 @@ import {
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  completeDefaultCopy,
   type DefaultDrift,
   diagnoseDefaultsDrift,
   type Git,
   installedPathOf,
   REAL_GIT,
-  recordDefaultCopyIntent,
   shippedPathOf,
+  withDefaultsRegistryWrite,
 } from '../core/config/defaults-drift.js';
 import { ensurePrivateDir, isSelfOwned, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
 import { backupOwnerConfigFile } from '../core/rot/backup.js';
@@ -226,84 +225,96 @@ function copiaERegistra(
   const copiati: string[] = [];
   const registrati: string[] = [];
   const falliti: { path: string; why: string }[] = [];
+  const paths = [...new Map(scelti.map((d) => [d.path, d])).values()];
 
-  for (const d of new Map(scelti.map((d) => [d.path, d])).values()) {
-    const dst = installedPathOf(home, d.path);
-    let staging: string | undefined;
-    let backup: string | null = null;
-    let published = false;
-    try {
-      if (d.pendingCopy !== undefined) {
-        completeDefaultCopy(home, d.pendingCopy);
-        registrati.push(d.path);
-        nota(d.path, 'registrazione completata');
-        if (installOnly || d.status !== 'adoptable') continue;
-      }
-      if (checkoutRoot === null) throw new Error('il default spedito non è disponibile');
-      const src = shippedPathOf(checkoutRoot, d.path);
-      const expected = d.copyFingerprint;
-      if (
-        expected === undefined ||
-        expected.shipped === null ||
-        !fileMatchesFingerprint(src, expected.shipped)
-      ) {
-        throw new Error(`default spedito cambiato o non disponibile dopo la diagnosi: ${src}`);
-      }
-      verifyAdoptDestination(dst, expected.installed);
-      if (!ensurePrivateDir(dirname(dst))) {
-        throw new Error(`non posso scrivere in ${dirname(dst)}: directory privata non disponibile`);
-      }
-      staging = mkdtempSync(join(dirname(dst), '.muffin-adopt-'));
-      const staged = join(staging, 'default');
-      copy(src, staged);
-      const content = readFileSync(staged);
-      if (sha256(content) !== expected.shipped) {
-        throw new Error('la copia non corrisponde al default spedito nella diagnosi');
-      }
-      chmodSync(staged, PRIVATE_FILE_MODE);
-
-      if (expected.installed !== null) {
-        verifyAdoptDestination(dst, expected.installed);
-        backup = backupOwnerConfigFile(home, dst);
-        if (backup === null || !fileMatchesFingerprint(backup, expected.installed)) {
-          throw new Error(`backup non verificato per ${dst}`);
-        }
-      }
-      if (!fileMatchesFingerprint(src, expected.shipped)) {
-        throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
-      }
-      verifyAdoptDestination(dst, expected.installed);
-      const intent = { path: d.path, previous: expected.installed, proposed: expected.shipped };
-      recordDefaultCopyIntent(home, intent);
-      if (!fileMatchesFingerprint(src, expected.shipped)) {
-        throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
-      }
-      verifyAdoptDestination(dst, expected.installed);
-      if (expected.installed === null) {
-        // The atomic link fails if another writer installed the file first.
-        linkSync(staged, dst);
-      } else {
-        renameSync(staged, dst);
-      }
-      published = true;
-      completeDefaultCopy(home, intent);
-      copiati.push(d.path);
-      nota(d.path, backup === null ? 'installato (mancava)' : `adottato · backup: ${backup}`);
-    } catch (error) {
-      const failure = (error as Error).message;
-      falliti.push({
-        path: d.path,
-        why: `${published ? `copiato, registro non aggiornato: ${failure}` : failure}${backup === null ? '' : ` · backup: ${backup}`}`,
-      });
-    } finally {
-      if (staging !== undefined) {
+  try {
+    withDefaultsRegistryWrite(home, (registry) => {
+      for (const d of paths) {
+        const dst = installedPathOf(home, d.path);
+        let staging: string | undefined;
+        let backup: string | null = null;
+        let published = false;
         try {
-          rmSync(staging, { recursive: true, force: true });
+          if (d.pendingCopy !== undefined) {
+            registry.completeCopy(d.pendingCopy);
+            registrati.push(d.path);
+            nota(d.path, 'registrazione completata');
+            if (installOnly || d.status !== 'adoptable') continue;
+          }
+          if (checkoutRoot === null) throw new Error('il default spedito non è disponibile');
+          const src = shippedPathOf(checkoutRoot, d.path);
+          const expected = d.copyFingerprint;
+          if (
+            expected === undefined ||
+            expected.shipped === null ||
+            !fileMatchesFingerprint(src, expected.shipped)
+          ) {
+            throw new Error(`default spedito cambiato o non disponibile dopo la diagnosi: ${src}`);
+          }
+          verifyAdoptDestination(dst, expected.installed);
+          if (!ensurePrivateDir(dirname(dst))) {
+            throw new Error(
+              `non posso scrivere in ${dirname(dst)}: directory privata non disponibile`,
+            );
+          }
+          staging = mkdtempSync(join(dirname(dst), '.muffin-adopt-'));
+          const staged = join(staging, 'default');
+          copy(src, staged);
+          const content = readFileSync(staged);
+          if (sha256(content) !== expected.shipped) {
+            throw new Error('la copia non corrisponde al default spedito nella diagnosi');
+          }
+          chmodSync(staged, PRIVATE_FILE_MODE);
+
+          if (expected.installed !== null) {
+            verifyAdoptDestination(dst, expected.installed);
+            backup = backupOwnerConfigFile(home, dst);
+            if (backup === null || !fileMatchesFingerprint(backup, expected.installed)) {
+              throw new Error(`backup non verificato per ${dst}`);
+            }
+          }
+          if (!fileMatchesFingerprint(src, expected.shipped)) {
+            throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
+          }
+          verifyAdoptDestination(dst, expected.installed);
+          const intent = { path: d.path, previous: expected.installed, proposed: expected.shipped };
+          registry.beginCopy(intent);
+          if (!fileMatchesFingerprint(src, expected.shipped)) {
+            throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
+          }
+          verifyAdoptDestination(dst, expected.installed);
+          if (expected.installed === null) {
+            // The atomic link fails if another writer installed the file first.
+            linkSync(staged, dst);
+          } else {
+            renameSync(staged, dst);
+          }
+          published = true;
+          registry.completeCopy(intent);
+          copiati.push(d.path);
+          nota(d.path, backup === null ? 'installato (mancava)' : `adottato · backup: ${backup}`);
         } catch (error) {
-          falliti.push({ path: d.path, why: `pulizia di ${staging}: ${(error as Error).message}` });
+          const failure = (error as Error).message;
+          falliti.push({
+            path: d.path,
+            why: `${published ? `copiato, registro non aggiornato: ${failure}` : failure}${backup === null ? '' : ` · backup: ${backup}`}`,
+          });
+        } finally {
+          if (staging !== undefined) {
+            try {
+              rmSync(staging, { recursive: true, force: true });
+            } catch (error) {
+              falliti.push({
+                path: d.path,
+                why: `pulizia di ${staging}: ${(error as Error).message}`,
+              });
+            }
+          }
         }
       }
-    }
+    });
+  } catch (error) {
+    for (const d of paths) falliti.push({ path: d.path, why: (error as Error).message });
   }
   return { copiati, registrati, falliti };
 }

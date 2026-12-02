@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { acquireSqliteMutexSync } from '../lock/sqlite-mutex.js';
 import { publishStagedOwnerFile } from '../rot/staged-write.js';
 import { sha256 } from '../rot/verify.js';
 import { paths } from './config.js';
@@ -73,6 +74,36 @@ export type DefaultsRegistry = {
 const REGISTRY_SCHEMA_VERSION = 1;
 
 export type DefaultCopyIntent = { path: string; previous: string | null; proposed: string };
+
+type CopiedDefault = { path: string; content: Buffer };
+type DefaultsRegistryWriter = {
+  recordCopied(entries: CopiedDefault[]): void;
+  recordSeeded(path: string, content: Buffer, by: string): void;
+  beginCopy(intent: DefaultCopyIntent): void;
+  completeCopy(intent: DefaultCopyIntent): void;
+};
+
+/** Hold the same Home lock while publishing default files and their provenance. */
+export function withDefaultsRegistryWrite<T>(
+  home: string,
+  write: (writer: DefaultsRegistryWriter) => T,
+): T {
+  const release = acquireSqliteMutexSync(
+    join(home, '.defaults-registry-lock.sqlite'),
+    'Un altro processo sta aggiornando i default di questa home. Riprova tra poco.',
+    3_000,
+  );
+  try {
+    return write({
+      recordCopied: (entries) => recordCopiedUnlocked(home, entries),
+      recordSeeded: (path, content, by) => recordSeededUnlocked(home, path, content, by),
+      beginCopy: (intent) => recordDefaultCopyIntentUnlocked(home, intent),
+      completeCopy: (intent) => completeDefaultCopyUnlocked(home, intent),
+    });
+  } finally {
+    release();
+  }
+}
 
 type PartitionedRegistry = { registry: DefaultsRegistry; unparsed: unknown[] };
 
@@ -196,7 +227,12 @@ function readRegistryPartitioned(home: string): PartitionedRegistry | null {
  * present must not touch the registry's `installedAt` or rewrite a file that
  * needed no change.
  */
-export function recordCopied(home: string, entries: { path: string; content: Buffer }[]): void {
+export function recordCopied(home: string, entries: CopiedDefault[]): void {
+  if (entries.length === 0) return;
+  withDefaultsRegistryWrite(home, (writer) => writer.recordCopied(entries));
+}
+
+function recordCopiedUnlocked(home: string, entries: CopiedDefault[]): void {
   if (entries.length === 0) return;
   const read = readRegistryPartitioned(home);
   recordCopiedHashes(
@@ -208,6 +244,10 @@ export function recordCopied(home: string, entries: { path: string; content: Buf
 
 /** Record the exact planned swap before touching its destination. */
 export function recordDefaultCopyIntent(home: string, intent: DefaultCopyIntent): void {
+  withDefaultsRegistryWrite(home, (writer) => writer.beginCopy(intent));
+}
+
+function recordDefaultCopyIntentUnlocked(home: string, intent: DefaultCopyIntent): void {
   const pending = { pendingCopy: intent };
   if (parseCopyIntent(pending) === undefined)
     throw new Error(`copia non registrabile: ${intent.path}`);
@@ -236,6 +276,10 @@ export function recordDefaultCopyIntent(home: string, intent: DefaultCopyIntent)
 
 /** Credit published bytes and remove their intent in the same manifest replacement. */
 export function completeDefaultCopy(home: string, intent: DefaultCopyIntent): void {
+  withDefaultsRegistryWrite(home, (writer) => writer.completeCopy(intent));
+}
+
+function completeDefaultCopyUnlocked(home: string, intent: DefaultCopyIntent): void {
   const read = readRegistryPartitioned(home);
   if (read === null) throw new Error('registro d’installazione non leggibile');
   const entry = read.registry.files.find((record) => record.path === intent.path);
@@ -290,6 +334,10 @@ function recordCopiedHashes(
  * path the registry does not know (only a file this run copied is stamped).
  */
 export function recordSeeded(home: string, path: string, content: Buffer, by: string): void {
+  withDefaultsRegistryWrite(home, (writer) => writer.recordSeeded(path, content, by));
+}
+
+function recordSeededUnlocked(home: string, path: string, content: Buffer, by: string): void {
   const read = readRegistryPartitioned(home);
   if (read === null) return;
   const entry = read.registry.files.find((f) => f.path === path);
