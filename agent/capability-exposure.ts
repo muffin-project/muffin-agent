@@ -69,6 +69,90 @@ export type CapabilityDiscoveryPort = {
   readonly activatePending: () => boolean;
 };
 
+/**
+ * The tool menu of ONE session, kept between turns.
+ *
+ * Every provider caches a prefix of the rendered request, and the order is
+ * `tools` → `system` → `messages` (Anthropic: "changes at each level invalidate
+ * that level and all subsequent levels"; OpenAI: "cache reuse requires the
+ * entire rendered prefix to match … changes tool names, descriptions, schemas,
+ * ordering"; xAI: "any edit, removal, or reorder breaks the cache from that
+ * point onward"). A menu that is rebuilt per turn — fixed core plus whatever
+ * the preload picked for *this* message — therefore re-pays the whole system
+ * prompt and history whenever the last two entries differ. Measured on grok-4.7
+ * (live-eval 2026-12-01 §2d): hit rate 32% on turns whose menu differed from
+ * the previous turn, 70–79% on turns whose menu was the same.
+ *
+ * So the menu is `fixed core` + `union of every tool this session has loaded`,
+ * ordered by first activation, append-only: a tool is never reordered and never
+ * dropped at the end of a turn. The only thing that shrinks it is `reset()`,
+ * which belongs to compaction — the one moment the prefix is rewritten anyway,
+ * so the cache break is already paid.
+ *
+ * Process memory, not disk: a restart rebuilds the menu from the core (one
+ * cache miss) and the provider's own entry would be gone by then.
+ */
+export class SessionToolMenu {
+  private readonly order: string[] = [];
+  private lastRequest: readonly unknown[] | undefined;
+
+  /** Tool names loaded so far, first activation first. */
+  loaded(): readonly string[] {
+    return this.order;
+  }
+
+  /** Appends `name` unless it is already there; never moves an existing entry. */
+  remember(name: string): void {
+    if (!this.order.includes(name)) this.order.push(name);
+  }
+
+  /**
+   * Compaction is the only caller: the prefix is being rewritten, so the menu
+   * may be rebuilt from the core without paying a break that was not already due.
+   */
+  reset(): void {
+    this.order.length = 0;
+    this.lastRequest = undefined;
+  }
+
+  /**
+   * Did the tool menu of this request differ from the previous request **of the
+   * session** (not of the turn)? `undefined` for the session's first request.
+   * Specs are shared objects, so identity is enough and nothing is hashed or logged.
+   */
+  menuChangedSinceLastRequest(specs: readonly unknown[]): boolean | undefined {
+    const previous = this.lastRequest;
+    this.lastRequest = specs;
+    if (previous === undefined) return undefined;
+    return (
+      previous.length !== specs.length || specs.some((spec, index) => spec !== previous[index])
+    );
+  }
+}
+
+/** Menus per session id, bounded so a long-lived gateway does not grow without limit. */
+export class SessionToolMenus {
+  private readonly bySession = new Map<string, SessionToolMenu>();
+  constructor(private readonly max = 256) {}
+
+  for(sessionId: string): SessionToolMenu {
+    const existing = this.bySession.get(sessionId);
+    if (existing !== undefined) {
+      // Refresh recency: Map iterates in insertion order.
+      this.bySession.delete(sessionId);
+      this.bySession.set(sessionId, existing);
+      return existing;
+    }
+    const fresh = new SessionToolMenu();
+    this.bySession.set(sessionId, fresh);
+    if (this.bySession.size > this.max) {
+      const oldest = this.bySession.keys().next().value;
+      if (oldest !== undefined) this.bySession.delete(oldest);
+    }
+    return fresh;
+  }
+}
+
 export type CapabilityExposure<T extends CapabilityTool> = {
   /** Mutable only at round boundaries; runTool receives this same array. */
   readonly exposed: T[];
@@ -165,6 +249,12 @@ export function createCapabilityExposure<T extends CapabilityTool>(input: {
   readonly discoveryTool?: T | undefined;
   readonly canDiscover?: (() => boolean) | undefined;
   readonly coreNames?: readonly string[] | undefined;
+  /**
+   * The session's append-only menu. Tools it already holds are exposed from the
+   * first round, in the order they were first loaded; new activations are
+   * appended to it. Absent: the menu is per-turn, as before.
+   */
+  readonly sessionMenu?: SessionToolMenu | undefined;
 }): CapabilityExposure<T> {
   const discoveryName = input.discoveryTool?.spec.name;
   const catalog =
@@ -181,7 +271,17 @@ export function createCapabilityExposure<T extends CapabilityTool>(input: {
 
   const discoveryTool = searchable.length === 0 ? undefined : input.discoveryTool;
   const fixed = discoveryTool === undefined ? catalog : [...core, discoveryTool];
-  const exposed = [...fixed];
+  const loadedTools = new Map<string, T>();
+  if (discoveryTool !== undefined && input.sessionMenu !== undefined) {
+    // A name the session remembers but the catalogue no longer offers (a grant
+    // withdrawn, a tool gone) is skipped for this request, never reordered
+    // around: it stays in the session list until compaction.
+    for (const name of input.sessionMenu.loaded()) {
+      const tool = searchable.find((candidate) => candidate.spec.name === name);
+      if (tool !== undefined) loadedTools.set(name, tool);
+    }
+  }
+  const exposed = [...fixed, ...loadedTools.values()];
   let discoveryAvailable = discoveryTool !== undefined;
   const snapshot = (): CapabilityExposureSnapshot => ({
     visible: exposed.map((tool) => tool.spec.name),
@@ -193,7 +293,6 @@ export function createCapabilityExposure<T extends CapabilityTool>(input: {
   if (discoveryTool === undefined) return { exposed, pressured: false, snapshot };
 
   const pending = new Map<string, T>();
-  const loadedTools = new Map<string, T>();
 
   const discovery: CapabilityDiscoveryPort = {
     searchAndLoad(query, maxResults, firstName) {
@@ -227,7 +326,10 @@ export function createCapabilityExposure<T extends CapabilityTool>(input: {
     activatePending() {
       const available = input.canDiscover?.() ?? true;
       const selectionChanged = pending.size > 0;
-      for (const [name, tool] of pending) loadedTools.set(name, tool);
+      for (const [name, tool] of pending) {
+        loadedTools.set(name, tool);
+        input.sessionMenu?.remember(name);
+      }
       pending.clear();
       if (available !== discoveryAvailable || (available && selectionChanged)) {
         discoveryAvailable = available;

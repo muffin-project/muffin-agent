@@ -24,12 +24,12 @@ function parsePositiveInt(
 }
 
 type Knob = {
-  key: 'traces.retentionDays' | 'search.maxResults';
+  key: 'traces.retentionDays' | 'search.maxResults' | 'surfaces.telegram.notifications';
   describe: string;
-  section: 'profilo' | 'ricerca';
+  section: 'profilo' | 'ricerca' | 'telegram';
   read: (config: Config) => string;
-  parse: (raw: string) => { ok: true; value: number } | { ok: false; reason: string };
-  apply: (config: Config, value: number) => Config | null;
+  parse: (raw: string) => { ok: true; value: number | string } | { ok: false; reason: string };
+  apply: (config: Config, value: number | string) => Config | null;
   whenMissing?: string;
   widenImpact: string;
   restrictImpact: string;
@@ -43,7 +43,7 @@ const KNOBS: readonly Knob[] = [
       'quanti giorni tenere le tracce dei turni prima che vengano ripulite (intero positivo)',
     read: (c) => String(c.traces.retentionDays),
     parse: (raw) => parsePositiveInt(raw),
-    apply: (c, value) => ({ ...c, traces: { retentionDays: value } }),
+    apply: (c, value) => ({ ...c, traces: { retentionDays: Number(value) } }),
     widenImpact: 'le tracce dei turni restano più a lungo sul disco',
     restrictImpact: 'le tracce dei turni vengono ripulite prima',
   },
@@ -57,12 +57,43 @@ const KNOBS: readonly Knob[] = [
         ? String(c.search.maxResults ?? '(default del motore)')
         : '(ricerca non configurata)',
     parse: (raw) => parsePositiveInt(raw, 20),
-    apply: (c, value) => (c.search ? { ...c, search: { ...c.search, maxResults: value } } : null),
+    apply: (c, value) =>
+      c.search ? { ...c, search: { ...c.search, maxResults: Number(value) } } : null,
     whenMissing:
       'la ricerca web non è configurata su questa installazione — provider e chiave si impostano a mano in config.json, ' +
       'questo comando cambia solo il numero di risultati quando la ricerca esiste già',
     widenImpact: 'ogni ricerca web chiederà più risultati (e potrà costare di più)',
     restrictImpact: 'ogni ricerca web chiederà meno risultati',
+  },
+  {
+    key: 'surfaces.telegram.notifications',
+    section: 'telegram',
+    describe:
+      'quali messaggi di Telegram fanno suonare il telefono: important (risposta finale, conferme e schede; default) | all (ogni messaggio). Vale dal messaggio dopo, senza riavvio',
+    read: (c) => c.surfaces.telegram?.notifications ?? 'important',
+    parse: (raw) => {
+      const v = raw.trim().toLowerCase();
+      return v === 'important' || v === 'all'
+        ? { ok: true, value: v }
+        : { ok: false, reason: `«${raw}» non è un valore valido: important | all` };
+    },
+    apply: (c, value) =>
+      c.surfaces.telegram
+        ? {
+            ...c,
+            surfaces: {
+              ...c.surfaces,
+              telegram: {
+                ...c.surfaces.telegram,
+                notifications: value === 'all' ? 'all' : 'important',
+              },
+            },
+          }
+        : null,
+    whenMissing:
+      'Telegram non è abilitato su questa installazione (muffin surface enable telegram)',
+    widenImpact: 'ogni messaggio di Telegram farà suonare il telefono',
+    restrictImpact: 'i messaggi che non sono la risposta arriveranno senza suono',
   },
 ];
 
@@ -145,7 +176,13 @@ const configSet: ActionSpec<z.infer<typeof configSetParams>> = {
     if (!valid.ok) return valid;
     const nextValue = knob.read(valid.config);
     const unchanged = previous === nextValue;
-    const category = unchanged ? 'restrict' : categoryForNumericChange(previous, nextValue);
+    const category = unchanged
+      ? 'restrict'
+      : knob.key === 'surfaces.telegram.notifications'
+        ? nextValue === 'all'
+          ? 'widen'
+          : 'restrict'
+        : categoryForNumericChange(previous, nextValue);
     const plan: ChangePlan = {
       actionId: 'config.set',
       category,

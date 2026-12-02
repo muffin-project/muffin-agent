@@ -341,6 +341,18 @@ else. Every judgment — success, timeout, provider failure — lands in the
 durable `ask_judgments` queue joined to the approval and the effect outcome,
 because a failed judgment is calibration data too, not an incident.
 
+`judgment.eventSignals: true` opens a **separate, opt-in flow** to the same
+provider: for a scheduled routine whose output goes only to the owner, each
+recent important fact (a sentence, redacted, plus counts from the owner's own
+baseline) is judged for routine-or-singular, emotional weight, delicacy and open
+follow-up. The signals are estimates handed to the model that writes the
+message; they never decide whether it speaks. A failed or absent judge leaves the
+dated list without estimates. Private context never enters a routine whose
+delivery is not provably the owner's private chat, and for a host-tenant routine
+delivering to a group, another person's chat or a Telegram topic the automatic
+recall is skipped as well; an unrecognised connector keeps its previous recall
+and gets no events block.
+
 ### The tenant dimension: what a room may do (ADR-0073, 2026-09-06)
 
 Until 2026-09-06 the kernel had one answer to *may a remote tenant reach this

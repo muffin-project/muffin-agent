@@ -274,7 +274,78 @@ export function routingBody(r: Routing | undefined): Record<string, unknown> | u
   return Object.keys(fuori).length > 0 ? fuori : undefined;
 }
 
-function conversationCacheKey(conversation: string): string {
+export function resolveXaiReasoning(call: ChatCall): ReasoningResolution {
+  const requested = reasoningRequest(call);
+  if (!xaiSpeaksReasoningEffort(call.model)) {
+    return resolveReasoningPolicy(
+      requested,
+      {
+        support: 'unsupported',
+        canDisable: true,
+        supportsMaxTokens: false,
+        mandatory: false,
+      },
+      'endpoint-defaults',
+    );
+  }
+  const canDisable = xaiCanDisableReasoning(call.model);
+  const capabilities: ReasoningCapabilities = {
+    support: 'supported',
+    canDisable,
+    supportedEfforts: [...XAI_REASONING_EFFORTS],
+    defaultEnabled: true,
+    defaultEffort: canDisable ? 'low' : 'high',
+    supportsMaxTokens: false,
+    mandatory: !canDisable,
+  };
+  if (!canDisable && requested?.mode === 'off') {
+    return {
+      requested,
+      effective: { mode: 'on', effort: 'low' },
+      status: 'applied',
+      capabilitySource: 'static-snapshot',
+      reason: 'reasoning cannot be disabled on this model; using low',
+    };
+  }
+  if (requested === undefined || requested.mode === 'adaptive') {
+    return {
+      ...(requested === undefined ? {} : { requested }),
+      effective: { mode: 'on', effort: clampXaiReasoningEffort(requested?.effort) },
+      status: 'applied',
+      capabilitySource: 'static-snapshot',
+    };
+  }
+  if (requested.mode === 'on') {
+    return resolveReasoningPolicy(
+      { mode: 'on', effort: clampXaiReasoningEffort(requested.effort) },
+      capabilities,
+      'static-snapshot',
+    );
+  }
+  return resolveReasoningPolicy(requested, capabilities, 'static-snapshot');
+}
+
+/**
+ * The `reasoning_effort` / `reasoning.effort` value a resolved policy puts on
+ * an xAI request, or `undefined` for models that do not speak the field (an
+ * unknown parameter is a 400). Shared by the Chat Completions adapter and the
+ * Responses one: the values are the same on both, the envelope is not.
+ */
+export function xaiReasoningEffortValue(
+  model: string,
+  reasoning: ReasoningResolution,
+): 'none' | XaiReasoningEffort | undefined {
+  if (!xaiSpeaksReasoningEffort(model)) return undefined;
+  const effective = reasoning.effective;
+  if (effective?.mode === 'off') {
+    return xaiCanDisableReasoning(model) ? 'none' : 'low';
+  }
+  if (effective?.effort !== undefined) return clampXaiReasoningEffort(effective.effort);
+  if (reasoning.status === 'applied') return 'low';
+  return undefined;
+}
+
+export function conversationCacheKey(conversation: string): string {
   return createHash('sha256').update(conversation).digest('hex').slice(0, 32);
 }
 
@@ -400,54 +471,7 @@ export class OpenAICompatProvider implements Provider {
    * level. `none` is sent only on `grok-4.3`, the one model that accepts it.
    */
   private resolveXaiReasoning(call: ChatCall): ReasoningResolution {
-    const requested = reasoningRequest(call);
-    if (!xaiSpeaksReasoningEffort(call.model)) {
-      return resolveReasoningPolicy(
-        requested,
-        {
-          support: 'unsupported',
-          canDisable: true,
-          supportsMaxTokens: false,
-          mandatory: false,
-        },
-        'endpoint-defaults',
-      );
-    }
-    const canDisable = xaiCanDisableReasoning(call.model);
-    const capabilities: ReasoningCapabilities = {
-      support: 'supported',
-      canDisable,
-      supportedEfforts: [...XAI_REASONING_EFFORTS],
-      defaultEnabled: true,
-      defaultEffort: canDisable ? 'low' : 'high',
-      supportsMaxTokens: false,
-      mandatory: !canDisable,
-    };
-    if (!canDisable && requested?.mode === 'off') {
-      return {
-        requested,
-        effective: { mode: 'on', effort: 'low' },
-        status: 'applied',
-        capabilitySource: 'static-snapshot',
-        reason: 'reasoning cannot be disabled on this model; using low',
-      };
-    }
-    if (requested === undefined || requested.mode === 'adaptive') {
-      return {
-        ...(requested === undefined ? {} : { requested }),
-        effective: { mode: 'on', effort: clampXaiReasoningEffort(requested?.effort) },
-        status: 'applied',
-        capabilitySource: 'static-snapshot',
-      };
-    }
-    if (requested.mode === 'on') {
-      return resolveReasoningPolicy(
-        { mode: 'on', effort: clampXaiReasoningEffort(requested.effort) },
-        capabilities,
-        'static-snapshot',
-      );
-    }
-    return resolveReasoningPolicy(requested, capabilities, 'static-snapshot');
+    return resolveXaiReasoning(call);
   }
 
   private async discoverReasoning(model: string): Promise<void> {
@@ -753,14 +777,8 @@ export class OpenAICompatProvider implements Provider {
     call: ChatCall,
     reasoning: ReasoningResolution,
   ): 'none' | XaiReasoningEffort | undefined {
-    if (!this.xaiEndpoint || !xaiSpeaksReasoningEffort(call.model)) return undefined;
-    const effective = reasoning.effective;
-    if (effective?.mode === 'off') {
-      return xaiCanDisableReasoning(call.model) ? 'none' : 'low';
-    }
-    if (effective?.effort !== undefined) return clampXaiReasoningEffort(effective.effort);
-    if (reasoning.status === 'applied') return 'low';
-    return undefined;
+    if (!this.xaiEndpoint) return undefined;
+    return xaiReasoningEffortValue(call.model, reasoning);
   }
 
   /** The request body `chat()` and `chatStream()` share — everything but `stream` itself. */
@@ -1134,7 +1152,11 @@ function toChatMessages(
   const audio = message.content.filter((b) => b.type === 'audio');
 
   if (message.role === 'assistant') {
-    const reasoning = preserveReasoning ? message.providerMetadata?.reasoning : undefined;
+    // Only reasoning this dialect produced: the metadata may now come from
+    // history (`providerMetadata` persists with the turn), and another
+    // provider's opaque items are not this wire's `reasoning_details`.
+    const owned = message.providerMetadata?.reasoning;
+    const reasoning = preserveReasoning && owned?.provider === 'openrouter' ? owned : undefined;
     const assistantContent =
       typeof textPayloadValue === 'string' ? (text.length > 0 ? text : null) : textPayloadValue;
     out.push({
@@ -1256,7 +1278,7 @@ function mapStopReason(reason: string | null, hasToolCalls: boolean): StopReason
  * silenzio. 400/401/402/403 non riprovano: una chiave morta o una richiesta
  * malformata non guariscono aspettando.
  */
-function providerErrorFromWire(
+export function providerErrorFromWire(
   wireError: unknown,
   model: string,
   headers?: { get(name: string): string | null },
@@ -1278,7 +1300,7 @@ function providerErrorFromWire(
   );
 }
 
-function wrap(error: unknown, retryFreeRouterNotFound = false): ProviderError {
+export function wrap(error: unknown, retryFreeRouterNotFound = false): ProviderError {
   if (error instanceof ProviderError) return error;
   // The SDK wraps whatever the `apiKey` getter throws in an `OpenAIError`; a
   // credential failure already classified there (re-login, unavailable) must

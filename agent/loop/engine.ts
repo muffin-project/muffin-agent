@@ -20,6 +20,7 @@ import {
   createCapabilityExposure,
   DEFAULT_CORE_TOOL_NAMES,
   preloadCapabilitiesForTask,
+  SessionToolMenus,
 } from '../capability-exposure.js';
 import { tenantClass, visibleTools } from '../context/assemble.js';
 import { historyTaint, reinjectedHistory } from '../context/history-taint.js';
@@ -48,6 +49,7 @@ import { makeSnapshot } from './permissions.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
+import { recentEventsBlock, routineMayRecallOwnerMemory } from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
 import {
@@ -170,6 +172,21 @@ export type DriveOptions = {
  * Non si chiama mai direttamente: si entra da `drive`, che è l'imbuto — vedi
  * il suo commento in `agent/loop/entry.ts`.
  */
+/**
+ * One `SessionToolMenus` per session store, created on first use. Keyed on the
+ * store the loop already holds so no wiring changes: every `drive` over the
+ * same sessions sees the same menus, and a test harness with its own store gets
+ * its own.
+ */
+const toolMenusByStore = new WeakMap<object, SessionToolMenus>();
+function toolMenusFor(deps: LoopDeps): SessionToolMenus {
+  const existing = toolMenusByStore.get(deps.sessions);
+  if (existing !== undefined) return existing;
+  const fresh = new SessionToolMenus();
+  toolMenusByStore.set(deps.sessions, fresh);
+  return fresh;
+}
+
 export async function guidaIlTurno(
   deps: LoopDeps,
   record: TurnRecord,
@@ -443,8 +460,10 @@ async function runClaimedTurn(
           : [],
       )
     : [];
+  const toolMenu = toolMenusFor(deps).for(input.session.id);
   const capabilityExposure = createCapabilityExposure({
     eligible: eligibleTools,
+    sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
       ...DEFAULT_CORE_TOOL_NAMES,
@@ -583,6 +602,7 @@ async function runClaimedTurn(
     refusalLabel,
     memoryDoorOpen,
     execution,
+    toolMenu,
   };
 
   if (!run.contextBuilt) {
@@ -652,7 +672,7 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
-    if (deps.memory) {
+    if (deps.memory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
         { [ATTR.operationName]: 'memory.recall' },
@@ -691,6 +711,10 @@ async function runClaimedTurn(
         });
         const rendered = renderForPrompt(result);
         if (rendered !== '') recalled.push({ type: 'text', text: rendered });
+        // Una routine all'owner riceve anche gli eventi importanti recenti, che il
+        // recall (guidato dal testo del compito) non può vedere. Vedi routine-context.ts.
+        const events = await recentEventsBlock(deps, input, now());
+        if (events !== null) recalled.push(events);
         recallSpan.end();
       } catch (error) {
         // Recall is an improvement, not a precondition: a turn without memory is
