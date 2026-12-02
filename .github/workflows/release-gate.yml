@@ -45,6 +45,10 @@ jobs:
   gate:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: read
+      actions: read
     outputs:
       sha: ${{ steps.resolve.outputs.sha }}
     steps:
