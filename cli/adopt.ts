@@ -19,7 +19,7 @@ import {
   recordCopied,
   shippedPathOf,
 } from '../core/config/defaults-drift.js';
-import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
+import { ensurePrivateDir, isSelfOwned, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
 import { backupOwnerConfigFile } from '../core/rot/backup.js';
 import { sha256 } from '../core/rot/verify.js';
 import { findCurrentWorktreeRoot } from './git-root.js';
@@ -219,6 +219,15 @@ function fileMatchesFingerprint(path: string, fingerprint: string | null): boole
   return file?.isFile() === true && sha256(readFileSync(path)) === fingerprint;
 }
 
+function verifyAdoptDestination(path: string, fingerprint: string | null): void {
+  if (!fileMatchesFingerprint(path, fingerprint)) {
+    throw new Error(`destinazione cambiata dopo la diagnosi: ${path}`);
+  }
+  if (fingerprint !== null && !isSelfOwned(path)) {
+    throw new Error(`destinazione di un altro utente: ${path}`);
+  }
+}
+
 /** Publishes and registers the defaults selected by `adopt` or `update`. */
 function copiaERegistra(
   home: string,
@@ -244,9 +253,7 @@ function copiaERegistra(
       ) {
         throw new Error(`default spedito cambiato o non disponibile dopo la diagnosi: ${src}`);
       }
-      if (!fileMatchesFingerprint(dst, expected.installed)) {
-        throw new Error(`destinazione cambiata dopo la diagnosi: ${dst}`);
-      }
+      verifyAdoptDestination(dst, expected.installed);
       if (!ensurePrivateDir(dirname(dst))) {
         throw new Error(`non posso scrivere in ${dirname(dst)}: directory privata non disponibile`);
       }
@@ -260,9 +267,7 @@ function copiaERegistra(
       chmodSync(staged, PRIVATE_FILE_MODE);
 
       if (expected.installed !== null) {
-        if (!fileMatchesFingerprint(dst, expected.installed)) {
-          throw new Error(`destinazione cambiata durante l'adozione: ${dst}`);
-        }
+        verifyAdoptDestination(dst, expected.installed);
         backup = backupOwnerConfigFile(home, dst);
         if (backup === null || !fileMatchesFingerprint(backup, expected.installed)) {
           throw new Error(`backup non verificato per ${dst}`);
@@ -271,9 +276,7 @@ function copiaERegistra(
       if (!fileMatchesFingerprint(src, expected.shipped)) {
         throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
       }
-      if (!fileMatchesFingerprint(dst, expected.installed)) {
-        throw new Error(`destinazione cambiata durante l'adozione: ${dst}`);
-      }
+      verifyAdoptDestination(dst, expected.installed);
       if (expected.installed === null) {
         // The atomic link fails if another writer installed the file first.
         linkSync(staged, dst);

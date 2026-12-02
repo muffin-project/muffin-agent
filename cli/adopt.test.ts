@@ -12,7 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   diagnoseDefaultsDrift,
   readDefaultsRegistry,
@@ -195,6 +195,26 @@ describe('muffin adopt — adotta, e registra', () => {
     expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
     expect(readDefaultsRegistry(home)).toEqual(registry);
     expect(out.join('\n')).toContain('default spedito cambiato');
+  });
+
+  it.skipIf(process.getuid === undefined)('refuses to replace a file owned by another UID', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    const installed = join(home, 'persona.md');
+    const registry = readDefaultsRegistry(home);
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(statSync(installed).uid + 1);
+
+    try {
+      const result = run(home, checkout, ['persona.md']);
+
+      expect(result.code).toBe(1);
+      expect(result.out).toContain('destinazione di un altro utente');
+      expect(readFileSync(installed, 'utf8')).toBe('v1\n');
+      expect(readDefaultsRegistry(home)).toEqual(registry);
+    } finally {
+      uid.mockRestore();
+    }
   });
 
   it('keeps a file that appears while an update stages a missing default', () => {
