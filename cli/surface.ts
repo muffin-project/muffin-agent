@@ -1367,6 +1367,17 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     const userId = owner?.userId;
     return userId !== undefined && (owner?.chatId ?? userId) === userId ? userId : undefined;
   };
+  const verifyUpdateOwner = (ownerId: string, directAddress: string): boolean => {
+    try {
+      return (
+        updateOwnerIsCurrent(home, { surface: 'telegram', ownerId, directAddress }) &&
+        pairedPrivateChat() === Number(directAddress) &&
+        readSecret('secret://telegram_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   const api = new TelegramApi(token, base, (chatId) => pairedPrivateChat() === chatId);
   // Question answers and their inbox consumption commit together.
   const inbox = new UpdateInbox(runtime.db);
@@ -1399,6 +1410,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
     submitUpdate: ctx.submitUpdate,
+    verifyUpdateOwner,
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
@@ -1491,14 +1503,8 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // il cui `surface.id` finisce in `turns.surface`.
     port: connector.ingressPort,
     deliverUpdateResult: (origin, text) =>
-      sendTelegramUpdateResult(
-        api,
-        origin,
-        text,
-        (request) =>
-          updateOwnerIsCurrent(home, request) &&
-          pairedPrivateChat() === Number(request.directAddress) &&
-          readSecret('secret://telegram_token', home) === token,
+      sendTelegramUpdateResult(api, origin, text, (request) =>
+        verifyUpdateOwner(request.ownerId, request.directAddress ?? ''),
       ),
     // Delivery for `SurfaceRegistry`, from the same token the listener uses.
     // `ownerChatId` is what makes `handles('telegram')` true, so an unpaired
@@ -1644,6 +1650,16 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     return null;
   }
   const api = new DiscordApi(token);
+  const verifyUpdateOwner = (ownerId: string, directAddress: string): boolean => {
+    try {
+      return (
+        updateOwnerIsCurrent(home, { surface: 'discord', ownerId, directAddress }) &&
+        readSecret('secret://discord_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   const inbox = new DiscordInbox(openDb(paths(home).db));
   const vaultRoot = paths(home).vault;
   if (!ensurePrivateDir(join(vaultRoot, 'inbox'))) {
@@ -1664,7 +1680,7 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     lane,
     inbox,
     api,
-    maintenanceCommands: true,
+    verifyUpdateOwner,
     submitUpdate: ctx.submitUpdate,
     vault: discordVault(runtime, vaultRoot),
     salute,
@@ -1727,13 +1743,8 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     // 15 il connettore la costruisce e la percorre.
     port: connector.ingressPort,
     deliverUpdateResult: (origin, text) =>
-      sendDiscordUpdateResult(
-        api,
-        origin,
-        text,
-        (request) =>
-          updateOwnerIsCurrent(home, request) &&
-          readSecret('secret://discord_token', home) === token,
+      sendDiscordUpdateResult(api, origin, text, (request) =>
+        verifyUpdateOwner(request.ownerId, request.directAddress ?? ''),
       ),
     surface: discordSurface(api, ownerUserId, () => {
       try {
