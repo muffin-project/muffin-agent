@@ -111,47 +111,53 @@ describe('muffin status', () => {
     const config = loadConfig(home);
     config.surfaces = { ...config.surfaces, default: 'cli', enabled: ['cli'] };
     saveConfig(config, home);
-    const previous = 'a'.repeat(40);
-    const current = 'b'.repeat(40);
-    const now = new Date('2026-12-02T15:00:00Z');
-    prepareSoftwareUpdate(home, { previous, current, channel: 'dev', count: null, subjects: null });
-    expect(row(status(home).lines, 'aggiornamento')).toBeUndefined();
-    const intent = readSoftwareUpdateIntent(home, previous, current);
-    if (intent === null) throw new Error('test intent missing');
-    const activated = markSoftwareUpdateActivated(home, intent, now);
-    const path = join(home, 'software-updates', `${previous}-${current}.json`);
-    const before = readFileSync(path);
-
-    expect(row(status(home).lines, 'aggiornamento')).toContain(
-      'build bbbbbbb avviata · avviso in attesa di consegna privata',
-    );
-    const report = JSON.parse(status(home, ['--json']).lines.join('\n')) as StatusReport;
-    expect(report.aggiornamento).toEqual({
-      sha: current,
-      activatedAt: now.toISOString(),
-      delivery: 'pending-private-delivery',
-    });
-    expect(readFileSync(path)).toEqual(before);
-
-    config.surfaces = { ...config.surfaces, default: 'telegram', enabled: ['cli', 'telegram'] };
-    saveConfig(config, home);
-    expect(row(status(home).lines, 'aggiornamento')).toContain('in attesa di consegna privata');
-
     const workspace = mkdtempSync(join(tmpdir(), 'muffin-status-update-workspace-'));
     roots.push(workspace);
     const runtime = buildRuntime(home, workspace);
+    const previous = 'a'.repeat(40);
+    const current = 'b'.repeat(40);
+    const now = new Date('2026-12-02T15:00:00Z');
     try {
+      prepareSoftwareUpdate(home, {
+        previous,
+        current,
+        channel: 'dev',
+        count: null,
+        subjects: null,
+      });
+      expect(row(status(home).lines, 'aggiornamento')).toBeUndefined();
+      const intent = readSoftwareUpdateIntent(home, previous, current);
+      if (intent === null) throw new Error('test intent missing');
+      const activated = markSoftwareUpdateActivated(home, intent, now);
+      const path = join(home, 'software-updates', `${previous}-${current}.json`);
+      const before = readFileSync(path);
+
+      expect(row(status(home).lines, 'aggiornamento')).toContain(
+        'build bbbbbbb avviata · avviso in attesa di consegna privata',
+      );
+      const report = JSON.parse(status(home, ['--json']).lines.join('\n')) as StatusReport;
+      expect(report.aggiornamento).toEqual({
+        sha: current,
+        activatedAt: now.toISOString(),
+        delivery: 'pending-private-delivery',
+      });
+      expect(readFileSync(path)).toEqual(before);
+
+      config.surfaces = { ...config.surfaces, default: 'telegram', enabled: ['cli', 'telegram'] };
+      saveConfig(config, home);
+      expect(row(status(home).lines, 'aggiornamento')).toContain('in attesa di consegna privata');
+
       const id = softwareUpdateTurnId(activated);
       expect(runtime.deps.turns.get(id)).toBeNull();
       expect(
         await enqueueSoftwareUpdateSummary(activated, 'telegram', () => true, runtime.deps),
       ).toBe('queued');
       runtime.deps.turns.delivered(id, 'possibly_sent');
+      expect(row(status(home).lines, 'aggiornamento')).toBeUndefined();
+      expect(readFileSync(path)).toEqual(before);
     } finally {
       runtime.close();
     }
-    expect(row(status(home).lines, 'aggiornamento')).toBeUndefined();
-    expect(readFileSync(path)).toEqual(before);
   });
 
   it('senza configurazione rimanda a init, exit 78, senza creare niente', () => {
