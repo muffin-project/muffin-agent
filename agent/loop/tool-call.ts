@@ -304,6 +304,7 @@ export async function runTool(
    * eseguendo un `draft` travestito da `allow`.
    */
   let risolto: string | undefined;
+  let risoltiMolti: string[] | undefined;
 
   const decisionSpan = deps.tracer.start(
     'muffin.policy_decision',
@@ -398,7 +399,7 @@ export async function runTool(
           isError: true,
         };
       }
-      if (tool.resolveEffectPath === undefined) {
+      if (tool.resolveEffectPath === undefined && tool.resolveEffectPaths === undefined) {
         // Il journal sa fotografare un file, e solo il tool sa quale file è
         // (vedi `resolveEffectPath`). Una capability `undoable` il cui tool non
         // lo dichiara non è fotografabile, e va detto invece di eseguirla come
@@ -424,9 +425,20 @@ export async function runTool(
         // una copia inutilizzata: rumore, non falsità.
         // Una sola risoluzione, e il suo risultato viaggia con la chiamata:
         // l'handler la riusa invece di rifarla (vedi `ToolContext.effectPath`).
-        risolto = tool.resolveEffectPath(args, ctx);
-        effectPathResolved = true;
-        deps.undo.take(ctx.turnId, { callId: call.id, capability, path: risolto });
+        if (tool.resolveEffectPaths !== undefined) {
+          // Più file in una chiamata: li si risolve tutti **prima** di
+          // fotografarne uno, così un percorso negato ferma la chiamata senza
+          // lasciare copie a metà; poi una copia per percorso, e se una
+          // fallisce non si esegue (le copie già prese restano: rumore).
+          risoltiMolti = [...tool.resolveEffectPaths(args, ctx)];
+          effectPathResolved = true;
+          for (const path of risoltiMolti)
+            deps.undo.take(ctx.turnId, { callId: call.id, capability, path });
+        } else if (tool.resolveEffectPath !== undefined) {
+          risolto = tool.resolveEffectPath(args, ctx);
+          effectPathResolved = true;
+          deps.undo.take(ctx.turnId, { callId: call.id, capability, path: risolto });
+        }
       } catch (error) {
         // Keep the loop independent of the filesystem module: the resolver's
         // existing PathDenied carries this discriminant only for containment.
@@ -856,7 +868,9 @@ export async function runTool(
   const effect: EffectMetadata = {
     row: decl?.effect ?? null,
     reversible: decl?.reversible ?? null,
-    resource: isWorkMessage ? null : effectResource(risolto, resource, call.args),
+    resource: isWorkMessage
+      ? null
+      : effectResource(risolto ?? risoltiMolti?.join(', '), resource, call.args),
     decision: decision.effect as EffectDecision,
   };
   const invocation = {
@@ -980,6 +994,7 @@ export async function runTool(
         ...workContext,
         signal: input.signal,
         ...(risolto === undefined ? {} : { effectPath: risolto }),
+        ...(risoltiMolti === undefined ? {} : { effectPaths: risoltiMolti }),
         ...(approvedScope === undefined ? {} : { approvedScope }),
       },
       decl?.rerunnable === true,

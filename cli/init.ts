@@ -227,11 +227,12 @@ export function runInit(options: InitOptions = {}): InitStep[] {
   let riferimento: string | undefined;
   let chiaveDettaglio: string;
   let chiaveOk = true;
-  // A re-run on a home whose connection already is `auth: 'none'` keeps it.
+  const stessoEndpoint =
+    prior?.provider.kind === effProviderKind && prior.provider.baseUrl === effBaseUrl;
   const senzaChiave =
-    (options.auth === 'none' || prior?.provider.auth === 'none') &&
     !apiKey &&
-    effProviderKind === 'openai-compat';
+    effProviderKind === 'openai-compat' &&
+    (options.auth === 'none' || (stessoEndpoint && prior.provider.auth === 'none'));
   if (senzaChiave) {
     riferimento = undefined;
     chiaveDettaglio = 'nessuna — endpoint senza chiave (auth: none), niente segreto da custodire';

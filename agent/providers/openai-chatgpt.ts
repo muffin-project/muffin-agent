@@ -5,18 +5,16 @@ import {
   ChatGPTReauthenticationRequired,
 } from '../../core/config/chatgpt-oauth.js';
 import { isThinkingEffort } from '../../core/config/thinking.js';
-import { compileForOpenAI } from './compile.js';
 import {
   ReasoningConfigurationError,
   type ReasoningResolution,
   reasoningRequest,
   resolveReasoningPolicy,
 } from './reasoning.js';
+import { type ResponsesWireProfile, textOnly, toResponsesInput } from './responses-wire.js';
 import {
   type ChatCall,
   type ChatResult,
-  type ContentBlock,
-  type Message,
   type Provider,
   ProviderError,
   type ProviderMessageMetadata,
@@ -26,6 +24,12 @@ import {
 } from './types.js';
 
 const BASE_URL = 'https://api.openai.com/v1';
+const CHATGPT_WIRE: ResponsesWireProfile = {
+  reasoningProvider: 'openai-chatgpt',
+  harnessRole: 'developer',
+  namespace: 'muffin',
+  label: 'ChatGPT Responses',
+};
 const PLAN_USAGE_LIMIT_CODE = 'subscription_sharing_usage_limit_exceeded';
 const MODEL_CATALOG_TTL_MS = 60_000;
 const UNKNOWN_REASONING_CAPABILITIES = {
@@ -437,8 +441,10 @@ export class OpenAIChatGPTProvider implements Provider {
     if (reasoning.status === 'unsupported') throw new ReasoningConfigurationError(reasoning);
     return {
       model: call.model,
-      input: toInputItems(compileForOpenAI(call.messages)),
-      instructions: call.system.map((block) => textOnly(block, 'system instruction')).join('\n\n'),
+      input: toResponsesInput(call.messages, CHATGPT_WIRE),
+      instructions: call.system
+        .map((block) => textOnly(block, 'system instruction', CHATGPT_WIRE.label))
+        .join('\n\n'),
       store: false,
       stream: true,
       include: ['reasoning.encrypted_content'],
@@ -465,119 +471,6 @@ function reauthenticationError(error: ChatGPTReauthenticationRequired): Provider
   return new ProviderError(error.message, false, undefined, 'transport', undefined, false, {
     reauthentication: 'chatgpt',
   });
-}
-
-function textOnly(block: ContentBlock, label: string): string {
-  if (block.type !== 'text')
-    throw new ProviderError(`ChatGPT Responses does not accept ${block.type} in ${label}`, false);
-  return block.text;
-}
-
-function toInputItems(messages: readonly Message[]): OpenAI.Responses.ResponseInputItem[] {
-  const input: OpenAI.Responses.ResponseInputItem[] = [];
-  for (const message of messages) {
-    const reasoning = reasoningItems(message.providerMetadata);
-    input.push(...reasoning);
-    const content: OpenAI.Responses.ResponseInputMessageContentList = [];
-    const flushMessage = () => {
-      if (content.length === 0) return;
-      if (message.role === 'assistant') {
-        const text = content
-          .flatMap((part) => (part.type === 'input_text' ? [part.text] : []))
-          .join('\n\n');
-        if (text) input.push({ role: 'assistant', content: text });
-      } else {
-        input.push({
-          role: message.origin === 'harness' ? 'developer' : 'user',
-          content: [...content],
-        });
-      }
-      content.length = 0;
-    };
-
-    for (const block of message.content) {
-      switch (block.type) {
-        case 'text':
-          content.push({ type: 'input_text', text: block.text });
-          break;
-        case 'image':
-          if (message.role !== 'user')
-            throw new ProviderError(
-              'ChatGPT Responses only accepts images in user messages',
-              false,
-            );
-          content.push({
-            type: 'input_image',
-            image_url: `data:${block.mediaType};base64,${block.data}`,
-            detail: 'auto',
-          });
-          break;
-        case 'audio':
-          throw new ProviderError('ChatGPT plan Responses does not support audio input', false);
-        case 'tool_use':
-          if (message.role !== 'assistant')
-            throw new ProviderError(`tool_use ${block.id} is not in an assistant message`, false);
-          flushMessage();
-          input.push({
-            type: 'function_call',
-            namespace: 'muffin',
-            call_id: block.id,
-            name: block.name,
-            arguments: jsonArguments(block.input, block.name),
-          });
-          break;
-        case 'tool_result':
-          if (message.role !== 'user')
-            throw new ProviderError(
-              `tool_result ${block.toolCallId} is not in a user message`,
-              false,
-            );
-          flushMessage();
-          input.push({
-            type: 'function_call_output',
-            call_id: block.toolCallId,
-            output: block.content,
-          });
-          break;
-        case 'thinking':
-        case 'redacted_thinking':
-          // Provider-owned reasoning is only passed back when it came from
-          // this provider; another provider's continuation bytes are invalid.
-          break;
-      }
-    }
-    flushMessage();
-  }
-  return input;
-}
-
-function jsonArguments(input: unknown, name: string): string {
-  try {
-    const serialized = JSON.stringify(input);
-    if (serialized === undefined) throw new Error('not JSON serializable');
-    return serialized;
-  } catch {
-    throw new ProviderError(
-      `historical tool arguments for ${name} are not JSON serializable`,
-      false,
-    );
-  }
-}
-
-function reasoningItems(
-  metadata: ProviderMessageMetadata | undefined,
-): OpenAI.Responses.ResponseInputItem[] {
-  if (metadata?.reasoning?.provider !== 'openai-chatgpt') return [];
-  if (!Array.isArray(metadata.reasoning.details)) return [];
-  return metadata.reasoning.details.filter(isReasoningItem) as OpenAI.Responses.ResponseInputItem[];
-}
-
-function isReasoningItem(value: unknown): value is OpenAI.Responses.ResponseReasoningItem {
-  return (
-    value !== null &&
-    typeof value === 'object' &&
-    (value as { type?: unknown }).type === 'reasoning'
-  );
 }
 
 function toolsForResponses(tools: readonly ToolSpec[]): OpenAI.Responses.Tool[] {

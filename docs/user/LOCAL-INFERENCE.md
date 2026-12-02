@@ -36,12 +36,14 @@ hosted one:
     "extraBody": { "reasoning_effort": "none" } } }
 ```
 
-It asks closed questions (`noul`, `choice`) with **schema-constrained decoding**
-(`response_format: json_schema`), so the answer always parses. Two honest limits:
+It asks closed questions (`noul`, `choice`, `score`) with **schema-constrained
+decoding** (`response_format: json_schema`). A `score` is the weighted mean of
+the ordered rubric levels, with confidence based on how concentrated the model's
+distribution is. Muffin rejects incomplete replies. Two limits:
 
 - The percentages are the model's stated numbers, **not calibrated** like the
-  hosted judge's. It is a shadow signal: a wrong verdict costs a log row, never
-  an action.
+  hosted judge's. They are signals, never decisions. For routine event signals,
+  explicitly enable [`judgment.eventSignals`](ROUTINES-AND-RECENT-EVENTS.md#typed-signals-judgmenteventsignals-off-by-default).
 - Size matters. On the 26 labelled cases in `evals/local-judge` (run on CPU),
   ~0.6B–1.7B models were close to chance (≈0.5–0.6 accuracy); a 4B model reached
   0.83 accuracy / 0.12 Brier. Measure your own model with

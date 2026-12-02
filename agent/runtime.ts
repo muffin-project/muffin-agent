@@ -3,6 +3,7 @@ import type DatabaseCtor from 'better-sqlite3';
 import { ApprovalStore } from '../core/approvals/store.js';
 import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
+import { BackgroundTaskStore } from '../core/background/tasks.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
 import {
@@ -32,6 +33,7 @@ import { makeEmbedder } from '../core/memory/embed.js';
 import { ingestPending } from '../core/memory/ingest.js';
 import { sweepDuplicates } from '../core/memory/maintenance.js';
 import type { RecallDeps } from '../core/memory/recall.js';
+import { makeSignalAnnotator, type SignalAnnotator } from '../core/memory/recent-events.js';
 import { LlmReranker } from '../core/memory/rerank.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
@@ -40,6 +42,7 @@ import { createDecide } from '../core/policy/decide.js';
 import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
@@ -206,6 +209,12 @@ export type Runtime = {
   /** Scheduled jobs, on the same connection as everything else (ADR-0022). */
   jobs: JobStore;
   /**
+   * Work that outlives the turn that started it (ADR-0118, U3): the ledger a
+   * background process (F8) or an external harness (F12) registers in, and the
+   * one the completion notice and `/stato` read.
+   */
+  background: BackgroundTaskStore;
+  /**
    * Durable definitions for non-time automation rules (#605).
    * Definition state only: execution remains in the RuntimeEvent/ActionRequest seam.
    */
@@ -342,6 +351,7 @@ export function baseToolOrder(input: {
     'fs_search',
     'fs_write',
     'fs_edit',
+    'apply_patch',
     'memory_search',
     'memory_why',
     'memory_forget',
@@ -521,6 +531,7 @@ export function buildRuntime(
   migrate(db, { backupDir: join(p.home, 'backups') });
   const budget = new BudgetEngine(db, budgets.caps);
   const jobs = new JobStore(db);
+  const background = new BackgroundTaskStore(db);
   // Non-time automation definitions live beside jobs/turns on the one runtime
   // connection, but own neither clock nor execution state (#605).
   const automationRules = new AutomationRuleStore(db);
@@ -818,10 +829,18 @@ export function buildRuntime(
   // owner commits, or opens a shell.
   const guards = mandatoryGuards(home, workspace);
   const denyRead = [...guards.denyRead, ...(opts.extraDenyRead ?? [])];
+  // I progetti concessi dall'owner (ADR-0117, F1): un registro nella casa che
+  // nessun turno può scrivere, riletto a ogni chiamata dal confine dei tool
+  // file — una revoca vale dal comando successivo, senza riavviare il gateway.
+  const projects = ProjectRegistry.forHome(home);
   const scope: FsScope = {
     root: workspace,
     denyWrite: guards.denyWrite,
     denyRead,
+    rootsDeny: projects.hardDeny(),
+    get roots() {
+      return projects.scopeRoots();
+    },
   };
   /**
    * Ogni capacità spenta o tagliata a questo assemblaggio, riempito via `push`
@@ -1154,17 +1173,32 @@ export function buildRuntime(
    */
   const judgmentNotes: string[] = [];
   let judgment: ShadowJudge | undefined;
+  let eventSignals: SignalAnnotator | undefined;
   if (config.judgment !== undefined) {
     const built = buildJudgmentPort(config.judgment, home);
     if ('note' in built) {
       judgmentNotes.push(built.note);
     } else {
+      const { port } = built;
       judgment = makeShadowJudge({
-        port: built.port,
+        port,
         store: new JudgmentStore(db),
         tracer,
         log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
       });
+      // Acceso a parte (`judgment.eventSignals`): manda frasi della memoria, non
+      // comandi di shell. Stesso provider, stessa chiave, stesso confine.
+      if (config.judgment.eventSignals === true) {
+        eventSignals = makeSignalAnnotator({
+          store: memoryStore,
+          port,
+          limits: config.recentEvents,
+          onFailure: (detail) =>
+            (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+              `system one: segnali degli eventi non disponibili (${detail}) — la routine procede senza stime`,
+            ),
+        });
+      }
     }
   }
 
@@ -1504,6 +1538,7 @@ export function buildRuntime(
     quietHours: budgets.quietHours,
     defaultChannel: () => readDefaultChannel(home, config.surfaces.default),
     jobs,
+    background,
     automationRules,
     jobFires,
     db,
@@ -1592,6 +1627,8 @@ export function buildRuntime(
       // System One in shadow (issue #740 fase 1): presente solo quando la
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
+      ...(eventSignals === undefined ? {} : { eventSignals }),
+      ...(config.recentEvents === undefined ? {} : { recentEvents: config.recentEvents }),
       /**
        * L'instradatore, e il fatto che sia qui e non su una superficie è la
        * proprietà: chi chiede è **la superficie da cui il turno è arrivato**,

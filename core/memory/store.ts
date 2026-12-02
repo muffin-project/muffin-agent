@@ -654,6 +654,75 @@ export class MemoryStore {
   }
 
   /**
+   * The recent important events: active facts the extractor marked as mattering
+   * (importance ≥ 1), from the owner's own evidence (tier ≤ 1), newest first —
+   * **independent of any query**. This is the other half of recall: recall asks
+   * "what is relevant to this text", and a scheduled routine's text ("say
+   * good morning") is relevant to nothing the owner lived through yesterday.
+   *
+   * Membership is two tiers, the same trade `selectForExpansion` makes — a
+   * charged event (importance 2) keeps its seat against any number of newer
+   * notable ones, and the notable ones fill what is left — but the *order* is
+   * recency, always. Both limits are the size of a prompt section, not a view on
+   * how long an event matters: each row carries its date and the reader decides.
+   */
+  recentSignificantFacts(tenantId: string, limits: { charged: number; notable: number }): Fact[] {
+    const select = (importance: string, limit: number): Fact[] =>
+      this.db
+        .prepare(
+          `SELECT f.id, f.subject_id AS subjectId, s.name AS subjectName, f.predicate,
+                  f.object_value AS objectValue, f.object_id AS objectId, o.name AS objectName,
+                  f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
+                  f.expired_at AS expiredAt, f.episode_id AS episodeId,
+                  f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
+                  f.superseded_by AS supersededBy
+           FROM facts f
+           JOIN entities s ON s.id = f.subject_id
+           LEFT JOIN entities o ON o.id = f.object_id
+           WHERE f.tenant_id = ? AND f.expired_at IS NULL AND f.superseded_by IS NULL
+             AND f.trust_tier <= 1 AND f.importance ${importance}
+           ORDER BY f.recorded_at DESC, f.id DESC
+           LIMIT ?`,
+        )
+        .all(tenantId, limit) as Fact[];
+    const charged = select('>= 2', limits.charged);
+    const notable = select('= 1', limits.notable);
+    return [...charged, ...notable].sort(
+      (a, b) => b.recordedAt.localeCompare(a.recordedAt) || b.id - a.id,
+    );
+  }
+
+  /**
+   * What the owner's life looked like **before** a fact: how many other beliefs
+   * share its subject and predicate, or its object entity, and when the first
+   * one was recorded. It is the baseline a "routine or singular?" judgment is
+   * made against — a person seen every day has a long tail here, a person seen
+   * once has none. Counts and a date, never a verdict.
+   */
+  factBaseline(
+    tenantId: string,
+    fact: Pick<Fact, 'id' | 'subjectId' | 'predicate' | 'objectId' | 'recordedAt'>,
+  ): { similarBefore: number; firstSeenAt: string | null } {
+    const row = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n, MIN(recorded_at) AS first
+         FROM facts
+         WHERE tenant_id = @tenant AND id <> @id AND recorded_at < @at
+           AND ((subject_id = @subject AND predicate = @predicate)
+                OR (@object IS NOT NULL AND (object_id = @object OR subject_id = @object)))`,
+      )
+      .get({
+        tenant: tenantId,
+        id: fact.id,
+        at: fact.recordedAt,
+        subject: fact.subjectId,
+        predicate: fact.predicate,
+        object: fact.objectId,
+      }) as { n: number; first: string | null };
+    return { similarBefore: row.n, firstSeenAt: row.first };
+  }
+
+  /**
    * Retires a fact in favour of a newer one. Both times are closed: `valid_to`
    * says when it stopped being true out there, `expired_at` when we stopped
    * believing it. Nothing is deleted, so "what did I think in May" stays

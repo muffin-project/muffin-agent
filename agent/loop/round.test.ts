@@ -18,6 +18,7 @@ import { JsonlExporter, SimpleTracer } from '../../core/tracing/tracer.js';
 import type { AttributeValue, SpanHandle } from '../../core/tracing/types.js';
 import { TurnStore } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
+import { SessionToolMenu } from '../capability-exposure.js';
 import { CONSERVATIVE, type Profile } from '../profiles/profile.js';
 import { OpenAIChatGPTProvider } from '../providers/openai-chatgpt.js';
 import { OpenAICompatProvider } from '../providers/openai-compat.js';
@@ -312,6 +313,7 @@ function harness(options: {
     doorRefusal,
     refusalLabel: (refusal) => (refusal.effect === 'deny' ? refusal.code : refusal.effect),
     memoryDoorOpen: () => true,
+    toolMenu: new SessionToolMenu(),
     execution:
       options.execution ??
       new ExecutionBudget({ modelCallDeadlineMs: 90_000, turnWallDeadlineMs: 180_000 }),

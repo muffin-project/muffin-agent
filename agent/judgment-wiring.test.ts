@@ -1,9 +1,11 @@
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../cli/init.js';
 import { ConfigSchema, loadConfig, saveConfig } from '../core/config/config.js';
+import { recentSignificantEvents } from '../core/memory/recent-events.js';
+import { griefMemory, HOST, MORNING } from '../evals/salience/fixtures.js';
 import { buildRuntime } from './runtime.js';
 
 /**
@@ -30,8 +32,53 @@ describe('config.judgment openai-compat', () => {
     const home = homeWith({ ...local, auth: 'none' });
     const runtime = buildRuntime(home, mkdtempSync(join(tmpdir(), 'muffin-jw-ws-')));
     expect(runtime.deps.judgment).toBeDefined();
+    expect(runtime.deps.eventSignals).toBeUndefined();
     expect(runtime.bootLines.join('\n')).not.toContain('system one');
     runtime.close();
+  });
+
+  it('uses the configured local port for opt-in routine signals', async () => {
+    const home = homeWith({ ...local, auth: 'none', eventSignals: true });
+    const workspace = mkdtempSync(join(tmpdir(), 'muffin-jw-ws-'));
+    const runtime = buildRuntime(home, workspace);
+    const fetch = vi.fn(async () =>
+      Response.json({
+        choices: [
+          {
+            message: {
+              content: JSON.stringify({
+                q1: { option_percent: { routine: 0, variation: 0, singular: 100 } },
+                q2: { option_percent: { level_0: 0, level_1: 0, level_2: 50, level_3: 50 } },
+                q3: { yes_percent: 90 },
+                q4: { yes_percent: 40 },
+              }),
+            },
+          },
+        ],
+      }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    try {
+      const { griefFactId } = griefMemory(runtime.memory.store);
+      const events = recentSignificantEvents(runtime.memory.store, HOST);
+      const annotated = await runtime.deps.eventSignals?.annotate(HOST, events, MORNING);
+      const grief = annotated?.find((event) => event.factId === griefFactId);
+      expect(grief?.signals).toMatchObject({
+        pattern: { label: 'singular', probability: 1 },
+        weight: { score: 2.5 },
+        delicate: 0.9,
+        openLoop: 0.4,
+      });
+      expect(fetch).toHaveBeenCalledWith(
+        `${local.baseUrl}/chat/completions`,
+        expect.objectContaining({ headers: { 'content-type': 'application/json' } }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+      runtime.close();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it('a missing key is a boot line and no judge', () => {
@@ -50,6 +97,8 @@ describe('config.judgment openai-compat', () => {
       }).success;
     expect(parse(local)).toBe(false);
     expect(parse({ ...local, auth: 'none', apiKeyRef: 'secret://k' })).toBe(false);
-    expect(parse({ provider: 'typesafe', apiKeyRef: 'secret://typesafe_api_key' })).toBe(true);
+    expect(
+      parse({ provider: 'typesafe', apiKeyRef: 'secret://typesafe_api_key', eventSignals: true }),
+    ).toBe(true);
   });
 });

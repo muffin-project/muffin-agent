@@ -133,4 +133,41 @@ describe('TypeSafePort', () => {
     expect(esito?.kind).toBe('api');
     expect(esito?.detail).toContain('non tipizzata');
   });
+
+  it('score: la rubrica parte come criteri ordinati e la risposta torna col valore atteso', async () => {
+    const chiamate: Chiamata[] = [];
+    const port = new TypeSafePort({
+      apiKey: 'k',
+      maxRetries: 0,
+      fetch: fakeFetch(chiamate, () => ({
+        model: 'jev-test',
+        answers: {
+          peso: {
+            type: 'score',
+            score: 2.4,
+            confidence: 0.7,
+            legend: { 0: 'a', 1: 'b', 2: 'c' },
+            probabilities: { 0: 0.05, 1: 0.2, 2: 0.75 },
+          },
+        },
+        usage: { input_tokens: 10, output_tokens: 2 },
+      })),
+    });
+    const verdetto = await port.judge({
+      state: { evento: 'x' },
+      questions: [
+        {
+          id: 'peso',
+          kind: 'score',
+          question: 'quanto pesa?',
+          rubric: ['niente', 'poco', 'molto'],
+        },
+      ],
+    });
+    const domande = (chiamate[0]?.body.questions ?? {}) as Record<string, Record<string, unknown>>;
+    const wire = domande.peso;
+    expect(wire?.type).toBe('score');
+    expect(wire?.criteria).toEqual(['niente', 'poco', 'molto']);
+    expect(verdetto.answers.peso).toEqual({ kind: 'score', score: 2.4, confidence: 0.7 });
+  });
 });

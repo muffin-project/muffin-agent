@@ -24,8 +24,9 @@ import {
 import { AnthropicProvider } from './anthropic.js';
 import { type ChainEvent, type ChainLink, providerChain } from './chain.js';
 import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
-import { OpenAICompatProvider } from './openai-compat.js';
+import { OpenAICompatProvider, speaksXai } from './openai-compat.js';
 import { type Provider, ProviderError } from './types.js';
+import { XaiResponsesProvider } from './xai-responses.js';
 
 /** One authenticated adapter for one connection — the only place adapters are chosen. */
 export function connectionProvider(
@@ -53,6 +54,24 @@ export function connectionProvider(
   if (selected.kind === 'anthropic') {
     if (typeof key !== 'string') throw new Error('secret://xai_oauth is not an Anthropic key');
     return new AnthropicProvider(key, selected.baseUrl, fetch ? { fetch } : {});
+  }
+  // xAI's developer API goes over the Responses API: it is the only wire that
+  // hands the model its encrypted reasoning back (docs.x.ai, A10). A lookalike
+  // host is not xAI (`speaksXai` is exact-host), and a `reasoningDialect` the
+  // owner declared by hand is a statement about a Chat Completions endpoint.
+  // An explicit keyless connection also uses the generic Chat Completions wire.
+  if (
+    key !== null &&
+    selected.kind === 'openai-compat' &&
+    speaksXai(selected.baseUrl) &&
+    !selected.reasoningDialect
+  ) {
+    return new XaiResponsesProvider(
+      key,
+      selected.baseUrl,
+      { 'X-Title': 'muffin' },
+      fetch ? { fetch } : {},
+    );
   }
   return new OpenAICompatProvider(
     key,

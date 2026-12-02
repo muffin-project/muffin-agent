@@ -326,9 +326,10 @@ exists, so an uncalibrated envelope cannot silently execute.
 
 ### What leaves the machine for a shadow judgment (ADR-0096)
 
-A second external destination exists only when the owner configures it
-(`judgment` section + `secret://` key; absent by default, and then no byte
-leaves and no row is written). When active, every owner-ask of the shell
+The owner configures the judgment destination in the `judgment` section.
+TypeSafe uses a `secret://` key. An OpenAI-compatible endpoint can declare
+`auth: 'none'` or use a `secret://` key. With no judgment configured, no
+request is sent and no row is written. When active, every owner-ask of the shell
 family is judged **beside** the question, never instead of it: the judgment
 cannot consume an ask, touch the kernel, or change what the owner decides.
 What is sent is the compact action envelope — the owner request, the
@@ -336,10 +337,22 @@ capability and its effect row, the command/resource, the model's own
 description, taint, principal and the kernel's reason for asking — never the
 conversation, never the repository, and **redacted** with the same
 `redactText` the tracing layer uses, so a token riding inside a command
-leaves as `«redacted:N»`. The API key travels in the header and nowhere
+leaves as `«redacted:N»`. A configured API key travels in the header and nowhere
 else. Every judgment — success, timeout, provider failure — lands in the
 durable `ask_judgments` queue joined to the approval and the effect outcome,
 because a failed judgment is calibration data too, not an incident.
+
+`judgment.eventSignals: true` opens a **separate, opt-in flow** to the same
+provider: for a scheduled routine whose output goes only to the owner, each
+recent important fact (a sentence, redacted, plus counts from the owner's own
+baseline) is judged for routine-or-singular, emotional weight, delicacy and open
+follow-up. The signals are estimates handed to the model that writes the
+message; they never decide whether it speaks. A failed or absent judge leaves the
+dated list without estimates. Private context never enters a routine whose
+delivery is not provably the owner's private chat, and for a host-tenant routine
+delivering to a group, another person's chat or a Telegram topic the automatic
+recall is skipped as well; an unrecognised connector keeps its previous recall
+and gets no events block.
 
 ### The tenant dimension: what a room may do (ADR-0073, 2026-09-06)
 

@@ -77,6 +77,34 @@ describe("auth: 'none' — the schema", () => {
 });
 
 describe("auth: 'none' — the wire", () => {
+  it('uses the keyless compatibility wire even on the xAI hostname', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('{}', { status: 400 }));
+    const provider = connectionProvider(
+      InferenceProviderSchema.parse({
+        kind: 'openai-compat',
+        baseUrl: 'https://api.x.ai/v1',
+        auth: 'none',
+      }),
+      tmpdir(),
+      fetch,
+    );
+
+    await expect(
+      provider.chat({
+        model: 'grok',
+        system: [],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        tools: [],
+        maxOutputTokens: 16,
+        stream: false,
+      }),
+    ).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, options] = fetch.mock.calls[0] ?? [];
+    expect(String(url)).toBe('https://api.x.ai/v1/chat/completions');
+    expect(new Headers(options?.headers).has('authorization')).toBe(false);
+  });
+
   async function capture(): Promise<{
     url: string;
     headers: () => Record<string, string | string[] | undefined>[];
@@ -215,6 +243,26 @@ describe("auth: 'none' — init, doctor, chain", () => {
       const config = loadConfig(home);
       expect(config.provider.auth).toBeUndefined();
       expect(config.provider.apiKeyRef).toMatch(/^secret:\/\//);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves an existing keyless connection on init even with an unrelated stored key', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-init-resume-none-'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+    try {
+      runInit({ home, provider: 'openai-compat', baseUrl: OLLAMA, auth: 'none' });
+      const { writeSecret } = await import('./config.js');
+      writeSecret('provider_api_key', 'synthetic-unrelated-key', home, 'home');
+      const steps = runInit({ home });
+      expect(steps.find((step) => step.name === 'api key')?.done).toBe(true);
+      expect(loadConfig(home).provider).toMatchObject({
+        kind: 'openai-compat',
+        baseUrl: OLLAMA,
+        auth: 'none',
+      });
+      expect(loadConfig(home).provider.apiKeyRef).toBeUndefined();
     } finally {
       rmSync(home, { recursive: true, force: true });
     }

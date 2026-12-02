@@ -383,6 +383,10 @@ export const ConfigSchema = z.object({
    * `provider` è un literal perché l'interfaccia è di Muffin e TypeSafe è un
    * adattatore, non il piano: altri provider arrivano come letterali nuovi,
    * non come stringhe libere.
+   *
+   * `eventSignals` apre, solo quando è esplicito, un flusso separato verso
+   * il provider configurato: la frase redatta di un evento recente e i
+   * conteggi della sua linea di base (ADR-0116 §6, D1).
    */
   judgment: z
     .discriminatedUnion('provider', [
@@ -397,6 +401,7 @@ export const ConfigSchema = z.object({
         timeoutMs: z.number().int().positive().optional(),
         /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
         maxRetries: z.number().int().min(0).max(5).optional(),
+        eventSignals: z.boolean().optional(),
       }),
       /**
        * Un System One **locale** (MC-26): qualunque server compatibile OpenAI
@@ -418,6 +423,7 @@ export const ConfigSchema = z.object({
           auth: z.literal('none').optional(),
           apiKeyRef: z.string().min(1).optional(),
           timeoutMs: z.number().int().positive().optional(),
+          eventSignals: z.boolean().optional(),
           /** Un interruttore specifico del server (es. `{"reasoning_effort":"none"}`), unito al corpo. */
           extraBody: z.record(z.string(), z.unknown()).optional(),
         })
@@ -431,6 +437,19 @@ export const ConfigSchema = z.object({
   // seal (`rot/budgets.json`, read by `core/rot/budgets.ts`) and this file — which
   // the agent is meant to be able to change while talking (ADR-0036) — must not
   // carry a second copy of them.
+  /**
+   * Quanto è grande il blocco degli **eventi recenti importanti** che le
+   * routine dell'owner ricevono (ADR-0116 §6): quanti fatti «carichi»
+   * (importanza 2) e quanti «notevoli» (importanza 1). È la dimensione del
+   * prompt, non un giudizio su cosa conti. Assenti valgono 5 e 5; 0 spegne
+   * quella fascia.
+   */
+  recentEvents: z
+    .object({
+      charged: z.number().int().min(0).max(50).optional(),
+      notable: z.number().int().min(0).max(50).optional(),
+    })
+    .optional(),
   rot: z.object({ mode: z.enum(['hardened', 'single-user']) }),
   traces: z.object({ retentionDays: z.number().int().positive() }),
   /**
@@ -489,6 +508,13 @@ export const ConfigSchema = z.object({
         ownerUserId: z.number().int().optional(),
         /** Where to deliver. A room, which is a different question from who. */
         ownerChatId: z.number().int().optional(),
+        /**
+         * Which messages ring the phone (ADR-0118, U5). `important` (default):
+         * the final answer, approval cards, command replies and work
+         * messages; a queue confirmation or a conversational preamble arrive
+         * silently. `all`: every message rings, as before.
+         */
+        notifications: z.enum(['important', 'all']).optional(),
         /** The outstanding pairing code, hashed. Cleared the moment it matches. */
         pairing: z
           .object({
