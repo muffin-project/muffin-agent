@@ -1276,12 +1276,16 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   const bootstrapNote = baseline.bootstrap
     ? " (nessuna release registrata ancora — confronto con l'HEAD di questo checkout)"
     : '';
+  const unchanged =
+    newSha === baseline.marker.sha
+      ? `già aggiornato: origin/${channel} è alla stessa build ${newShort}`
+      : `origin/${channel} è alla build precedente ${newShort}. Resta installata ${baseline.marker.sha.slice(0, 7)}.`;
 
   if (deps.dryRun) {
     step(
       'dry-run',
       behind === 0
-        ? `già aggiornato: origin/${channel} è a ${newShort}, nessun commit di distanza${bootstrapNote}`
+        ? `${unchanged}${bootstrapNote}`
         : `dietro di ${behind} commit rispetto a origin/${channel} (${baseline.marker.sha.slice(0, 7)} → ${newShort})${bootstrapNote}`,
     );
     lag();
@@ -1291,7 +1295,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   step('fetch', `origin/${channel} a ${newShort}${bootstrapNote}`);
 
   if (behind === 0) {
-    step('aggiornamento', `già aggiornato: nessun commit di distanza da origin/${channel}`);
+    step('aggiornamento', unchanged);
     lag();
     return { steps, code: 0, installedSha: baseline.marker.sha, activated: false };
   }

@@ -552,6 +552,33 @@ describe('runUpdate — dry-run and already-updated', () => {
     expect(result.steps.some((step) => /già aggiornato/.test(step.detail))).toBe(false);
     expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
   });
+
+  it('reports an older channel without downgrading or requesting a restart', () => {
+    const f = makeFixture();
+    const { bindir } = seedLauncher(f.installed);
+    sh('git', ['checkout', '-b', 'dev'], f.seed);
+    writeFileSync(join(f.seed, 'version.txt'), 'dev build\n');
+    sh('git', ['commit', '-qam', 'dev build'], f.seed);
+    sh('git', ['push', '-q', 'origin', 'dev'], f.seed);
+    const deps = {
+      moduleDir: f.installed,
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+    };
+    const dev = runUpdate({ ...deps, channel: 'dev' });
+    expect(dev.code).toBe(0);
+    const installedEntry = readlinkSync(join(bindir, 'muffin'));
+
+    const older = runUpdate({ ...deps, channel: 'main' });
+    expect(older).toMatchObject({ code: 0, activated: false, installedSha: dev.installedSha });
+    expect(older.steps.find((step) => step.name === 'aggiornamento')?.detail).toContain(
+      'origin/main è alla build precedente',
+    );
+    expect(older.steps.some((step) => /già aggiornato/.test(step.detail))).toBe(false);
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(installedEntry);
+  });
 });
 
 describe('runUpdate — release pruning across cycles', () => {
@@ -1480,7 +1507,10 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
       {
         'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
         'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-        'rev-parse --short refs/remotes/origin/main': { status: 0, stdout: '5c49f1e\n' },
+        'rev-parse --short refs/remotes/origin/main': {
+          status: 0,
+          stdout: `${MAIN.slice(0, 7)}\n`,
+        },
         'rev-parse HEAD': { status: 0, stdout: `${MAIN}\n` },
         [`rev-list --count ${MAIN}..${MAIN}`]: { status: 0, stdout: '0\n' },
         'fetch origin +refs/heads/dev:refs/remotes/origin/dev': { status: 0, stdout: '' },
@@ -1533,7 +1563,10 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
         {
           'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
           'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-          'rev-parse --short refs/remotes/origin/main': { status: 0, stdout: '5c49f1e\n' },
+          'rev-parse --short refs/remotes/origin/main': {
+            status: 0,
+            stdout: `${MAIN.slice(0, 7)}\n`,
+          },
           'rev-parse HEAD': { status: 0, stdout: `${MAIN}\n` },
           [`rev-list --count ${MAIN}..${MAIN}`]: { status: 0, stdout: '0\n' },
           // il fetch di `dev` fallisce: rete, permessi, o il ramo non c'è.
