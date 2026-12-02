@@ -77,6 +77,34 @@ describe("auth: 'none' — the schema", () => {
 });
 
 describe("auth: 'none' — the wire", () => {
+  it('uses the keyless compatibility wire even on the xAI hostname', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response('{}', { status: 400 }));
+    const provider = connectionProvider(
+      InferenceProviderSchema.parse({
+        kind: 'openai-compat',
+        baseUrl: 'https://api.x.ai/v1',
+        auth: 'none',
+      }),
+      tmpdir(),
+      fetch,
+    );
+
+    await expect(
+      provider.chat({
+        model: 'grok',
+        system: [],
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        tools: [],
+        maxOutputTokens: 16,
+        stream: false,
+      }),
+    ).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledOnce();
+    const [url, options] = fetch.mock.calls[0] ?? [];
+    expect(String(url)).toBe('https://api.x.ai/v1/chat/completions');
+    expect(new Headers(options?.headers).has('authorization')).toBe(false);
+  });
+
   async function capture(): Promise<{
     url: string;
     headers: () => Record<string, string | string[] | undefined>[];

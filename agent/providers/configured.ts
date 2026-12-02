@@ -59,7 +59,9 @@ export function connectionProvider(
   // hands the model its encrypted reasoning back (docs.x.ai, A10). A lookalike
   // host is not xAI (`speaksXai` is exact-host), and a `reasoningDialect` the
   // owner declared by hand is a statement about a Chat Completions endpoint.
+  // An explicit keyless connection also uses the generic Chat Completions wire.
   if (
+    key !== null &&
     selected.kind === 'openai-compat' &&
     speaksXai(selected.baseUrl) &&
     !selected.reasoningDialect
