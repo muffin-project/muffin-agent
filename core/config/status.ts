@@ -11,6 +11,11 @@ import { type EgressPolicy, hostAllowed, loadEgress } from '../net/egress.js';
 import type { DeliveryState } from '../turns/store.js';
 import { describeChain } from './chain-describe.js';
 import { ChatGPTConnection } from './chatgpt-oauth.js';
+import {
+  chatGPTSearchConnected,
+  chatGPTSearchPause,
+  configuredChatGPTSearchLink,
+} from './chatgpt-search.js';
 import { type Config, locateSecret, paths } from './config.js';
 import { CHATGPT_SEARCH_PROVIDER, SEARCH_PROVIDERS } from './providers.js';
 
@@ -128,23 +133,19 @@ function chatGPTSearchLine(config: Config, home: string): string {
   } catch {
     egress = { allow: [] };
   }
-  if (config.provider.kind !== 'openai-chatgpt') {
-    return 'ChatGPT · ChatGPT is not selected as the main provider → muffin doctor';
-  }
-  let connected = false;
-  try {
-    connected = new ChatGPTConnection(home).session()?.connected === true;
-  } catch {
-    connected = false;
-  }
-  if (!connected) {
+  const link = configuredChatGPTSearchLink(config);
+  if (link === undefined)
+    return 'ChatGPT · nessun collegamento nella catena principale → muffin model';
+  if (!chatGPTSearchConnected(new ChatGPTConnection(home))) {
     return 'ChatGPT · ChatGPT plan permission is unavailable → muffin doctor';
   }
   const endpointHost = new URL(CHATGPT_SEARCH_PROVIDER.endpoint).hostname;
   if (!hostAllowed(endpointHost, egress)) {
     return `ChatGPT · ${endpointHost} non è in rot/egress.json → muffin doctor`;
   }
-  return 'ChatGPT · quota del piano';
+  const pause = chatGPTSearchPause(link, home);
+  if (pause !== undefined) return `ChatGPT · ${pause.reason} → muffin doctor`;
+  return `ChatGPT · ${link.model} · configurato localmente, quota del piano`;
 }
 
 function searchLine(config: Config, home: string): string {
