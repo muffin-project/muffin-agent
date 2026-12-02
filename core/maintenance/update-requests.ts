@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { z } from 'zod';
+import { isFullBuildSha } from '../gateway/installed-build.js';
 import type { Principal } from '../policy/types.js';
 
 export const UPDATE_CHANNELS = ['main', 'dev'] as const;
@@ -9,6 +11,9 @@ export function isUpdateChannel(value: string): value is UpdateChannel {
   return UPDATE_CHANNELS.some((channel) => value === channel);
 }
 
+export function isUpdateRequestId(value: string): boolean {
+  return /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+}
 export type UpdateOrigin =
   | { surface: 'cli'; principal: Principal; eventId: string }
   | {
@@ -105,7 +110,24 @@ function toReceipt(row: ReceiptRow): UpdateReceipt {
 }
 
 const ACTIVE_STATES = "('queued','running','pending_restart','uncertain')";
-const SHA = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const releaseBinding = z.object({
+  sha: z.string().refine(isFullBuildSha),
+  entry: z.string(),
+  forwardFrom: z.string().refine(isFullBuildSha).optional(),
+});
+const releasePublication = z.object({
+  launcher: z.string(),
+  previous: releaseBinding,
+  previousBefore: releaseBinding.nullable(),
+  currentBefore: releaseBinding.nullable(),
+  current: releaseBinding,
+});
+export type ReleasePublication = z.infer<typeof releasePublication>;
+export type ReleaseObservation = {
+  activeLauncherSha: string | null;
+  runningReadySha: string | null;
+  metadata: 'previous' | 'target' | 'unknown';
+};
 
 /** A per-Home receipt reserves the effect before a caller acknowledges the source event. */
 export class UpdateRequestStore {
@@ -125,7 +147,11 @@ export class UpdateRequestStore {
         active_request_id TEXT,
         previous_sha TEXT,
         target_sha TEXT,
+        publication TEXT,
         launch_attempts INTEGER NOT NULL DEFAULT 0,
+        repair_attempts INTEGER NOT NULL DEFAULT 0,
+        restart_requested INTEGER NOT NULL DEFAULT 0,
+        needs_attention INTEGER NOT NULL DEFAULT 0,
         notice TEXT NOT NULL DEFAULT 'pending' CHECK (notice IN ('pending','attempting','sent','failed')),
         created_at TEXT NOT NULL,
         UNIQUE (surface, owner_id, event_id)
@@ -205,12 +231,24 @@ export class UpdateRequestStore {
     );
   }
 
+  reserveRepair(id: string): boolean {
+    return (
+      this.db
+        .prepare(`
+      UPDATE update_requests SET repair_attempts = repair_attempts + 1
+      WHERE id = ? AND state IN ('running','pending_restart','uncertain')
+      AND publication IS NOT NULL AND repair_attempts < 2
+    `)
+        .run(id).changes === 1
+    );
+  }
+
   awaitingNotices(local: boolean): UpdateReceipt[] {
     const operator = local ? '=' : '!=';
     const rows = this.db
       .prepare(`
       SELECT * FROM update_requests WHERE surface ${operator} 'cli' AND notice = 'pending'
-      AND state IN ('succeeded','unchanged','failed') ORDER BY created_at, id
+      AND (state IN ('succeeded','unchanged','failed') OR needs_attention = 1) ORDER BY created_at, id
     `)
       .all() as ReceiptRow[];
     return rows.map(toReceipt);
@@ -221,7 +259,7 @@ export class UpdateRequestStore {
       this.db
         .prepare(`
       UPDATE update_requests SET notice = 'attempting' WHERE id = ? AND notice = 'pending'
-      AND state IN ('succeeded','unchanged','failed')
+      AND (state IN ('succeeded','unchanged','failed') OR needs_attention = 1)
     `)
         .run(id).changes === 1
     );
@@ -235,6 +273,15 @@ export class UpdateRequestStore {
       .run(notice, id);
   }
 
+  markAttention(id: string): void {
+    this.db
+      .prepare(`
+      UPDATE update_requests SET needs_attention = 1
+      WHERE id = ? AND state IN ('pending_restart','uncertain')
+    `)
+      .run(id);
+  }
+
   /** Called by the supervised helper, never by the launcher or chat acknowledgement. */
   claim(id: string): boolean {
     return (
@@ -246,7 +293,7 @@ export class UpdateRequestStore {
 
   /** Record the exact transition before touching release files or launchers. */
   planActivation(id: string, previousSha: string, targetSha: string): boolean {
-    if (!SHA.test(previousSha) || !SHA.test(targetSha)) return false;
+    if (!isFullBuildSha(previousSha) || !isFullBuildSha(targetSha)) return false;
     return (
       this.db
         .prepare(`
@@ -257,19 +304,50 @@ export class UpdateRequestStore {
     );
   }
 
-  awaitRestart(id: string): boolean {
+  /** Persist exact metadata on the last safe boundary before replacing the launcher. */
+  recordPublication(id: string, publication: ReleasePublication): boolean {
+    const checked = releasePublication.safeParse(publication);
+    if (!checked.success) return false;
     return (
       this.db
         .prepare(`
-      UPDATE update_requests SET state = 'pending_restart'
-      WHERE id = ? AND state = 'running' AND target_sha IS NOT NULL AND previous_sha != target_sha
+      UPDATE update_requests SET publication = ?
+      WHERE id = ? AND state = 'running' AND previous_sha = ? AND target_sha = ?
+      AND publication IS NULL
+    `)
+        .run(JSON.stringify(checked.data), id, publication.previous.sha, publication.current.sha)
+        .changes === 1
+    );
+  }
+
+  publication(id: string): ReleasePublication | null {
+    const row = this.db.prepare('SELECT publication FROM update_requests WHERE id = ?').get(id) as
+      | { publication: string | null }
+      | undefined;
+    if (row?.publication == null) return null;
+    try {
+      const parsed = releasePublication.safeParse(JSON.parse(row.publication));
+      return parsed.success ? parsed.data : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** A stopped helper may recover a pending restart only if nobody requested it before. */
+  claimRestart(id: string): boolean {
+    return (
+      this.db
+        .prepare(`
+      UPDATE update_requests SET restart_requested = 1
+      WHERE id = ? AND state = 'pending_restart' AND restart_requested = 0
     `)
         .run(id).changes === 1
     );
   }
 
   /** Only the caller with live same-Home gateway readiness evidence may settle success. */
-  verifyRestart(id: string, codeSha: string): boolean {
+  verifyRestart(id: string, codeSha: string, metadata: ReleaseObservation['metadata']): boolean {
+    if (metadata !== 'target') return false;
     return (
       this.db
         .prepare(`
@@ -291,22 +369,8 @@ export class UpdateRequestStore {
     );
   }
 
-  unchanged(id: string): boolean {
-    return (
-      this.db
-        .prepare(`
-      UPDATE update_requests SET state = 'unchanged'
-      WHERE id = ? AND state = 'running' AND previous_sha = target_sha
-    `)
-        .run(id).changes === 1
-    );
-  }
-
   /** Call after the supervisor attests the worker stopped. Unknown states are never rerun. */
-  recoverStoppedWorker(
-    id: string,
-    observation: { activeLauncherSha: string | null; runningReadySha: string | null },
-  ): UpdateState | null {
+  recoverStoppedWorker(id: string, observation: ReleaseObservation): UpdateState | null {
     return this.db
       .transaction(() => {
         const current = this.byId(id);
@@ -322,7 +386,7 @@ export class UpdateRequestStore {
         let state: UpdateState = 'uncertain';
         if (targetSha === null)
           state = 'failed'; // The worker never recorded permission to apply.
-        else if (observation.activeLauncherSha === targetSha) {
+        else if (observation.metadata === 'target' && observation.activeLauncherSha === targetSha) {
           state =
             observation.runningReadySha === targetSha
               ? previousSha === targetSha
@@ -330,11 +394,12 @@ export class UpdateRequestStore {
                 : 'succeeded'
               : 'pending_restart';
         } else if (
+          observation.metadata === 'previous' &&
           observation.activeLauncherSha === previousSha &&
           previousSha !== null &&
           observation.runningReadySha === previousSha
         ) {
-          state = 'failed';
+          state = previousSha === targetSha ? 'unchanged' : 'failed';
         }
         this.db.prepare('UPDATE update_requests SET state = ? WHERE id = ?').run(state, id);
         return state;

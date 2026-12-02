@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { paths } from '../core/config/config.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
 import { openDb } from '../core/db/open.js';
-import { readGatewayBoot } from '../core/gateway/control-socket.js';
+import { type GatewayBootReadback, readGatewayBoot } from '../core/gateway/control-socket.js';
 import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { SERVICE_NAME } from '../core/gateway/unit.js';
 import {
@@ -12,11 +12,19 @@ import {
   deliverUpdateResults,
 } from '../core/maintenance/update-notify.js';
 import { updateOwnerIsCurrent } from '../core/maintenance/update-owner.js';
-import { type SubmitUpdate, UpdateRequestStore } from '../core/maintenance/update-requests.js';
-import { executeUpdateRequest } from '../core/maintenance/update-worker.js';
+import {
+  isUpdateRequestId,
+  type ReleaseObservation,
+  type ReleasePublication,
+  type SubmitUpdate,
+  UpdateRequestStore,
+} from '../core/maintenance/update-requests.js';
+import { executeUpdateRequest, settleUpdateRequest } from '../core/maintenance/update-worker.js';
 import {
   acquireUpdateLifecycle,
   findCheckoutRoot,
+  managedReleaseMetadata,
+  reconcileManagedPublication,
   restartCommand,
   restartSupervisedGateway,
   run,
@@ -28,17 +36,18 @@ const SYSTEMCTL = '/usr/bin/systemctl';
 const SYSTEMD_RUN = '/usr/bin/systemd-run';
 const SERVICE = `${SERVICE_NAME}.service`;
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url));
-const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+
+
 const PROBE_MS = 2_000;
 
-export type ManagedInstallation = {
+type ManagedInstallation = {
   pid: number;
   launcher: string;
   entry: string;
   codeSha: string;
 };
 
-export type RunSupervisor = typeof run;
+type RunSupervisor = typeof run;
 
 function properties(raw: string): Map<string, string> {
   return new Map(
@@ -96,7 +105,7 @@ export function readManagedLinuxInstallation(
   }
 }
 
-export function inspectManagedLauncher(
+function inspectManagedLauncher(
   launcher: string,
   pid: number,
   runCommand: RunSupervisor = run,
@@ -124,9 +133,6 @@ export function inspectManagedLauncher(
   }
 }
 
-export function isUpdateRequestId(id: string): boolean {
-  return UUID.test(id);
-}
 function openRequests(home: string): { store: UpdateRequestStore; close: () => void } {
   const dir = join(home, 'maintenance');
   if (!ensurePrivateDir(dir)) throw new Error('La directory di manutenzione non è privata.');
@@ -157,21 +163,13 @@ async function observeManagedInstallation(
   pid?: number,
   requireDispatcher = false,
 ): Promise<ManagedInstallation | null> {
-  const boot = await readGatewayBoot(home, PROBE_MS);
+  const boot = await readyGateway(home);
   if (
     boot === null ||
-    !boot.ready ||
-    !boot.verifiedBuild ||
-    boot.codeSha === null ||
     (pid !== undefined && boot.pid !== pid) ||
     (requireDispatcher && boot.managedUpdates !== true)
   )
     return null;
-  try {
-    if (realpathSync(boot.home) !== realpathSync(home)) return null;
-  } catch {
-    return null;
-  }
   const installation = readManagedLinuxInstallation(home, boot.pid);
   return installation?.codeSha === boot.codeSha ? installation : null;
 }
@@ -182,7 +180,7 @@ function workerUnit(id: string): string {
 
 /** A transient service leaves the gateway's cgroup before it requests its replacement. */
 export function managedWorkerArgv(home: string, entry: string, node: string, id: string): string[] {
-  if (!UUID.test(id)) throw new Error('Invalid update request identifier');
+  if (!isUpdateRequestId(id)) throw new Error('Invalid update request identifier');
   return [
     '--user',
     '--collect',
@@ -214,51 +212,103 @@ function workerState(home: string, id: string): 'active' | 'stopped' | 'unknown'
     : 'unknown';
 }
 
-async function readInstalledAndRunning(home: string, launcher: string) {
+async function readyGateway(home: string): Promise<GatewayBootReadback | null> {
+  const boot = await readGatewayBoot(home, PROBE_MS);
+  try {
+    if (
+      boot?.ready &&
+      boot.verifiedBuild &&
+      boot.codeSha !== null &&
+      realpathSync(boot.home) === realpathSync(home)
+    )
+      return boot;
+  } catch {
+    // An inaccessible Home or stale socket is never readiness evidence.
+  }
+  return null;
+}
+
+async function readInstalledAndRunning(
+  home: string,
+  launcher: string,
+  publication: ReleasePublication | null,
+): Promise<ReleaseObservation> {
   let activeLauncherSha: string | null = null;
   try {
     activeLauncherSha = readInstalledBuildSha(dirname(realpathSync(launcher)));
   } catch {
     // A missing binding cannot settle a partially executed update.
   }
-  const boot = await readGatewayBoot(home, PROBE_MS);
-  let runningReadySha: string | null = null;
-  try {
-    if (boot?.ready && boot.verifiedBuild && realpathSync(boot.home) === realpathSync(home)) {
-      runningReadySha = boot.codeSha;
-    }
-  } catch {
-    // A stale or inaccessible Home is not a verified observation.
-  }
-  return { activeLauncherSha, runningReadySha };
+  const boot = await readyGateway(home);
+  return {
+    activeLauncherSha,
+    runningReadySha: boot?.codeSha ?? null,
+    metadata: managedReleaseMetadata(MODULE_DIR, launcher, publication),
+  };
 }
 
 export async function runManagedUpdateWorker(home: string, id: string): Promise<number> {
-  if (!platformAvailable(process.platform) || !UUID.test(id)) return 78;
-  const installation = await observeManagedInstallation(home);
-  if (installation === null || dirname(installation.entry) !== MODULE_DIR) return 1;
+  if (!platformAvailable(process.platform) || !isUpdateRequestId(id)) return 78;
   const release = await acquireUpdateLifecycle(MODULE_DIR);
   let requests: ReturnType<typeof openRequests> | undefined;
   try {
     requests = openRequests(home);
     const { store } = requests;
-    await executeUpdateRequest(store, id, {
+    const receipt = store.byId(id);
+    const boot = await readyGateway(home);
+    if (receipt === null || boot === null) return 1;
+    const installation = readManagedLinuxInstallation(home, boot.pid);
+    if (installation === null) return 1;
+    const recovery = {
       ownerIsCurrent: (origin) => updateOwnerIsCurrent(home, origin),
-      observeInstallation: () => readInstalledAndRunning(home, installation.launcher),
+      observeInstallation: () =>
+        readInstalledAndRunning(home, installation.launcher, store.publication(id)),
+      restart: async (targetSha) => {
+        const outcome = await restartSupervisedGateway(home, restartCommand('linux'), {
+          expectedSha: targetSha,
+        });
+        return outcome.restarted ? targetSha : null;
+      },
+    } satisfies Parameters<typeof settleUpdateRequest>[2];
+    if (receipt.state !== 'queued') {
+      if (
+        receipt.state !== 'running' &&
+        receipt.state !== 'pending_restart' &&
+        receipt.state !== 'uncertain'
+      )
+        return 1;
+      const intent = store.publication(id);
+      if (
+        intent === null ||
+        installation.launcher !== intent.launcher ||
+        ![intent.previous.entry, intent.current.entry].includes(join(MODULE_DIR, 'main.js')) ||
+        (boot.codeSha !== intent.previous.sha && boot.codeSha !== intent.current.sha)
+      )
+        return 1;
+      reconcileManagedPublication(MODULE_DIR, id, intent);
+      await settleUpdateRequest(store, id, recovery, true);
+      return store.byId(id)?.state === 'succeeded' ? 0 : 1;
+    }
+    if (installation.codeSha !== boot.codeSha || dirname(installation.entry) !== MODULE_DIR)
+      return 1;
+    await executeUpdateRequest(store, id, {
+      ...recovery,
       install: (channel, beforeApply) =>
         runUpdate({
           home,
           channel,
           managed: {
+            requestId: id,
             launcher: installation.launcher,
             beforeApply,
-            beforeFlip: () => {
+            beforeFlip: (publication) => {
               const current = store.byId(id);
               const live = readManagedLinuxInstallation(home, installation.pid);
               if (
                 current?.state !== 'running' ||
                 !updateOwnerIsCurrent(home, current.origin) ||
-                live?.entry !== installation.entry
+                live?.entry !== installation.entry ||
+                !store.recordPublication(id, publication)
               ) {
                 throw new Error(
                   'Il proprietario o il servizio che ha chiesto l’aggiornamento è cambiato.',
@@ -267,12 +317,6 @@ export async function runManagedUpdateWorker(home: string, id: string): Promise<
             },
           },
         }),
-      restart: async (targetSha) => {
-        const outcome = await restartSupervisedGateway(home, restartCommand('linux'), {
-          expectedSha: targetSha,
-        });
-        return outcome.restarted ? targetSha : null;
-      },
     });
     const state = requests.store.byId(id)?.state;
     return state === 'succeeded' || state === 'unchanged' ? 0 : 1;
@@ -329,19 +373,30 @@ export function startManagedGatewayUpdates(
       const state = workerState(home, receipt.id);
       if (state !== 'stopped') return;
       if (receipt.state !== 'queued') {
-        const observed = await readInstalledAndRunning(home, installation.launcher);
-        if (!stopping) store.recoverStoppedWorker(receipt.id, observed);
-        return;
-      }
-      if ((await observeManagedInstallation(home, pid)) === null || stopping) return;
-      if (!updateOwnerIsCurrent(home, receipt.origin)) {
-        store.fail(receipt.id);
-        return;
-      }
-      if (!store.reserveLaunch(receipt.id)) {
-        store.fail(receipt.id);
-        log('Aggiornamento: il supervisore non ha avviato il lavoro dopo più tentativi.');
-        return;
+        const intent = store.publication(receipt.id);
+        const observed = await readInstalledAndRunning(home, installation.launcher, intent);
+        if (stopping) return;
+        const recovered = store.recoverStoppedWorker(receipt.id, observed);
+        if (recovered !== 'pending_restart' && recovered !== 'uncertain') return;
+        if (
+          intent === null ||
+          observed.activeLauncherSha !== intent.current.sha ||
+          !store.reserveRepair(receipt.id)
+        ) {
+          store.markAttention(receipt.id);
+          return;
+        }
+      } else {
+        if ((await observeManagedInstallation(home, pid)) === null || stopping) return;
+        if (!updateOwnerIsCurrent(home, receipt.origin)) {
+          store.fail(receipt.id);
+          return;
+        }
+        if (!store.reserveLaunch(receipt.id)) {
+          store.fail(receipt.id);
+          log('Aggiornamento: il supervisore non ha avviato il lavoro dopo più tentativi.');
+          return;
+        }
       }
       const result = run(
         SYSTEMD_RUN,
