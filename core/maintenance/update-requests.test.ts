@@ -102,14 +102,23 @@ describe('maintenance receipt', () => {
       expect(successor.claim(receipt.id)).toBe(false);
       first.close();
       expect(successor.active()).toMatchObject({ id: receipt.id, state: 'running' });
-      expect(successor.verifyRestart(receipt.id, sha)).toBe(false);
+      expect(successor.verifyRestart(receipt.id, sha, 'target')).toBe(false);
       expect(successor.planActivation(receipt.id, 'not-a-commit', sha)).toBe(false);
       expect(successor.planActivation(receipt.id, previous, sha)).toBe(true);
       expect(successor.planActivation(receipt.id, previous, 'c'.repeat(40))).toBe(false);
       expect(successor.fail(receipt.id)).toBe(false);
-      expect(successor.awaitRestart(receipt.id)).toBe(true);
-      expect(successor.verifyRestart(receipt.id, 'b'.repeat(40))).toBe(false);
-      expect(successor.verifyRestart(receipt.id, sha)).toBe(true);
+      expect(
+        successor.recoverStoppedWorker(receipt.id, {
+          activeLauncherSha: sha,
+          runningReadySha: previous,
+          metadata: 'target',
+        }),
+      ).toBe('pending_restart');
+      expect(successor.claimRestart(receipt.id)).toBe(true);
+      expect(successor.claimRestart(receipt.id)).toBe(false);
+      expect(successor.verifyRestart(receipt.id, 'b'.repeat(40), 'target')).toBe(false);
+      expect(successor.verifyRestart(receipt.id, sha, 'unknown')).toBe(false);
+      expect(successor.verifyRestart(receipt.id, sha, 'target')).toBe(true);
 
       expect(successor.active()).toBeNull();
       expect(successor.submit(telegram, 'dev')).toMatchObject({
@@ -143,6 +152,7 @@ describe('maintenance receipt', () => {
         store.recoverStoppedWorker(stoppedBeforePlan, {
           activeLauncherSha: null,
           runningReadySha: null,
+          metadata: 'unknown',
         }),
       ).toBe('failed');
       const stoppedDuringPlan = start('2');
@@ -151,6 +161,7 @@ describe('maintenance receipt', () => {
         store.recoverStoppedWorker(stoppedDuringPlan, {
           activeLauncherSha: null,
           runningReadySha: null,
+          metadata: 'unknown',
         }),
       ).toBe('uncertain');
       expect(store.claim(stoppedDuringPlan)).toBe(false);
@@ -158,6 +169,7 @@ describe('maintenance receipt', () => {
         store.recoverStoppedWorker(stoppedDuringPlan, {
           activeLauncherSha: previous,
           runningReadySha: previous,
+          metadata: 'previous',
         }),
       ).toBe('failed');
       const stoppedAfterFlip = start('3');
@@ -165,13 +177,22 @@ describe('maintenance receipt', () => {
       expect(
         store.recoverStoppedWorker(stoppedAfterFlip, {
           activeLauncherSha: sha,
+          runningReadySha: sha,
+          metadata: 'unknown',
+        }),
+      ).toBe('uncertain');
+      expect(
+        store.recoverStoppedWorker(stoppedAfterFlip, {
+          activeLauncherSha: sha,
           runningReadySha: previous,
+          metadata: 'target',
         }),
       ).toBe('pending_restart');
       expect(
         store.recoverStoppedWorker(stoppedAfterFlip, {
           activeLauncherSha: sha,
           runningReadySha: sha,
+          metadata: 'target',
         }),
       ).toBe('succeeded');
       expect(store.active()).toBeNull();

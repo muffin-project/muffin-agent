@@ -1,13 +1,9 @@
 import type {
   AuthenticatedUpdateOrigin,
+  ReleaseObservation,
   UpdateChannel,
   UpdateRequestStore,
 } from './update-requests.js';
-
-type InstallationObservation = {
-  activeLauncherSha: string | null;
-  runningReadySha: string | null;
-};
 
 type Candidate = {
   previousSha: string;
@@ -17,7 +13,7 @@ type Candidate = {
 export type ManagedUpdateWorker = {
   ownerIsCurrent: (origin: AuthenticatedUpdateOrigin) => boolean;
   /** Match the intended Home and its owned launcher and running ready gateway. */
-  observeInstallation: () => Promise<InstallationObservation>;
+  observeInstallation: () => Promise<ReleaseObservation>;
   /** The updater calls this guard after fetch but before release materialization. */
   install: (
     channel: UpdateChannel,
@@ -27,6 +23,37 @@ export type ManagedUpdateWorker = {
   restart: (targetSha: string) => Promise<string | null>;
 };
 
+/** Reconcile the durable result. A recovery helper never invokes the installer branch. */
+export async function settleUpdateRequest(
+  store: UpdateRequestStore,
+  id: string,
+  worker: Pick<ManagedUpdateWorker, 'observeInstallation' | 'restart' | 'ownerIsCurrent'>,
+  allowRestart: boolean,
+): Promise<void> {
+  const observed = await worker.observeInstallation().catch(
+    (): ReleaseObservation => ({
+      activeLauncherSha: null,
+      runningReadySha: null,
+      metadata: 'unknown',
+    }),
+  );
+  const settled = store.recoverStoppedWorker(id, observed);
+  if (settled !== 'pending_restart' || !allowRestart) return;
+  const receipt = store.byId(id);
+  if (
+    receipt === null ||
+    receipt.targetSha === null ||
+    !worker.ownerIsCurrent(receipt.origin) ||
+    !store.claimRestart(id)
+  )
+    return;
+  const readback = await worker.restart(receipt.targetSha);
+  if (readback === receipt.targetSha) {
+    const after = await worker.observeInstallation();
+    store.verifyRestart(id, readback, after.metadata);
+  }
+}
+
 /** Entry point for the worker owned by the supervisor, outside the gateway service. */
 export async function executeUpdateRequest(
   store: UpdateRequestStore,
@@ -35,22 +62,17 @@ export async function executeUpdateRequest(
 ): Promise<void> {
   const receipt = store.byId(id);
   if (receipt === null || !store.claim(id)) return;
-  const recover = async (): Promise<void> => {
-    let observed: InstallationObservation;
-    try {
-      observed = await worker.observeInstallation();
-    } catch {
-      observed = { activeLauncherSha: null, runningReadySha: null };
-    }
-    store.recoverStoppedWorker(id, observed);
-  };
   try {
     if (!worker.ownerIsCurrent(receipt.origin)) {
       store.fail(id);
       return;
     }
     const before = await worker.observeInstallation();
-    if (before.activeLauncherSha === null || before.activeLauncherSha !== before.runningReadySha) {
+    if (
+      before.metadata !== 'previous' ||
+      before.activeLauncherSha === null ||
+      before.activeLauncherSha !== before.runningReadySha
+    ) {
       store.fail(id);
       return;
     }
@@ -65,18 +87,13 @@ export async function executeUpdateRequest(
       }
     });
     const target = store.byId(id)?.targetSha;
-    if (result.code !== 0 || target == null || result.installedSha !== target) {
-      await recover();
-      return;
-    }
-    if (store.unchanged(id)) return;
-    if (!store.awaitRestart(id)) {
-      await recover();
-      return;
-    }
-    const readback = await worker.restart(target);
-    if (readback === target) store.verifyRestart(id, readback);
+    await settleUpdateRequest(
+      store,
+      id,
+      worker,
+      result.code === 0 && target !== null && target === result.installedSha,
+    );
   } catch {
-    await recover();
+    await settleUpdateRequest(store, id, worker, false);
   }
 }

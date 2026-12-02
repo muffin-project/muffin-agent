@@ -1,7 +1,11 @@
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { UpdateRequestStore } from './update-requests.js';
-import { executeUpdateRequest, type ManagedUpdateWorker } from './update-worker.js';
+import {
+  executeUpdateRequest,
+  type ManagedUpdateWorker,
+  settleUpdateRequest,
+} from './update-worker.js';
 
 const previous = 'b'.repeat(40);
 const target = 'a'.repeat(40);
@@ -27,21 +31,26 @@ describe('managed update worker', () => {
     const db = new Database(':memory:');
     try {
       const { store, receipt } = request(db);
+      let activated = false;
+      let ready = false;
       const install: ManagedUpdateWorker['install'] = vi.fn((channel, guard) => {
         expect(channel).toBe('dev');
         guard({ previousSha: previous, targetSha: target });
         expect(store.byId(receipt.id)).toMatchObject({ state: 'running', targetSha: target });
+        activated = true;
         return { code: 0, installedSha: target };
       });
       const restart = vi.fn(async () => {
         expect(store.byId(receipt.id)).toMatchObject({ state: 'pending_restart' });
+        ready = true;
         return target;
       });
       const worker: ManagedUpdateWorker = {
         ownerIsCurrent: () => true,
         observeInstallation: async () => ({
-          activeLauncherSha: previous,
-          runningReadySha: previous,
+          activeLauncherSha: activated ? target : previous,
+          runningReadySha: ready ? target : previous,
+          metadata: activated ? 'target' : 'previous',
         }),
         install,
         restart,
@@ -68,6 +77,7 @@ describe('managed update worker', () => {
         observeInstallation: async () => ({
           activeLauncherSha: previous,
           runningReadySha: previous,
+          metadata: 'previous',
         }),
         install: (_channel, guard) => {
           guard({ previousSha: previous, targetSha: target });
@@ -87,18 +97,46 @@ describe('managed update worker', () => {
     const db = new Database(':memory:');
     try {
       const { store, receipt } = request(db);
+      let activated = false;
       await executeUpdateRequest(store, receipt.id, {
         ownerIsCurrent: () => true,
         observeInstallation: async () => ({
-          activeLauncherSha: previous,
+          activeLauncherSha: activated ? target : previous,
           runningReadySha: previous,
+          metadata: activated ? 'target' : 'previous',
         }),
         install: (_channel, guard) => {
           guard({ previousSha: previous, targetSha: target });
+          activated = true;
           return { code: 0, installedSha: target };
         },
         restart: async () => previous,
       });
+      expect(store.byId(receipt.id)?.state).toBe('pending_restart');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('can recover a pending supervised restart once without restaging the release', async () => {
+    const db = new Database(':memory:');
+    try {
+      const { store, receipt } = request(db);
+      expect(store.claim(receipt.id)).toBe(true);
+      expect(store.planActivation(receipt.id, previous, target)).toBe(true);
+      const restart = vi.fn(async () => null);
+      const worker = {
+        ownerIsCurrent: () => true,
+        observeInstallation: async () => ({
+          activeLauncherSha: target,
+          runningReadySha: previous,
+          metadata: 'target' as const,
+        }),
+        restart,
+      };
+      await settleUpdateRequest(store, receipt.id, worker, true);
+      await settleUpdateRequest(store, receipt.id, worker, true);
+      expect(restart).toHaveBeenCalledOnce();
       expect(store.byId(receipt.id)?.state).toBe('pending_restart');
     } finally {
       db.close();

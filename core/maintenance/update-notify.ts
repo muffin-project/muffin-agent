@@ -19,7 +19,11 @@ export async function deliverUpdateResults(
         ? 'Aggiornamento completato. Muffin è ripartito con la nuova versione.'
         : receipt.state === 'unchanged'
           ? 'Muffin ha mantenuto la versione già in uso.'
-          : 'Non sono riuscito a completare l’aggiornamento.';
+          : receipt.state === 'pending_restart'
+            ? 'La nuova versione è pronta. Il riavvio va verificato dal terminale con `muffin gateway status`.'
+            : receipt.state === 'uncertain'
+              ? 'Mi sono fermato perché l’attivazione va verificata. Controlla dal terminale con `muffin gateway status`.'
+              : 'Non sono riuscito a completare l’aggiornamento.';
     let result: DeliveryOutcome;
     try {
       result = await deliver(receipt.origin, text);
