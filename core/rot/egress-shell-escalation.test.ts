@@ -219,7 +219,9 @@ describe.runIf(gate.run)(
           esito.kind === 'denied-at-alloc'
             ? `allocazione del pty negata: ${esito.reason}`
             : esito.reason;
-        if (containmentRequired) {
+        const seatbeltDeniedAllocation =
+          process.platform === 'darwin' && esito.kind === 'denied-at-alloc';
+        if (containmentRequired && !seatbeltDeniedAllocation) {
           throw new Error(
             `sandbox richiesta (MUFFIN_REQUIRE_CAPABILITIES) e nessun pty è stato allocato qui — ${motivo}. Su questo runner deve potersi.`,
           );

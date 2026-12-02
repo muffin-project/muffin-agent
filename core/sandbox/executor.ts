@@ -610,13 +610,14 @@ async function rilascia(): Promise<void> {
 /**
  * Global and system Git config the sandbox child must not inherit (#657).
  *
- * Repo-local config stays. These two names are the whole contract: tests
- * that spawn Git outside the sandbox import them so a second copy cannot
- * drift from `childEnv`.
+ * Repo-local config stays. Also disable system configuration explicitly for
+ * Apple Git, which can still open Xcode's system config despite the path
+ * override. Tests that spawn Git import the same environment.
  */
 export const STERILE_GIT_CONFIG_ENV = {
   GIT_CONFIG_GLOBAL: '/dev/null',
   GIT_CONFIG_SYSTEM: '/dev/null',
+  GIT_CONFIG_NOSYSTEM: '1',
 } as const;
 
 export class SandboxExecutor {
@@ -1392,9 +1393,7 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
     // workspace `.gitattributes` must not run the owner's global or system
     // filter, diff or merge drivers. `/etc/gitconfig` stays readable inside
     // the sandbox, so the system file has to be named empty here too.
-    out.GIT_CONFIG_GLOBAL = STERILE_GIT_CONFIG_ENV.GIT_CONFIG_GLOBAL;
-    out.GIT_CONFIG_SYSTEM = STERILE_GIT_CONFIG_ENV.GIT_CONFIG_SYSTEM;
-    return out;
+    return { ...out, ...STERILE_GIT_CONFIG_ENV };
   }
 
   private spawnCollect(
