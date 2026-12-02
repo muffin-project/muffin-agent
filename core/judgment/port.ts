@@ -92,10 +92,9 @@ export type ScoreAnswer = { kind: 'score'; score: number; confidence: number };
 export type JudgmentAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer;
 
 /**
- * Un verdetto di System One: risposte per id, il modello che ha **davvero**
- * risposto (la riga registra la versione reale, non quella richiesta), l'uso
- * se il provider lo espone, la latenza misurata a mano — il costo e la
- * velocità sono dati di calibrazione, non dettagli.
+ * Un verdetto di System One: risposte per id, il modello, l'uso se il provider
+ * lo espone e la latenza misurata. L'adattatore usa il modello configurato
+ * quando non si fida del nome restituito dal provider.
  */
 export type SystemOneVerdict = {
   provider: string;
@@ -121,8 +120,7 @@ export class JudgmentError extends Error {
 /**
  * L'unico confine verso un provider. Chi lo implementa possiede timeout,
  * retry e traduzione delle domande — chi lo usa non sa nemmeno che esista
- * una rete. `model` è il modello **richiesto** (per la diagnostica); la
- * verità su chi ha risposto sta nel verdetto.
+ * una rete. `model` è il modello **richiesto** per la diagnostica.
  */
 export type SystemOnePort = {
   readonly provider: string;

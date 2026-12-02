@@ -79,6 +79,51 @@ describe('LocalJudgePort', () => {
     });
   });
 
+  it('refuses an already cancelled request before calling fetch', async () => {
+    const fetch = vi.fn(server({ q1: { yes_percent: 10 } }).fetch);
+    const signal = AbortSignal.abort(new Error('synthetic cancellation detail'));
+    await expect(port(fetch).judge({ state: {}, questions: [noul], signal })).rejects.toMatchObject(
+      {
+        failure: { kind: 'abort', detail: 'request aborted' },
+      },
+    );
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['abort', 'timeout'] as const)('settles a stalled HTTP body on %s', async (kind) => {
+    vi.useFakeTimers();
+    let closeBody: (() => void) | undefined;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        closeBody = () => controller.close();
+      },
+    });
+    const response = new Response(body);
+    const read = vi.spyOn(response, 'json');
+    const fetch = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) => response);
+    const caller = new AbortController();
+    const outcome = port(fetch, { timeoutMs: 20 })
+      .judge({ state: {}, questions: [noul], signal: caller.signal })
+      .catch((error: unknown) => error);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(read).toHaveBeenCalledOnce();
+      if (kind === 'abort') caller.abort(new Error('synthetic cancellation detail'));
+      await vi.advanceTimersByTimeAsync(kind === 'timeout' ? 20 : 0);
+      expect(await Promise.race([outcome, Promise.resolve('body still pending')])).toMatchObject({
+        failure: {
+          kind,
+          detail: kind === 'abort' ? 'request aborted' : 'no answer within 20ms',
+        },
+      });
+      expect(fetch.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    } finally {
+      closeBody?.();
+      await outcome;
+      vi.useRealTimers();
+    }
+  });
+
   it('sends one schema-constrained request, no Authorization, no question id', async () => {
     const s = server({
       q1: { yes_percent: 90 },
@@ -125,7 +170,7 @@ describe('LocalJudgePort', () => {
     );
     expect(verdict).toMatchObject({
       provider: 'openai-compat',
-      model: 'served-model',
+      model: 'm',
       usage: { inputTokens: 120, outputTokens: 9 },
     });
   });

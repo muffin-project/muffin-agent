@@ -37,7 +37,7 @@ export type ShadowJudge = {
   capabilities: ReadonlySet<string>;
   /** Il provider attivo, per `sys.inspect`: la postura si legge, non si indovina. */
   provider: string;
-  /** Il modello richiesto, per `sys.inspect`. Chi ha risposto davvero sta nelle righe. */
+  /** Il modello richiesto, per `sys.inspect`. Le righe riportano il modello del verdetto. */
   model: string;
   /** Registra il giudizio per un ask e ritorna subito, comunque vada. */
   shadow(facts: AskFacts, keys: { approvalId: string; turnId: string }): void;

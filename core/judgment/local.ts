@@ -1,3 +1,4 @@
+import { addAbortListener } from 'node:events';
 import { isHttpEndpointWithoutCredentials } from '../config/providers.js';
 import {
   type ChoiceAnswer,
@@ -53,6 +54,11 @@ export type LocalJudgePortOptions = {
   /** Merged last into the request body: a server-specific switch (e.g. thinking off). */
   extraBody?: Record<string, unknown> | undefined;
   fetch?: typeof globalThis.fetch | undefined;
+};
+
+type CompletionResponse = {
+  choices?: Array<{ message?: { content?: unknown } }>;
+  usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
 };
 
 export const LOCAL_JUDGE_DEFAULT_TIMEOUT_MS = 30_000;
@@ -185,6 +191,8 @@ export class LocalJudgePort implements SystemOnePort {
     questions: readonly JudgmentQuestion[];
     signal?: AbortSignal;
   }): Promise<SystemOneVerdict> {
+    const abortError = () => new JudgmentError({ kind: 'abort', detail: 'request aborted' });
+    if (input.signal?.aborted) throw abortError();
     const { questions } = input;
     const body = {
       model: this.opts.model,
@@ -210,51 +218,29 @@ export class LocalJudgePort implements SystemOnePort {
       },
       ...(this.opts.extraBody ?? {}),
     };
+    if (input.signal?.aborted) throw abortError();
     const controller = new AbortController();
+    const signal = controller.signal;
     const timeoutMs = this.opts.timeoutMs ?? LOCAL_JUDGE_DEFAULT_TIMEOUT_MS;
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, timeoutMs);
-    input.signal?.addEventListener('abort', () => controller.abort(), { once: true });
+    const timer = setTimeout(
+      () =>
+        controller.abort(
+          new JudgmentError({ kind: 'timeout', detail: `no answer within ${String(timeoutMs)}ms` }),
+        ),
+      timeoutMs,
+    );
+    const callerAbort =
+      input.signal === undefined
+        ? undefined
+        : addAbortListener(input.signal, () => controller.abort(abortError()));
     const started = Date.now();
-    let res: Response;
     try {
-      res = await (this.opts.fetch ?? globalThis.fetch)(
-        `${this.opts.baseUrl.replace(/\/+$/, '')}/chat/completions`,
-        {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            ...(this.opts.apiKey === null ? {} : { authorization: `Bearer ${this.opts.apiKey}` }),
-          },
-          body: JSON.stringify(body),
-          redirect: 'manual',
-          signal: controller.signal,
-        },
-      );
-    } catch {
-      clearTimeout(timer);
-      if (timedOut)
-        throw new JudgmentError({
-          kind: 'timeout',
-          detail: `no answer within ${String(timeoutMs)}ms`,
-        });
-      if (input.signal?.aborted)
-        throw new JudgmentError({ kind: 'abort', detail: 'request aborted' });
-      throw new JudgmentError({
-        kind: 'connection',
-        detail: 'could not connect to the configured endpoint',
+      // Bound the caller's wait even when a transport leaves the body pending after abort.
+      const json = await new Promise<CompletionResponse>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        void this.readResponse(body, signal).then(resolve, reject);
       });
-    }
-    try {
-      if (!res.ok) throw new JudgmentError({ kind: 'api', detail: `HTTP ${String(res.status)}` });
-      const json = (await res.json()) as {
-        model?: unknown;
-        choices?: Array<{ message?: { content?: unknown } }>;
-        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
-      };
+      signal.throwIfAborted();
       const content = json.choices?.[0]?.message?.content;
       if (typeof content !== 'string') throw bad('no message content');
       let parsed: Record<string, unknown>;
@@ -271,7 +257,8 @@ export class LocalJudgePort implements SystemOnePort {
       const outTok = json.usage?.completion_tokens;
       return {
         provider: this.provider,
-        model: typeof json.model === 'string' ? json.model : this.opts.model,
+        // A server can echo credentials in its model field. This label is stored and traced.
+        model: this.model,
         answers,
         usage:
           typeof inTok === 'number' && typeof outTok === 'number'
@@ -281,17 +268,44 @@ export class LocalJudgePort implements SystemOnePort {
       };
     } catch (error) {
       if (error instanceof JudgmentError) throw error;
-      if (timedOut)
-        throw new JudgmentError({
-          kind: 'timeout',
-          detail: `no answer within ${String(timeoutMs)}ms`,
-        });
       throw new JudgmentError({
         kind: 'unknown',
         detail: 'could not read the configured endpoint response',
       });
     } finally {
       clearTimeout(timer);
+      callerAbort?.[Symbol.dispose]();
     }
+  }
+
+  private async readResponse(body: object, signal: AbortSignal): Promise<CompletionResponse> {
+    let response: Response;
+    try {
+      const payload = JSON.stringify(body);
+      signal.throwIfAborted();
+      response = await (this.opts.fetch ?? globalThis.fetch)(
+        `${this.opts.baseUrl.replace(/\/+$/, '')}/chat/completions`,
+        {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            ...(this.opts.apiKey === null ? {} : { authorization: `Bearer ${this.opts.apiKey}` }),
+          },
+          body: payload,
+          redirect: 'manual',
+          signal,
+        },
+      );
+    } catch {
+      signal.throwIfAborted();
+      throw new JudgmentError({
+        kind: 'connection',
+        detail: 'could not connect to the configured endpoint',
+      });
+    }
+    signal.throwIfAborted();
+    if (!response.ok)
+      throw new JudgmentError({ kind: 'api', detail: `HTTP ${String(response.status)}` });
+    return (await response.json()) as CompletionResponse;
   }
 }
