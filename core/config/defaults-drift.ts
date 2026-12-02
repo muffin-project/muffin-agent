@@ -6,8 +6,8 @@ import { paths } from './config.js';
 import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
 
 /**
- * Drift between what `muffin init` copied into `~/.muffin` and what HEAD
- * ships in `defaults/` — the gap `muffin update` never closes on purpose
+ * Drift between what `muffin init` copied into `~/.muffin` and what the current
+ * build ships in `defaults/` — the gap `muffin update` never closes on purpose
  * (`agent/context/assemble.ts`: `defaults/` exists to be edited by the
  * owner). See docs/evidence/deriva-defaults-2026-08-26.md, the
  * reperto that measured this on the owner's own machine: `persona.md`,
@@ -334,8 +334,8 @@ export function installedPathOf(home: string, relPath: string): string {
   return join(home, ...relPath.split('/'));
 }
 
-export function shippedPathOf(checkoutRoot: string, relPath: string): string {
-  return join(checkoutRoot, 'defaults', ...relPath.split('/'));
+export function shippedPathOf(sourceRoot: string, relPath: string): string {
+  return join(sourceRoot, 'defaults', ...relPath.split('/'));
 }
 
 type DriftStatus = 'up-to-date' | 'adoptable' | 'owner-modified' | 'missing' | 'unknown';
@@ -435,13 +435,14 @@ function findInHistory(
 function diagnoseOne(
   home: string,
   checkoutRoot: string | null,
+  sourceRoot: string | null,
   registry: DefaultsRegistry | null,
   relPath: string,
   git: Git,
 ): DefaultDrift {
   const sealed = relPath.startsWith('rot/');
   const installedPath = installedPathOf(home, relPath);
-  const shippedPath = checkoutRoot !== null ? shippedPathOf(checkoutRoot, relPath) : null;
+  const shippedPath = sourceRoot !== null ? shippedPathOf(sourceRoot, relPath) : null;
   const shippedHash =
     shippedPath !== null && lstatSync(shippedPath, { throwIfNoEntry: false })?.isFile()
       ? sha256(readFileSync(shippedPath))
@@ -459,7 +460,7 @@ function diagnoseOne(
   const installedHash = sha256(readFileSync(installedPath));
 
   if (shippedHash !== null && installedHash === shippedHash) {
-    return { path: relPath, sealed, status: 'up-to-date', detail: 'allineato a HEAD' };
+    return { path: relPath, sealed, status: 'up-to-date', detail: 'allineato alla build corrente' };
   }
 
   const registryEntry = registry?.files.find((f) => f.path === relPath);
@@ -485,15 +486,15 @@ function diagnoseOne(
       };
     }
     // Unchanged since the copy `init` made (rule 1). Whether that copy is
-    // now stale is a second, independent question — answerable only with a
-    // checkout to compare against.
-    if (shippedPath === null) {
+    // now stale is a second, independent question. It needs the shipped
+    // counterpart from the running package or checkout, without using Git.
+    if (shippedPath === null || shippedHash === null) {
       return {
         path: relPath,
         sealed,
         status: 'unknown',
         detail:
-          'invariato dalla copia di `muffin init`, ma nessun checkout Git leggibile per sapere se HEAD è andato avanti da allora',
+          'invariato dalla copia di `muffin init`, ma il default della build corrente non è disponibile per il confronto',
       };
     }
     return {
@@ -501,7 +502,7 @@ function diagnoseOne(
       sealed,
       status: 'adoptable',
       detail:
-        'invariato dalla copia di `muffin init` — HEAD è andato avanti da allora (hash registrato alla copia, rule 1)',
+        'invariato dalla copia di `muffin init` — la build corrente ne spedisce una versione diversa (hash registrato alla copia, rule 1)',
       adoptCommand: `cp ${shippedPath} ${installedPath}`,
       copyFingerprint: { installed: installedHash, shipped: shippedHash },
     };
@@ -510,7 +511,7 @@ function diagnoseOne(
   // Rule 2: no registered hash for this path (an installation older than
   // this registry, like the owner's own measured in the research doc). Only
   // reachable with a checkout — without one there is no history to search.
-  if (checkoutRoot !== null && shippedPath !== null) {
+  if (checkoutRoot !== null && shippedPath !== null && shippedHash !== null) {
     const found = findInHistory(checkoutRoot, relPath, installedHash, git);
     if (found === 'error') {
       return {
@@ -526,7 +527,7 @@ function diagnoseOne(
         path: relPath,
         sealed,
         status: 'adoptable',
-        detail: `corrisponde alla versione spedita in ${found.sha.slice(0, 7)} (${found.date}), non a HEAD — nessuna versione mai spedita coincide con un edit dell'owner (rule 2, storia Git)`,
+        detail: `corrisponde alla versione spedita in ${found.sha.slice(0, 7)} (${found.date}), diversa da quella della build corrente (rule 2, storia Git)`,
         adoptCommand: `cp ${shippedPath} ${installedPath}`,
         copyFingerprint: { installed: installedHash, shipped: shippedHash },
       };
@@ -552,24 +553,21 @@ function diagnoseOne(
 /**
  * One entry per file `muffin init` copies from `defaults/`, discovered
  * generically (never a hand-maintained list — a new file under `defaults/`
- * is covered automatically). Discovery prefers the real checkout
- * (`checkoutRoot`, `cli/update.ts`'s `findCheckoutRoot`, passed in rather
- * than resolved here — this module stays a pure reader, no `cli/` import in
- * `core/`); when that is unavailable it falls back to whatever the registry
- * already names. Both absent → an empty list, and the caller (`cli/doctor.ts`)
- * is the one that turns that into a single declared "I cannot tell" line
- * rather than N silent ones.
+ * is covered automatically). Discover the running build's files via
+ * `sourceRoot`, then fall back to the installation registry if they cannot
+ * be listed. The optional Git checkout supplies historical provenance only.
  */
 export function diagnoseDefaultsDrift(
   home: string,
   checkoutRoot: string | null,
   git: Git = REAL_GIT,
+  sourceRoot: string | null = checkoutRoot,
 ): DefaultDrift[] {
   const registry = readDefaultsRegistry(home);
   const fromRegistry = (): TreeEntry[] =>
     (registry?.files ?? []).map((f) => ({ path: f.path, failure: null }));
 
-  // What to diagnose. The checkout is the real answer; the registry is a
+  // What to diagnose. The shipped defaults are the real answer; the registry is a
   // fallback that only knows the files `init` happened to copy.
   //
   // `listDefaultsTree` now contains a failure inside the subtree that caused
@@ -584,14 +582,14 @@ export function diagnoseDefaultsDrift(
   let listingFailure: DefaultDrift | null = null;
   try {
     entries =
-      checkoutRoot !== null && existsSync(join(checkoutRoot, 'defaults'))
-        ? listDefaultsTree(join(checkoutRoot, 'defaults'))
+      sourceRoot !== null && existsSync(join(sourceRoot, 'defaults'))
+        ? listDefaultsTree(join(sourceRoot, 'defaults'))
         : fromRegistry();
   } catch (error) {
     entries = fromRegistry();
     listingFailure = undiagnosable(
       'defaults/',
-      `non ho potuto elencare il checkout (${(error as Error).message}) — sotto c'è solo ciò che il registro d'installazione già conosceva`,
+      `non ho potuto elencare i default spediti (${(error as Error).message}) — sotto c'è solo ciò che il registro d'installazione già conosceva`,
     );
   }
 
@@ -606,7 +604,7 @@ export function diagnoseDefaultsDrift(
   const diagnosed = entries.map((entry) => {
     if (entry.failure !== null) return undiagnosable(entry.path, entry.failure);
     try {
-      return diagnoseOne(home, checkoutRoot, registry, entry.path, git);
+      return diagnoseOne(home, checkoutRoot, sourceRoot, registry, entry.path, git);
     } catch (error) {
       return undiagnosable(entry.path, `non ho potuto leggerla: ${(error as Error).message}`);
     }
