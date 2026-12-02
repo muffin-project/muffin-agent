@@ -16,19 +16,21 @@ import { pathToFileURL } from 'node:url';
 const PASSING = new Set(['success', 'skipped', 'neutral']);
 
 /**
- * @param {{required: string[], checkRuns: Array<{name: string, status: string, conclusion: string|null, completed_at?: string|null}>, extended: Array<{status: string, conclusion: string|null, created_at?: string}>}} facts
+ * @param {{required: Array<{context: string, integration_id?: number|null}>, checkRuns: Array<{id: number, name: string, integration_id: number|null, status: string, conclusion: string|null}>, extended: Array<{status: string, conclusion: string|null, created_at?: string}>}} facts
  */
 export function evaluate(facts) {
   const reasons = [];
   if (!Array.isArray(facts.required) || facts.required.length === 0)
     reasons.push('the ruleset reports no required checks: refusing to guess which ones to trust');
-  const latest = new Map();
-  for (const run of facts.checkRuns ?? []) {
-    const seen = latest.get(run.name);
-    if (!seen || (run.completed_at ?? '') >= (seen.completed_at ?? '')) latest.set(run.name, run);
-  }
-  for (const name of facts.required ?? []) {
-    const run = latest.get(name);
+  // Queued reruns have no completion timestamp. Order by check-run ID so
+  // that their existence takes precedence over an earlier success.
+  const newestFirst = [...(facts.checkRuns ?? [])].sort((a, b) => b.id - a.id);
+  for (const { context: name, integration_id: integration } of facts.required ?? []) {
+    const run = newestFirst.find(
+      (candidate) =>
+        candidate.name === name &&
+        (integration == null || candidate.integration_id === integration),
+    );
     if (!run) reasons.push(`required check "${name}" has no run on this commit`);
     else if (run.status !== 'completed') reasons.push(`required check "${name}" is ${run.status}`);
     else if (!PASSING.has(run.conclusion ?? ''))

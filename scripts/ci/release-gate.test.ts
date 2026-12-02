@@ -2,19 +2,22 @@ import { describe, expect, it } from 'vitest';
 // @ts-expect-error plain ESM script shared with the workflow
 import { evaluate, PRERELEASE_TAG } from './release-gate.mjs';
 
-const required = ['dco', 'verifica', 'accettazione'];
+const contexts = ['dco', 'verifica', 'accettazione'];
+const required = contexts.map((context) => ({ context, integration_id: 15368 }));
 const run = (
   name: string,
   conclusion = 'success',
   status = 'completed',
-  completed_at = '2026-12-01T10:00:00Z',
+  id = 1,
+  integration_id = 15368,
 ) => ({
   name,
   status,
   conclusion,
-  completed_at,
+  id,
+  integration_id,
 });
-const green = required.map((n) => run(n));
+const green = contexts.map((name) => run(name));
 const extendedOk = [
   { status: 'completed', conclusion: 'success', created_at: '2026-12-01T10:05:00Z' },
 ];
@@ -73,19 +76,43 @@ describe('release gate', () => {
 
   it('judges the latest run of a re-run check, not the first', () => {
     const runs = [
-      run('verifica', 'failure', 'completed', '2026-12-01T09:00:00Z'),
-      run('verifica', 'success', 'completed', '2026-12-01T10:00:00Z'),
+      run('verifica', 'failure', 'completed', 10),
+      run('verifica', 'success', 'completed', 11),
       run('dco'),
       run('accettazione'),
     ];
     expect(evaluate({ required, checkRuns: runs, extended: extendedOk }).ok).toBe(true);
     const reversed = [
-      run('verifica', 'success', 'completed', '2026-12-01T09:00:00Z'),
-      run('verifica', 'failure', 'completed', '2026-12-01T10:00:00Z'),
+      run('verifica', 'failure', 'completed', 11),
+      run('verifica', 'success', 'completed', 10),
       run('dco'),
       run('accettazione'),
     ];
     expect(evaluate({ required, checkRuns: reversed, extended: extendedOk }).ok).toBe(false);
+  });
+
+  it('refuses a queued rerun even when an older run passed', () => {
+    expect(
+      evaluate({
+        required,
+        checkRuns: [...green, run('verifica', '', 'queued', 2)],
+        extended: extendedOk,
+      }).reasons,
+    ).toEqual(['required check "verifica" is queued']);
+  });
+
+  it('requires the GitHub App selected in the ruleset', () => {
+    expect(
+      evaluate({
+        required,
+        checkRuns: [
+          run('dco'),
+          run('accettazione'),
+          run('verifica', 'success', 'completed', 2, 42),
+        ],
+        extended: extendedOk,
+      }).ok,
+    ).toBe(false);
   });
 
   it('only accepts pre-release alpha tags; stable tags are the owner’s', () => {

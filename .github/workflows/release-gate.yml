@@ -75,9 +75,9 @@ jobs:
         run: |
           set -euo pipefail
           gh api "repos/$GH_REPO/rules/branches/dev" \
-            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context]' > "$RUNNER_TEMP/required.json"
-          gh api --paginate "repos/$GH_REPO/commits/$SHA/check-runs?per_page=100" \
-            --jq '.check_runs[] | {name, status, conclusion, completed_at}' | jq -s '.' > "$RUNNER_TEMP/runs.json"
+            --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[]]' > "$RUNNER_TEMP/required.json"
+          gh api --paginate "repos/$GH_REPO/commits/$SHA/check-runs?filter=latest&per_page=100" \
+            --jq '.check_runs[] | {id, name, status, conclusion, integration_id: .app.id}' | jq -s '.' > "$RUNNER_TEMP/runs.json"
           gh api "repos/$GH_REPO/actions/workflows/extended.yml/runs?head_sha=$SHA&per_page=20" \
             --jq '[.workflow_runs[] | {status, conclusion, created_at}]' > "$RUNNER_TEMP/extended.json"
           jq -n --slurpfile r "$RUNNER_TEMP/required.json" --slurpfile c "$RUNNER_TEMP/runs.json" --slurpfile e "$RUNNER_TEMP/extended.json" \
