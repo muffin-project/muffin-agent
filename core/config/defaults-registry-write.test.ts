@@ -21,7 +21,7 @@ afterEach(() => {
   for (const home of homes.splice(0)) rmSync(home, { recursive: true, force: true });
 });
 
-function existingRegistry(): { home: string; file: string; before: Buffer } {
+function existingRegistry(): { home: string; file: string; before: Buffer; entries: string[] } {
   const home = mkdtempSync(join(tmpdir(), 'muffin-registry-write-'));
   homes.push(home);
   recordCopied(home, [{ path: 'persona.md', content: Buffer.from('original\n') }]);
@@ -29,7 +29,7 @@ function existingRegistry(): { home: string; file: string; before: Buffer } {
   const registry = JSON.parse(readFileSync(file, 'utf8'));
   registry.files.push({ unknown: 'legacy entry' });
   writeFileSync(file, `${JSON.stringify(registry, null, 2)}\n`);
-  return { home, file, before: readFileSync(file) };
+  return { home, file, before: readFileSync(file), entries: readdirSync(home).sort() };
 }
 
 function recordCopy(home: string): void {
@@ -47,7 +47,7 @@ describe('defaults manifest publication', () => {
   ] as const)(
     'leaves prior %s records intact when staging writes only part and fails',
     async (_label, write) => {
-      const { home, file, before } = existingRegistry();
+      const { home, file, before, entries } = existingRegistry();
       const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
       vi.mocked(writeFileSync).mockImplementationOnce((target) => {
         fs.writeFileSync(target, '{"partial":');
@@ -56,12 +56,12 @@ describe('defaults manifest publication', () => {
 
       expect(() => write(home)).toThrow('fixture interrupted write');
       expect(readFileSync(file)).toEqual(before);
-      expect(readdirSync(home)).toEqual(['defaults-manifest.json']);
+      expect(readdirSync(home).sort()).toEqual(entries);
     },
   );
 
   it('refuses to publish a staged file with incomplete bytes', async () => {
-    const { home, file, before } = existingRegistry();
+    const { home, file, before, entries } = existingRegistry();
     const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
     vi.mocked(renameSync).mockClear();
     vi.mocked(writeFileSync).mockImplementationOnce((target) => {
@@ -71,10 +71,11 @@ describe('defaults manifest publication', () => {
     expect(() => recordCopy(home)).toThrow(/non corrisponde/);
     expect(vi.mocked(renameSync)).not.toHaveBeenCalled();
     expect(readFileSync(file)).toEqual(before);
+    expect(readdirSync(home).sort()).toEqual(entries);
   });
 
   it('leaves the live manifest intact if the verified replacement cannot be published', () => {
-    const { home, file, before } = existingRegistry();
+    const { home, file, before, entries } = existingRegistry();
     vi.mocked(renameSync).mockImplementationOnce((staged, destination) => {
       expect(destination).toBe(file);
       expect(JSON.parse(readFileSync(staged, 'utf8')).files).toContainEqual({
@@ -86,6 +87,6 @@ describe('defaults manifest publication', () => {
 
     expect(() => recordSeed(home)).toThrow('fixture rename failure');
     expect(readFileSync(file)).toEqual(before);
-    expect(readdirSync(home)).toEqual(['defaults-manifest.json']);
+    expect(readdirSync(home).sort()).toEqual(entries);
   });
 });
