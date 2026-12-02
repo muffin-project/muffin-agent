@@ -26,6 +26,7 @@ import { type VerificationResult, verifyInferenceRoute } from '../agent/provider
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
 import { type Prerequisito, prerequisitiTrascrizione } from '../core/audio/trascrivi.js';
+import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -501,6 +502,15 @@ export async function runDoctor(
     } else {
       ok(`provider chain ${lane}`, detail);
     }
+  }
+
+  // The side jobs (rerank, compaction, extraction, judge): where each one
+  // resolves, offline. `auxiliary` in config.json is optional; this line is how
+  // a person finds out what "auto" picked for them.
+  for (const check of diagnoseAuxiliary(config, home)) {
+    if (check.level === 'ok') ok(check.name, check.detail);
+    else if (check.level === 'warn') warn(check.name, check.detail, check.remedy);
+    else fail(check.name, check.detail, check.remedy ?? 'correggi auxiliary in config.json');
   }
 
   // I pin di routing che derivano da un'altra era del modello (issue #501):

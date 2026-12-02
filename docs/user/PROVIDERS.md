@@ -131,6 +131,51 @@ for it (or run `muffin fallback reset`). `muffin doctor` shows which link
 answered last and why the lane's own connection is paused.
 Spending on a fallback counts against the same budget caps.
 
+## Side jobs: `auxiliary`
+
+Decision record: [ADR-0119](../decisions/0119-modelli-ausiliari-per-compito.md).
+
+Rerank, compaction, extraction and the contradiction judge are side jobs, and
+each one can have its own model. You do not have to configure anything.
+
+- `compaction` defaults to `main`: your main model and its fallbacks.
+- The others default to `auto`, built from what you already set up, in order:
+  1. the small/fast model of your **main provider**, when it has one (Anthropic →
+     Haiku, ChatGPT plan → `gpt-6-luna`, OpenRouter → by the vendor of your main
+     model; providers with none listed, like xAI, are skipped), on the connection
+     you already have;
+  2. your light lane and its fallbacks;
+  3. your main lane and its fallbacks;
+  with free routes (`openrouter/free`, `…:free`) last. Muffin never picks a
+  provider you did not configure. The fast-model table is a default, not a rule:
+  override it with `auxiliary.fastModels` (`{"anthropic": "claude-haiku-5"}`, or
+  `null` to say a provider has none for you). The idea follows Claude Code's
+  per-provider `haiku` alias and OpenClaw's `utilityModel`
+  ([Claude Code model config](https://code.claude.com/docs/en/model-config),
+  [OpenClaw models](https://docs.openclaw.ai/concepts/models)).
+
+```json
+{
+  "auxiliary": {
+    "rerank": "auto",
+    "judge": "main",
+    "extraction": "off",
+    "fastModels": { "anthropic": "claude-haiku-5" },
+    "compaction": { "model": "grok-4.7", "provider": { "kind": "openai-compat", "baseUrl": "https://api.x.ai/v1", "apiKeyRef": "secret://xai" } }
+  }
+}
+```
+
+Each value is `auto`, `main`, `light`, `off`, or `{ "model", "provider"?, "fallbacks"?, "budgetMs"? }`
+(an explicit object uses only itself and its own fallbacks; with no `provider`
+it runs on the light lane's connection). `muffin doctor` prints one line per job
+showing where it resolves and what is missing. Today `rerank` is wired; `compaction`
+is accepted and validated, and takes effect when the compaction work lands.
+
+The rerank has a latency guard: it shares the recall budget (3 s; `budgetMs`
+changes it). A route that exceeds it is paused for 5 minutes and the next route is
+used; when all are paused, search keeps the full-text order and says so.
+
 ## Embedding selection
 
 Run `muffin model embed off` and restart the gateway to pause embedding

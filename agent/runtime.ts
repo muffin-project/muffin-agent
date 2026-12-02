@@ -6,6 +6,7 @@ import { listRunStatuses } from '../core/autonomy/run-status.js';
 import { BackgroundTaskStore } from '../core/background/tasks.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
+import { AuxiliaryHealth } from '../core/config/auxiliary.js';
 import {
   type Config,
   inferenceProvider,
@@ -34,7 +35,7 @@ import { ingestPending } from '../core/memory/ingest.js';
 import { sweepDuplicates } from '../core/memory/maintenance.js';
 import type { RecallDeps } from '../core/memory/recall.js';
 import { makeSignalAnnotator, type SignalAnnotator } from '../core/memory/recent-events.js';
-import { LlmReranker } from '../core/memory/rerank.js';
+import { RERANK_COOLDOWN_MS, type Reranker } from '../core/memory/rerank.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
 import { type EgressPolicy, hostAllowed, loadEgress } from '../core/net/egress.js';
@@ -79,6 +80,7 @@ import {
   selectSourcedProfile,
   withThinking,
 } from './profiles/profile.js';
+import { buildAuxiliaryReranker } from './providers/auxiliary.js';
 import type { ChainEvent } from './providers/chain.js';
 import { configuredProvider } from './providers/configured.js';
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
@@ -652,9 +654,18 @@ export function buildRuntime(
       light: source.models.light,
       fallbacks: source.fallbacks?.light ?? [],
     });
+  // The rerank's routes come from both chains and from `auxiliary`, so it
+  // follows more than the light lane does — without rebuilding the light lane.
+  const auxiliaryFingerprint = (source: Config): string =>
+    JSON.stringify({
+      light: lightChainFingerprint(source),
+      main: mainChainFingerprint(source),
+      auxiliary: source.auxiliary ?? null,
+    });
   let provider: Provider = createMainProvider(config);
   let providerFingerprint = mainChainFingerprint(config);
   let lightFingerprint = lightChainFingerprint(config);
+  let rerankFingerprint = auxiliaryFingerprint(config);
 
   const profileProblems: string[] = [];
   const sourcedProfiles = loadEffectiveProfiles(home, undefined, (line) =>
@@ -788,10 +799,28 @@ export function buildRuntime(
       vectors = undefined;
     }
   }
+  // `auxiliary.rerank` (ADR-0119, modelli ausiliari per compito): the routes
+  // come from the user's own chains and the latency guard lives per route, so
+  // it outlives a refresh of the light model.
+  const auxiliaryHealth = new AuxiliaryHealth(RERANK_COOLDOWN_MS);
+  const makeRerankerFor = (source: Config): Reranker | undefined =>
+    buildAuxiliaryReranker(source, {
+      home,
+      health: auxiliaryHealth,
+      profileFor: (model) => selectSourcedProfile(model, sourcedProfiles)?.profile,
+      record: (entry, link) =>
+        void recordSpendWithBaseUrl(
+          { ...entry, tenant: CONSOLIDATION_TENANT, capability: CONSOLIDATION_CAPABILITY },
+          link.provider.baseUrl,
+          link.provider.kind,
+        ),
+      onAttempt: reportLightAttempt,
+      onUnavailable: (line) => (opts.log ?? ((l: string) => process.stderr.write(`${l}\n`)))(line),
+    });
   const recallDeps: RecallDeps = {
     store: memoryStore,
     vectors,
-    reranker: new LlmReranker(light, config.models.light),
+    reranker: makeRerankerFor(config),
   };
 
   // One vault per runtime, shared by the tool that reads documents and by the
@@ -1478,7 +1507,14 @@ export function buildRuntime(
     const persisted = loadConfig(home);
     const lightProviderConfig = inferenceProvider(persisted, 'light');
     const fingerprint = lightChainFingerprint(persisted);
-    if (fingerprint === lightFingerprint) return;
+    if (fingerprint === lightFingerprint) {
+      const nextRerankFingerprint = auxiliaryFingerprint(persisted);
+      if (nextRerankFingerprint !== rerankFingerprint) {
+        recallDeps.reranker = makeRerankerFor(persisted);
+        rerankFingerprint = nextRerankFingerprint;
+      }
+      return;
+    }
     const nextLightProvider = { ...lightProviderConfig };
     // Build the complete replacement before publishing any part of it. In
     // particular, resolving the selected lane's secret can throw; retaining
@@ -1505,11 +1541,12 @@ export function buildRuntime(
         ),
       onAttempt: reportLightAttempt,
     });
-    const nextReranker = new LlmReranker(nextLight, persisted.models.light);
+    const nextReranker = makeRerankerFor(persisted);
 
     lightRouteProvider = nextLightRouteProvider;
     light = nextLight;
     lightFingerprint = fingerprint;
+    rerankFingerprint = auxiliaryFingerprint(persisted);
     recallDeps.reranker = nextReranker;
     lightInfo.provider = nextLight;
     lightInfo.model = persisted.models.light;
