@@ -4,7 +4,11 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
 import { clearChainPauses } from './provider-chain.js';
-import { CHATGPT_SEARCH_PROVIDER, SEARCH_PROVIDER_IDS } from './providers.js';
+import {
+  CHATGPT_SEARCH_PROVIDER,
+  isHttpEndpointWithoutCredentials,
+  SEARCH_PROVIDER_IDS,
+} from './providers.js';
 import { REASONING_DIALECTS, THINKING_VALUES } from './thinking.js';
 
 /**
@@ -450,31 +454,60 @@ export const ConfigSchema = z.object({
    * `provider` è un literal perché l'interfaccia è di Muffin e TypeSafe è un
    * adattatore, non il piano: altri provider arrivano come letterali nuovi,
    * non come stringhe libere.
+   *
+   * `eventSignals` apre, solo quando è esplicito, un flusso separato verso
+   * il provider configurato: la frase redatta di un evento recente e i
+   * conteggi della sua linea di base (ADR-0116 §6, D1).
    */
   judgment: z
-    .object({
-      provider: z.literal('typesafe'),
-      /** `secret://name` — risolto dal registro dei segreti, mai inline. */
-      apiKeyRef: z.string().min(1),
-      baseUrl: z.string().url().optional(),
-      /** Il modello richiesto; assente = il default dell'adapter. */
-      model: z.string().min(1).optional(),
-      /** Timeout per tentativo; assente = quello dell'adapter. */
-      timeoutMs: z.number().int().positive().optional(),
-      /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
-      maxRetries: z.number().int().min(0).max(5).optional(),
+    .discriminatedUnion('provider', [
+      z.object({
+        provider: z.literal('typesafe'),
+        /** `secret://name` — risolto dal registro dei segreti, mai inline. */
+        apiKeyRef: z.string().min(1),
+        baseUrl: z.string().url().optional(),
+        /** Il modello richiesto; assente = il default dell'adapter. */
+        model: z.string().min(1).optional(),
+        /** Timeout per tentativo; assente = quello dell'adapter. */
+        timeoutMs: z.number().int().positive().optional(),
+        /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
+        maxRetries: z.number().int().min(0).max(5).optional(),
+        eventSignals: z.boolean().optional(),
+      }),
       /**
-       * Segnali tipizzati sugli **eventi recenti importanti** (ADR-0116 §6, D1):
-       * routine o singolare, peso emotivo, delicato, filo aperto — per le
-       * routine che parlano all'owner. **Spento per assenza e va acceso a
-       * parte**, perché è un flusso diverso da quello del shadow sugli ask:
-       * qui parte dalla macchina la frase di un fatto della memoria
-       * dell'owner (redatta) più i conteggi della sua linea di base, verso lo
-       * stesso provider. Senza questo campo le routine ricevono comunque
-       * l'elenco datato degli eventi importanti, solo senza stime.
+       * Un System One **locale** (MC-26): qualunque server compatibile OpenAI
+       * (Ollama, LM Studio, llama.cpp, vLLM, un proxy LiteLLM) che risponde a
+       * domande chiuse con decodifica vincolata da JSON schema. Stessa
+       * disciplina del giudice ospitato: spento per assenza, solo shadow, le
+       * probabilità sono segnali e non verità. Qui `baseUrl` e `model` sono
+       * obbligatori — non esiste un default sensato per «il tuo server» — e
+       * l'envelope non lascia la macchina se il server è su loopback.
+       *
+       * `auth: 'none'` (default di un server locale) oppure `apiKeyRef`. Non
+       * si deduce dall'URL: la dichiarazione è dell'owner.
        */
-      eventSignals: z.boolean().optional(),
-    })
+      z
+        .object({
+          provider: z.literal('openai-compat'),
+          baseUrl: z
+            .string()
+            .refine(
+              isHttpEndpointWithoutCredentials,
+              'expected an HTTP(S) endpoint without credentials',
+            ),
+          model: z.string().min(1),
+          auth: z.literal('none').optional(),
+          apiKeyRef: z.string().min(1).optional(),
+          timeoutMs: z.number().int().positive().optional(),
+          eventSignals: z.boolean().optional(),
+          /** Un interruttore specifico del server (es. `{"reasoning_effort":"none"}`), unito al corpo. */
+          extraBody: z.record(z.string(), z.unknown()).optional(),
+        })
+        .refine((j) => (j.auth === 'none') !== (j.apiKeyRef !== undefined), {
+          message: "declare exactly one of auth: 'none' or apiKeyRef",
+          path: ['auth'],
+        }),
+    ])
     .optional(),
   // No `budget` here, deliberately. The caps are a rail, so they live inside the
   // seal (`rot/budgets.json`, read by `core/rot/budgets.ts`) and this file — which

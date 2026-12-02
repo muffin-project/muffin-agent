@@ -173,6 +173,18 @@ function endpointOf(url: string): string | null {
   }
 }
 
+/** A transport endpoint whose URL cannot carry credentials in its userinfo. */
+export function isHttpEndpointWithoutCredentials(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const { protocol, hostname, username, password } = new URL(value);
+  return (
+    (protocol === 'http:' || protocol === 'https:') &&
+    hostname !== '' &&
+    username === '' &&
+    password === ''
+  );
+}
+
 /**
  * Quale provider del catalogo è quello di questa installazione — dedotto
  * dall'endpoint, non richiesto in config.
