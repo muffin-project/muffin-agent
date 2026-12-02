@@ -120,8 +120,10 @@ scegli_privilegi() {
 scegli_privilegi || exit $?
 
 set +e
+# Bash 3.2 with nounset treats an empty array as unset. Keep zero arguments
+# in that case, and preserve each argument when the array has entries.
 docker run --rm \
-  "${PRIVILEGI[@]}" \
+  ${PRIVILEGI[@]+"${PRIVILEGI[@]}"} \
   --security-opt seccomp=unconfined \
   --security-opt apparmor=unconfined \
   -e EXPECTED_SHA="${EXPECTED_SHA:-}" \
