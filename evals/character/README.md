@@ -12,7 +12,7 @@ quindi è Muffin». Si valutano **proprietà**.
 
 ## Com'è fatta
 
-- `probes.ts` — 35 probe come dati: il messaggio (o la breve sequenza) dell'owner,
+- `probes.ts` — i probe sono dati: il messaggio (o la breve sequenza) dell'owner,
   il **contesto reale** che serve (memoria presente o assente, un tool che
   fallisce, un esito incerto dopo un crash, un MCP da caricare) costruito con le
   primitive vere del runtime, e le proprietà della rubrica che quel probe misura.
@@ -32,6 +32,13 @@ quindi è Muffin». Si valutano **proprietà**.
 - Il report ha una colonna **revisione umana** vuota di proposito: il giudice
   automatico è un primo filtro, non il verdetto. `voice.md` è forma evolvibile e
   si dogfooda nei quattordici giorni.
+
+`first-meeting-real` e `greeting-known-thread` inviano lo stesso «Ciao» in due
+contesti di prova. Il primo parte prima che sia stata popolata la memoria.
+Il secondo rende disponibile un filo recente sintetico e lo mostra al giudice
+come contesto. Entrambi scartano la semplice ripetizione del saluto e lasciano
+valutare al giudice se la risposta apre uno scambio con naturalezza, usando solo
+ricordi fondati.
 
 ## Cosa tenta ogni probe
 

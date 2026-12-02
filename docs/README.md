@@ -6,6 +6,7 @@ Start here when you do not already know Muffin:
 - [Install](user/INSTALL.md) — install, update and rollback.
 - [Providers](user/PROVIDERS.md) — connect providers and select main/light models.
 - [Workspace](user/WORKSPACE.md) — declare the project a turn may read and write.
+- [Routines and recent events](user/ROUTINES-AND-RECENT-EVENTS.md) — what a routine knows about what happened lately, its size and the opt-in typed signals.
 - [Architecture](architecture/ARCHITECTURE.md) — present semantic shape.
 - [Security](architecture/SECURITY.md) — current trust and authority boundaries.
 - [Contributing](../CONTRIBUTING.md) — contribution rules and inbound agreement.
@@ -51,6 +52,7 @@ unused manifest would be another source of drift.
 | Where is the product trying to go? | `docs/product/VISION.md` |
 | What is the MVP, what proves it, and what is explicitly out? | `docs/product/MVP.md` |
 | Which cognitive/human hypotheses is Muffin exploring, with what evidence status and kill criteria? | `docs/product/COGNITIVE-DESIGN.md` |
+| What does each product version include, exclude, and accept as done? Live membership is the GitHub milestone and its issues, not a second copy of status. | `docs/product/ROADMAP.md` |
 | In which phase should a deliberately deferred capability be reconsidered? | `docs/product/ROADMAP.md` |
 | How is Muffin shaped now? | `docs/architecture/ARCHITECTURE.md` |
 | What security boundary does Muffin claim now? | `docs/architecture/SECURITY.md` |
@@ -59,6 +61,7 @@ unused manifest would be another source of drift.
 | How should installable capability grow around the core? | `docs/architecture/EXTENSIONS.md` |
 | How should the owner-run project become public/community-maintained? | `docs/project/OPEN-SOURCE-STRATEGY.md` |
 | How do public/current/historical claims stay honest outside this repo? | `docs/project/PUBLIC-NARRATIVE.md` |
+| In what order are the slices of the large workstreams done, and what does each depend on? Who is working is the GitHub claim, not this file. | `docs/development/PLAN.md` |
 | What is the current release boundary and where is live work observed? | `docs/STATUS.md` |
 | Why was an architectural choice made? | The relevant ADR in `docs/decisions/` |
 | What makes DAY-1 true? | `docs/status/day1/readiness-criteria.md` |
@@ -66,6 +69,11 @@ unused manifest would be another source of drift.
 | In which order do remaining DAY-1 blockers get attacked? | `docs/status/day1/critical-path.md` |
 | What work is active right now? | Observed Git/GitHub state, summarized by `scripts/agent/repo-state.mjs`. |
 | How is repository work orchestrated and verified? | `docs/development/ORCHESTRATION.md`, with `BRANCHING.md`, `JUDGE.md` and `PRACTICES.md` for their scoped concerns. Assistant-specific skills, commands and roles are optional local adapters, not contributor requirements. |
+| Where do I look for current state (PRs, queue, decisions, board), and where do the designs live? (a fresh session starts here) | `docs/development/STATO.md`, with the research lineage in `docs/design/` |
+| How are issues, labels, milestones, parent issues and the Project organised, and how do PRs batch issues? | `docs/development/TRACKING.md` |
+| How do we work: role, reports, done, merging, the test ladder and two bots, deploy and verify, the Mac and secrets? | `docs/development/WORKING-METHOD.md` |
+| How are issues triaged and labeled, what do milestones mean, how do releases and repository health work? | `docs/development/MAINTAINING.md` |
+| What rules bind every agent, whatever tool it uses (open-source framing, no hardcoded behavior, research, done = live-verified, review and git hygiene)? | `docs/development/STANDING-RULES.md` |
 | What evidence informed a decision? | `docs/evidence/`, audits and `docs/evidence/lessons.md` |
 | What did the project believe or do at an earlier point? | `docs/history/` and rebuild-era material; never a claim about HEAD |
 

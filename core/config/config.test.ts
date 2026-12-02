@@ -91,6 +91,23 @@ describe('config migration', () => {
     }
   });
 
+  it('recentEvents: absent by default, round-trips, and rejects nonsense', () => {
+    const dir = home();
+    try {
+      const base = loadConfig(dir, () => {});
+      expect(base.recentEvents).toBeUndefined();
+      saveConfig({ ...base, recentEvents: { charged: 8, notable: 0 } }, dir);
+      expect(loadConfig(dir, () => {}).recentEvents).toEqual({ charged: 8, notable: 0 });
+      const file = paths(dir).config;
+      const raw = JSON.parse(readFileSync(file, 'utf8'));
+      raw.recentEvents = { charged: -1 };
+      writeFileSync(file, JSON.stringify(raw));
+      expect(() => loadConfig(dir, () => {})).toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('validates the light connection with the same credential and dialect constraints', () => {
     const dir = home();
     try {
@@ -126,7 +143,7 @@ describe('config migration', () => {
     // value flow into the seal on its own is the exact hole this closed.
     expect(notes.join('\n')).toContain('monthlyUsd 500');
     expect(notes.join('\n')).toContain('perTenantDailyUsd 9');
-    expect(notes.join('\n')).toContain('rot reseal');
+    expect(notes.join('\n')).toContain('riavvia');
     rmSync(dir, { recursive: true, force: true });
   });
 

@@ -16,7 +16,8 @@
  *   che modifica il percorso del turno.
  *
  * La forma delle domande ricalca le primitive TypeSafe (noul = probabilità
- * di sì; choice = una di N opzioni con distribuzione) perché sono la
+ * di sì; choice = una di N opzioni con distribuzione; score = un valore su una
+ * rubrica ordinata) perché sono la
  * semantica più povera che copre il bisogno — ma il porto non espone tipi
  * dell'SDK: domande e risposte qui sono di Muffin.
  */
@@ -54,7 +55,22 @@ export type ChoiceQuestion = {
   options: Record<string, string>;
 };
 
-export type JudgmentQuestion = NoulQuestion | ChoiceQuestion;
+/**
+ * Una domanda a punteggio: la scala è una rubrica **ordinata**, il livello è
+ * l'indice (da 0) della descrizione. Serve dove il bisogno è un'intensità e non
+ * un sì/no, per esempio il peso emotivo di un evento (ADR-0116 §6). Le
+ * descrizioni sono la rubrica che il giudice legge: livelli senza ancoraggio
+ * producono punteggi che non si calibrano.
+ */
+export type ScoreQuestion = {
+  id: string;
+  kind: 'score';
+  question: string;
+  /** Almeno due livelli; il livello `i` è `rubric[i]`. */
+  rubric: readonly [string, string, ...string[]];
+};
+
+export type JudgmentQuestion = NoulQuestion | ChoiceQuestion | ScoreQuestion;
 
 /** La risposta a un noul: la probabilità del sì, 0–1. */
 export type NoulAnswer = { kind: 'noul'; probability: number };
@@ -67,13 +83,18 @@ export type ChoiceAnswer = {
   probabilities: Record<string, number>;
 };
 
-export type JudgmentAnswer = NoulAnswer | ChoiceAnswer;
+/**
+ * La risposta a un punteggio: il valore atteso, che può cadere fra due livelli
+ * interi della rubrica, e la confidenza del giudice.
+ */
+export type ScoreAnswer = { kind: 'score'; score: number; confidence: number };
+
+export type JudgmentAnswer = NoulAnswer | ChoiceAnswer | ScoreAnswer;
 
 /**
- * Un verdetto di System One: risposte per id, il modello che ha **davvero**
- * risposto (la riga registra la versione reale, non quella richiesta), l'uso
- * se il provider lo espone, la latenza misurata a mano — il costo e la
- * velocità sono dati di calibrazione, non dettagli.
+ * Un verdetto di System One: risposte per id, il modello, l'uso se il provider
+ * lo espone e la latenza misurata. L'adattatore usa il modello configurato
+ * quando non si fida del nome restituito dal provider.
  */
 export type SystemOneVerdict = {
   provider: string;
@@ -99,8 +120,7 @@ export class JudgmentError extends Error {
 /**
  * L'unico confine verso un provider. Chi lo implementa possiede timeout,
  * retry e traduzione delle domande — chi lo usa non sa nemmeno che esista
- * una rete. `model` è il modello **richiesto** (per la diagnostica); la
- * verità su chi ha risposto sta nel verdetto.
+ * una rete. `model` è il modello **richiesto** per la diagnostica.
  */
 export type SystemOnePort = {
   readonly provider: string;

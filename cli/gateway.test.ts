@@ -17,7 +17,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, paths } from '../core/config/config.js';
 import { GatewayLock, readGateway, STALE_AFTER_MS } from '../core/gateway/lock.js';
 import { describeSupervision } from '../core/gateway/notify.js';
-import { LAUNCHD_LABEL } from '../core/gateway/unit.js';
+import { LAUNCHD_LABEL, STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import { HARD_STALE_MULTIPLIER } from '../core/lock/durable.js';
 import { JobStore } from '../core/scheduler/jobs.js';
 import { Scheduler, type SchedulerEvent } from '../core/scheduler/scheduler.js';
@@ -1117,6 +1117,7 @@ describe('muffin gateway restart', () => {
       supervisorProbes: engaged,
       restart: () => ({ status: 0, stdout: '', stderr: '' }),
       readGatewayPid: pidSequence([88175, 88175, 65671]),
+      readGatewaySocketPid: async () => 65671,
       sleep: noSleep,
     });
     expect(code).toBe(0);
@@ -1146,7 +1147,7 @@ describe('muffin gateway restart', () => {
       spy.mockRestore();
     }
     expect(code).not.toBe(0);
-    expect(out.join('')).toMatch(/il riavvio non è avvenuto/);
+    expect(out.join('')).toMatch(/Riavvio non confermato.*il registro riporta ancora il pid 88175/);
     expect(out.join('')).toContain('Failed to restart muffin-gateway.service: Unit is masked.');
   });
 
@@ -1156,23 +1157,55 @@ describe('muffin gateway restart', () => {
       supervisorProbes: engaged,
       restart: () => ({ status: 1, stdout: '', stderr: '' }),
       readGatewayPid: pidSequence([88175, 88175, 65671]),
+      readGatewaySocketPid: async () => 65671,
       sleep: noSleep,
     });
     expect(code).toBe(0);
   });
 
-  it('su darwin usa launchctl kickstart -k — lo stesso comando di offerGatewayRestart, non una seconda stringa', async () => {
-    let restarted: string[] | null = null;
-    await cmdGatewayRestart(home(), {
-      platform: 'darwin',
-      supervisorProbes: { unitFileExists: () => true, launchdLoaded: () => true },
-      restart: (argv) => {
-        restarted = argv;
+  it('waits for the claimed replacement to answer its own control socket', async () => {
+    let restarted = false;
+    const readGatewaySocketPid = vi
+      .fn<() => Promise<number | null>>()
+      .mockResolvedValueOnce(1111)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(2222);
+    const code = await cmdGatewayRestart(home(), {
+      platform: 'linux',
+      supervisorProbes: engaged,
+      restart: () => {
+        restarted = true;
         return { status: 0, stdout: '', stderr: '' };
       },
-      readGatewayPid: pidSequence([1111, 2222]),
+      readGatewayPid: () => (restarted ? 2222 : 1111),
+      readGatewaySocketPid,
       sleep: noSleep,
+      verifyAttempts: 3,
     });
+    expect(code).toBe(0);
+    expect(readGatewaySocketPid).toHaveBeenCalledTimes(3);
+  });
+
+  it('su darwin attende il budget di arresto del servizio per launchctl kickstart', async () => {
+    let restarted: string[] | null = null;
+    let bootStarted = false;
+    let bootChecks = 0;
+    const code = await cmdGatewayRestart(home(), {
+      platform: 'darwin',
+      supervisorProbes: { unitFileExists: () => true, launchdLoaded: () => true },
+      restart: (argv, timeoutMs) => {
+        restarted = argv;
+        expect(timeoutMs).toBe(STOP_TIMEOUT_SEC * 1000);
+        bootStarted = true;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+      readGatewayPid: () => (bootStarted ? (bootChecks >= 24 ? 2222 : null) : 1111),
+      readGatewaySocketPid: async () => 2222,
+      sleep: async () => {
+        bootChecks++;
+      },
+    });
+    expect(code).toBe(0);
     expect(restarted?.[0]).toBe('launchctl');
     expect(restarted?.[1]).toBe('kickstart');
     expect(restarted?.[2]).toBe('-k');

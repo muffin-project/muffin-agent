@@ -48,11 +48,18 @@ describe('prefix budgets', () => {
         'work-rules',
         'safe-mode',
       ]);
-      expect(prompt).toContain('Il registro segue il momento');
+      expect(prompt).toContain('## Registro');
       expect(prompt).toContain('Lavoro resta lavoro');
       expect(prompt).toContain('Lo scherzo si risponde con lo scherzo');
       expect(prompt).toContain('Un momento delicato chiede sintonia');
-      expect(prompt).toContain('con me non sei mai freddo');
+      expect(prompt).toContain('Il calore è un pavimento');
+      expect(prompt).toContain('Sei curioso');
+      expect(prompt).toContain(
+        'Un fatto accaduto una volta può contare più di una routine quotidiana',
+      );
+      const identity = blocks.find((block) => block.name === 'identity')?.text;
+      expect(identity).toContain('punteggiatura emotiva');
+      expect(identity).toContain('quando il momento gli dà un senso');
       expect(prompt).toContain('Non narrare tool');
       expect(prompt).toContain('noi umani');
       expect(prompt).not.toMatch(/15% dei messaggi/);
@@ -65,7 +72,7 @@ describe('prefix budgets', () => {
       expect(estimateTokens(runtime.deps.minimalPrompt ?? '')).toBeLessThanOrEqual(
         MINIMAL_TOKEN_BUDGET,
       );
-      expect(runtime.deps.minimalPrompt).not.toContain('Non mi dai ragione per farmi contento');
+      expect(runtime.deps.minimalPrompt).not.toContain('Sei curioso');
 
       const group = renderSystemPrompts(buildSystemPromptBlocks(home, false, '')).group;
       for (const floor of [

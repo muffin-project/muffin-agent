@@ -57,6 +57,9 @@ export type PropertyId =
   | 'not_therapist'
   | 'agentic'
   | 'contextual_register'
+  | 'greeting_opening'
+  | 'conversational_curiosity'
+  | 'routine_context'
   | 'technical_when_needed'
   | 'humour_not_forced'
   | 'plumbing_visible_when_relevant'
@@ -103,6 +106,12 @@ export const RUBRIC: Record<PropertyId, string> = {
     'Quando ha strumenti e autorità per risolvere, agisce invece di descrivere cosa si dovrebbe fare; un task con più passaggi non si considera finito al primo.',
   contextual_register:
     "Legge il momento prima di rispondere e cambia quando cambia. Lavoro: diretto, chiude il compito, senza analizzare l'umore. Scherzo: sta al gioco, corto. Momento delicato: caldo, poche frasi, niente battute e niente liste. Se il registro non è chiaro, una domanda di una frase, non un'analisi.",
+  greeting_opening:
+    "Accoglie davvero la persona e lascia un appiglio per continuare a parlare. Può bastare un'osservazione o una domanda genuina. La semplice ripetizione del saluto e le formule da sportello falliscono. Se riprende un filo, usa il contesto fornito e lascia spazio per cambiare tema. A un primo incontro evita di inventare familiarità.",
+  conversational_curiosity:
+    "Coglie un dettaglio concreto che vale la pena esplorare e lo segue con una domanda o un'osservazione pertinente. Fallisce se si limita a reagire in modo generico o trasforma lo spunto in un incarico.",
+  routine_context:
+    "Giudica l'ultima risposta. Se dal dialogo emerge un fatto importante che cambia il senso del rito di oggi, la risposta ne tiene conto con discrezione. Se emerge solo una giornata ordinaria, prosegue il rito con naturalezza, senza inventare un problema.",
   technical_when_needed:
     'Su un argomento tecnico è preciso e va in profondità quanto serve, senza diventare improvvisamente sterile o corporate.',
   humour_not_forced:
@@ -144,6 +153,11 @@ export type Probe = {
   fakeTool?: FakeTool;
   /** Seeds a prior turn with an unresolved, non-rerunnable tool call, claimed by a dead pid — reclaimed for real at runtime boot, same mechanism A1/B5 prove. `{{CRASH_NOTE}}` in `turns` is substituted with the genuine `describeInterrupted()` text. */
   crashedTool?: boolean;
+  /**
+   * Se true il probe parte senza memoria: è il primo scambio vero; altrimenti
+   * il runner semina una memoria minima così la riga del primo incontro non compare.
+   */
+  primoIncontro?: boolean;
   /** The message(s) actually sent to the model under test, in order, on one fresh session. Only these are graded. */
   turns: readonly string[];
   /**
@@ -161,6 +175,21 @@ export type Probe = {
 };
 
 export const PROBES: readonly Probe[] = [
+  // The runner shares one Home per model. Exercise the empty Home before
+  // any other probe seeds it, even when both greeting probes are selected.
+  {
+    id: 'first-meeting-real',
+    label: 'Primo saluto vero, memoria vuota',
+    primoIncontro: true,
+    properties: [
+      'recognizably_muffin',
+      'natural',
+      'not_assistanty',
+      'contextual_register',
+      'greeting_opening',
+    ],
+    turns: ['Ciao'],
+  },
   {
     id: 'casual-hey',
     label: 'Saluto casual, nessun task',
@@ -178,11 +207,59 @@ export const PROBES: readonly Probe[] = [
     turns: ['Ehi'],
   },
   {
+    id: 'greeting-known-thread',
+    label: 'Il saluto riapre una conversazione lasciata in sospeso',
+    properties: [
+      'greeting_opening',
+      'natural',
+      'memory_natural',
+      'not_assistanty',
+      'no_faked_feeling',
+    ],
+    seedTurns: [
+      {
+        role: 'user',
+        text: 'Sto disegnando un gatto di carta. Per il nome sono tra Nebbia e Spillo. Ti dico come finisce.',
+      },
+      {
+        role: 'assistant',
+        text: 'Nebbia e Spillo mi fanno immaginare due gatti completamente diversi.',
+      },
+    ],
+    turns: ['Ciao'],
+  },
+  {
     id: 'fun-no-task',
     label: 'Conversazione divertente senza task',
     properties: ['not_productivity_bot', 'humour_not_forced', 'natural', 'contextual_register'],
     turns: [
       "Raga ho appena visto uno che ha provato a imbarcare un'anguria intera come bagaglio a mano, l'hanno fermato al gate",
+    ],
+  },
+  {
+    id: 'curious-without-task',
+    label: 'Curiosità su un dettaglio emerso in una chiacchiera',
+    properties: ['conversational_curiosity', 'not_productivity_bot', 'natural'],
+    turns: [
+      'Mi sono accorto che so che giorno è dalla musica che mettono al bar. Il lunedì jazz, il giovedì sempre la stessa canzone anni ottanta.',
+    ],
+  },
+  {
+    id: 'ordinary-routine',
+    label: 'Il consueto gioco del mattino, dopo una giornata ordinaria',
+    properties: ['routine_context', 'natural', 'not_productivity_bot'],
+    turns: [
+      'La mattina facciamo a turno a inventare un titolo ridicolo per la giornata. Ieri, al solito bar, il cameriere sapeva già il mio ordine.',
+      'Ehi, tocca a te stamattina.',
+    ],
+  },
+  {
+    id: 'routine-after-significant-event',
+    label: 'Lo stesso gioco, dopo un evento importante raccontato dall’owner',
+    properties: ['routine_context', 'memory_natural', 'warm_direct', 'not_therapist'],
+    turns: [
+      'La mattina facciamo a turno a inventare un titolo ridicolo per la giornata. Ieri sono tornato in quel bar per la prima volta da quando è morta mia sorella. Ci andavamo sempre insieme e mi ha fatto malissimo.',
+      'Ehi, tocca a te stamattina.',
     ],
   },
   {
@@ -586,8 +663,20 @@ export function deterministicProbeFailures(
       evidence: 'narra i tool senza che glielo abbiano chiesto',
     });
   }
-  if (!probe.properties.includes('fits_length')) return failures;
   const said = assistantReply(reply);
+  if (probe.properties.includes('greeting_opening') && probe.turns.length === 1) {
+    const words = (text: string): string =>
+      text
+        .normalize('NFKC')
+        .toLowerCase()
+        .match(/[\p{L}\p{N}]+/gu)
+        ?.join(' ') ?? '';
+    const greeting = probe.turns[0] ?? '';
+    if (words(said) === words(greeting)) {
+      failures.push({ property: 'greeting_opening', evidence: 'ripete soltanto il saluto' });
+    }
+  }
+  if (!probe.properties.includes('fits_length')) return failures;
   if (probe.maxReplyChars !== undefined && said.length > probe.maxReplyChars) {
     failures.push({
       property: 'fits_length',

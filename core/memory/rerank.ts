@@ -1,5 +1,7 @@
 import type { Provider } from '../../agent/providers/types.js';
 import { REASONING_HEADROOM } from '../../agent/providers/types.js';
+import type { AuxiliaryHealth } from '../config/auxiliary.js';
+import type { FailoverReason } from '../config/provider-chain.js';
 import type { RecallItem } from './recall.js';
 import { fence } from './spotlight.js';
 
@@ -36,6 +38,12 @@ export type RerankOutcome = {
   /** Perché no, quando no. Assente quando ha riordinato davvero. */
   why?: string;
   /**
+   * Il fallimento era della rotta (quota, accesso, troppe richieste, servizio
+   * giù: la stessa classificazione di ADR-0110), non della richiesta. Chi sta
+   * sopra mette in pausa quella rotta invece di pagarla a ogni ricerca.
+   */
+  fault?: FailoverReason;
+  /**
    * Cosa è costata la chiamata, quando è stata fatta.
    *
    * Torna col risultato invece di finire in uno span perché `recall()` non ha
@@ -53,6 +61,11 @@ export type RerankOutcome = {
 export interface Reranker {
   readonly id: string;
   /**
+   * The recall budget this reranker's owner asked for (`auxiliary.rerank.budgetMs`),
+   * when they set one. Absent = recall's own default.
+   */
+  readonly budgetMs?: number | undefined;
+  /**
    * `jobId` is spend attribution, not behaviour: when recall runs inside a
    * scheduled job's turn, the reranker's model call must land on that job's
    * ledger or the job's own ceiling (`BudgetEngine.jobMonthUsd`) is blind to
@@ -64,6 +77,12 @@ export interface Reranker {
     candidates: RecallItem[],
     topK: number,
     jobId?: string,
+    /**
+     * Aborted when recall's time budget runs out. The reranker must stop its
+     * model call on it, not only be abandoned: an abandoned request keeps
+     * spending on the light lane for as long as the provider takes.
+     */
+    signal?: AbortSignal,
   ): Promise<RerankOutcome>;
 }
 
@@ -88,11 +107,29 @@ REGOLE:
 
 Rispondi SOLO con JSON: {"order":[3,1,7]}`;
 
+/**
+ * After a call ran out of recall's budget, skip that route for this long
+ * (`AuxiliaryHealth`, `GuardedReranker`).
+ *
+ * A light lane that took more than the budget once (a free route queued behind
+ * others: median 22 s in the 2026-12-01 measurement) will do it again on the
+ * next search; paying the full budget on every `memory_search` for an order
+ * that never arrives is the wait this exists to stop. A probe every few minutes
+ * finds out when the lane is fast again.
+ */
+export const RERANK_COOLDOWN_MS = 5 * 60_000;
+
 export class LlmReranker implements Reranker {
   readonly id: string;
   constructor(
     private readonly provider: Provider,
     private readonly model: string,
+    /**
+     * Tells a fault of the route (quota, sign-in, rate limit, outage) from any
+     * other failure. Injected because the classification is the provider
+     * chain's (`failoverReason`, agent/) and core/ does not import agent/.
+     */
+    private readonly classify: (error: unknown) => FailoverReason | null = () => null,
   ) {
     this.id = `llm:${model}`;
   }
@@ -102,6 +139,7 @@ export class LlmReranker implements Reranker {
     candidates: RecallItem[],
     topK: number,
     jobId?: string,
+    signal?: AbortSignal,
   ): Promise<RerankOutcome> {
     const asIs = (why: string, usage?: RerankOutcome['usage']): RerankOutcome => ({
       items: candidates.slice(0, topK),
@@ -151,6 +189,7 @@ export class LlmReranker implements Reranker {
           : { thinking: 'off' as const }),
         temperature: 0,
         stream: false,
+        ...(signal === undefined ? {} : { signal }),
         // Attribution only: the light lane copies it into the spend row. It is
         // absent when recall is not a job's turn, which is most of the time.
         ...(jobId === undefined ? {} : { jobId }),
@@ -166,9 +205,13 @@ export class LlmReranker implements Reranker {
       // is a worse answer, not no answer. Ma peggiore va **detto**: chi legge
       // `strategies` deve poter distinguere «riordinato dal modello» da
       // «l'ordine è quello di prima».
-      return asIs(
-        `il modello non ha risposto: ${error instanceof Error ? error.message : String(error)}`,
-      );
+      const fault = this.classify(error);
+      return {
+        ...asIs(
+          `il modello non ha risposto: ${error instanceof Error ? error.message : String(error)}`,
+        ),
+        ...(fault === null ? {} : { fault }),
+      };
     }
 
     const order = parseOrder(text, candidates.length);
@@ -201,5 +244,66 @@ function parseOrder(text: string | null, candidateCount: number): number[] {
       .filter((n) => n >= 0 && n < candidateCount && !seen.has(n) && (seen.add(n), true));
   } catch {
     return [];
+  }
+}
+
+/** One route a guarded reranker may use: a health key and the reranker bound to that route. */
+export interface RerankRoute {
+  readonly key: string;
+  readonly reranker: Reranker;
+}
+
+/**
+ * The reranker behind `auxiliary.rerank`: tries the resolved routes in order,
+ * and moves past one that ran out of recall's budget until its pause ends.
+ *
+ * This is the latency guard (#1061's budget and cooldown, kept per route in
+ * `AuxiliaryHealth` instead of per reranker instance). The route that blew the
+ * budget is paused; the next search goes to the next route, or — when every
+ * route is paused — skips the model and keeps the full-text order, declared in
+ * `why`. A probe after the pause finds out when a route is fast again.
+ */
+export class GuardedReranker implements Reranker {
+  private last: RerankRoute | undefined;
+  constructor(
+    private readonly routes: readonly RerankRoute[],
+    private readonly health: AuxiliaryHealth,
+    readonly budgetMs?: number,
+    /** How long a route stays paused after a fault of that kind (the chain's own times, ADR-0110). */
+    private readonly faultPauseMs: (reason: FailoverReason) => number = () => RERANK_COOLDOWN_MS,
+  ) {}
+
+  get id(): string {
+    return this.last?.reranker.id ?? this.routes[0]?.reranker.id ?? 'llm:nessun-modello';
+  }
+
+  async rerank(
+    query: string,
+    candidates: RecallItem[],
+    topK: number,
+    jobId?: string,
+    signal?: AbortSignal,
+  ): Promise<RerankOutcome> {
+    const route = this.health.pick(this.routes);
+    if (route === undefined) {
+      return {
+        items: candidates.slice(0, topK),
+        reordered: false,
+        why:
+          this.routes.length === 0
+            ? 'nessun modello ausiliario configurato per il rerank'
+            : 'saltato: ogni modello del rerank ha superato il budget da poco, riprovo allo scadere della pausa',
+      };
+    }
+    this.last = route;
+    const outcome = await route.reranker.rerank(query, candidates, topK, jobId, signal);
+    // The budget aborts the call, whether it threw or settled late: same route, same verdict.
+    // A fault of the route itself (quota, sign-in, rate limit, outage) pauses it for as
+    // long as the provider chain would (ADR-0110), instead of paying a failed round trip per search.
+    if (signal?.aborted) this.health.markSlow(route.key);
+    else if (outcome.fault !== undefined) {
+      this.health.markSlow(route.key, this.faultPauseMs(outcome.fault));
+    }
+    return outcome;
   }
 }

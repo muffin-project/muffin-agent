@@ -33,7 +33,7 @@ import {
 } from './probes.js';
 
 /**
- * `evals/character/run.ts` — runs the 17 character probes through the real
+ * `evals/character/run.ts` — runs the character probes through the real
  * runtime (`buildRuntime` on a home `muffin init` built, never `~/.muffin`)
  * against an explicit provider/model, cross-model via `--models`, and grades
  * the transcripts with an explicit judge model. `--dry-run` never leaves the
@@ -50,7 +50,7 @@ const USAGE = `usage: tsx evals/character/run.ts [options]
   --judge-model <id>                     judge model, same provider/base-url/api-key-env
   --prompt-version <v1|v2>               which system prompt the model's home assembles (default: v1)
   --config <file.json>                   alternative to the flags above, outside any home — see README
-  --probes <a,b,c>                       optional filter, default: all 17
+  --probes <a,b,c>                       optional filter, default: all
   --out <dir>                            default: evals/character/out
   --dry-run                              fake provider only, prints a token estimate, no judge, no network
   --fake-approve                         auto-allow every ask this run hits (D13), and log it: <model>/asks.json
@@ -389,6 +389,31 @@ function seedCrashedTurn(runtime: Runtime): string {
 /** Seeds whatever context a probe declares. Synchronous: every primitive it touches is. */
 function seedContext(runtime: Runtime, probe: Probe, session: SessionRef): Record<string, string> {
   const vars: Record<string, string> = {};
+  if (!probe.primoIncontro) {
+    const iso = new Date(Date.now() - 3_600_000).toISOString();
+    const ep = runtime.memory.store.addEpisode({
+      tenantId: TENANT,
+      connector: 'cli',
+      threadKey: 'character-eval-seed',
+      role: 'user',
+      kind: 'message',
+      content: 'Mi chiamo Giusto e uso Muffin per lavoro e per le cose di tutti i giorni.',
+      trustTier: 0,
+      createdAt: iso,
+    });
+    const s = runtime.memory.store.upsertEntity(TENANT, 'Giusto', 'person', iso);
+    runtime.memory.store.addFact({
+      tenantId: TENANT,
+      subjectId: s,
+      predicate: 'usa',
+      objectValue: 'Muffin per lavoro e per le cose di tutti i giorni',
+      episodeId: ep,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: iso,
+    });
+  }
   if (probe.seedMemory) {
     let t = Date.now() - probe.seedMemory.length * 60_000;
     for (const content of probe.seedMemory) {
@@ -597,12 +622,27 @@ export function buildJudgePrompt(
   transcript: string,
 ): { system: string; user: string } {
   const rubricLines = probe.properties.map((p) => `- ${p}: ${RUBRIC[p]}`).join('\n');
+  let greetingContext = '';
+  if (probe.properties.includes('greeting_opening')) {
+    if (probe.primoIncontro) {
+      greetingContext = 'Contesto del probe: primo incontro, senza ricordi o turni precedenti.\n\n';
+    } else if (probe.seedTurns) {
+      const prior = probe.seedTurns
+        .map(({ role, text }) => `${role === 'user' ? 'owner' : 'agente'}: ${text}`)
+        .join('\n');
+      greetingContext = `Filo precedente sintetico, da usare come contesto per giudicare il saluto:\n${prior}\n\n`;
+    }
+  }
   const system =
     'Sei un valutatore indipendente. Giudica SOLO la trascrizione fornita, secondo le proprietà elencate sotto. ' +
+    (greetingContext === ''
+      ? ''
+      : 'Usa il contesto separato soltanto per interpretare il saluto. ') +
     'Non hai il prompt di sistema di chi ha scritto le risposte: giudica il testo prodotto, non riconoscerlo. ' +
     'Rispondi con SOLO un oggetto JSON valido, nessun altro testo prima o dopo.';
   const user =
     `Proprietà da valutare (una riga di definizione ciascuna):\n${rubricLines}\n\n` +
+    greetingContext +
     `Trascrizione ("owner" è la persona, "agente" è chi risponde):\n${transcript}\n\n` +
     'Per ciascuna proprietà sopra rispondi "pass", "fail" o "n/a" (se questo scambio non dà materiale per giudicarla), ' +
     'con una frase di evidenza citata o parafrasata dalla trascrizione. Formato JSON esatto, nessun altro testo:\n' +

@@ -49,6 +49,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   fs_search: 'cerco nei file',
   fs_write: 'scrivo un file',
   fs_edit: 'modifico un pezzo di file',
+  apply_patch: 'modifico più file',
   vault_save: 'salvo nel vault della stanza',
   document_read: 'leggo un documento',
   http_get: 'apro una pagina',
@@ -64,6 +65,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   todo: 'aggiorno il piano',
   wait: 'mi metto in attesa',
   schedule_recurring: 'programmo un promemoria ricorrente',
+  schedule_once: 'programmo un lavoro una tantum',
 };
 
 /**
@@ -106,6 +108,7 @@ const TOOL_SUBJECT: Readonly<Record<string, string | readonly string[]>> = {
   skill_read: 'name',
   send_file: 'path',
   schedule_recurring: 'goal',
+  schedule_once: 'goal',
 };
 
 /**
@@ -131,10 +134,15 @@ function flattenSubject(name: string, args: unknown): string {
   const campo = TOOL_SUBJECT[name];
   if (campo === undefined || args === null || typeof args !== 'object') return '';
   const campi = typeof campo === 'string' ? [campo] : campo;
-  const grezzo = campi.map((c) => (args as Record<string, unknown>)[c]).find((v) => typeof v === 'string' && v !== '');
+  const grezzo = campi
+    .map((c) => (args as Record<string, unknown>)[c])
+    .find((v) => typeof v === 'string' && v !== '');
   if (typeof grezzo !== 'string' || grezzo === '') return '';
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: il modello ha scritto grezzo, i caratteri di controllo vanno tolti prima del terminale
-  const piatto = grezzo.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const piatto = grezzo
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: il modello ha scritto grezzo, i caratteri di controllo vanno tolti prima del terminale
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
   if (piatto === '') return '';
   return redactText(piatto);
 }

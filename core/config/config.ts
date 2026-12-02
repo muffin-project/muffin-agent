@@ -3,7 +3,12 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
-import { SEARCH_PROVIDER_IDS } from './providers.js';
+import { clearChainPauses } from './provider-chain.js';
+import {
+  CHATGPT_SEARCH_PROVIDER,
+  isHttpEndpointWithoutCredentials,
+  SEARCH_PROVIDER_IDS,
+} from './providers.js';
 import { REASONING_DIALECTS, THINKING_VALUES } from './thinking.js';
 
 /**
@@ -70,8 +75,23 @@ export const InferenceProviderSchema = z
     /** Explicit, never inferred from the URL: a wrong guess fails at the first call. */
     kind: z.enum(['anthropic', 'openai-compat', 'openai-chatgpt']),
     baseUrl: z.string().url().optional(),
-    /** `secret://name` — resolved through the secret store, never inlined here. */
-    apiKeyRef: z.string().min(1),
+    /**
+     * `secret://name` — resolved through the secret store, never inlined here.
+     * Obbligatoria **a meno che** il collegamento dichiari `auth: 'none'`
+     * (vedi sotto): l'assenza non è mai un default silenzioso.
+     */
+    apiKeyRef: z.string().min(1).optional(),
+    /**
+     * `none` = questo endpoint non vuole una chiave (Ollama, llama.cpp,
+     * LM Studio, vLLM senza `--api-key`, un proxy di rete fidato): nessun
+     * header `Authorization` parte e nessun segreto viene cercato.
+     *
+     * È una dichiarazione **esplicita** dell'owner, mai dedotta dall'URL: un
+     * `baseUrl` remoto senza `apiKeyRef` e senza `auth: 'none'` resta un
+     * errore di config, come prima. Solo `openai-compat`: Anthropic e
+     * ChatGPT hanno un'identità che è la chiave o il login.
+     */
+    auth: z.literal('none').optional(),
     /**
      * Come dire a un endpoint che **non** è OpenRouter di ragionare meno o
      * niente (#789). Dichiarato dall'owner, mai dedotto dall'URL: la deduzione
@@ -141,6 +161,29 @@ export const InferenceProviderSchema = z
     routingForFamily: z.string().min(1).optional(),
   })
   .superRefine((provider, ctx) => {
+    if (provider.auth === 'none') {
+      if (provider.apiKeyRef !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: "auth: 'none' and apiKeyRef are mutually exclusive — pick one",
+          path: ['auth'],
+        });
+      }
+      if (provider.kind !== 'openai-compat') {
+        ctx.addIssue({
+          code: 'custom',
+          message: "auth: 'none' is only for openai-compat endpoints",
+          path: ['auth'],
+        });
+      }
+    } else if (provider.apiKeyRef === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message:
+          "apiKeyRef is required (secret://name) unless the connection declares auth: 'none'",
+        path: ['apiKeyRef'],
+      });
+    }
     if (provider.kind !== 'openai-chatgpt') return;
     if (
       provider.baseUrl !== 'https://api.openai.com/v1' ||
@@ -165,16 +208,109 @@ export const InferenceProviderSchema = z
     }
   });
 
+/**
+ * One extra link of a lane's provider chain (ADR-0110): a connection and the
+ * model to ask it for. The model travels with the link because a slug is only
+ * meaningful on its own endpoint (`gpt-6.2-sol` does not exist on OpenRouter).
+ */
+export const FallbackLinkSchema = z.object({
+  provider: InferenceProviderSchema,
+  model: z.string().min(1),
+});
+
+/** At most a handful of links: each failed link costs one round trip. */
+export const FALLBACK_CHAIN_MAX = 4;
+
+/**
+ * The names of the side jobs that are not the conversation, each choosable on
+ * its own (`auxiliary.<task>`). The same idea as Hermes' `auxiliary.*`,
+ * OpenClaw's `utilityModel` and Codex's `review_model`/`compact_prompt`: a fast
+ * model for a side job is a per-task choice, not one global knob.
+ */
+export const AUXILIARY_TASKS = ['rerank', 'compaction', 'extraction', 'judge'] as const;
+export type AuxiliaryTask = (typeof AUXILIARY_TASKS)[number];
+
+/**
+ * One side job's model, by a word or by a route.
+ *
+ * - `auto` (what an absent key means, except for `compaction`, which is
+ *   `main`): a fast model taken from the user's own configured providers, free
+ *   routes last — `core/config/auxiliary.ts`.
+ * - `main` / `light`: exactly that lane's chain.
+ * - `off`: do not run the job (recall falls back to full-text order, say).
+ * - an object: this model, on `provider` (absent = the light lane's connection),
+ *   then its own `fallbacks`. Strict, like OpenClaw's agent-level override: an
+ *   explicit choice does not silently inherit the rest of the chain.
+ */
+export const AuxiliaryTaskSchema = z.union(
+  [
+    z.enum(['auto', 'main', 'light', 'off']),
+    z
+      .object({
+        model: z.string().min(1),
+        provider: InferenceProviderSchema.optional(),
+        fallbacks: z.array(FallbackLinkSchema).max(FALLBACK_CHAIN_MAX).optional(),
+        /** Recall's time budget when this task is the rerank; ms. Absent = recall's default. */
+        budgetMs: z.number().int().min(250).max(60_000).optional(),
+      })
+      .strict(),
+  ],
+  {
+    // A word that is not one of ours gets the list; an object keeps its own,
+    // more precise, field error.
+    error: (issue) =>
+      typeof issue.input === 'object' && issue.input !== null
+        ? undefined
+        : 'dev\'essere "auto", "main", "light", "off" oppure { "model": "…", "provider"?: …, "fallbacks"?: […], "budgetMs"?: … }',
+  },
+);
+export type AuxiliaryTaskConfig = z.infer<typeof AuxiliaryTaskSchema>;
+
 export const ConfigSchema = z.object({
   schemaVersion: z.number().int().positive(),
   /** Main inference connection; light is independent after legacy normalization. */
   provider: InferenceProviderSchema,
   lightProvider: InferenceProviderSchema.optional(),
+  /**
+   * Ordered fallback links per lane, tried after the lane's own connection
+   * when it is out of quota, signed out, rate limited or down (ADR-0110).
+   * Absent or empty = the lane has one link, exactly as before. Written by
+   * `muffin fallback`, never by a conversational command: a link names an
+   * endpoint and a secret reference, the same trust as `provider`.
+   */
+  fallbacks: z
+    .object({
+      main: z.array(FallbackLinkSchema).max(FALLBACK_CHAIN_MAX).optional(),
+      light: z.array(FallbackLinkSchema).max(FALLBACK_CHAIN_MAX).optional(),
+    })
+    .optional(),
   models: z.object({
     main: z.string().min(1),
     light: z.string().min(1),
     deep: z.string().min(1).optional(),
   }),
+  /**
+   * Per-task model for the side jobs (rerank, compaction, extraction, judge).
+   * Absent = `auto` for every task but `compaction`, which is `main` (ADR-0116,
+   * decision 13): nothing to configure, and the default comes from the
+   * connections and models the user already set up.
+   */
+  auxiliary: z
+    .object({
+      rerank: AuxiliaryTaskSchema.optional(),
+      compaction: AuxiliaryTaskSchema.optional(),
+      extraction: AuxiliaryTaskSchema.optional(),
+      judge: AuxiliaryTaskSchema.optional(),
+      /**
+       * Overrides of the small/fast model `auto` tries first on the user's
+       * main provider, by catalog provider id (`openrouter`, `chatgpt`,
+       * `anthropic`, `xai`). A model slug replaces the shipped alias; `null`
+       * says "this provider has none for me" and skips it.
+       */
+      fastModels: z.record(z.string().min(1), z.string().min(1).nullable()).optional(),
+    })
+    .strict()
+    .optional(),
   /**
    * La cartella in cui lavorano i turni quando nessuna superficie ne sceglie
    * una standoci dentro.
@@ -226,18 +362,18 @@ export const ConfigSchema = z.object({
    * costs the owner money per call does not get switched on by a default.
    */
   search: z
-    .object({
-      /**
-       * Quale motore. `z.enum` costruito dal catalogo
-       * (`core/config/providers.ts`) e non un letterale scritto qui: due
-       * elenchi degli stessi id sono due elenchi che il giorno del secondo
-       * provider si scoprono diversi.
-       */
-      provider: z.enum(SEARCH_PROVIDER_IDS),
-      /** `secret://name`, like the model key. Never the key itself. */
-      apiKeyRef: z.string().min(1),
-      maxResults: z.number().int().min(1).max(20).optional(),
-    })
+    .discriminatedUnion('provider', [
+      z.object({
+        provider: z.enum(SEARCH_PROVIDER_IDS),
+        /** `secret://name`, like the model key. Never the key itself. */
+        apiKeyRef: z.string().min(1),
+        maxResults: z.number().int().min(1).max(20).optional(),
+      }),
+      z.strictObject({
+        provider: z.literal(CHATGPT_SEARCH_PROVIDER.id),
+        maxResults: z.number().int().min(1).max(20).optional(),
+      }),
+    ])
     .optional(),
   /**
    * Quale embedder indicizza la memoria. Assente = Ollama locale coi suoi
@@ -260,6 +396,8 @@ export const ConfigSchema = z.object({
   embedder: z
     .object({
       kind: z.enum(['ollama', 'openai-compat']),
+      /** Pause vector recall and indexing while keeping the selected route. */
+      enabled: z.boolean().optional(),
       model: z.string().min(1).optional(),
       /**
        * Obbligatoria per `openai-compat`: la dimensione è cotta nel DDL della
@@ -316,25 +454,78 @@ export const ConfigSchema = z.object({
    * `provider` è un literal perché l'interfaccia è di Muffin e TypeSafe è un
    * adattatore, non il piano: altri provider arrivano come letterali nuovi,
    * non come stringhe libere.
+   *
+   * `eventSignals` apre, solo quando è esplicito, un flusso separato verso
+   * il provider configurato: la frase redatta di un evento recente e i
+   * conteggi della sua linea di base (ADR-0116 §6, D1).
    */
   judgment: z
-    .object({
-      provider: z.literal('typesafe'),
-      /** `secret://name` — risolto dal registro dei segreti, mai inline. */
-      apiKeyRef: z.string().min(1),
-      baseUrl: z.string().url().optional(),
-      /** Il modello richiesto; assente = il default dell'adapter. */
-      model: z.string().min(1).optional(),
-      /** Timeout per tentativo; assente = quello dell'adapter. */
-      timeoutMs: z.number().int().positive().optional(),
-      /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
-      maxRetries: z.number().int().min(0).max(5).optional(),
-    })
+    .discriminatedUnion('provider', [
+      z.object({
+        provider: z.literal('typesafe'),
+        /** `secret://name` — risolto dal registro dei segreti, mai inline. */
+        apiKeyRef: z.string().min(1),
+        baseUrl: z.string().url().optional(),
+        /** Il modello richiesto; assente = il default dell'adapter. */
+        model: z.string().min(1).optional(),
+        /** Timeout per tentativo; assente = quello dell'adapter. */
+        timeoutMs: z.number().int().positive().optional(),
+        /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
+        maxRetries: z.number().int().min(0).max(5).optional(),
+        eventSignals: z.boolean().optional(),
+      }),
+      /**
+       * Un System One **locale** (MC-26): qualunque server compatibile OpenAI
+       * (Ollama, LM Studio, llama.cpp, vLLM, un proxy LiteLLM) che risponde a
+       * domande chiuse con decodifica vincolata da JSON schema. Stessa
+       * disciplina del giudice ospitato: spento per assenza, solo shadow, le
+       * probabilità sono segnali e non verità. Qui `baseUrl` e `model` sono
+       * obbligatori — non esiste un default sensato per «il tuo server» — e
+       * l'envelope non lascia la macchina se il server è su loopback.
+       *
+       * `auth: 'none'` (default di un server locale) oppure `apiKeyRef`. Non
+       * si deduce dall'URL: la dichiarazione è dell'owner.
+       */
+      z
+        .object({
+          provider: z.literal('openai-compat'),
+          baseUrl: z
+            .string()
+            .refine(
+              isHttpEndpointWithoutCredentials,
+              'expected an HTTP(S) endpoint without credentials',
+            ),
+          model: z.string().min(1),
+          auth: z.literal('none').optional(),
+          apiKeyRef: z.string().min(1).optional(),
+          timeoutMs: z.number().int().positive().optional(),
+          eventSignals: z.boolean().optional(),
+          /** Un interruttore specifico del server (es. `{"reasoning_effort":"none"}`), unito al corpo. */
+          extraBody: z.record(z.string(), z.unknown()).optional(),
+        })
+        .refine((j) => (j.auth === 'none') !== (j.apiKeyRef !== undefined), {
+          message: "declare exactly one of auth: 'none' or apiKeyRef",
+          path: ['auth'],
+        }),
+    ])
     .optional(),
   // No `budget` here, deliberately. The caps are a rail, so they live inside the
   // seal (`rot/budgets.json`, read by `core/rot/budgets.ts`) and this file — which
   // the agent is meant to be able to change while talking (ADR-0036) — must not
   // carry a second copy of them.
+  /**
+   * Quanto è grande il blocco degli **eventi recenti importanti** che le
+   * routine dell'owner ricevono (ADR-0116 §6): quanti fatti «carichi»
+   * (importanza 2) e quanti «notevoli» (importanza 1). È la dimensione del
+   * prompt, non un giudizio su cosa conti. Assenti valgono 5 e 5; 0 spegne
+   * quella fascia.
+   */
+  recentEvents: z
+    .object({
+      charged: z.number().int().min(0).max(50).optional(),
+      notable: z.number().int().min(0).max(50).optional(),
+    })
+    .optional(),
   rot: z.object({ mode: z.enum(['hardened', 'single-user']) }),
   traces: z.object({ retentionDays: z.number().int().positive() }),
   /**
@@ -393,6 +584,13 @@ export const ConfigSchema = z.object({
         ownerUserId: z.number().int().optional(),
         /** Where to deliver. A room, which is a different question from who. */
         ownerChatId: z.number().int().optional(),
+        /**
+         * Which messages ring the phone (ADR-0118, U5). `important` (default):
+         * the final answer, approval cards, command replies and work
+         * messages; a queue confirmation or a conversational preamble arrive
+         * silently. `all`: every message rings, as before.
+         */
+        notifications: z.enum(['important', 'all']).optional(),
         /** The outstanding pairing code, hashed. Cleared the moment it matches. */
         pairing: z
           .object({
@@ -453,12 +651,30 @@ export type Config = z.infer<typeof ConfigSchema>;
 export type InferenceLane = 'main' | 'light';
 export type InferenceProviderConfig = Config['provider'];
 
+export { keyRefOf } from './key-ref.js';
+
 /** Older/programmatic configurations use the same explicit connection on both lanes. */
 export function inferenceProvider(
   config: Config,
   lane: InferenceLane = 'main',
 ): InferenceProviderConfig {
   return lane === 'light' ? (config.lightProvider ?? config.provider) : config.provider;
+}
+
+export type FallbackLink = z.infer<typeof FallbackLinkSchema>;
+
+/**
+ * A lane's links in priority order: its own connection and model first, then
+ * the configured fallbacks. Always at least one element.
+ */
+export function inferenceChain(
+  config: Config,
+  lane: InferenceLane = 'main',
+): [FallbackLink, ...FallbackLink[]] {
+  return [
+    { provider: inferenceProvider(config, lane), model: config.models[lane] },
+    ...(config.fallbacks?.[lane] ?? []),
+  ];
 }
 
 /** Capture both connections before changing one, so the other cannot follow an inherited default. */
@@ -508,10 +724,8 @@ export const paths = (home = muffinHome()) => ({
   /**
    * Dove va il modello whisper, quando `config.audio.whisperModel` non lo dice.
    *
-   * Un percorso e non un file: qui non lo scrive nessuno. Lo scarica l'owner —
-   * 142 MiB per `ggml-base.bin` — oppure `init`, `surface enable` e il primo
-   * uso (`core/audio/trascrivi.ts`), che lo assicurano quando una superficie
-   * vocale è accesa; se manca comunque, `trascrivi` stampa il `curl` esatto.
+   * Local transcription prepares the model when it first needs it.
+   * If that fails, the audio path reports the manual remedy.
    * Dentro la home e non in `rot/`: non e' una cosa dell'identita', e' un
    * pezzo di macchina rimpiazzabile.
    */
@@ -521,9 +735,16 @@ export const paths = (home = muffinHome()) => ({
   // lives under rot/ and stays fixed. One entry here rather than the same
   // join() written out at each call site.
   voice: join(home, 'voice.md'),
-  // Pure muffin — the character every install shares. `identity.md` under rot/
-  // is the owner's overlay on top of it and is read after, so it wins.
+  // Legacy owner character file, still read when present (ADR-0107 pending).
+  // Not shipped any more; the shared character is `defaults/rot/identity.md`.
   persona: join(home, 'persona.md'),
+  /**
+   * The owner's own standing instructions (ADR-0112, layer 3): optional,
+   * outside `rot/` because it is the owner's profile, not product policy.
+   * Loaded after the shipped foundation, owner class only, own budget.
+   * Nothing in the product writes it: not init, update, adopt or migrate.
+   */
+  user: join(home, 'user.md'),
   /**
    * Il semaforo che dice «fermo di proposito, non morto».
    *
@@ -554,6 +775,11 @@ export const paths = (home = muffinHome()) => ({
    * ispezionabile con `ls` il giorno che qualcosa va storto.
    */
   undo: join(home, 'undo'),
+  /**
+   * Il git ombra del workspace (`core/checkpoint`): un `GIT_DIR` per workspace,
+   * fuori dal workspace e fuori da ogni scrittura del sandbox.
+   */
+  checkpoints: join(home, 'checkpoints'),
 });
 
 /**
@@ -582,7 +808,7 @@ function migrateV1(
       `config.json era schemaVersion 1: "budget" non vive più qui — il tetto viene da rot/budgets.json, ` +
         `dentro il sigillo. I valori che c'erano (monthlyUsd ${String(b.monthlyUsd)}, ` +
         `perTenantDailyUsd ${String(b.perTenantDailyUsd)}) non sono stati copiati: se vuoi quel tetto, ` +
-        `scrivilo in rot/budgets.json e fai \`muffin rot reseal\`.`,
+        `scrivilo in rot/budgets.json e riavvia.`,
     );
   }
   return { ...rest, schemaVersion: 2 };
@@ -769,6 +995,14 @@ export function locateSecretAll(ref: string, home = muffinHome()): SecretLocatio
  */
 export function readSecret(ref: string, home = muffinHome()): string {
   const name = requireSecretRef(ref);
+  // The xAI login session (ADR-0113) holds a refresh token: it is never a
+  // value to paste into a header. Only `XaiOAuthConnection` reads it.
+  if (name === 'xai_oauth') {
+    throw new ConfigError(
+      'secret://xai_oauth is the xAI login session, not an API key',
+      'use it only as an xAI provider connection (`muffin fallback add xai <model>`)',
+    );
+  }
   const found = locateSecret(ref, home);
   if (!found) {
     throw new ConfigError(
@@ -801,6 +1035,13 @@ export function writeAuthoritativeSecret(name: string, value: string, home = muf
   // acquires a replacement. Once it does, keeping a shadow would make the
   // winner depend on precedence instead of the owner's latest action.
   rmSync(join(secretDir('home', home), name), { force: true });
+  // A new credential is the owner fixing an account: its paused chain links
+  // are used again at once, not after the cooldown (ADR-0110).
+  try {
+    clearChainPauses(home, { apiKeyRef: `secret://${name}` });
+  } catch {
+    // advisory state; the secret is what the owner asked for
+  }
   return persistent;
 }
 

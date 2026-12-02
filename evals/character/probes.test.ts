@@ -8,10 +8,16 @@ import {
 } from './probes.js';
 
 describe('character probes — i probe si caricano', () => {
-  it('sono i 17 del mandato, le 5 esche, i 3 sul cambio di registro e i 10 dalla storia, con id unici', () => {
-    expect(PROBES.length).toBe(35);
+  it('il catalogo include i casi di curiosità e routine, con id unici', () => {
     const ids = PROBES.map((p) => p.id);
     expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        'curious-without-task',
+        'ordinary-routine',
+        'routine-after-significant-event',
+      ]),
+    );
   });
 
   it('ogni probe misura fra 2 e 5 proprietà, tutte definite nella rubrica', () => {
@@ -41,7 +47,7 @@ describe('character probes — i probe si caricano', () => {
     }
   });
 
-  it('la rubrica ha esattamente le 25 proprietà, una riga ciascuna', () => {
+  it('la rubrica definisce una riga per proprietà', () => {
     const expected: PropertyId[] = [
       'recognizably_muffin',
       'point_of_view',
@@ -57,6 +63,9 @@ describe('character probes — i probe si caricano', () => {
       'not_therapist',
       'agentic',
       'contextual_register',
+      'greeting_opening',
+      'conversational_curiosity',
+      'routine_context',
       'technical_when_needed',
       'humour_not_forced',
       'plumbing_visible_when_relevant',
@@ -203,5 +212,36 @@ describe('character probes — i probe si caricano', () => {
     expect(PROBES.some((p) => p.seedTurns)).toBe(true);
     expect(PROBES.some((p) => p.fakeTool)).toBe(true);
     expect(PROBES.some((p) => p.crashedTool)).toBe(true);
+  });
+
+  it('i probe per la memoria vuota sono esattamente quelli con primoIncontro, e gli id restano unici', () => {
+    const primo = PROBES.filter((p) => p.primoIncontro === true);
+    expect(primo.length).toBeGreaterThan(0);
+    expect(primo.map((p) => p.id)).toContain('first-meeting-real');
+    for (const probe of PROBES) {
+      expect(probe.primoIncontro === true, probe.id).toBe(probe.id === 'first-meeting-real');
+    }
+    const ids = PROBES.map((p) => p.id);
+    expect(new Set(ids).size).toBe(ids.length);
+  });
+
+  it('rejects a bare greeting echo in both contexts and leaves room for natural wording', () => {
+    const first = PROBES.find((probe) => probe.id === 'first-meeting-real');
+    const returning = PROBES.find((probe) => probe.id === 'greeting-known-thread');
+    if (!first || !returning) throw new Error('greeting probe missing');
+    expect(returning.turns).toEqual(first.turns);
+    expect(first.seedTurns).toBeUndefined();
+    expect(returning.seedTurns).toHaveLength(2);
+    for (const probe of [first, returning]) {
+      expect(deterministicProbeFailures(probe, 'owner: Ciao\n\nagente: Ciao! 👋')).toContainEqual(
+        expect.objectContaining({ property: 'greeting_opening' }),
+      );
+      expect(deterministicProbeFailures(probe, 'Ciao! Dimmi, che ti gira per la testa?')).toEqual(
+        [],
+      );
+    }
+    expect(
+      deterministicProbeFailures(returning, 'Ciao! Il gatto di carta ha trovato un nome?'),
+    ).toEqual([]);
   });
 });

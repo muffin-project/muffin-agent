@@ -135,6 +135,10 @@ on:
   # Required public check: every PR materializes this workflow. Optimize later
   # with job-level conditions, never trigger-level path filters.
   pull_request:
+  # Native merge queue: the queue runs the same required checks on the group
+  # it is about to merge. Without this trigger they never report there.
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
     paths:
@@ -155,7 +159,7 @@ permissions:
 
 jobs:
   strumenti:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:
       # `fetch-depth: 0` e non il default 1: lo scope gate confronta
@@ -163,6 +167,7 @@ jobs:
       # storia da attraversare (stessa ragione di `install.yml` e `ci.yml`).
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Scope gate (`scripts/ci/strumenti-scope.mjs`): questo job prova gli
@@ -177,8 +182,8 @@ jobs:
         name: la modifica tocca gli strumenti di sessione?
         env:
           EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
         run: node scripts/ci/strumenti-scope.mjs
 
       - if: steps.scope.outputs.run == 'false'
@@ -203,7 +208,7 @@ jobs:
       # `.claude/**` e questo workflow è l'unico replay per un push di soli
       # strumenti: senza, un errore di tipo qui tornerebbe invisibile fino
       # alla prossima PR di sorgenti, attribuito a quella.
-      - if: steps.scope.outputs.run != 'false' && github.event_name != 'pull_request'
+      - if: steps.scope.outputs.run != 'false' && github.event_name != 'pull_request' && github.event_name != 'merge_group'
         name: typecheck
         run: npx tsc --noEmit
 

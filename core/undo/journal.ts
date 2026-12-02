@@ -1,4 +1,14 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
 
@@ -116,7 +126,9 @@ export class UndoJournal {
   take(turnId: string, call: { callId: string; capability: string; path: string }): Snapshot {
     const dir = this.dir(turnId);
     if (!ensurePrivateDir(dir)) {
-      throw new Error(`non posso fotografare ${call.path}: la directory privata ${dir} non è stata stabilita (symlink sulla catena)`);
+      throw new Error(
+        `non posso fotografare ${call.path}: la directory privata ${dir} non è stata stabilita (symlink sulla catena)`,
+      );
     }
     const esistente = this.read(turnId);
     const indice = esistente?.snapshots.length ?? 0;
@@ -180,13 +192,17 @@ export class UndoJournal {
    * Restituisce cosa ha fatto riga per riga: un undo che dice solo «fatto» non
    * è verificabile da chi lo ha chiesto.
    */
-  restore(turnId: string): { restored: string[]; problems: string[] } | null {
+  restore(
+    turnId: string,
+    onlyPaths?: ReadonlySet<string>,
+  ): { restored: string[]; problems: string[] } | null {
     const entry = this.read(turnId);
     if (entry === null) return null;
     const restored: string[] = [];
     const problems: string[] = [];
 
     for (const s of [...entry.snapshots].reverse()) {
+      if (onlyPaths !== undefined && !onlyPaths.has(s.path)) continue;
       try {
         if (s.copy === null) {
           // Non c'era niente prima: tornare indietro vuol dire togliere.
@@ -250,7 +266,11 @@ export class UndoJournal {
    */
   turns(): string[] {
     return this.registri()
-      .map((r) => ({ name: r.name, at: r.entry.snapshots.at(-1)?.takenAt ?? '', seq: r.entry.seq ?? 0 }))
+      .map((r) => ({
+        name: r.name,
+        at: r.entry.snapshots.at(-1)?.takenAt ?? '',
+        seq: r.entry.seq ?? 0,
+      }))
       .sort((a, b) => (a.at === b.at ? b.seq - a.seq : a.at < b.at ? 1 : -1))
       .map((r) => r.name);
   }

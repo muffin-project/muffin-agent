@@ -1,6 +1,8 @@
 import type { ApprovalStore } from '../../core/approvals/store.js';
+import type { Checkpointer } from '../../core/checkpoint/checkpointer.js';
 import type { ShadowJudge } from '../../core/judgment/shadow.js';
 import type { RecallDeps } from '../../core/memory/recall.js';
+import type { RecentEventsLimits, SignalAnnotator } from '../../core/memory/recent-events.js';
 import type { MemoryStore } from '../../core/memory/store.js';
 import type {
   CapabilityDecl,
@@ -17,7 +19,10 @@ import type { TurnStopped, TurnStore } from '../../core/turns/store.js';
 import type { TodoStore } from '../../core/turns/todo.js';
 import type { WaitSpec } from '../../core/turns/wait.js';
 import type { UndoJournal } from '../../core/undo/journal.js';
-import type { CapabilityDiscoveryPort } from '../capability-exposure.js';
+import type {
+  CapabilityDiscoveryPort,
+  CapabilityExposureSnapshot,
+} from '../capability-exposure.js';
 import type { IstanzaFacts, SystemPrompts } from '../context/assemble.js';
 import type { Profile, ProfileOrigin } from '../profiles/profile.js';
 import type { AudioBlock, ImageBlock, Provider, ToolSpec } from '../providers/types.js';
@@ -110,6 +115,13 @@ export type ToolContext = {
    */
   effectPath?: string;
   /**
+   * Come `effectPath`, per un tool che tocca **più file** in una chiamata
+   * (`resolveEffectPaths`): tutti i percorsi già risolti e fotografati.
+   */
+  effectPaths?: readonly string[];
+  /** Canonical scope of an exact deferred approval being applied. */
+  approvedScope?: string;
+  /**
    * Arm the runtime's suspension barrier.
    *
    * **Armed, never immediate**, and that is the contract: the loop honours it
@@ -120,18 +132,22 @@ export type ToolContext = {
    * is the same semantics the prior art landed on independently (Hermes parks
    * the *next* turn, ADR-0035's `steer` injects after the next tool call).
    *
-   * Only `wait` calls it. It is on every context rather than injected into one
-   * tool because a tool is registered once at boot and shared by every turn,
-   * so the barrier has to travel with the turn — not with the tool.
+   * The barrier travels with the turn rather than a tool shared between turns.
    */
   suspend: (spec: WaitSpec) => void;
-  /**
-   * Turn-local progressive capability projection (#469).
-   *
-   * Absent when the authority-filtered catalogue already fits the profile cap.
-   * The handler may only search/load the eligible catalogue the engine built
-   * before the model call; execution still goes through runTool + the kernel.
-   */
+  /** Trusted, call-local port; never populated from model arguments. */
+  workMessage?: {
+    available: () => boolean;
+    messageId: string;
+    solo: boolean;
+    withinBudget: boolean;
+    questionWakeAt: () => string | null;
+    sanitize: (text: string) => string;
+    send: (text: string) => ReturnType<NonNullable<LoopDeps['sendWorkMessage']>>;
+  };
+  /** The schema menu the turn last sent to the model, including in flat mode. */
+  capabilityExposure?: (() => CapabilityExposureSnapshot) | undefined;
+  /** Search and stage schemas from the eligible catalogue when discovery is configured. */
   capabilityDiscovery?: CapabilityDiscoveryPort | undefined;
   /** Durability guard for this turn: a write failure disables later tools. */
   durability?: {
@@ -180,6 +196,25 @@ export const TOOL_RESULT_BUDGET_CHARS = 60_000;
  * mechanism for reaching further back — that is what it is for.
  */
 export const MAX_HISTORY_TURNS = 40;
+
+/**
+ * The window is cut in steps, not by one message per turn.
+ *
+ * Providers cache a prefix, and the history is part of it: "Never modify
+ * earlier messages — only append new ones. Any edit, removal, or reorder breaks
+ * the cache from that point onward" (xAI), "Summarization, compaction, or
+ * context truncation can change the prefix and reset cache reuse" (OpenAI).
+ * A sliding window that drops the two oldest messages after every exchange
+ * moves the first message of the request every turn, so once the window is
+ * full no turn can reuse anything past the system prompt (measured: fixture
+ * C of the 2026-12-01 live eval, prefix 73% → only tools+system).
+ *
+ * Past `MAX_HISTORY_TURNS` the oldest `HISTORY_CUT_STEP` messages go at once,
+ * then nothing moves for `HISTORY_CUT_STEP` more messages. The window therefore
+ * holds between `MAX_HISTORY_TURNS - HISTORY_CUT_STEP + 1` and
+ * `MAX_HISTORY_TURNS` messages; recall covers what fell off, as before.
+ */
+export const HISTORY_CUT_STEP = 20;
 
 /**
  * Re-attempts for a failure of the *transport* — 429, 502, a reset socket.
@@ -391,6 +426,12 @@ export type SpendEntry = {
    * this field existed.
    */
   requestedModel?: string | undefined;
+  /**
+   * The provider-chain link that served the call (ADR-0110), when the lane is
+   * a chain. Billing prices the call as this endpoint; the ledger row itself
+   * does not store it.
+   */
+  route?: { kind: 'anthropic' | 'openai-compat' | 'openai-chatgpt'; baseUrl?: string } | undefined;
 };
 
 type ToolHandler = (args: unknown, ctx: ToolContext) => Promise<ToolOutcome> | ToolOutcome;
@@ -518,9 +559,41 @@ export type RegisteredTool = {
    * nessun undo (vedi il paragrafo sopra). `fs.ts` lo ignora, come faceva.
    */
   resolveEffectPath?: (args: Record<string, unknown>, ctx: ToolContext) => string;
+  /**
+   * Come `resolveEffectPath`, per una chiamata che tocca più file (`apply_patch`:
+   * creare, cambiare, spostare, togliere). Il loop fotografa **ogni** percorso
+   * prima di eseguire; se uno non si può fotografare, la chiamata non parte.
+   * Ha la precedenza su `resolveEffectPath`.
+   */
+  resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
+  /** Verify an exact deferred approval resource without doing the operation. */
+  approvalScope?: (args: unknown) => string;
 };
 
 export type LoopDeps = {
+  /** Telegram gateway's journaled progress delivery, addressed by the canonical turn. */
+  sendWorkMessage?:
+    | ((
+        turnId: string,
+        messageId: string,
+        text: string,
+      ) => Promise<'sent' | 'possibly_sent' | 'deferred'>)
+    | undefined;
+  /**
+   * Journaled delivery of a qualified Pattern-A preamble (ADR-0111 amendment
+   * 2026-11-26). Same outcomes as `sendWorkMessage`, but the address is the
+   * turn's own `replyTo` — owner DM, a group, or a forum topic — not only
+   * the owner DM used by the `work_message` tool.
+   */
+  sendInterimMessage?:
+    | ((
+        turnId: string,
+        messageId: string,
+        text: string,
+      ) => Promise<'sent' | 'possibly_sent' | 'deferred'>)
+    | undefined;
+  /** Read the effective owner binding on demand, including a newly paired owner. */
+  workMessageOwner?: (() => { userId?: number; chatId?: number }) | undefined;
   /** Refresh persisted main-model settings immediately before a turn enters execution. */
   prepareTurn?: (() => void) | undefined;
   /** The active runtime facts; entry points snapshot these before running. */
@@ -600,6 +673,14 @@ export type LoopDeps = {
    * verso del degrado è perdere dati di calibrazione, non sicurezza.
    */
   judgment?: ShadowJudge | undefined;
+  /**
+   * Segnali tipizzati sugli eventi recenti importanti, per le routine che
+   * parlano all'owner (`agent/loop/routine-context.ts`). Opzionale e spento
+   * per assenza: senza, il blocco degli eventi esce comunque, senza stime.
+   */
+  eventSignals?: SignalAnnotator | undefined;
+  /** Dimensione del blocco degli eventi recenti (`recentEvents` della configurazione). */
+  recentEvents?: RecentEventsLimits | undefined;
   /**
    * Bills a model call and returns what it cost. Absent in tests; absent in
    * production means the caps are decorative, which is why `doctor` reports it.
@@ -707,6 +788,12 @@ export type LoopDeps = {
    */
   undo?: UndoJournal | undefined;
   /**
+   * Il checkpoint dell'albero prima di un effetto sul workspace (S2,
+   * `core/checkpoint`). Assente = nessun checkpoint e nessun cambiamento: è un
+   * livello **in più** sopra `undo`, mai un sostituto, e non decide niente.
+   */
+  checkpoints?: Checkpointer | undefined;
+  /**
    * The turn ended. **Synchronous, and it must not block.**
    *
    * The loop had no way to hand a finished turn to anything, which is why the
@@ -761,6 +848,8 @@ export type TurnInput = {
    * not authority; policy still evaluates the principal, taint, and capability.
    */
   inputOrigin?: 'owner' | 'external';
+  /** The sender's own words when a surface supplies separately attributed context. An empty string means none. */
+  authoredText?: string;
   /**
    * Le immagini che questo turno porta con sé, già caricate (`agent/images.ts`).
    *
@@ -917,6 +1006,12 @@ export type TurnInput = {
    * Absent on a resume for the same reason `onDelta` is (see `drive`'s
    * `options.onDelta` docstring): no live surface is holding the previous
    * attempt.
+   *
+   * `interim` is awaited so the surface can finish side effects (a fresh
+   * DM draft after a durable mid-turn send) before the next model call.
+   * Other events stay fire-and-forget. The type stays `void` so existing
+   * listeners (including test `array.push` bindings) remain assignable;
+   * a surface may still return a Promise, per TypeScript's void-callback rule.
    */
   onProgress?: ((event: TurnEvent) => void) | undefined;
   /**
@@ -1008,7 +1103,7 @@ export type TurnEvent =
    * frase in italiano vive in `cli/repl.ts` e non su `ToolSpec`. Chi li stampa
    * li tratta come non fidati: dentro c'è testo scritto dal modello.
    */
-  | { type: 'tool_start'; name: string; capability: string; args?: unknown }
+  | { type: 'tool_start'; name: string; capability: string; callId?: string; args?: unknown }
   /**
    * La chiamata non è finita e non è fallita: **è ferma su di te**.
    *
@@ -1018,7 +1113,7 @@ export type TurnEvent =
    * non si è rotto. Chi guarda lo schermo in quel momento sta cercando di
    * capire se deve fare qualcosa lui — ed è esattamente quello che deve fare.
    */
-  | { type: 'ask'; name: string; capability: string }
+  | { type: 'ask'; name: string; capability: string; callId?: string }
   /**
    * Un tentativo transitorio è andato male e se ne fa un altro.
    *
@@ -1028,7 +1123,15 @@ export type TurnEvent =
    * partire (2 = il primo ritentativo).
    */
   | { type: 'tool_retry'; name: string; attempt: number; inMs: number; why: string; args?: unknown }
-  | { type: 'tool_end'; name: string; ms: number; isError: boolean; args?: unknown };
+  | { type: 'tool_end'; name: string; ms: number; isError: boolean; args?: unknown }
+  /**
+   * A conversational mid-turn message was actually delivered (or, on the
+   * REPL, already left on screen). `text` is already redacted and qualified.
+   * Surfaces must not treat this as a second send of a `work_message` they
+   * already posted — `source` says which channel produced it, and the event
+   * exists so a live draft can be abandoned and reopened, not to reprint.
+   */
+  | { type: 'interim'; text: string; source: 'preamble' | 'work_message' };
 
 export type TurnResult = {
   text: string;
