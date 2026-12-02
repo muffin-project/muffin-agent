@@ -881,6 +881,7 @@ export async function runTool(
     args,
     effect,
   };
+  let newIntent = false;
   if (approved !== undefined) {
     let decision: ReturnType<ApprovalStore['startInvocation']> | undefined;
     try {
@@ -888,7 +889,9 @@ export async function runTool(
         decision = deps.approvals?.startInvocation(
           approved,
           (deps.now ?? (() => new Date()))(),
-          () => deps.turns.startToolCall(ctx.turnId, invocation),
+          () => {
+            newIntent = deps.turns.startToolCall(ctx.turnId, invocation);
+          },
         );
       }
     } catch (error) {
@@ -909,20 +912,22 @@ export async function runTool(
     }
     span.setAttributes({ 'muffin.policy.approval': 'allow' });
   }
-  const intentError =
-    approved === undefined ? recordIntent(deps, ctx.turnId, span, invocation, ctx) : null;
-  if (intentError !== null) {
+  const intent =
+    approved === undefined
+      ? recordIntent(deps, ctx.turnId, span, invocation, ctx)
+      : { ok: true as const, fresh: newIntent };
+  if (!intent.ok) {
     // EFFECT WAL, a DAY-1 readiness invariant: the write above did not land, so
     // the handler must not run — a missing intent row has to mean "never
     // started", never "started, but its own receipt got lost". No byte has
     // left this process for this call, so nothing raises taint, and there is
     // no `recordOutcome` here either: there is no intent row for it to close.
-    span.end({ status: 'error', error: intentError });
+    span.end({ status: 'error', error: intent.detail });
     emitToolEnd(true);
     return {
       type: 'tool_result',
       toolCallId: call.id,
-      content: `Intento non registrabile sul record durevole: chiamata non eseguita — ${intentError}`,
+      content: `Intento non registrabile sul record durevole: chiamata non eseguita — ${intent.detail}`,
       isError: true,
     };
   }
@@ -986,7 +991,14 @@ export async function runTool(
             },
           }
         : {};
-    const outcome = await eseguiConRitentativi(
+    // Il checkpoint dell'albero, **dopo** ogni verdetto (allow, draft, ask già
+    // approvato) e **prima** che l'handler tocchi il mondo: copre anche ciò che
+    // fa un comando di shell, che il journal per-file non sa nominare. Se non si
+    // riesce a prenderlo l'effetto parte lo stesso — l'owner ha già detto sì, e
+    // questo livello non allarga né stringe nessun permesso — ma il risultato
+    // lo dice, così il modello non promette un `/annulla` che non c'è.
+    const checkpointNote = await takeCheckpoint(deps, ctx, call, capability, span, intent.fresh);
+    const grezzo = await eseguiConRitentativi(
       tool,
       args,
       {
@@ -1002,6 +1014,10 @@ export async function runTool(
       input.onProgress,
       input.signal,
     );
+    const outcome =
+      checkpointNote === ''
+        ? grezzo
+        : { ...grezzo, content: `${grezzo.content}\n${checkpointNote}` };
     // Unconditional. The `!== undefined` guard that used to stand here was the
     // whole defect: it turned "this tool said nothing about provenance" into
     // "this tool brought nothing in". `raiseTaint` only ever raises, so a tool
@@ -1292,6 +1308,51 @@ function effectResource(
   return riassunto === undefined ? null : redactText(riassunto.slice(0, MAX_RESOURCE_CHARS));
 }
 
+/**
+ * Il checkpoint pre-effetto (`core/checkpoint`), per le capability che cambiano
+ * il workspace. Torna la riga da accodare al risultato quando il checkpoint non
+ * si è potuto prendere, altrimenti `''`. Non lancia mai: un guasto qui è un
+ * `/annulla` in meno, mai un turno in meno.
+ */
+async function takeCheckpoint(
+  deps: LoopDeps,
+  ctx: ToolContext,
+  call: { id: string },
+  capability: string,
+  span: SpanHandle,
+  freshIntent: boolean,
+): Promise<string> {
+  const cp = deps.checkpoints;
+  if (cp === undefined || !cp.covers(capability)) return '';
+  try {
+    // At this point the current intent is already committed. Any other covered
+    // intent could already have touched the tree (including an open intent
+    // from a previous lease). A repeated insertion is uncertain even if its
+    // call is the only one. Neither clocks nor call-id ordering prove history.
+    const covered = deps.turns
+      .effectIntents(ctx.turnId)
+      .filter((entry) => cp.covers(entry.capability));
+    const mayStartTurn =
+      freshIntent &&
+      covered.length === 1 &&
+      covered[0]?.callId === call.id &&
+      covered[0]?.capability === capability;
+    const out = await cp.before({ turnId: ctx.turnId, callId: call.id, capability, mayStartTurn });
+    if (out.ok) {
+      if (out.skipped.length > 0) {
+        span.setAttributes({ 'muffin.checkpoint.skipped_files': out.skipped.length });
+        return `[checkpoint: ${out.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+      }
+      return '';
+    }
+    span.setAttributes({ 'muffin.checkpoint.failed': out.reason });
+    return `[nessun checkpoint (${out.reason}: ${out.detail}): /annulla può usare solo le copie per-file disponibili]`;
+  } catch (error) {
+    span.setAttributes({ 'muffin.checkpoint.failed': 'exception' });
+    return `[nessun checkpoint (${error instanceof Error ? error.message : String(error)}): /annulla può usare solo le copie per-file disponibili]`;
+  }
+}
+
 function recordIntent(
   deps: LoopDeps,
   turnId: string,
@@ -1305,15 +1366,14 @@ function recordIntent(
     effect: EffectMetadata;
   },
   ctx: ToolContext,
-): string | null {
+): { ok: true; fresh: boolean } | { ok: false; detail: string } {
   try {
-    deps.turns.startToolCall(turnId, call);
-    return null;
+    return { ok: true, fresh: deps.turns.startToolCall(turnId, call) };
   } catch (error) {
     const detail = error instanceof Error ? error.message : String(error);
     ctx.durability?.fail(detail);
     span.setAttributes({ 'muffin.turn.record_error': detail });
-    return detail;
+    return { ok: false, detail };
   }
 }
 

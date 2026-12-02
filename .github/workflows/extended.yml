@@ -1,0 +1,222 @@
+# Slow, wide and non-required: what the required checks deliberately do not pay
+# for on every PR. It answers "is `dev` healthy beyond the gate?", and it is the
+# post-merge signal for `dev` (the merge queue already tested the merged tree
+# with the required checks; this adds the lanes below).
+#
+#   linux     the whole suite on every supported Node (engines: >=22), with the
+#             sandbox capabilities required, not skipped
+#   macos     the whole suite and the acceptance journeys on macOS, where the
+#             Seatbelt sandbox and launchd code actually run
+#   e2e       the compiled CLI in an isolated home with no secrets: init, root
+#             of trust, sandbox probe, gateway start (evals/e2e preflight)
+#
+# Triggers: nightly, every push to `dev` (a burst of merges collapses into the
+# newest run), and manual. `schedule` only ever runs from the default branch, so
+# a scheduled run checks out `dev` explicitly.
+#
+# Failures are classified, never retried into green: each lane runs once and,
+# if it fails, only the failing files run once more, alone. Flaky means failed
+# then passed alone, broken means failed twice. See scripts/ci/flake-ledger.mjs.
+# Scheduled and manual runs add flaky tests to one tracking issue.
+#
+# No secrets: nothing here reads a credential, and live-provider runs stay a
+# local maintainer action (evals/e2e/README.md).
+#
+# The release gate (release-gate.yml) accepts a SHA only if this workflow
+# succeeded on exactly that SHA.
+
+name: extended
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  push:
+    branches: [dev]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or SHA to test (default: dev)'
+        required: false
+        default: ''
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
+
+permissions:
+  contents: read
+
+env:
+  # `schedule` runs on the default branch's workflow file but must test `dev`.
+  TARGET_REF: ${{ github.event_name == 'schedule' && 'dev' || github.event.inputs.ref || github.sha }}
+
+jobs:
+  linux:
+    name: linux (node ${{ matrix.node }})
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22', '24']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TARGET_REF }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - name: prerequisiti del sandbox Linux (bwrap, socat, ripgrep)
+        run: sudo bash scripts/install-ci-bubblewrap.sh
+
+      - name: profilo AppArmor condiviso per bwrap
+        run: sudo bash scripts/install-ci-apparmor.sh
+
+      - run: npm ci
+
+      - name: typecheck
+        run: npx tsc --noEmit
+
+      - id: suite
+        name: suite intera (con classificazione dei fallimenti)
+        env:
+          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze'
+          LANE: linux-node-${{ matrix.node }}
+          OUT: ${{ runner.temp }}/ledger
+        run: bash scripts/ci/run-with-ledger.sh "$LANE" "$OUT"
+
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ledger-linux-node-${{ matrix.node }}
+          path: ${{ runner.temp }}/ledger
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: ignore
+
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TARGET_REF }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - run: npm ci
+
+      - name: typecheck
+        run: npx tsc --noEmit
+
+      # The Seatbelt sandbox and the launchd/plutil code only run here; if the
+      # runner cannot provide them the run fails loudly instead of skipping.
+      - name: suite intera (con classificazione dei fallimenti)
+        env:
+          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,plutil'
+          LANE: macos-unit
+          OUT: ${{ runner.temp }}/ledger-unit
+        run: bash scripts/ci/run-with-ledger.sh "$LANE" "$OUT"
+
+      - name: suite di accettazione (con classificazione dei fallimenti)
+        env:
+          LANE: macos-acceptance
+          OUT: ${{ runner.temp }}/ledger-acceptance
+        run: bash scripts/ci/run-with-ledger.sh "$LANE" "$OUT" --config vitest.acceptance.config.ts
+
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ledger-macos
+          path: |
+            ${{ runner.temp }}/ledger-unit
+            ${{ runner.temp }}/ledger-acceptance
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: ignore
+
+  e2e:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TARGET_REF }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: prerequisiti del sandbox Linux (bwrap, socat, ripgrep)
+        run: sudo bash scripts/install-ci-bubblewrap.sh
+
+      - name: profilo AppArmor condiviso per bwrap
+        run: sudo bash scripts/install-ci-apparmor.sh
+
+      - run: npm ci
+
+      # Exit 0 PASS, 1 FAIL, 2 BLOCKED; BLOCKED is a failure here because a
+      # lane that cannot run proves nothing. No key, no model call.
+      - name: CLI compilata in una home isolata (preflight, nessun segreto)
+        run: node evals/e2e/real-agent.mjs
+
+      - if: ${{ !cancelled() }}
+        name: report del preflight
+        run: |
+          mkdir -p "$RUNNER_TEMP/e2e-report"
+          for r in "${TMPDIR:-/tmp}"/muffin-real-e2e-*/report.json; do
+            [ -f "$r" ] && cp "$r" "$RUNNER_TEMP/e2e-report/" && break
+          done
+          true
+
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: e2e-preflight-report
+          path: ${{ runner.temp }}/e2e-report
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: ignore
+
+  # One tracking issue, appended to by scheduled and manual runs when a lane
+  # saw flaky tests. Needs `issues: write`, so it is a separate job with only
+  # that permission added; nothing else in this workflow can write.
+  ledger:
+    needs: [linux, macos]
+    if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read # `gh run download` of the lane reports
+      issues: write # the single `ci-flake` tracking issue
+    steps:
+      - name: flaky tests nel tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --pattern 'ledger-*' --dir "$RUNNER_TEMP/ledger" || exit 0
+          body=""
+          while IFS= read -r f; do
+            if grep -q '^\*\*Flaky\*\*' "$f"; then body="$body$(cat "$f")"$'\n'; fi
+          done < <(find "$RUNNER_TEMP/ledger" -name ledger.md | sort)
+          [ -n "$body" ] || { echo "no flaky tests this run"; exit 0; }
+          gh label create ci-flake --color FBCA04 --description "Flaky test ledger" 2>/dev/null || true
+          issue=$(gh issue list --label ci-flake --state open --limit 1 --json number --jq '.[0].number // empty')
+          if [ -z "$issue" ]; then
+            issue=$(gh issue create --label ci-flake --title "CI flake ledger" \
+              --body "Flaky tests seen by the \`extended\` workflow: a test that failed, then passed when re-run alone. Each run appends a comment; fix the test, never add a retry. How this works: docs/development/CI.md." | grep -oE '[0-9]+$')
+          fi
+          gh issue comment "$issue" --body "Run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"$'\n\n'"$body"

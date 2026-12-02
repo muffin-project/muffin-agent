@@ -115,3 +115,15 @@ describe('recall budget — a slow optional half degrades to full text instead o
     expect(RECALL_BUDGET_MS).toBe(3_000);
   });
 });
+
+describe("the reranker's owner can set the recall budget (auxiliary.rerank.budgetMs)", () => {
+  it('uses the reranker budget when the call sets none', async () => {
+    const { store } = populated();
+    const seen: { signal?: AbortSignal } = {};
+    const reranker = { ...hangingReranker(seen), budgetMs: 60 };
+    const t0 = Date.now();
+    const r = await recall({ store, reranker }, HOST, 'commercialista');
+    expect(Date.now() - t0).toBeLessThan(1_000);
+    expect(r.strategies.some((s) => s.includes('budget di 60ms'))).toBe(true);
+  });
+});

@@ -1074,6 +1074,16 @@ verify_node_tarball() {
   say "node checksum ok: $name"
 }
 
+# One network step per Node download. curl retries timeouts, HTTP 408/429/
+# 500/502/503/504 and connection refusals with a bounded attempt count.
+# Keep curl's transient-error policy so a 404 fails on the first attempt.
+# Integrity is unchanged: `verify_node_tarball` runs on whatever arrives.
+# BEGIN fetch_retry
+fetch_retry() {
+  curl -fsSL --retry 5 --retry-delay 3 --retry-connrefused --connect-timeout 20 "$@"
+}
+# END fetch_retry
+
 install_node() {
   arch=$(uname -m)
   case "$arch" in
@@ -1088,12 +1098,12 @@ install_node() {
   esac
   base=${MUFFIN_NODE_DIST_BASE:-https://nodejs.org/dist/latest-v$NODE_MAJOR_REQUIRED.x}
   say "installing Node $NODE_MAJOR_REQUIRED.x into $NODE_DIR (nothing outside your home is touched)"
-  listing=$(curl -fsSL "$base/") || die "cannot reach $base — no network?"
+  listing=$(fetch_retry "$base/") || die "cannot reach $base — no network?"
   file=$(printf '%s' "$listing" | grep -oE "node-v$NODE_MAJOR_REQUIRED\.[0-9]+\.[0-9]+-$os-$arch\.tar\.xz" | head -1)
   [ -n "$file" ] || die "no node-v$NODE_MAJOR_REQUIRED.x-$os-$arch.tar.xz on $base/"
   tmp=$(mktemp -d)
-  curl -fsSL "$base/$file" -o "$tmp/node.tar.xz" || die "download failed: $base/$file"
-  curl -fsSL "$base/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt" || die "download failed: $base/SHASUMS256.txt (no checksum list, no install)"
+  fetch_retry "$base/$file" -o "$tmp/node.tar.xz" || die "download failed: $base/$file"
+  fetch_retry "$base/SHASUMS256.txt" -o "$tmp/SHASUMS256.txt" || die "download failed: $base/SHASUMS256.txt (no checksum list, no install)"
   verify_node_tarball "$tmp/node.tar.xz" "$tmp/SHASUMS256.txt" "$file"
   rm -rf "$NODE_DIR"
   mkdir -p "$NODE_DIR"

@@ -69,6 +69,7 @@ The current code maps these major classes under the home:
 ├── sessions/                   session-local/durable session material
 ├── secrets/                    secret-store backing material where applicable
 ├── undo/                       pre-effect undo snapshots, grouped by turn
+├── checkpoints/                shadow-git tree checkpoints of the workspace, one per workspace
 ├── incarnations/               one locked file per live process holding a claim (ADR-0094)
 └── gateway.stopped             deliberate-stop semaphore for supervision
 ```
@@ -191,6 +192,28 @@ security policy.
 
 Undo snapshots are safety-critical evidence tied to an effect/turn. Lifecycle,
 retention and cleanup must not be treated like generic cache housekeeping.
+
+`checkpoints/<workspace-id>/` is the same kind of evidence for effects the
+per-file journal cannot name — chiefly shell commands. It is a git repository
+whose `GIT_DIR` lives here and whose work tree is the workspace (hooks, system
+and global config, and `.gitattributes` filters are switched off for every
+invocation; the owner's own `.git` is never read or written). One checkpoint
+before the first workspace effect of a turn and one before each writing command;
+files over 5 MiB and `node_modules` are not covered, a workspace over
+100,000 files or 1 GiB is not checkpointed at all, and turns are forgotten after
+30 days or beyond the newest 300. Restored by `muffin undo` / `/annulla`.
+An undo refuses to overwrite a path omitted from the safety checkpoint.
+For paths covered by the shadow tree, undo and redo use that tree's before-image.
+The per-file journal supplies paths outside shadow coverage. If a journaled
+path changes coverage between the original and safety checkpoints, undo stops
+before modifying either set of files.
+Operations on a workspace's shadow repository serialize across gateway and CLI
+processes, including checkpoint capture, preview and retention.
+Undo and redo also serialize across the Home from candidate selection through
+completion, including the per-file journal.
+If the first workspace effect lacks a shadow checkpoint, later effects cannot
+establish a pre-turn shadow state. Per-file undo remains available when the
+journal covers the recorded workspace effects.
 
 ## 4. Repository ↔ home boundary
 

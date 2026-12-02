@@ -37,14 +37,14 @@ A good slice title can state the claim without an unrelated "and".
 ## Merging into `dev`: the merge queue
 
 `dev` has a GitHub merge queue (ruleset `dev merge queue`: merge method
-`merge`, build concurrency 1, all-green grouping; `main` has none). The merge
+`merge`, one build at a time, PRs grouped up to the ruleset's group size, all-green; `main` has none). The merge
 owner adds a green PR with `gh pr merge <number> --merge` (the head branch is
 deleted by the repository setting). The queue builds a temporary merge-group
 branch on top of the current `dev` and the PRs ahead of it, runs the same
 required checks on it (`dco`, `verifica`, `accettazione`, `install`,
 `collegamenti`, `strumenti` all trigger on `merge_group`), and merges only if
 they pass. Nobody updates a branch by hand to satisfy "up to date with `dev`",
-and PRs are merged one at a time in queue order. Only the merge owner enqueues
+and PRs are merged in queue order, several per build when the group size allows; if a group fails, the failing PR is removed and the rest rebuilt. Only the merge owner enqueues
 (`STANDING-RULES.md`); never `--admin`.
 
 ## Before implementation
@@ -116,6 +116,9 @@ GitHub evaluates the PR merge candidate. Strict up-to-date rules require the
 branch to include the current base before merge, so a base advance invalidates
 the old candidate checks. A successful head check is evidence for the tested
 PR composition, not for a later changed head.
+
+How the workflows are built, measured and what is proposed next:
+[CI.md](CI.md).
 
 Required checks are stable on every pull request: do not use trigger-level
 `paths` / `paths-ignore` on required workflows because an unstarted workflow

@@ -16,7 +16,7 @@ permissions: read-all
 jobs:
   analysis:
     name: scorecard analysis
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     permissions:
       security-events: write # upload SARIF to code scanning
       id-token: write # publish results to the OpenSSF API

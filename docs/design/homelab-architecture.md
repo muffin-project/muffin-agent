@@ -388,6 +388,17 @@ Niente è obbligatorio per la fase 0 se hai un Pi e un ESP32-S3 con mic e ampli 
 
 ---
 
+### Decisioni registrate
+
+- H-D1: il deployment sempre acceso si configura per installazione. Un
+  Raspberry Pi è una possibilità per l'installazione di Giusto. Le capacità
+  di Muffin sono indipendenti dall'hardware scelto. [#1126](https://github.com/muffin-project/muffin-agent/issues/1126)
+- H-D3: Home Assistant Assist gestisce la pipeline voce con un ponte
+  conversation-agent verso Muffin. [#1127](https://github.com/muffin-project/muffin-agent/issues/1127)
+- H-D5: la sola voce può eseguire azioni annullabili. Le altre azioni
+  passano da Telegram. [#1128](https://github.com/muffin-project/muffin-agent/issues/1128)
+- H-D7: subito dopo v0, anticipare soltanto le ADR e la surface voce. [#1129](https://github.com/muffin-project/muffin-agent/issues/1129)
+
 ## 9. Fonti principali (verificate il 2026-12-01)
 
 Repository: ADR-0050, ADR-0021, ADR-0035, ADR-0074, ADR-0075, ADR-0096, ADR-0099, ADR-0103/0106, `docs/architecture/SECURITY.md` §3/§4/§6/§7/§10, `docs/product/ROADMAP.md` (version train, «First Mac capability Node», «Pendant»), `core/mcp/connect.ts`, `core/audio/voce.ts`, `cli/backup.ts`.

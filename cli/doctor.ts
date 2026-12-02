@@ -27,6 +27,7 @@ import { type VerificationResult, verifyInferenceRoute } from '../agent/provider
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
 import { type Prerequisito, prerequisitiTrascrizione } from '../core/audio/trascrivi.js';
+import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -505,6 +506,15 @@ export async function runDoctor(
     }
   }
 
+  // The side jobs (rerank, compaction, extraction, judge): where each one
+  // resolves, offline. `auxiliary` in config.json is optional; this line is how
+  // a person finds out what "auto" picked for them.
+  for (const check of diagnoseAuxiliary(config, home)) {
+    if (check.level === 'ok') ok(check.name, check.detail);
+    else if (check.level === 'warn') warn(check.name, check.detail, check.remedy);
+    else fail(check.name, check.detail, check.remedy ?? 'correggi auxiliary in config.json');
+  }
+
   // I pin di routing che derivano da un'altra era del modello (issue #501):
   // confronto offline contro il marcatore, senza rete. Quando non lo si può
   // provare si tace — un avviso che piange al lupo insegna a ignorare doctor.
@@ -915,15 +925,15 @@ export async function runDoctor(
       'verifica i collegamenti dal menu `muffin config`; elimina un segreto solo quando hai scelto di disconnettere quel provider',
     );
   }
-  // A connection declared `auth: 'none'` is a local inference server: nothing in
-  // the secret store can say it is up, so ask it — loopback or LAN, no key, no
-  // cost, `GET /models` only. Never an ambient scan: only what the config names.
+  // A keyless server has no credential to inspect. Probe configured loopback
+  // and LAN endpoints with GET /models. Remote probes require --online.
   if (config !== null) {
     const asked = new Set<string>();
     for (const lane of ['main', 'light'] as const) {
       for (const link of inferenceChain(config, lane)) {
         const baseUrl = link.provider.baseUrl;
         if (link.provider.auth !== 'none' || baseUrl === undefined) continue;
+        if (!options.online && endpointLocality(baseUrl) === 'remote') continue;
         const key = `${baseUrl}|${link.model}`;
         if (asked.has(key)) continue;
         asked.add(key);

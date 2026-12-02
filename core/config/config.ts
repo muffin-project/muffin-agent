@@ -221,6 +221,51 @@ export const FallbackLinkSchema = z.object({
 /** At most a handful of links: each failed link costs one round trip. */
 export const FALLBACK_CHAIN_MAX = 4;
 
+/**
+ * The names of the side jobs that are not the conversation, each choosable on
+ * its own (`auxiliary.<task>`). The same idea as Hermes' `auxiliary.*`,
+ * OpenClaw's `utilityModel` and Codex's `review_model`/`compact_prompt`: a fast
+ * model for a side job is a per-task choice, not one global knob.
+ */
+export const AUXILIARY_TASKS = ['rerank', 'compaction', 'extraction', 'judge'] as const;
+export type AuxiliaryTask = (typeof AUXILIARY_TASKS)[number];
+
+/**
+ * One side job's model, by a word or by a route.
+ *
+ * - `auto` (what an absent key means, except for `compaction`, which is
+ *   `main`): a fast model taken from the user's own configured providers, free
+ *   routes last — `core/config/auxiliary.ts`.
+ * - `main` / `light`: exactly that lane's chain.
+ * - `off`: do not run the job (recall falls back to full-text order, say).
+ * - an object: this model, on `provider` (absent = the light lane's connection),
+ *   then its own `fallbacks`. Strict, like OpenClaw's agent-level override: an
+ *   explicit choice does not silently inherit the rest of the chain.
+ */
+export const AuxiliaryTaskSchema = z.union(
+  [
+    z.enum(['auto', 'main', 'light', 'off']),
+    z
+      .object({
+        model: z.string().min(1),
+        provider: InferenceProviderSchema.optional(),
+        fallbacks: z.array(FallbackLinkSchema).max(FALLBACK_CHAIN_MAX).optional(),
+        /** Recall's time budget when this task is the rerank; ms. Absent = recall's default. */
+        budgetMs: z.number().int().min(250).max(60_000).optional(),
+      })
+      .strict(),
+  ],
+  {
+    // A word that is not one of ours gets the list; an object keeps its own,
+    // more precise, field error.
+    error: (issue) =>
+      typeof issue.input === 'object' && issue.input !== null
+        ? undefined
+        : 'dev\'essere "auto", "main", "light", "off" oppure { "model": "…", "provider"?: …, "fallbacks"?: […], "budgetMs"?: … }',
+  },
+);
+export type AuxiliaryTaskConfig = z.infer<typeof AuxiliaryTaskSchema>;
+
 export const ConfigSchema = z.object({
   schemaVersion: z.number().int().positive(),
   /** Main inference connection; light is independent after legacy normalization. */
@@ -244,6 +289,28 @@ export const ConfigSchema = z.object({
     light: z.string().min(1),
     deep: z.string().min(1).optional(),
   }),
+  /**
+   * Per-task model for the side jobs (rerank, compaction, extraction, judge).
+   * Absent = `auto` for every task but `compaction`, which is `main` (ADR-0116,
+   * decision 13): nothing to configure, and the default comes from the
+   * connections and models the user already set up.
+   */
+  auxiliary: z
+    .object({
+      rerank: AuxiliaryTaskSchema.optional(),
+      compaction: AuxiliaryTaskSchema.optional(),
+      extraction: AuxiliaryTaskSchema.optional(),
+      judge: AuxiliaryTaskSchema.optional(),
+      /**
+       * Overrides of the small/fast model `auto` tries first on the user's
+       * main provider, by catalog provider id (`openrouter`, `chatgpt`,
+       * `anthropic`, `xai`). A model slug replaces the shipped alias; `null`
+       * says "this provider has none for me" and skips it.
+       */
+      fastModels: z.record(z.string().min(1), z.string().min(1).nullable()).optional(),
+    })
+    .strict()
+    .optional(),
   /**
    * La cartella in cui lavorano i turni quando nessuna superficie ne sceglie
    * una standoci dentro.
@@ -708,6 +775,11 @@ export const paths = (home = muffinHome()) => ({
    * ispezionabile con `ls` il giorno che qualcosa va storto.
    */
   undo: join(home, 'undo'),
+  /**
+   * Il git ombra del workspace (`core/checkpoint`): un `GIT_DIR` per workspace,
+   * fuori dal workspace e fuori da ogni scrittura del sandbox.
+   */
+  checkpoints: join(home, 'checkpoints'),
 });
 
 /**

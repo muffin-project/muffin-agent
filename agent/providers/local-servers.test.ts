@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { detectLocalServers, isEmbeddingModelId, LOCAL_SERVERS } from './local-servers.js';
 
 const serve = (live: Record<string, string[]>) =>
@@ -26,6 +26,12 @@ describe('detectLocalServers', () => {
 
   it('reads silence as "nothing to propose", never as an error', async () => {
     expect(await detectLocalServers({ fetch: serve({}) })).toEqual([]);
+  });
+
+  it('treats a malformed explicit endpoint as absent without probing other servers', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    expect(await detectLocalServers({ only: ['not a URL'], fetch })).toEqual([]);
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('an owner-supplied URL replaces the defaults: nothing else is probed', async () => {
