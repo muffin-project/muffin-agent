@@ -1423,7 +1423,7 @@ export async function cmdGatewayRun(
         why: 'Superficie di origine ancora indisponibile.',
       };
     }
-    return surfaces.registry.deliver(`${origin.surface}:${origin.directAddress}`, text);
+    return surfaces.deliverUpdateResult(origin, text);
   });
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot
