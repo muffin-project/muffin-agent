@@ -395,6 +395,17 @@ nuovi); (b) light; (c) light per decidere, principale per scrivere quando
 parla.
 *Raccomando (c)*, da validare in eval contro (a).
 
+### Decisioni registrate
+
+- D6: gli eventi avviano la considerazione. I tempi morti servono alla
+  preparazione, i rituali si preparano in anticipo e c'è un ripasso
+  giornaliero stile Pulse. [#1123](https://github.com/muffin-project/muffin-agent/issues/1123)
+- D8: prima anteprima del buongiorno su Muffin Test con memoria reale, senza
+  invii e con output solo locale. L'anteprima della routine al risveglio
+  segue il supporto ai trigger a evento. [#1125](https://github.com/muffin-project/muffin-agent/issues/1125) · [#1183](https://github.com/muffin-project/muffin-agent/issues/1183)
+- D9: System One propone. Il modello forte decide e scrive. Il modello light
+  resta la superficie rapida per turni reattivi e voce. [#1124](https://github.com/muffin-project/muffin-agent/issues/1124)
+
 ---
 
 ## 6. Fonti (verificate 1/12/2026)

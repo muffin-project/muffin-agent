@@ -107,15 +107,17 @@ coperto.
 
 Muffin decide da sé se parlare, cosa conta e come adattare i riti; i rail
 (privacy, quiet hours, budget) sono invarianti, il resto è giudizio del modello.
-Il design è in revisione dell'owner: le decisioni D1 (System One), D6 (quando si
-sveglia) e D9 (chi decide) sono **sue**. Richiede ADR-0028 emendata.
+Il design richiede un emendamento ad ADR-0028. Gli esiti D6, D8 e D9
+sono in [proattività e salienza](../design/proactivity-salience-design.md#decisioni-registrate).
 
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
 | C1 | Eval harness con gli scenari di proattività e la baseline della fondazione v3 *prima* del meccanismo | A0 | proposta | — |
 | C2 | Segnali tipizzati per evento (routine/singolare, peso, delicato, filo aperto) in **shadow**, con la calibrazione per famiglia | C1; D1 dell'owner | proposta | — |
-| C3 | Routine personali che leggono i segnali: anteprima, poi una routine reale | C2, A5 | proposta | — |
-| C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; D6 e D9 dell'owner | proposta | — |
+| C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | — |
+| C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; applica D6 e D9 | proposta | — |
+
+La routine al risveglio segue il supporto ai trigger a evento ([#1183](https://github.com/muffin-project/muffin-agent/issues/1183)).
 | C5 | ADR «la proattività è una considerazione del modello, i rail sono invarianti»; aggiornamento H3/H5 in `docs/product/COGNITIVE-DESIGN.md` | C4 | proposta | — |
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
@@ -160,9 +162,10 @@ separato**. Qui restano solo le ADR di `muffin-agent` che servono (la Home che s
 sposta, l'identità di un ingresso di rete, la voce come surface, ciò che si dice
 ad alta voce come egress, un evento di casa come risveglio). Le fasi 0–1 non
 toccano `muffin-agent`; le ADR si scrivono durante la fase 1 e si implementano
-**dopo v0**. Anticipare la surface voce richiede una decisione esplicita
-dell'owner (`docs/product/ROADMAP.md`: il home lab non è parte di v0). Stato:
-**proposta**.
+**dopo v0**. La prima fetta subito dopo v0 comprende le ADR e la surface
+voce, secondo [H-D7](https://github.com/muffin-project/muffin-agent/issues/1129).
+Le scelte di deployment, integrazione e autorizzazione della voce sono in
+[architettura homelab](../design/homelab-architecture.md#decisioni-registrate).
 
 ## Il resto del lavoro
 
