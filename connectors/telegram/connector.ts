@@ -24,6 +24,7 @@ import { recoveredText } from '../../agent/recovered-text.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import type { Voce } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import { type SubmitUpdate, updateCommandReply } from '../../core/maintenance/update-requests.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
 import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
@@ -277,6 +278,7 @@ export type ConnectorDeps = {
     sessionId: string,
     controlli: Controlli,
   ) => Promise<{ testo: string } | null>;
+  submitUpdate?: SubmitUpdate | undefined;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.
@@ -351,6 +353,8 @@ export type Incoming = {
   chatId: number;
   /** The sender's own words, typed in this chat. `''` when this message carries none of its own — a pure forward, or an attachment with no caption. */
   text: string;
+  /** Plain, original text eligible for an exact private maintenance command. */
+  authoredUpdateText?: string;
   /**
    * Set when `forward_origin` was on the wire (Bot API 9.x — the
    * `forward_from`/`forward_sender_name` pair it replaced no longer exists on
@@ -602,6 +606,21 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
     return null;
 
   const citato = citazione(message, botId);
+  const authoredUpdateText =
+    update.message === message &&
+    typeof rawText === 'string' &&
+    /^\/update(?=@|\s|$)/i.test(rawText.trim()) &&
+    testoRicco === undefined &&
+    forwarded === undefined &&
+    citato === undefined &&
+    attachment === null &&
+    posizione === undefined &&
+    message.via_bot === undefined &&
+    message.sender_chat === undefined &&
+    message.is_automatic_forward !== true &&
+    message.from?.is_bot !== true
+      ? rawText
+      : undefined;
 
   const base = {
     updateId: update.update_id,
@@ -612,6 +631,7 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
     // Telegram user id — `principalFor` maps it to "the platform did not say".
     fromId: message.from?.id ?? 0,
     messageId: message.message_id,
+    ...(authoredUpdateText === undefined ? {} : { authoredUpdateText }),
     // Vedi `Incoming.threadId`: `is_topic_message` è la condizione, non
     // `message_thread_id` da solo.
     ...(message.is_topic_message === true && typeof message.message_thread_id === 'number'
@@ -3445,8 +3465,38 @@ export class TelegramConnector {
    * modello come una frase qualunque, che è quello che è.
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
-    if (!this.deps.comandi || comandoPerNoi(incoming.text, this.meUsername) === '') return false;
+    const name = comandoPerNoi(incoming.text, this.meUsername);
+    if (name === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
+    if (
+      name === 'update' &&
+      incoming.authoredUpdateText !== undefined &&
+      this.deps.submitUpdate !== undefined
+    ) {
+      const ownerChat = this.currentOwnerChat();
+      if (
+        ownerChat !== incoming.chatId ||
+        this.meId === undefined ||
+        this.staleOwnerDM(incoming.chatId, incoming.fromId)
+      )
+        return false;
+      const text = incoming.authoredUpdateText.trim().replace(/^\/update@[a-z0-9_]+/i, '/update');
+      const reply = updateCommandReply(
+        text,
+        {
+          surface: 'telegram',
+          principal,
+          eventId: `${String(this.meId)}:${String(incoming.chatId)}:${String(incoming.messageId)}`,
+          directAddress: String(incoming.chatId),
+          authored: true,
+        },
+        this.deps.submitUpdate,
+      );
+      if (reply === null) return false;
+      await this.dilloA(incoming, reply);
+      return true;
+    }
+    if (!this.deps.comandi) return false;
 
     // Stessa chiave del turno qui sopra, e dalla stessa funzione: `/new` deve
     // archiviare la conversazione che il turno successivo riaprirà, non

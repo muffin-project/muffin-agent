@@ -101,6 +101,9 @@ export const DiscordMessageSchema = z.object({
     .optional(),
   content: z.string().optional(),
   attachments: z.array(DiscordAttachmentSchema).optional(),
+  message_reference: z.unknown().optional(),
+  message_snapshots: z.unknown().optional(),
+  webhook_id: z.unknown().optional(),
   /** Who the message names. Used to tell "addressed to Muffin" from "said nearby". */
   mentions: z.array(z.object({ id: z.string() })).optional(),
 });
