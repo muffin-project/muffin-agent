@@ -10,8 +10,9 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, posix, relative, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
 import { tightenPrivateFile } from '../config/private-fs.js';
+import { realishPath } from '../config/workspace.js';
 import { acquireSqliteMutex } from '../lock/sqlite-mutex.js';
 
 /**
@@ -494,9 +495,19 @@ export class CheckpointStore {
     currentOmissions: readonly string[],
   ): { ok: true; paths: Set<string> } | { ok: false; detail: string } {
     const journalOnly = new Set<string>();
+    const outside = (rel: string) => isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`);
     for (const path of paths) {
-      const rel = relative(this.realRoot, path);
-      if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
+      let rel: string;
+      try {
+        // The journal can carry an absolute alias such as macOS /var. Resolve
+        // its parents, but keep the final entry: Git records a symlink itself.
+        rel = relative(this.realRoot, join(realishPath(dirname(path)), basename(path)));
+      } catch {
+        return { ok: false, detail: `non posso risolvere la copertura di ${path}` };
+      }
+      if (outside(rel)) {
+        if (!outside(relative(this.realRoot, path)))
+          return { ok: false, detail: `il percorso ${path} ora esce dal workspace` };
         journalOnly.add(path);
         continue;
       }

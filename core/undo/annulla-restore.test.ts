@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -237,14 +237,16 @@ describe('undo with shadow Git and the per-file journal', () => {
   it('refuses a combined restore when a journal path moved into shadow coverage', async ({
     onTestFinished,
   }) => {
-    const { home, workspace, journal, store } = setup(onTestFinished);
+    const { base, home, workspace, journal, store } = setup(onTestFinished);
+    const alias = join(base, 'workspace-alias');
+    symlinkSync(workspace, alias, 'dir');
     const file = join(workspace, 'sample.txt');
     writeFileSync(file, 'original\n'.repeat(8));
     expect(
       (await store.before({ turnId: 't', callId: 'file', cause: 'pre-turn', mayStartTurn: true }))
         .ok,
     ).toBe(true);
-    journal.take('t', { callId: 'file', capability: 'fs.write', path: file });
+    journal.take('t', { callId: 'file', capability: 'fs.write', path: join(alias, 'sample.txt') });
     writeFileSync(file, 'changed');
     expect((await annulla(home, { turnId: 't', yes: true })).code).toBe(1);
     expect(readFileSync(file, 'utf8')).toBe('changed');
