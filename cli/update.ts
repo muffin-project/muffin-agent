@@ -34,8 +34,9 @@ import {
   askRaw,
   type GatewayBootReadback,
   readGatewayBoot,
+  resolveSocketPath,
 } from '../core/gateway/control-socket.js';
-import { writeInstalledBuildSha } from '../core/gateway/installed-build.js';
+import { isFullBuildSha, writeInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { readGateway } from '../core/gateway/lock.js';
 import {
   checkSupervisor,
@@ -43,6 +44,7 @@ import {
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
 import { LAUNCHD_LABEL, SERVICE_NAME, STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
+import { readGatewayClaim } from '../core/gateway/unlock.js';
 import { keyForEndpoints } from './model.js';
 import { promptLine } from './prompt.js';
 
@@ -218,7 +220,12 @@ export function arrivalsSummary(args: {
 }
 
 type UpdateStep = { name: string; done: boolean; detail: string };
-export type UpdateResult = { steps: UpdateStep[]; code: number; installedSha?: string };
+export type UpdateResult = {
+  steps: UpdateStep[];
+  code: number;
+  installedSha?: string;
+  activated?: boolean;
+};
 
 type SpawnResult = { status: number; stdout: string; stderr: string };
 type GitRunner = (args: string[], cwd: string) => SpawnResult;
@@ -529,6 +536,24 @@ function releaseDirNameOf(checkoutRoot: string, marker: ReleaseMarker): string |
   const dir = releasesDir(checkoutRoot);
   if (!marker.entry.startsWith(`${dir}/`)) return null; // the bootstrap/main-worktree marker
   return marker.entry.slice(dir.length + 1).split('/')[0] ?? null;
+}
+
+/** Without a positive absence check, a process may still load from an old release. */
+function gatewayMayUseRelease(home: string): boolean {
+  try {
+    if (existsSync(resolveSocketPath(home))) return true;
+    const file = paths(home).db;
+    if (!existsSync(file)) return false;
+    const db = new DatabaseCtor(file, { readonly: true });
+    try {
+      // Even a stale or legacy claim is a reason to defer deleting artifacts.
+      return readGatewayClaim(db) !== null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return true;
+  }
 }
 
 /** Every `.releases/<name>` directory not in `keep` — a straight `git worktree remove`, belt-and-suspenders `rm -rf` after. */
@@ -1146,7 +1171,7 @@ function rollback(
         ? ` — launcher: ${owned.join(', ')}`
         : ' — nessun launcher trovato da flippare'),
   );
-  return { steps, code: 0, installedSha: previous.sha };
+  return { steps, code: 0, installedSha: previous.sha, activated: true };
 }
 
 /**
@@ -1200,14 +1225,32 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     );
     return { steps, code: 1 };
   }
-  const newSha = gitRunner(['rev-parse', channelRef], checkoutRoot).stdout.trim();
-  const newShort = gitRunner(['rev-parse', '--short', channelRef], checkoutRoot).stdout.trim();
+  const resolved = gitRunner(['rev-parse', channelRef], checkoutRoot);
+  const abbreviated = gitRunner(['rev-parse', '--short', channelRef], checkoutRoot);
+  const newSha = resolved.stdout.trim();
+  const newShort = abbreviated.stdout.trim();
   const baseline = currentOrBootstrap(checkoutRoot, gitRunner);
+  if (
+    resolved.status !== 0 ||
+    !isFullBuildSha(newSha) ||
+    abbreviated.status !== 0 ||
+    !/^[a-f0-9]{4,64}$/.test(newShort) ||
+    !newSha.startsWith(newShort) ||
+    !isFullBuildSha(baseline.marker.sha)
+  ) {
+    step('fetch', 'Non riesco a identificare con certezza le build da confrontare.', false);
+    return { steps, code: 1 };
+  }
   const behindRes = gitRunner(
     ['rev-list', '--count', `${baseline.marker.sha}..${newSha}`],
     checkoutRoot,
   );
-  const behind = Number(behindRes.stdout.trim() || '0');
+  const behindText = behindRes.stdout.trim();
+  const behind = Number(behindText);
+  if (behindRes.status !== 0 || !/^\d+$/.test(behindText) || !Number.isSafeInteger(behind)) {
+    step('fetch', 'Non riesco a confrontare la build installata con il canale.', false);
+    return { steps, code: 1 };
+  }
 
   /**
    * Il ramo davanti a questo canale, misurato — mai dedotto dal fatto che il
@@ -1250,11 +1293,32 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   if (behind === 0) {
     step('aggiornamento', `già aggiornato: nessun commit di distanza da origin/${channel}`);
     lag();
-    return { steps, code: 0, installedSha: baseline.marker.sha };
+    return { steps, code: 0, installedSha: baseline.marker.sha, activated: false };
   }
 
   const releaseDir = join(releasesDir(checkoutRoot), newShort);
   if (existsSync(releaseDir)) {
+    const previous = readMarker(checkoutRoot, 'previous');
+    const target = realishPath(releaseDir);
+    const retained = [baseline.marker, previous].some(
+      (marker) => marker !== null && realishPath(releaseRootOf(marker.entry)) === target,
+    );
+    if (retained) {
+      step(
+        'release',
+        'La release richiesta è già conservata per ripristino. Usa `muffin update --rollback` per tornare alla build precedente.',
+        false,
+      );
+      return { steps, code: 1 };
+    }
+    if (gatewayMayUseRelease(home)) {
+      step(
+        'release',
+        'La directory della release esiste e potrebbe essere ancora in uso. Ferma il gateway con `muffin gateway stop` prima di riprovare.',
+        false,
+      );
+      return { steps, code: 1 };
+    }
     // A stale attempt at the same sha (e.g. a prior run that died mid-build).
     gitRunner(['worktree', 'remove', '--force', releaseDir], checkoutRoot);
     rmSync(releaseDir, { recursive: true, force: true });
@@ -1384,11 +1448,17 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
       (x): x is string => x !== null,
     ),
   );
-  const pruned = pruneOldReleases(checkoutRoot, keepNames, gitRunner);
-  step(
-    'pulizia',
-    pruned.length > 0 ? `release precedenti rimosse: ${pruned.join(', ')}` : 'niente da rimuovere',
-  );
+  if (gatewayMayUseRelease(home)) {
+    step('pulizia', 'release precedenti conservate perché il gateway potrebbe ancora usarle');
+  } else {
+    const pruned = pruneOldReleases(checkoutRoot, keepNames, gitRunner);
+    step(
+      'pulizia',
+      pruned.length > 0
+        ? `release precedenti rimosse: ${pruned.join(', ')}`
+        : 'niente da rimuovere',
+    );
+  }
 
   const readNewSchemaVersion = deps.readNewSchemaVersion ?? defaultReadNewSchemaVersion;
   step('schema', migrationsDetail(p.db, readNewSchemaVersion(releaseDir)));
@@ -1447,7 +1517,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     step('dopo', riga);
   }
 
-  return { steps, code: 0, installedSha: newSha };
+  return { steps, code: 0, installedSha: newSha, activated: true };
 }
 
 export const UPDATE_USAGE = `uso:
@@ -1567,6 +1637,12 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
 
   if (result.code !== 0 || values['dry-run']) return result.code;
 
+  if (!result.activated) {
+    process.stderr.write(
+      'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
+    );
+    return 0;
+  }
   if (result.installedSha === undefined) return 1;
   const restart = await offerGatewayRestart(home, {
     yes: values.yes ?? false,

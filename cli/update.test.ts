@@ -17,6 +17,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
 import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-socket.js';
 import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
+import { GatewayLock } from '../core/gateway/lock.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
   arrivalsSummary,
@@ -282,6 +283,8 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
       readFileSync(join(f.installed, '.releases', 'previous'), 'utf8'),
     ) as { sha: string; entry: string };
     expect(previous.entry).toBe(entry0); // bootstrap: "previous" is the main worktree's own build
+    writeFileSync(current.entry, '// rebuilt in place without updating the witness\n');
+    expect(readInstalledBuildSha(dirname(current.entry))).toBeNull();
   });
 
   it('reports the backup scope and the migrations delta honestly', () => {
@@ -521,12 +524,33 @@ describe('runUpdate — dry-run and already-updated', () => {
   it('reports already-updated and does nothing when there is nothing new on origin/main', () => {
     const f = makeFixture(); // never pushed a second commit
     const home = dir('muffin-update-home-');
+    const { entry0 } = seedLauncher(f.installed);
 
     const result = runUpdate({ moduleDir: f.installed, home });
 
     expect(result.code).toBe(0);
+    expect(result.activated).toBe(false);
+    expect(readInstalledBuildSha(dirname(entry0))).toBeNull();
     expect(result.steps.some((s) => /già aggiornato/.test(s.detail))).toBe(true);
     expect(existsSync(join(f.installed, '.releases'))).toBe(false);
+  });
+
+  it('does not interpret an unavailable comparison as up to date', () => {
+    const f = makeFixture();
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const result = runUpdate({
+      moduleDir: f.installed,
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      git: (args, cwd) =>
+        args[0] === 'rev-list' && args[1] === '--count'
+          ? fail('unknown baseline commit')()
+          : realGit(args, cwd),
+    });
+    expect(result.code).toBe(1);
+    expect(result.installedSha).toBeUndefined();
+    expect(result.steps.some((step) => /già aggiornato/.test(step.detail))).toBe(false);
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
   });
 });
 
@@ -565,6 +589,41 @@ describe('runUpdate — release pruning across cycles', () => {
     expect(afterThird).toContain(releaseB); // now "previous"
     expect(afterThird).not.toContain(releaseA); // pruned: neither current nor previous anymore
     expect(third.steps.find((s) => s.name === 'pulizia')?.detail).toContain(releaseA);
+  });
+
+  it('keeps the original running release across two activations with restart deferred', () => {
+    const f = makeFixture();
+    const { bindir } = seedLauncher(f.installed);
+    const home = dir('muffin-update-home-');
+    const deps = {
+      moduleDir: f.installed,
+      home,
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+      backup: () => ({ file: join(home, 'fixture-backup.sqlite'), bytes: 1 }),
+      readNewSchemaVersion: () => null,
+    };
+
+    pushNewVersion(f, 'serving release');
+    const serving = runUpdate(deps);
+    expect(serving.code).toBe(0);
+    const servingEntry = readlinkSync(join(bindir, 'muffin'));
+    const db = new DatabaseCtor(join(home, 'muffin.db'));
+    try {
+      expect(new GatewayLock(db).claim(new Date(), 'serving fixture')).toHaveProperty('release');
+      pushNewVersion(f, 'defer first restart');
+      expect(runUpdate(deps).code).toBe(0);
+      pushNewVersion(f, 'defer second restart');
+      const current = runUpdate(deps);
+
+      expect(current.code).toBe(0);
+      expect(current.steps.find((step) => step.name === 'pulizia')?.detail).toContain('conservate');
+      expect(readInstalledBuildSha(dirname(servingEntry))).toBe(serving.installedSha);
+      expect(releaseDirNames(f.installed)).toHaveLength(3);
+    } finally {
+      db.close();
+    }
   });
 });
 
@@ -607,6 +666,39 @@ describe('runUpdate --rollback', () => {
     const toggledForward = runUpdate({ ...deps, rollback: true });
     expect(toggledForward.code).toBe(0);
     expect(readlinkSync(join(bindir, 'muffin'))).toBe(releaseEntry);
+  });
+
+  it('never rebuilds over the retained release after rolling back with a deferred restart', () => {
+    const f = makeFixture();
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const deps = {
+      moduleDir: f.installed,
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+    };
+    pushNewVersion(f, 'retained build');
+    const first = runUpdate(deps);
+    expect(first.code).toBe(0);
+    const staged = readlinkSync(join(bindir, 'muffin'));
+    expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
+    const before = ['current', 'previous'].map((name) =>
+      readFileSync(join(f.installed, '.releases', name)),
+    );
+    const npmCi = vi.fn(fail('fixture compile failure'));
+
+    const repeated = runUpdate({ ...deps, npmCi });
+    expect(repeated.code).toBe(1);
+    expect(repeated.steps.find((step) => step.name === 'release')?.detail).toContain(
+      '`muffin update --rollback`',
+    );
+    expect(npmCi).not.toHaveBeenCalled();
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+    expect(readInstalledBuildSha(dirname(staged))).toBe(first.installedSha);
+    expect(
+      ['current', 'previous'].map((name) => readFileSync(join(f.installed, '.releases', name))),
+    ).toEqual(before);
   });
 
   it('refuses when the database is already migrated past the release being restored', () => {
