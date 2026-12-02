@@ -43,10 +43,11 @@ import {
 } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
 import { formatFileReady } from '../core/surface/cli.js';
-import { OWNER_SESSION_KEY } from '../core/surface/types.js';
+import { DELIVERED, OWNER_SESSION_KEY } from '../core/surface/types.js';
 import { LANE_JOBS, LANE_TURNS, ModelLane } from '../core/turns/model-lane.js';
 import { describeAbort } from './abort.js';
 import { makeFondo } from './fondo.js';
+import { openManagedReplUpdates } from './managed-update.js';
 import { cmdModel } from './model.js';
 import { intestazione } from './riquadro.js';
 import { makeStatusLine, type StatusLine } from './status-line.js';
@@ -547,6 +548,23 @@ export async function runRepl(
    * i job senza cedere la bocca — che e' il difetto del 03/09.
    */
   const gateway = readGateway(runtime.db);
+  const managed =
+    opts.submitUpdate === undefined && gateway !== null
+      ? await openManagedReplUpdates(home).catch(() => null)
+      : null;
+  const submitUpdate = opts.submitUpdate ?? managed?.submit;
+  const noticeTimer =
+    managed === null
+      ? null
+      : setInterval(() => {
+          void managed
+            .results(async (_origin, text) => {
+              status.line(text);
+              return DELIVERED;
+            })
+            .catch(() => {});
+        }, 2_000);
+  noticeTimer?.unref();
   /**
    * L'unica ModelLane di questo processo (#533): lo scheduler che gira qui
    * (solo con gateway o hatch, vedi sotto) e i turni in arrivo dalle superfici
@@ -1053,7 +1071,7 @@ export async function runRepl(
       const line = esito.testo.trim();
       if (line === '') continue;
 
-      if (opts.submitUpdate !== undefined && parseUpdateCommand(line) !== null) {
+      if (submitUpdate !== undefined && parseUpdateCommand(line) !== null) {
         const reply = updateCommandReply(
           line,
           {
@@ -1061,7 +1079,7 @@ export async function runRepl(
             principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
             eventId: randomUUID(),
           },
-          opts.submitUpdate,
+          submitUpdate,
         );
         if (reply !== null) {
           status.line(reply);
@@ -1343,6 +1361,8 @@ export async function runRepl(
     // `runtime.close()` on the very next line regardless of whether a
     // `getUpdates` or a drain was still going).
     await surfaces.stop();
+    if (noticeTimer !== null) clearInterval(noticeTimer);
+    managed?.close();
     runtime.close();
     // I margini tornano com'erano e il cursore scende sotto il riquadro,
     // che resta nello scrollback come l'ultima cosa scritta.

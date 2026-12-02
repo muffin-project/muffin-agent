@@ -52,6 +52,7 @@ import {
 } from '../core/gateway/supervisor.js';
 import { LAUNCHD_LABEL, SERVICE_NAME, STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import { readGatewayClaim } from '../core/gateway/unlock.js';
+import { acquireSqliteMutex } from '../core/lock/sqlite-mutex.js';
 import { keyForEndpoints } from './model.js';
 import { promptLine } from './prompt.js';
 
@@ -245,6 +246,12 @@ export type UpdateDeps = {
   rollback?: boolean;
   /** Da quale ramo leggere. `main` (promosso) di default; `dev` è una scelta esplicita, mai un default salvato — vedi la testa di questo file. */
   channel?: Channel;
+  /** Managed workers bind the exact launcher and journal the candidate before applying. */
+  managed?: {
+    launcher: string;
+    beforeApply: (candidate: { previousSha: string; targetSha: string }) => void;
+    beforeFlip: () => void;
+  };
   /** Real `spawnSync('git', …)` by default; overridden only for the pure unit tests below. */
   git?: GitRunner;
   /** Real `npm ci` inside the release by default — the one step tests fake, per the injection pattern already used for `npmCi`/probes elsewhere in this CLI. */
@@ -486,6 +493,18 @@ type ReleaseMarker = { sha: string; entry: string; forwardFrom?: string };
 
 function releasesDir(checkoutRoot: string): string {
   return join(checkoutRoot, '.releases');
+}
+
+/** Serialize update, rollback, and verified activation over checkout-wide release state. */
+export async function acquireUpdateLifecycle(
+  moduleDir = dirname(fileURLToPath(import.meta.url)),
+): Promise<() => void> {
+  const checkout = findCheckoutRoot(moduleDir, git);
+  if (checkout === null) return () => {};
+  return acquireSqliteMutex(
+    join(releasesDir(checkout), 'update-lock.sqlite'),
+    'C’è già un aggiornamento o un ripristino in corso per questa installazione.',
+  );
 }
 
 function markerPath(checkoutRoot: string, name: 'current' | 'previous'): string {
@@ -1351,6 +1370,22 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
 
   step('fetch', `origin/${channel} a ${newShort}${bootstrapNote}`);
 
+  if (deps.managed !== undefined) {
+    const managedLauncher = resolvedLauncherTarget(deps.managed.launcher);
+    if (managedLauncher !== realishPath(baseline.marker.entry)) {
+      step(
+        'launcher',
+        'Il servizio non punta più alla release verificata di questa installazione.',
+        false,
+      );
+      return { steps, code: 1 };
+    }
+    deps.managed.beforeApply({
+      previousSha: baseline.marker.sha,
+      targetSha: behind === 0 ? baseline.marker.sha : newSha,
+    });
+  }
+
   if (behind === 0) {
     step('aggiornamento', unchanged);
     lag();
@@ -1507,7 +1542,18 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   }
 
   const bindirs = deps.bindirs ?? defaultBindirs();
-  const owned = findOwnedLaunchers(checkoutRoot, bindirs);
+  const owned =
+    deps.managed === undefined
+      ? findOwnedLaunchers(checkoutRoot, bindirs)
+      : [deps.managed.launcher];
+  if (
+    deps.managed !== undefined &&
+    resolvedLauncherTarget(deps.managed.launcher) !== realishPath(baseline.marker.entry)
+  ) {
+    step('launcher', 'Il launcher del servizio è cambiato mentre preparavo la release.', false);
+    return { steps, code: 1 };
+  }
+  deps.managed?.beforeFlip();
   for (const link of owned) atomicSymlink(entry, link);
   writeMarker(checkoutRoot, 'previous', previousForMarker);
   writeMarker(checkoutRoot, 'current', {
@@ -1706,29 +1752,40 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     (text) => process.stderr.write(text),
     process.stderr.isTTY === true,
   );
-  const result = runUpdate({
-    home,
-    channel: requested,
-    dryRun: values['dry-run'] ?? false,
-    rollback: values.rollback ?? false,
-    onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
-    onStep: (s) => status.line(`${s.done ? '✓' : '!'} ${s.name.padEnd(14)} ${s.detail}`),
-  });
-  status.stop();
+  const update = (): UpdateResult =>
+    runUpdate({
+      home,
+      channel: requested,
+      dryRun: values['dry-run'] ?? false,
+      rollback: values.rollback ?? false,
+      onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
+      onStep: (s) => status.line(`${s.done ? '✓' : '!'} ${s.name.padEnd(14)} ${s.detail}`),
+    });
+  let release: (() => void) | undefined;
+  try {
+    if (!values['dry-run']) release = await acquireUpdateLifecycle();
+    const result = update();
+    status.stop();
+    if (result.code !== 0 || values['dry-run']) return result.code;
 
-  if (result.code !== 0 || values['dry-run']) return result.code;
-
-  if (!result.activated) {
-    process.stderr.write(
-      'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
-    );
-    return 0;
+    if (!result.activated) {
+      process.stderr.write(
+        'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
+      );
+      return 0;
+    }
+    if (result.installedSha === undefined) return 1;
+    const restart = await offerGatewayRestart(home, {
+      yes: values.yes ?? false,
+      platform: process.platform,
+      expectedSha: result.installedSha,
+    });
+    return restart.outcome === 'unconfirmed' ? 1 : 0;
+  } catch (error) {
+    status.stop();
+    process.stderr.write(`${(error as Error).message}\n`);
+    return 1;
+  } finally {
+    release?.();
   }
-  if (result.installedSha === undefined) return 1;
-  const restart = await offerGatewayRestart(home, {
-    yes: values.yes ?? false,
-    platform: process.platform,
-    expectedSha: result.installedSha,
-  });
-  return restart.outcome === 'unconfirmed' ? 1 : 0;
 }
