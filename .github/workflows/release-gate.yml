@@ -71,7 +71,7 @@ jobs:
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "gating $sha"
 
-      - name: fatti: ruleset, check run, extended
+      - name: 'fatti: ruleset, check run, extended'
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

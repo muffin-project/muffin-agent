@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { load as yamlLoad } from 'js-yaml';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -19,6 +20,10 @@ function pullRequestBlock(text: string): string | null {
 }
 
 describe('source-public workflow invariants', () => {
+  it.each(files)('%s is valid YAML before GitHub can evaluate its triggers', (file) => {
+    expect(() => yamlLoad(workflow(file))).not.toThrow();
+  });
+
   it.each(files)(
     '%s does not hide a required PR check behind trigger-level path filters',
     (file) => {
