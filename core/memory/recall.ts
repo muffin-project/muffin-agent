@@ -350,6 +350,7 @@ async function withinBudget<T>(
   budgetMs: number,
   work: (signal: AbortSignal) => Promise<T>,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
+  if (budgetMs <= 0) return { ok: false };
   const abort = new AbortController();
   let timer: NodeJS.Timeout | undefined;
   const expired = new Promise<{ ok: false }>((resolve) => {
@@ -557,8 +558,9 @@ export async function recall(
     options.budgetMs === undefined
       ? (deps.reranker?.budgetMs ?? RECALL_BUDGET_MS)
       : options.budgetMs;
-  const deadline = budgetMs === null ? Number.POSITIVE_INFINITY : Date.now() + budgetMs;
-  const budgetLeft = (): number => deadline - Date.now();
+  const deadline = budgetMs === null ? Number.POSITIVE_INFINITY : performance.now() + budgetMs;
+  let semanticTimedOut = false;
+  const budgetLeft = (): number => (semanticTimedOut ? 0 : deadline - performance.now());
   const ranked = new Map<string, { item: RecallItem; score: number }>();
   // A moved instant is a different recall, and a reader of `strategies` has to
   // be able to tell that it happened — the same argument that puts
@@ -678,6 +680,7 @@ export async function recall(
           // fit the budget. Say that, with the number, so it is never read as
           // "Ollama is down".
           searchFallita = true;
+          semanticTimedOut = true;
           strategies.push(`vector-non-disponibile(budget di ${budgetMs}ms superato)`);
           vectorHits = [];
         } else {

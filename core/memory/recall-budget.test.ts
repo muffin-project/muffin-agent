@@ -1,5 +1,5 @@
 import DatabaseCtor from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Embedder } from './embed.js';
 import { RECALL_BUDGET_MS, recall } from './recall.js';
 import { RERANK_MIN_CANDIDATES, type Reranker, type RerankOutcome } from './rerank.js';
@@ -69,7 +69,7 @@ describe('recall budget — a slow optional half degrades to full text instead o
     expect(r.strategies).not.toContain('vector');
   });
 
-  it('one budget covers both halves: when the semantic half used it all, rerank is skipped without a call', async () => {
+  it('a semantic timeout consumes the shared budget even if the sampled clock has not caught up', async () => {
     const { store, vectors } = populated(true);
     let called = false;
     const reranker: Reranker = {
@@ -79,13 +79,20 @@ describe('recall budget — a slow optional half degrades to full text instead o
         return { items: c.slice(0, k), reordered: true };
       },
     };
-    const r = await recall({ store, vectors, reranker }, HOST, 'commercialista', { budgetMs: 60 });
-    expect(called).toBe(false);
-    expect(
-      r.strategies.some((s) =>
-        s.includes('rerank(lento) non riuscito: budget di 60ms già esaurito'),
-      ),
-    ).toBe(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const wallClock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(NOW));
+    const monotonicClock = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const result = recall({ store, vectors, reranker }, HOST, 'commercialista', { budgetMs: 60 });
+      await vi.advanceTimersByTimeAsync(60);
+      const r = await result;
+      expect(called).toBe(false);
+      expect(r.strategies).toContain('rerank(lento) non riuscito: budget di 60ms già esaurito');
+    } finally {
+      monotonicClock.mockRestore();
+      wallClock.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it('a fast rerank inside the budget is used as before', async () => {
