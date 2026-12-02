@@ -1,9 +1,17 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { paths } from '../core/config/config.js';
+import { buildRuntime } from '../agent/runtime.js';
+import { enqueueSoftwareUpdateSummary } from '../agent/software-update.js';
+import { loadConfig, paths, saveConfig } from '../core/config/config.js';
+import {
+  markSoftwareUpdateActivated,
+  prepareSoftwareUpdate,
+  readSoftwareUpdateIntent,
+  softwareUpdateTurnId,
+} from '../core/gateway/software-update.js';
 import { TurnStore } from '../core/turns/store.js';
 import { cmdFallback } from './fallback.js';
 import { runInit } from './init.js';
@@ -96,6 +104,50 @@ describe('muffin status', () => {
     const report = JSON.parse(lines.join('\n')) as StatusReport;
     expect(report.home).toBe(home);
     expect(Array.isArray(report.modelli)).toBe(true);
+  });
+
+  it('shows an activated update awaiting a private destination without writing or claiming delivery', async () => {
+    const home = freshHome();
+    const config = loadConfig(home);
+    config.surfaces = { ...config.surfaces, default: 'cli', enabled: ['cli'] };
+    saveConfig(config, home);
+    const previous = 'a'.repeat(40);
+    const current = 'b'.repeat(40);
+    const now = new Date('2026-12-02T15:00:00Z');
+    prepareSoftwareUpdate(home, { previous, current, channel: 'dev', count: null, subjects: null });
+    expect(row(status(home).lines, 'aggiornamento')).toBeUndefined();
+    const intent = readSoftwareUpdateIntent(home, previous, current);
+    if (intent === null) throw new Error('test intent missing');
+    const activated = markSoftwareUpdateActivated(home, intent, now);
+    const path = join(home, 'software-updates', `${previous}-${current}.json`);
+    const before = readFileSync(path);
+
+    expect(row(status(home).lines, 'aggiornamento')).toContain(
+      'build bbbbbbb avviata · avviso in attesa di una destinazione privata',
+    );
+    const report = JSON.parse(status(home, ['--json']).lines.join('\n')) as StatusReport;
+    expect(report.aggiornamento).toEqual({
+      sha: current,
+      activatedAt: now.toISOString(),
+      delivery: 'awaiting-private-destination',
+    });
+    expect(readFileSync(path)).toEqual(before);
+
+    const workspace = mkdtempSync(join(tmpdir(), 'muffin-status-update-workspace-'));
+    roots.push(workspace);
+    const runtime = buildRuntime(home, workspace);
+    try {
+      const id = softwareUpdateTurnId(activated);
+      expect(runtime.deps.turns.get(id)).toBeNull();
+      expect(
+        await enqueueSoftwareUpdateSummary(activated, 'telegram', () => true, runtime.deps),
+      ).toBe('queued');
+      runtime.deps.turns.delivered(id, 'possibly_sent');
+    } finally {
+      runtime.close();
+    }
+    expect(row(status(home).lines, 'aggiornamento')).toBeUndefined();
+    expect(readFileSync(path)).toEqual(before);
   });
 
   it('senza configurazione rimanda a init, exit 78, senza creare niente', () => {

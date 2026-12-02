@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   linkSync,
   lstatSync,
@@ -31,6 +31,18 @@ const receiptSchema = z.strictObject({
 
 export type SoftwareUpdateIntent = z.infer<typeof receiptSchema>;
 export type ActivatedSoftwareUpdate = SoftwareUpdateIntent & { activatedAt: string };
+
+export function softwareUpdateTurnId(
+  intent: Pick<SoftwareUpdateIntent, 'previous' | 'current'>,
+): string {
+  const pair = createHash('sha256').update(`${intent.previous}:${intent.current}`).digest('hex');
+  return `software-update-${pair}`;
+}
+
+/** Only bare destinations are resolved by these adapters to the verified owner DM. */
+export function isSoftwareUpdateDestination(channel: unknown): channel is 'telegram' | 'discord' {
+  return channel === 'telegram' || channel === 'discord';
+}
 
 export function isSoftwareUpdateSummary(turn: {
   id: string;
@@ -151,6 +163,7 @@ export function markSoftwareUpdateActivated(
 export function scanActivatedSoftwareUpdates(
   home: string,
   after: string | null,
+  pageSize = 8,
 ): { receipts: ActivatedSoftwareUpdate[]; next: string | null; unreadable: boolean } {
   const directory = safeReceiptDirectory(home);
   if (directory === null) return { receipts: [], next: null, unreadable: false };
@@ -158,7 +171,6 @@ export function scanActivatedSoftwareUpdates(
   const first = after === null ? 0 : names.findIndex((name) => name > after);
   if (first === -1) return { receipts: [], next: null, unreadable: false };
 
-  const pageSize = 8;
   const receipts: ActivatedSoftwareUpdate[] = [];
   let unreadable = false;
   for (const name of names.slice(first, first + pageSize)) {

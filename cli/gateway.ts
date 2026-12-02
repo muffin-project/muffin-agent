@@ -12,7 +12,6 @@ import { makeJobRunner } from '../agent/scheduler-run.js';
 import {
   deliverSoftwareUpdateSummary,
   enqueueSoftwareUpdateSummary,
-  isSoftwareUpdateDestination,
   type SoftwareUpdateWake,
 } from '../agent/software-update.js';
 import {
@@ -42,6 +41,7 @@ import {
   type GatewayDeps,
 } from '../core/gateway/service.js';
 import {
+  isSoftwareUpdateDestination,
   isSoftwareUpdateSummary,
   markSoftwareUpdateActivated,
   scanActivatedSoftwareUpdates,

@@ -1,19 +1,14 @@
 import {
   type ActivatedSoftwareUpdate,
+  isSoftwareUpdateDestination,
+  softwareUpdateTurnId,
   UPDATE_SUMMARY_SURFACE,
 } from '../core/gateway/software-update.js';
 import { fence } from '../core/memory/spotlight.js';
-import { sha256 } from '../core/rot/verify.js';
 import type { Deliver } from '../core/scheduler/scheduler.js';
 import type { TurnStore } from '../core/turns/store.js';
 import { dispatchRuntimeEvent, type RuntimeEvent } from './automation.js';
 import { enqueueTurn, type LoopDeps } from './loop.js';
-
-// Only these bare addresses are verified by the surface adapters to mean an
-// owner DM. An explicit chat ID may be a room, even on a connected surface.
-export function isSoftwareUpdateDestination(channel: unknown): channel is 'telegram' | 'discord' {
-  return channel === 'telegram' || channel === 'discord';
-}
 
 export type SoftwareUpdateWake = 'queued' | 'already-queued' | 'pending-destination';
 
@@ -50,7 +45,7 @@ export async function enqueueSoftwareUpdateSummary(
   reachable: (destination: string) => boolean,
   deps: LoopDeps,
 ): Promise<SoftwareUpdateWake> {
-  const occurrenceId = `software-update-${sha256(`${intent.previous}:${intent.current}`)}`;
+  const occurrenceId = softwareUpdateTurnId(intent);
   if (deps.turns.get(occurrenceId) !== null) return 'already-queued';
   const hasDetails = intent.subjects?.some((subject) => subject.length > 0) === true;
   if (!isSoftwareUpdateDestination(destination) || !reachable(destination))
