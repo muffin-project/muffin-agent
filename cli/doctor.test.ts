@@ -701,7 +701,7 @@ describe('doctor names the spend cap and where it came from', () => {
     seal(dir, '1', new Date());
     const c = await check(dir, 'endpoint non conteggiati');
     expect(c?.level).toBe('warn');
-    expect(c?.remedy).toMatch(/riavvia|muffin rot migrate|nessun sigillo/);
+    expect(c?.remedy).toMatch(/riavvia|muffin migrate|nessun sigillo/);
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -764,7 +764,7 @@ describe('doctor names the spend cap and where it came from', () => {
     const c = await check(dir, 'tetto di spesa');
     expect(c?.level).toBe('warn');
     expect(c?.detail).toContain('compilati');
-    expect(c?.remedy).toMatch(/riavvia|muffin rot migrate|nessun sigillo/);
+    expect(c?.remedy).toContain('`muffin migrate`');
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -1500,6 +1500,7 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
       expect(c?.level).toBe('warn');
       expect(c?.remedy).toBeTruthy();
       expect(c!.remedy).toContain('muffin rot migrate');
+      expect(c!.remedy).toContain('`muffin migrate`');
       expect(c!.remedy).toMatch(/ADR-0108|non serve un sigillo/);
       expect(c!.remedy).not.toContain('safe mode');
       expect(c!.remedy).not.toContain('rot reseal');
@@ -1556,6 +1557,7 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
       expect(group?.detail).toContain('rot/policy.json');
       expect(group?.remedy).toBeTruthy();
       expect(group?.remedy).toContain('muffin rot migrate');
+      expect(group?.remedy).toContain('`muffin migrate`');
       expect(group?.remedy).toMatch(/ADR-0108|non serve un sigillo/);
       expect(group?.remedy).not.toContain('rot reseal');
       expect(group?.remedy).not.toContain('cp ');

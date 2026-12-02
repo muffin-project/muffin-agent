@@ -2,7 +2,11 @@ import { loadConfig } from '../core/config/config.js';
 import { applyRotBudgetPlan, type RotMigrateReport } from '../core/rot/migrate.js';
 import { type AdoptDeps, inspectAdoptDefaults, runAdoptPlan } from './adopt.js';
 import { displayInHome } from './home-display.js';
-import { applyIdentityMigration, planIdentityMigration } from './identity-migrate.js';
+import {
+  applyIdentityMigration,
+  type IdentityMigrationPlan,
+  planIdentityMigration,
+} from './identity-migrate.js';
 import { inspectRotBudgets } from './rot-migrate.js';
 
 export const MIGRATION_PLAN_USAGE = `uso: muffin migrate [--apply]
@@ -95,8 +99,17 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
     out('Budget: piano non disponibile. Controlla che rot/budgets.json sia leggibile e valido.');
   }
 
-  const identity = planIdentityMigration(home);
-  if (identity.kind === 'ready') {
+  let identity: IdentityMigrationPlan | null = null;
+  try {
+    identity = planIdentityMigration(home);
+  } catch {
+    // A damaged identity file should leave the unrelated plans available.
+  }
+  if (identity === null) {
+    out(
+      'Identità: piano non disponibile. Controlla che rot/identity.md e user.md siano leggibili.',
+    );
+  } else if (identity.kind === 'ready') {
     const user = displayInHome(home, 'user.md');
     out(`Identità: puoi salvare le preferenze già attive in ${user} dopo averle riviste.`);
   } else {
@@ -105,15 +118,16 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   const toAdopt = [...missing, ...adoptable].map((entry) => entry.path);
   const writableBudgets = configReady && budgets?.writable ? budgets : null;
   const pendingBudgetWrite = writableBudgets?.budgetWrite !== undefined;
-  const pendingIdentityWrite = writableBudgets !== null && identity.kind === 'ready';
-  const pending = toAdopt.length > 0 || pendingBudgetWrite || pendingIdentityWrite;
+  const readyIdentity = writableBudgets !== null && identity?.kind === 'ready' ? identity : null;
+  const pending = toAdopt.length > 0 || pendingBudgetWrite || readyIdentity !== null;
+  const partial = writableBudgets === null || incompleteDefaults || identity === null;
   if (!apply) {
     if (pending) out('Per applicare il piano usa `muffin migrate --apply`.');
-    if (pendingIdentityWrite) out('Per leggere le preferenze prima usa `muffin rot migrate`.');
-    return writableBudgets !== null && !incompleteDefaults ? 0 : 1;
+    if (readyIdentity !== null) out('Per leggere le preferenze prima usa `muffin rot migrate`.');
+    return partial ? 1 : 0;
   }
 
-  let failed = writableBudgets === null || incompleteDefaults || identity.kind === 'needs-review';
+  let failed = partial || identity?.kind === 'needs-review';
   if (!pending) {
     out('Nessuna modifica automatica da applicare.');
     return failed ? 1 : 0;
@@ -135,9 +149,9 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
       failed = true;
     }
   }
-  if (pendingIdentityWrite) {
+  if (readyIdentity !== null) {
     try {
-      const done = applyIdentityMigration(home, identity);
+      const done = applyIdentityMigration(home, readyIdentity);
       out(`Identità: scritto ${done.userFile}.`);
       if (done.backup !== null) out(`Backup: ${done.backup}`);
     } catch (error) {

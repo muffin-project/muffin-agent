@@ -89,22 +89,10 @@ import { PLAIN, type Style } from './ui.js';
  *    presente decide la regola 2 di `defaults-drift.ts` (la storia Git), e
  *    quando neanche quella sa rispondere la direzione sicura e' non toccare.
  *
- * ## Il sigillo resta dell'owner
- *
- * Questo comando **non scrive mai dentro `rot/`**. Non perché sia impossibile,
- * ma perché adottare lì dentro fa divergere l'hash sigillato e manda
- * l'installazione in safe mode finché non gira `muffin rot reseal` — un atto
- * dell'autorità dell'owner (ADR-0003, e la stessa postura di
- * `core/rot/harden.ts`, che il piano lo stampa e non lo esegue). Per quei file
- * `adopt` stampa i due comandi in ordine e si ferma: la porta sul sigillo
- * resta una sola, e sono le mani dell'owner.
- *
- * Vale identico per un file di `defaults/rot/` **assente**: installarlo non
- * distrugge niente, ma fa divergere l'hash sigillato lo stesso e manda
- * l'installazione in safe mode finche' non gira `muffin rot reseal`. Quindi
- * anche li' si nomina e non si scrive — `muffin init` e' l'unico percorso che
- * copia dentro il sigillo, ed e' l'unico perche' risigilla nello stesso giro
- * (`cli/init.ts`, `seal()` come ultimo passo).
+ * `rot/` contains owner configuration. ADR-0108 retired the seal and kept
+ * the separate write path: init restores missing files, and migration can
+ * add budget fields without replacing owner values. Ordinary adoption only
+ * handles defaults outside `rot/`.
  */
 
 export type AdoptDeps = {
@@ -174,6 +162,7 @@ function resoconto(drift: DefaultDrift[], style: Style, out: (l: string) => void
   const sigillati = scrivibili.filter((d) => d.sealed);
 
   out('');
+  out('  Piano di tutti i cambiamenti disponibili con `muffin migrate`.');
   if (scrivibili.length === 0) {
     out('Niente da adottare: ogni file è allineato a HEAD, o è tuo.');
     return 0;
@@ -196,21 +185,18 @@ function resoconto(drift: DefaultDrift[], style: Style, out: (l: string) => void
       `  → \`muffin adopt --tutto\`, oppure \`muffin adopt ${liberi[0]?.path ?? ''}\` per uno solo`,
     );
   }
-  for (const d of sigillati)
-    out(`  ${style.warn('!')} ${d.path} è dentro il sigillo: ${consegnaSigillata(d)}`);
+  for (const d of sigillati) out(`  ${style.warn('!')} ${d.path} — ${consegnaRot(d)}`);
+  if (liberi.some((d) => d.copyFingerprint?.shipped != null)) {
+    out('  Applica i cambiamenti idonei del piano con `muffin migrate --apply`.');
+  }
   return 0;
 }
 
-/**
- * La frase che accompagna un file sigillato — la conseguenza **prima** del
- * comando, mai dopo. Chi la legge deve poter smettere di leggere a metà e non
- * aver già mandato l'installazione in safe mode.
- */
-function consegnaSigillata(d: DefaultDrift): string {
+function consegnaRot(d: DefaultDrift): string {
   if (d.status === 'missing') {
-    return `manca. \`muffin init\` lo ricopia in rot/. Non serve un sigillo (ADR-0108).`;
+    return 'manca. Puoi ripristinarlo da un backup o con `muffin init` (ADR-0108).';
   }
-  return `Se la vuoi, usa \`muffin rot migrate\` per i campi additivi (conserva fuso e identity.md). Non serve un sigillo (ADR-0108).`;
+  return 'configurazione dell’owner (ADR-0108). `muffin migrate` mostra il piano e `muffin rot migrate` lo limita a rot/.';
 }
 
 function fileMatchesFingerprint(path: string, fingerprint: string | null): boolean {
@@ -322,7 +308,7 @@ function copiaERegistra(
 export type EsitoRiconciliazione = {
   /** Installati adesso perche' **assenti**: non c'era niente dell'owner da perdere. */
   installati: string[];
-  /** Assenti ma dentro `rot/`: nominati, mai scritti — servirebbe un `muffin rot reseal`. */
+  /** Missing owner configuration under `rot/`, reported for explicit recovery. */
   sigillati: DefaultDrift[];
   /** Riscritti dall'owner: mai toccati, dichiarati divergenti. */
   divergenti: DefaultDrift[];
@@ -337,7 +323,7 @@ export type EsitoRiconciliazione = {
  * Porta in una casa **esistente** i default spediti dopo la sua nascita.
  *
  * Installa solo cio' che manca (vedi l'invariante in cima al file), non scrive
- * mai dentro il sigillo, e non sostituisce mai un file che c'e' gia' — nemmeno
+ * mai in `rot/`, e non sostituisce mai un file che c'e' gia' — nemmeno
  * uno che potrebbe essere adottato: quello resta una decisione dell'owner.
  *
  * Funzione, non comando: la chiamano `cmdAdopt` (la porta che l'owner digita)
@@ -396,12 +382,12 @@ export function rigaRiconciliazione(e: EsitoRiconciliazione): string | null {
     );
   if (e.sigillati.length > 0)
     pezzi.push(
-      `${String(e.sigillati.length)} dentro il sigillo non installati (${e.sigillati.map((d) => d.path).join(', ')}) — ` +
-        '`muffin init` li copia e risigilla nello stesso giro',
+      `File di configurazione mancanti in rot/ (${e.sigillati.map((d) => d.path).join(', ')}). ` +
+        'Per ripristinarli usa un backup o `muffin init`.',
     );
   if (e.adottabili.length > 0)
     pezzi.push(
-      `${String(e.adottabili.length)} da aggiornare, mai modificati da te: \`muffin adopt --tutto\``,
+      `${String(e.adottabili.length)} default aggiornabili, mai modificati da te. Rivedi il piano con \`muffin migrate\`.`,
     );
   for (const f of e.falliti) pezzi.push(`${f.path} — ${f.why}`);
   return pezzi.length > 0 ? pezzi.join(' · ') : null;
@@ -452,10 +438,7 @@ export function runAdoptPlan(
   if (!tutto && paths.length === 0) return resoconto(drift, style, out);
 
   const perPath = new Map(drift.map((d) => [d.path, d] as const));
-  // `--tutto` prende i liberi: quelli da aggiornare **e** quelli che mancano
-  // del tutto. I sigillati non ci finiscono dentro *per selezione*, non per un
-  // rifiuto stampato dopo: un flag che chiede «tutto» non deve poter
-  // significare «e anche il sigillo».
+  // `--tutto` includes eligible updates and missing defaults outside `rot/`.
   const scelti: DefaultDrift[] = tutto
     ? drift.filter((d) => scrivibile(d) && !d.sealed)
     : paths.map(
@@ -471,7 +454,7 @@ export function runAdoptPlan(
   if (tutto && scelti.length === 0) {
     out('Niente da adottare.');
     for (const d of drift.filter((x) => scrivibile(x) && x.sealed)) {
-      out(`  ${style.warn('!')} ${d.path} è dentro il sigillo: ${consegnaSigillata(d)}`);
+      out(`  ${style.warn('!')} ${d.path} — ${consegnaRot(d)}`);
     }
     return 0;
   }
@@ -481,7 +464,7 @@ export function runAdoptPlan(
 
   for (const d of scelti) {
     if (d.sealed) {
-      out(`${style.warn('!')} ${d.path} — ${consegnaSigillata(d)}`);
+      out(`${style.warn('!')} ${d.path} — ${consegnaRot(d)}`);
       problemi += 1;
       continue;
     }

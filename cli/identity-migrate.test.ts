@@ -514,4 +514,27 @@ describe('muffin migrate', () => {
     expect(readFileSync(budgets, 'utf8')).toBe(old);
     expect(existsSync(paths(home).user)).toBe(false);
   });
+
+  it('discloses a damaged identity file and still applies an independent default', () => {
+    const home = freshHome();
+    const packaged = join(dirname(home), 'package');
+    const defaults = join(packaged, 'defaults');
+    mkdirSync(defaults, { recursive: true });
+    writeFileSync(join(defaults, 'new.md'), 'new default\n');
+    rmSync(homeCopy(home));
+    mkdirSync(homeCopy(home));
+    const out = vi.fn<(line: string) => void>();
+    const err = vi.fn<(line: string) => void>();
+    const deps = { out, err, checkoutRoot: null, sourceRoot: packaged };
+
+    expect(cmdMigrationPlan(home, ['--force'], deps)).toBe(78);
+    expect(err.mock.calls.flat().join('\n')).toContain('uso: muffin migrate');
+    expect(cmdMigrationPlan(home, [], deps)).toBe(1);
+    expect(out.mock.calls.flat().join('\n')).toContain('Identità: piano non disponibile');
+    expect(existsSync(join(home, 'new.md'))).toBe(false);
+    expect(cmdMigrationPlan(home, ['--apply'], deps)).toBe(1);
+    expect(readFileSync(join(home, 'new.md'), 'utf8')).toBe('new default\n');
+    expect(statSync(homeCopy(home)).isDirectory()).toBe(true);
+    expect(existsSync(paths(home).user)).toBe(false);
+  });
 });
