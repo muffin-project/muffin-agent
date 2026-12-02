@@ -1,6 +1,11 @@
 import { listCheckpointStores } from '../core/checkpoint/shadow.js';
 import { paths } from '../core/config/config.js';
-import { annulla, elencoDisfacibili, ultimoDisfacibile } from '../core/undo/annulla.js';
+import {
+  type AnnullaResult,
+  elencoDisfacibili,
+  ultimoDisfacibile,
+  withUndoLock,
+} from '../core/undo/annulla.js';
 import { UndoJournal } from '../core/undo/journal.js';
 import { restoreJournalTurn, undoOfId } from '../core/undo/restore-turn.js';
 
@@ -151,10 +156,25 @@ scegli tu: disfare quello sbagliato non si disfà.
  * parola per parola.
  */
 export async function cmdUndoAll(argv: string[], home = paths().home): Promise<number> {
+  if (argv.includes('--help') || argv.includes('-h')) return cmdUndo(argv, home);
+  return withUndoLock(
+    home,
+    (undo) => cmdUndoLocked(argv, home, undo),
+    (detail) => {
+      process.stderr.write(`non ho potuto iniziare il ripristino: ${detail}\n`);
+      return 1;
+    },
+  );
+}
+
+async function cmdUndoLocked(
+  argv: string[],
+  home: string,
+  undo: (req: { turnId: string; yes: boolean }) => Promise<AnnullaResult>,
+): Promise<number> {
   const stores = listCheckpointStores(paths(home).checkpoints);
   const turno = argv.find((a) => !a.startsWith('--'));
-  if (stores.every((s) => s.turns().length === 0) || argv.includes('--help') || argv.includes('-h'))
-    return cmdUndo(argv, home);
+  if (stores.every((s) => s.turns().length === 0)) return cmdUndo(argv, home);
 
   if (argv.includes('--dimentica')) {
     const store = turno === undefined ? undefined : stores.find((s) => s.has(turno));
@@ -182,7 +202,7 @@ export async function cmdUndoAll(argv: string[], home = paths().home): Promise<n
     process.stdout.write(`${elenco.join('\n')}\n\nper disfare: muffin undo <turno> --yes\n`);
     return 0;
   }
-  const esito = await annulla(home, { turnId: bersaglio, yes: argv.includes('--yes') });
+  const esito = await undo({ turnId: bersaglio, yes: argv.includes('--yes') });
   for (const l of esito.lines) (l.stream === 'out' ? process.stdout : process.stderr).write(l.text);
   return esito.code;
 }

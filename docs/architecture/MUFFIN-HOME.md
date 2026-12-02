@@ -208,6 +208,8 @@ path changes coverage between the original and safety checkpoints, undo stops
 before modifying either set of files.
 Operations on a workspace's shadow repository serialize across gateway and CLI
 processes, including checkpoint capture, preview and retention.
+Undo and redo also serialize across the Home from candidate selection through
+completion, including the per-file journal.
 
 ## 4. Repository ↔ home boundary
 

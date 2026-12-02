@@ -1,7 +1,9 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { CheckpointStore } from '../checkpoint/shadow.js';
 import { paths } from '../config/config.js';
 import { annulla } from './annulla.js';
@@ -21,6 +23,92 @@ function setup(onTestFinished: (cleanup: () => void) => void) {
 }
 
 describe('undo with shadow Git and the per-file journal', () => {
+  it('keeps the Home mutex through journal restore and serializes redo from the CLI', async ({
+    onTestFinished,
+  }) => {
+    const { base, home, workspace, journal, store } = setup(onTestFinished);
+    const tracked = join(workspace, 'tracked.txt');
+    const external = join(base, 'external.txt');
+    writeFileSync(tracked, 'original');
+    writeFileSync(external, 'original');
+    expect((await store.before({ turnId: 'mixed', callId: 'exec', cause: 'pre-exec' })).ok).toBe(
+      true,
+    );
+    journal.take('mixed', { callId: 'file', capability: 'fs.write', path: external });
+    writeFileSync(tracked, 'changed');
+    writeFileSync(external, 'changed');
+
+    let pauseReached = () => {};
+    const paused = new Promise<void>((done) => {
+      pauseReached = done;
+    });
+    let resumeUndo = () => {};
+    const resume = new Promise<void>((done) => {
+      resumeUndo = done;
+    });
+    const restore = CheckpointStore.prototype.restore;
+    const probe = vi.spyOn(CheckpointStore.prototype, 'restore').mockImplementation(async function (
+      this: CheckpointStore,
+      ...args
+    ) {
+      const result = await restore.apply(this, args);
+      if (result.ok) {
+        pauseReached();
+        await resume;
+      }
+      return result;
+    });
+    const undo = annulla(home, { turnId: 'mixed', yes: true });
+    const reached = await Promise.race([paused.then(() => true), undo.then(() => false)]);
+    try {
+      expect(reached).toBe(true);
+      expect(readFileSync(tracked, 'utf8')).toBe('original');
+      expect(readFileSync(external, 'utf8')).toBe('changed');
+      const child = spawn(
+        process.execPath,
+        [
+          '--import',
+          'tsx',
+          '--input-type=module',
+          '-e',
+          `import Database from 'better-sqlite3';
+           import { cmdUndoAll } from './cli/undo.ts';
+           const [home, file] = process.argv.slice(1);
+           const db = new Database(file, { timeout: 0 });
+           let state = 'unlocked';
+           try { db.exec('BEGIN IMMEDIATE'); }
+           catch (error) {
+             if (error.code !== 'SQLITE_BUSY') throw error;
+             state = 'locked';
+           } finally { db.close(); }
+           process.stdout.write(state);
+           process.exitCode = state === 'locked'
+             ? await cmdUndoAll(['annulla-mixed', '--yes'], home)
+             : 1;`,
+          home,
+          join(paths(home).undo, 'operation-lock.sqlite'),
+        ],
+        { stdio: ['ignore', 'pipe', 'inherit'] },
+      );
+      onTestFinished(() => void child.kill());
+      const exited = once(child, 'exit');
+      const state = await Promise.race([
+        once(child.stdout, 'data').then(([chunk]) => String(chunk)),
+        exited.then(() => 'exited without a lock result'),
+      ]);
+      expect(state).toBe('locked');
+      resumeUndo();
+      expect((await undo).code).toBe(0);
+      expect((await exited)[0]).toBe(0);
+      expect(readFileSync(tracked, 'utf8')).toBe('changed');
+      expect(readFileSync(external, 'utf8')).toBe('changed');
+    } finally {
+      resumeUndo();
+      await undo;
+      probe.mockRestore();
+    }
+  }, 15_000);
+
   it('restores a journal-only file outside the workspace and preserves redo through a retry', async ({
     onTestFinished,
   }) => {

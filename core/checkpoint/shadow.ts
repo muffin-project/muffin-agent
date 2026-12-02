@@ -11,9 +11,8 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
-import Database from 'better-sqlite3';
-import { ensurePrivateDir, tightenPrivateDb, tightenPrivateFile } from '../config/private-fs.js';
+import { tightenPrivateFile } from '../config/private-fs.js';
+import { acquireSqliteMutex } from '../lock/sqlite-mutex.js';
 
 /**
  * Git ombra: un checkpoint del workspace prima che qualcosa lo cambi
@@ -89,8 +88,6 @@ type TurnRecord = {
 type Manifest = { root: string; turns: Record<string, TurnRecord>; lastGcAt?: string };
 
 const ALWAYS_EXCLUDED = ['.git', 'node_modules'] as const;
-const LOCK_WAIT_MS = 30_000;
-const LOCK_RETRY_MS = 25;
 
 type RestoreCompanion = {
   paths: readonly string[];
@@ -166,44 +163,15 @@ export class CheckpointStore {
     return (this.opts.now ?? (() => new Date()))();
   }
 
-  /**
-   * Serialize the manifest, shadow index and refs across processes. SQLite
-   * holds a writer lock on one stable file and releases it on process exit.
-   * The transaction stores no data. Never unlink the database to recover it.
-   */
-  private async acquireLock(): Promise<Database.Database> {
-    if (!ensurePrivateDir(this.dir))
-      throw new Error(`la directory ${this.dir} non è privata (symlink sulla catena)`);
-    const lockPath = join(this.dir, 'operation-lock.sqlite');
-    const existing = lstatSync(lockPath, { throwIfNoEntry: false });
-    if (existing !== undefined && !existing.isFile())
-      throw new Error('il lock del checkpoint non è un file regolare');
-    const db = new Database(lockPath, { timeout: 0 });
-    try {
-      tightenPrivateDb(lockPath);
-      const deadline = performance.now() + (this.opts.lockWaitMs ?? LOCK_WAIT_MS);
-      for (;;) {
-        try {
-          db.exec('BEGIN IMMEDIATE');
-          return db;
-        } catch (error) {
-          const code = (error as { code?: string }).code;
-          if (!code?.startsWith('SQLITE_BUSY') && !code?.startsWith('SQLITE_LOCKED')) throw error;
-          const remaining = deadline - performance.now();
-          if (remaining <= 0) throw new Error('il git ombra è ancora occupato');
-          await delay(Math.min(LOCK_RETRY_MS, remaining));
-        }
-      }
-    } catch (error) {
-      db.close();
-      throw error;
-    }
-  }
-
+  /** Serialize the shadow manifest, index and refs across processes. */
   private async withLock<T>(fn: () => Promise<T>, unavailable?: (detail: string) => T): Promise<T> {
-    let db: Database.Database;
+    let release: () => void;
     try {
-      db = await this.acquireLock();
+      release = await acquireSqliteMutex(
+        join(this.dir, 'operation-lock.sqlite'),
+        'il git ombra è ancora occupato',
+        this.opts.lockWaitMs,
+      );
     } catch (error) {
       if (unavailable === undefined) throw error;
       return unavailable(error instanceof Error ? error.message : String(error));
@@ -211,7 +179,7 @@ export class CheckpointStore {
     try {
       return await fn();
     } finally {
-      db.close();
+      release();
     }
   }
 

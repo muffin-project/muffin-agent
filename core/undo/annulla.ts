@@ -1,5 +1,7 @@
+import { join } from 'node:path';
 import { type CheckpointStore, listCheckpointStores } from '../checkpoint/shadow.js';
 import { paths } from '../config/config.js';
+import { acquireSqliteMutex } from '../lock/sqlite-mutex.js';
 import { type UndoEntry, UndoJournal } from './journal.js';
 import {
   marcaDisfatto,
@@ -23,6 +25,7 @@ import {
  */
 
 export type AnnullaResult = { code: number; lines: UndoLine[] };
+type UndoRequest = { turnId: string; yes: boolean };
 
 type Candidate = {
   turnId: string;
@@ -70,10 +73,45 @@ export function ultimoDisfacibile(home: string): { turnId: string; at: string } 
   return first === undefined ? null : { turnId: first.turnId, at: first.at };
 }
 
-export async function annulla(
+/**
+ * Lock the Home before choosing a candidate. The safety turn may be visible
+ * in one store before the other, so discovering candidates outside the lock
+ * can route a redo down the journal-only branch during a combined undo.
+ * The shadow repository lock is always acquired inside this Home lock.
+ */
+export async function withUndoLock<T>(
   home: string,
-  req: { turnId: string; yes: boolean },
-): Promise<AnnullaResult> {
+  run: (undo: (req: UndoRequest) => Promise<AnnullaResult>) => Promise<T>,
+  unavailable: (detail: string) => T,
+): Promise<T> {
+  let release: () => void;
+  try {
+    release = await acquireSqliteMutex(
+      join(paths(home).undo, 'operation-lock.sqlite'),
+      "c'è già un ripristino in corso",
+    );
+  } catch (error) {
+    return unavailable(error instanceof Error ? error.message : String(error));
+  }
+  try {
+    return await run((req) => annullaLocked(home, req));
+  } finally {
+    release();
+  }
+}
+
+export function annulla(home: string, req: UndoRequest): Promise<AnnullaResult> {
+  return withUndoLock(
+    home,
+    (undo) => undo(req),
+    (detail): AnnullaResult => ({
+      code: 1,
+      lines: [{ stream: 'err', text: `non ho potuto iniziare il ripristino: ${detail}\n` }],
+    }),
+  );
+}
+
+async function annullaLocked(home: string, req: UndoRequest): Promise<AnnullaResult> {
   const lines: UndoLine[] = [];
   const out = (text: string): void => void lines.push({ stream: 'out', text });
   const err = (text: string): void => void lines.push({ stream: 'err', text });
