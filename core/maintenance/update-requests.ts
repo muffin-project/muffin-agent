@@ -125,6 +125,8 @@ export class UpdateRequestStore {
         active_request_id TEXT,
         previous_sha TEXT,
         target_sha TEXT,
+        launch_attempts INTEGER NOT NULL DEFAULT 0,
+        notice TEXT NOT NULL DEFAULT 'pending' CHECK (notice IN ('pending','attempting','sent','failed')),
         created_at TEXT NOT NULL,
         UNIQUE (surface, owner_id, event_id)
       );
@@ -189,6 +191,48 @@ export class UpdateRequestStore {
       .prepare(`SELECT * FROM update_requests WHERE state IN ${ACTIVE_STATES}`)
       .get() as ReceiptRow | undefined;
     return row === undefined ? null : toReceipt(row);
+  }
+
+  /** Bound retries before a worker has claimed the work, including a rejected launch. */
+  reserveLaunch(id: string): boolean {
+    return (
+      this.db
+        .prepare(`
+      UPDATE update_requests SET launch_attempts = launch_attempts + 1
+      WHERE id = ? AND state = 'queued' AND launch_attempts < 3
+    `)
+        .run(id).changes === 1
+    );
+  }
+
+  awaitingNotices(local: boolean): UpdateReceipt[] {
+    const operator = local ? '=' : '!=';
+    const rows = this.db
+      .prepare(`
+      SELECT * FROM update_requests WHERE surface ${operator} 'cli' AND notice = 'pending'
+      AND state IN ('succeeded','unchanged','failed') ORDER BY created_at, id
+    `)
+      .all() as ReceiptRow[];
+    return rows.map(toReceipt);
+  }
+
+  claimNotice(id: string): boolean {
+    return (
+      this.db
+        .prepare(`
+      UPDATE update_requests SET notice = 'attempting' WHERE id = ? AND notice = 'pending'
+      AND state IN ('succeeded','unchanged','failed')
+    `)
+        .run(id).changes === 1
+    );
+  }
+
+  settleNotice(id: string, notice: 'pending' | 'sent' | 'failed'): void {
+    this.db
+      .prepare(`
+      UPDATE update_requests SET notice = ? WHERE id = ? AND notice = 'attempting'
+    `)
+      .run(notice, id);
   }
 
   /** Called by the supervised helper, never by the launcher or chat acknowledgement. */

@@ -65,6 +65,7 @@ import {
   type GatewayClaim,
   judgeGatewayUnlock,
 } from '../core/gateway/unlock.js';
+import { updateOwnerIsCurrent } from '../core/maintenance/update-owner.js';
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
 import { Pausa } from '../core/runtime/pausa.js';
@@ -75,6 +76,7 @@ import type { SaluteSuperfici } from '../core/surface/salute.js';
 import { notDelivered } from '../core/surface/types.js';
 import { type LaneEvent, TurnLane } from '../core/turns/lane.js';
 import { ModelLane } from '../core/turns/model-lane.js';
+import { startManagedGatewayUpdates } from './managed-update.js';
 import { attachSendFile, connectSurfaces } from './surface.js';
 import {
   currentGatewayPid,
@@ -1239,6 +1241,7 @@ export async function cmdGatewayRun(
 
   let stopSurfaces: ((budgetMs: number) => Promise<void>) | null = null;
   let stopNotices: (() => void) | null = null;
+  let managedUpdates: ReturnType<typeof startManagedGatewayUpdates> = null;
   let controlSocket: ControlServer | undefined;
   const avviatoAlle = new Date().toISOString();
   const moduleDir = dirname(fileURLToPath(import.meta.url));
@@ -1283,6 +1286,7 @@ export async function cmdGatewayRun(
       // "fino a Xs" the owner already read stays true of the whole shutdown,
       // comfortably inside `unit.ts`'s `TimeoutStopSec` margin.
       stopNotices?.();
+      managedUpdates?.stop();
       await stopSurfaces?.(remainingMs);
     },
     log: (line) => process.stderr.write(`${line}\n`),
@@ -1327,6 +1331,7 @@ export async function cmdGatewayRun(
             codeSha: codeShaAtBoot,
             startedAt: avviatoAlle,
             ready: gateway.isServing() && lock.isCurrentClaim(),
+            managedUpdates: managedUpdates !== null,
             verifiedBuild: installedShaAtBoot !== null,
           };
         }
@@ -1377,10 +1382,49 @@ export async function cmdGatewayRun(
   // Telegram, il turno riparte subito invece che al prossimo battito.
   // La stessa istanza di scheduler, turn lane, turni in arrivo (`runWork`)
   // e turni inoltrati dal terminale (`forward`): una Home, una corsia (#533).
-  const surfaces = connectSurfaces(runtime, home, modelLane, gatewayCliWrite, () => {
-    turnLane.tick();
-  });
+  if (controlSocket !== null) {
+    try {
+      managedUpdates = startManagedGatewayUpdates(home, process.pid, (line) =>
+        process.stderr.write(`${line}\n`),
+      );
+    } catch (error) {
+      process.stderr.write(
+        `Aggiornamento dalle superfici indisponibile: ${(error as Error).message}\n`,
+      );
+    }
+  }
+  const surfaces = connectSurfaces(
+    runtime,
+    home,
+    modelLane,
+    gatewayCliWrite,
+    () => {
+      turnLane.tick();
+    },
+    undefined,
+    undefined,
+    managedUpdates?.submit,
+  );
   stopSurfaces = surfaces.stop;
+  managedUpdates?.attachDelivery(async (origin, text) => {
+    if (
+      origin.surface === 'cli' ||
+      origin.directAddress === null ||
+      !updateOwnerIsCurrent(home, origin)
+    ) {
+      return notDelivered('La destinazione privata della richiesta non è più autorizzata.');
+    }
+    if (
+      !surfaces.salute.stato().some((surface) => surface.id === origin.surface && surface.connessa)
+    ) {
+      return {
+        delivered: false,
+        status: 'deferred',
+        why: 'Superficie di origine ancora indisponibile.',
+      };
+    }
+    return surfaces.registry.deliver(`${origin.surface}:${origin.directAddress}`, text);
+  });
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot
   // sequence, and the honest direction inside it is "undelivered", not "sent".
