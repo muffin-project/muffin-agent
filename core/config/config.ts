@@ -4,7 +4,11 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { z } from 'zod';
 import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
 import { clearChainPauses } from './provider-chain.js';
-import { CHATGPT_SEARCH_PROVIDER, SEARCH_PROVIDER_IDS } from './providers.js';
+import {
+  CHATGPT_SEARCH_PROVIDER,
+  isHttpEndpointWithoutCredentials,
+  SEARCH_PROVIDER_IDS,
+} from './providers.js';
 import { REASONING_DIALECTS, THINKING_VALUES } from './thinking.js';
 
 /**
@@ -418,7 +422,12 @@ export const ConfigSchema = z.object({
       z
         .object({
           provider: z.literal('openai-compat'),
-          baseUrl: z.string().url(),
+          baseUrl: z
+            .string()
+            .refine(
+              isHttpEndpointWithoutCredentials,
+              'expected an HTTP(S) endpoint without credentials',
+            ),
           model: z.string().min(1),
           auth: z.literal('none').optional(),
           apiKeyRef: z.string().min(1).optional(),

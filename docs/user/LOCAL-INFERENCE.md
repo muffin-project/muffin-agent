@@ -49,5 +49,7 @@ distribution is. Muffin rejects incomplete replies. Two limits:
   0.83 accuracy / 0.12 Brier. Measure your own model with
   `npx tsx evals/local-judge/run.ts --base-url <url> --model <name>`.
 
+Set `baseUrl` to an HTTP(S) endpoint without credentials in the address. If
+the server requires a key, use `apiKeyRef` in place of `auth: "none"`.
 Nothing leaves the machine when the server is on loopback. The state sent to the
 judge is the same redacted envelope the hosted judge gets.

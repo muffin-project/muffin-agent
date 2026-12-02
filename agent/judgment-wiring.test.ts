@@ -28,6 +28,15 @@ const local = {
 };
 
 describe('config.judgment openai-compat', () => {
+  it.each([
+    ['userinfo', 'https://fixture:synthetic-url-marker@example.test/v1'],
+    ['unsupported scheme', 'file:///tmp/synthetic-judge-endpoint'],
+  ])('rejects %s in local judge config', (_label, baseUrl) => {
+    const result = ConfigSchema.shape.judgment.safeParse({ ...local, baseUrl, auth: 'none' });
+    expect(result.success).toBe(false);
+    expect(JSON.stringify(result.error?.issues)).not.toContain('synthetic-url-marker');
+  });
+
   it('builds a shadow judge with auth none and no secret', () => {
     const home = homeWith({ ...local, auth: 'none' });
     const runtime = buildRuntime(home, mkdtempSync(join(tmpdir(), 'muffin-jw-ws-')));

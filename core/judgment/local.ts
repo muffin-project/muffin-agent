@@ -1,3 +1,4 @@
+import { isHttpEndpointWithoutCredentials } from '../config/providers.js';
 import {
   type ChoiceAnswer,
   type ChoiceQuestion,
@@ -174,6 +175,8 @@ export class LocalJudgePort implements SystemOnePort {
   readonly model: string;
 
   constructor(private readonly opts: LocalJudgePortOptions) {
+    if (!isHttpEndpointWithoutCredentials(opts.baseUrl))
+      throw bad('expected an HTTP(S) endpoint without credentials');
     this.model = opts.model;
   }
 
@@ -231,7 +234,7 @@ export class LocalJudgePort implements SystemOnePort {
           signal: controller.signal,
         },
       );
-    } catch (error) {
+    } catch {
       clearTimeout(timer);
       if (timedOut)
         throw new JudgmentError({
@@ -242,7 +245,7 @@ export class LocalJudgePort implements SystemOnePort {
         throw new JudgmentError({ kind: 'abort', detail: 'request aborted' });
       throw new JudgmentError({
         kind: 'connection',
-        detail: error instanceof Error ? error.message : String(error),
+        detail: 'could not connect to the configured endpoint',
       });
     }
     try {
@@ -285,7 +288,7 @@ export class LocalJudgePort implements SystemOnePort {
         });
       throw new JudgmentError({
         kind: 'unknown',
-        detail: error instanceof Error ? error.message : String(error),
+        detail: 'could not read the configured endpoint response',
       });
     } finally {
       clearTimeout(timer);

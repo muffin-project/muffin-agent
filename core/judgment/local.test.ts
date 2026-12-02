@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { confidenceOf, judgeSchema, LocalJudgePort } from './local.js';
 import { JudgmentError, type JudgmentQuestion, type ScoreQuestion } from './port.js';
 
@@ -55,6 +55,30 @@ const port = (
   });
 
 describe('LocalJudgePort', () => {
+  it.each([
+    ['userinfo', 'http://fixture:synthetic-url-marker@127.0.0.1:11434/v1'],
+    ['unsupported scheme', 'file:///tmp/synthetic-judge-endpoint'],
+  ])('refuses %s before an HTTP request', (_label, baseUrl) => {
+    const fetch = vi.fn(async () => new Response(null, { status: 500 }));
+    expect(() => port(fetch, { baseUrl })).toThrow(/HTTP\(S\) endpoint without credentials/);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('keeps transport and response diagnostics free of raw error text', async () => {
+    const state = {};
+    const questions = [noul];
+    const rejects = async () => {
+      throw new Error('synthetic transport marker');
+    };
+    const malformed = async () => new Response('synthetic response marker');
+    await expect(port(rejects).judge({ state, questions })).rejects.toMatchObject({
+      failure: { kind: 'connection', detail: 'could not connect to the configured endpoint' },
+    });
+    await expect(port(malformed).judge({ state, questions })).rejects.toMatchObject({
+      failure: { kind: 'unknown', detail: 'could not read the configured endpoint response' },
+    });
+  });
+
   it('sends one schema-constrained request, no Authorization, no question id', async () => {
     const s = server({
       q1: { yes_percent: 90 },
