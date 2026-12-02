@@ -742,6 +742,11 @@ export const paths = (home = muffinHome()) => ({
    * ispezionabile con `ls` il giorno che qualcosa va storto.
    */
   undo: join(home, 'undo'),
+  /**
+   * Il git ombra del workspace (`core/checkpoint`): un `GIT_DIR` per workspace,
+   * fuori dal workspace e fuori da ogni scrittura del sandbox.
+   */
+  checkpoints: join(home, 'checkpoints'),
 });
 
 /**

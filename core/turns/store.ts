@@ -15,6 +15,7 @@ import {
   type EffectMetadata,
   type EffectsFilter,
   type EffectsReport,
+  readEffectIntents,
   readEffects,
 } from './effects.js';
 import { TURN_STORE_SCHEMA } from './schema.js';
@@ -2208,20 +2209,26 @@ export class TurnStore {
       args: unknown;
       effect: EffectMetadata;
     },
-  ): void {
-    this.intentStmt.run({
-      turnId,
-      callId: call.callId,
-      tool: call.tool,
-      capability: call.capability,
-      rerunnable: call.rerunnable ? 1 : 0,
-      digest: argsDigest(call.args),
-      now: this.clock().toISOString(),
-      effectRow: call.effect.row,
-      reversible: call.effect.reversible,
-      resource: call.effect.resource,
-      decision: call.effect.decision,
-    });
+  ): boolean {
+    return (
+      this.intentStmt.run({
+        turnId,
+        callId: call.callId,
+        tool: call.tool,
+        capability: call.capability,
+        rerunnable: call.rerunnable ? 1 : 0,
+        digest: argsDigest(call.args),
+        now: this.clock().toISOString(),
+        effectRow: call.effect.row,
+        reversible: call.effect.reversible,
+        resource: call.effect.resource,
+        decision: call.effect.decision,
+      }).changes === 1
+    );
+  }
+
+  effectIntents(turnId: string): ReturnType<typeof readEffectIntents> {
+    return readEffectIntents(this.db, turnId);
   }
 
   /**
