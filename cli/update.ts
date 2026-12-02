@@ -20,6 +20,7 @@ import { reconcileDefaults, rigaRiconciliazione } from './adopt.js';
 import { backupNow } from './backup.js';
 import { findCheckoutRoot } from './git-root.js';
 import { realishPath } from './init.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 import { makeStatusLine } from './status-line.js';
 import { styleFor } from './ui.js';
 
@@ -1195,11 +1196,15 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   };
   const begin = (name: string): void => deps.onBegin?.(name);
 
-  const checkoutRoot = findCheckoutRoot(moduleDir, gitRunner);
+  // A package can sit under a consumer's Git tree. Establish the running
+  // module's repository before asking Git for its primary worktree.
+  const servingCheckout = resolveShippedDefaultSources(moduleDir).checkoutRoot;
+  const checkoutRoot =
+    servingCheckout === null ? null : findCheckoutRoot(servingCheckout, gitRunner);
   if (checkoutRoot === null) {
     step(
       'checkout',
-      `questa installazione non sembra un checkout git (${moduleDir}) — l'aggiornamento automatico non è possibile così. ` +
+      `Questa installazione non appartiene a un checkout Git di Muffin (${moduleDir}). ` +
         `Aggiorna a mano, o reinstalla da un checkout git.`,
       false,
     );

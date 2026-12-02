@@ -151,6 +151,9 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
     sh('git', ['init', '-q', '-b', 'main'], seed);
     sh('git', ['config', 'user.email', 't@t'], seed);
     sh('git', ['config', 'user.name', 't'], seed);
+    mkdirSync(join(seed, 'cli'));
+    writeFileSync(join(seed, 'cli', 'main.ts'), '// fixture\n');
+    writeFileSync(join(seed, 'package.json'), '{"name":"muffin-agent"}\n');
     writeFileSync(join(seed, 'version.txt'), 'v1\n');
     sh('git', ['add', '.'], seed);
     sh('git', ['commit', '-qm', 'v1'], seed);
@@ -177,7 +180,7 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
     mkdirSync(home, { recursive: true });
 
     const result = runUpdate({
-      moduleDir: installed,
+      moduleDir: join(installed, 'cli'),
       home,
       bindirs: [bindir],
       npmCi: (releaseDir) => {
