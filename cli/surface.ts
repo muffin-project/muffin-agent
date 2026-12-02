@@ -18,6 +18,10 @@ import {
 import { DiscordInbox } from '../connectors/discord/inbox.js';
 import { DISCORD_ID, discordSurface } from '../connectors/discord/surface.js';
 import type { IngressPort } from '../connectors/shared/ingress/types.js';
+import {
+  sendDiscordUpdateResult,
+  sendTelegramUpdateResult,
+} from '../connectors/shared/update-result.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { type ConnectorDeps, TelegramConnector } from '../connectors/telegram/connector.js';
 import { deliverTelegram, TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
@@ -48,7 +52,11 @@ import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
-import { restrictUpdateSubmissionToCurrentOwner } from '../core/maintenance/update-owner.js';
+import type { DeliverUpdateResult } from '../core/maintenance/update-notify.js';
+import {
+  restrictUpdateSubmissionToCurrentOwner,
+  updateOwnerIsCurrent,
+} from '../core/maintenance/update-owner.js';
 import type { SubmitUpdate } from '../core/maintenance/update-requests.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
@@ -167,6 +175,7 @@ type PortConnection = {
     | undefined;
   readonly stream?: AttachStream | undefined;
   readonly approver?: Approver | undefined;
+  readonly deliverUpdateResult?: DeliverUpdateResult | undefined;
   readonly line: string;
 };
 
@@ -912,6 +921,7 @@ export function connectSurfaces(
   stop: (budgetMs?: number) => Promise<void>;
   registry: SurfaceRegistry;
   deliverToChannel: Deliver;
+  deliverUpdateResult: DeliverUpdateResult;
   deliver: LaneDeliver;
   attachStream: AttachStream;
   salute: SaluteSuperfici;
@@ -968,6 +978,7 @@ export function connectSurfaces(
   const adesso = (): Date => new Date();
   const stops: ((budgetMs: number) => Promise<void>)[] = [];
   const surfaces: Surface[] = [cliSurface(cliWrite)];
+  const updateResults = new Map<string, DeliverUpdateResult>();
   let telegramJournal: TelegramDeliveryStore | undefined;
   const telegramDelivery = (): TelegramDeliveryStore =>
     (telegramJournal ??= new TelegramDeliveryStore(runtime.db));
@@ -1037,6 +1048,7 @@ export function connectSurfaces(
         throw new Error(`porta "${reg.id}" registrata ma costruita come "${conn.port.surface.id}"`);
       }
       const id = conn.port.surface.id;
+      if (conn.deliverUpdateResult !== undefined) updateResults.set(id, conn.deliverUpdateResult);
       // Registrato prima di far partire il connettore: un turno che chiede
       // un'approvazione al primo messaggio non deve trovare l'instradatore
       // vuoto e rispondere «qui non posso chiedertelo».
@@ -1144,6 +1156,16 @@ export function connectSurfaces(
       Promise.all(stops.map((s) => s(budgetMs))).then(() => undefined),
     registry,
     deliverToChannel,
+    deliverUpdateResult: (origin, text) => {
+      const deliver = updateResults.get(origin.surface);
+      return deliver === undefined
+        ? Promise.resolve({
+            delivered: false,
+            status: 'deferred',
+            why: 'Superficie di origine ancora indisponibile.',
+          })
+        : deliver(origin, text);
+    },
     /**
      * The lane's delivery, over whichever surfaces are up.
      *
@@ -1468,6 +1490,16 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // La porta del connettore stesso, non una seconda costruita qui: è quella
     // il cui `surface.id` finisce in `turns.surface`.
     port: connector.ingressPort,
+    deliverUpdateResult: (origin, text) =>
+      sendTelegramUpdateResult(
+        api,
+        origin,
+        text,
+        (request) =>
+          updateOwnerIsCurrent(home, request) &&
+          pairedPrivateChat() === Number(request.directAddress) &&
+          readSecret('secret://telegram_token', home) === token,
+      ),
     // Delivery for `SurfaceRegistry`, from the same token the listener uses.
     // `ownerChatId` is what makes `handles('telegram')` true, so an unpaired
     // surface listens but does not claim to be a destination — which is the
@@ -1693,6 +1725,15 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     // nessun codice di Discord leggeva ancora una `IngressPort`; dalla fetta
     // 15 il connettore la costruisce e la percorre.
     port: connector.ingressPort,
+    deliverUpdateResult: (origin, text) =>
+      sendDiscordUpdateResult(
+        api,
+        origin,
+        text,
+        (request) =>
+          updateOwnerIsCurrent(home, request) &&
+          readSecret('secret://discord_token', home) === token,
+      ),
     surface: discordSurface(api, ownerUserId, () => {
       try {
         const current = loadConfig(home);

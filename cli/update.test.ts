@@ -12,6 +12,7 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
@@ -21,6 +22,7 @@ import { GatewayLock } from '../core/gateway/lock.js';
 import { markSoftwareUpdateActivated } from '../core/gateway/software-update.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
+  acquireUpdateLifecycle,
   arrivalsSummary,
   atomicSymlink,
   channelLagNote,
@@ -385,6 +387,52 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     expect(schemaStep?.detail).toMatch(/v3/);
     expect(schemaStep?.detail).toMatch(/in sospeso/);
   });
+});
+
+it('binds managed materialization and activation to one owned service launcher', () => {
+  const f = makeFixture();
+  const { bindir, entry0 } = seedLauncher(f.installed);
+  const launcher = join(bindir, 'muffin');
+  const other = join(bindir, 'muffin-agent');
+  symlinkSync(entry0, other);
+  const previous = sh('git', ['rev-parse', 'HEAD'], f.installed).trim();
+  pushNewVersion(f, 'Make setup simpler');
+  const target = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+  const home = dir('muffin-managed-synthetic-home-');
+  const plan = vi.fn(() => expect(releaseDirNames(f.installed)).toHaveLength(0));
+  const beforeFlip = vi.fn(() => expect(readlinkSync(launcher)).toBe(entry0));
+  const result = runUpdate({
+    home,
+    moduleDir: dirname(entry0),
+    bindirs: [bindir],
+    managed: { launcher, beforeApply: plan, beforeFlip },
+    npmCi: compiled,
+    smokeTest: ok,
+    readNewSchemaVersion: () => 1,
+  });
+  expect(result).toMatchObject({ code: 0, installedSha: target, activated: true });
+  expect(plan).toHaveBeenCalledWith({ previousSha: previous, targetSha: target });
+  expect(beforeFlip).toHaveBeenCalledOnce();
+  expect(readlinkSync(launcher)).not.toBe(entry0);
+  expect(readlinkSync(other)).toBe(entry0);
+});
+
+it('uses the same lifecycle lock from another Home on the same checkout', async () => {
+  const f = makeFixture();
+  const { entry0 } = seedLauncher(f.installed);
+  const first = await acquireUpdateLifecycle(dirname(entry0));
+  let releaseSecond: (() => void) | undefined;
+  const second = acquireUpdateLifecycle(dirname(entry0)).then((release) => {
+    releaseSecond = release;
+  });
+  try {
+    await delay(50);
+    expect(releaseSecond).toBeUndefined();
+  } finally {
+    first();
+    await second;
+    releaseSecond?.();
+  }
 });
 
 /**
