@@ -148,6 +148,55 @@ describe('muffin adopt — adotta, e registra', () => {
     expect(readdirSync(home).some((entry) => entry.startsWith('.muffin-adopt-'))).toBe(false);
   });
 
+  it('keeps an owner edit made after diagnosis and before its file is staged', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    commit(checkout, 'voice.md', 'v2 voice\n', 'voice v2');
+    const voice = join(home, 'voice.md');
+    const registry = readDefaultsRegistry(home);
+    const out: string[] = [];
+
+    const code = cmdAdopt(home, ['persona.md', 'voice.md'], {
+      checkoutRoot: checkout,
+      out: (line) => out.push(line),
+      copy: (src, staged) => {
+        if (src.endsWith('persona.md')) {
+          writeFileSync(voice, 'owner edit\n');
+          throw new Error('injected persona copy failure');
+        }
+        copyFileSync(src, staged);
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(readFileSync(voice, 'utf8')).toBe('owner edit\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+    expect(out.join('\n')).toContain('voice.md — destinazione cambiata');
+  });
+
+  it('keeps the installed bytes if the shipped source changes after staging', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    const registry = readDefaultsRegistry(home);
+    const out: string[] = [];
+
+    const code = cmdAdopt(home, ['persona.md'], {
+      checkoutRoot: checkout,
+      out: (line) => out.push(line),
+      copy: (src, staged) => {
+        copyFileSync(src, staged);
+        writeFileSync(src, 'different shipped bytes\n');
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+    expect(out.join('\n')).toContain('default spedito cambiato');
+  });
+
   it('keeps a file that appears while an update stages a missing default', () => {
     const checkout = makeCheckout();
     const home = makeHome();

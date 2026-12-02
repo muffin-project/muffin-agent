@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { sha256 } from '../rot/verify.js';
 import { paths } from './config.js';
@@ -350,6 +350,8 @@ export type DefaultDrift = {
   detail: string;
   /** Only ever set for `'adoptable'` — the literal command, never executed by this module. */
   adoptCommand?: string;
+  /** SHA-256 fingerprints observed for a copy decision. `null` means no regular file was read. */
+  copyFingerprint?: { installed: string | null; shipped: string | null };
 };
 
 type GitLogResult =
@@ -439,6 +441,11 @@ function diagnoseOne(
 ): DefaultDrift {
   const sealed = relPath.startsWith('rot/');
   const installedPath = installedPathOf(home, relPath);
+  const shippedPath = checkoutRoot !== null ? shippedPathOf(checkoutRoot, relPath) : null;
+  const shippedHash =
+    shippedPath !== null && lstatSync(shippedPath, { throwIfNoEntry: false })?.isFile()
+      ? sha256(readFileSync(shippedPath))
+      : null;
 
   if (!existsSync(installedPath)) {
     return {
@@ -446,13 +453,10 @@ function diagnoseOne(
       sealed,
       status: 'missing',
       detail: `${installedPath} non esiste — assente o cancellata`,
+      copyFingerprint: { installed: null, shipped: shippedHash },
     };
   }
   const installedHash = sha256(readFileSync(installedPath));
-
-  const shippedPath = checkoutRoot !== null ? shippedPathOf(checkoutRoot, relPath) : null;
-  const shippedHash =
-    shippedPath !== null && existsSync(shippedPath) ? sha256(readFileSync(shippedPath)) : null;
 
   if (shippedHash !== null && installedHash === shippedHash) {
     return { path: relPath, sealed, status: 'up-to-date', detail: 'allineato a HEAD' };
@@ -499,6 +503,7 @@ function diagnoseOne(
       detail:
         'invariato dalla copia di `muffin init` — HEAD è andato avanti da allora (hash registrato alla copia, rule 1)',
       adoptCommand: `cp ${shippedPath} ${installedPath}`,
+      copyFingerprint: { installed: installedHash, shipped: shippedHash },
     };
   }
 
@@ -523,6 +528,7 @@ function diagnoseOne(
         status: 'adoptable',
         detail: `corrisponde alla versione spedita in ${found.sha.slice(0, 7)} (${found.date}), non a HEAD — nessuna versione mai spedita coincide con un edit dell'owner (rule 2, storia Git)`,
         adoptCommand: `cp ${shippedPath} ${installedPath}`,
+        copyFingerprint: { installed: installedHash, shipped: shippedHash },
       };
     }
     return {

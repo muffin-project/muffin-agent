@@ -21,6 +21,7 @@ import {
 } from '../core/config/defaults-drift.js';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
 import { backupOwnerConfigFile } from '../core/rot/backup.js';
+import { sha256 } from '../core/rot/verify.js';
 import { findCurrentWorktreeRoot } from './git-root.js';
 import { findShippedDefaultsRoot } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
@@ -212,16 +213,13 @@ function consegnaSigillata(d: DefaultDrift): string {
   return `Se la vuoi, usa \`muffin rot migrate\` per i campi additivi (conserva fuso e identity.md). Non serve un sigillo (ADR-0108).`;
 }
 
-/**
- * La copia vera, in un posto solo.
- *
- * `cmdAdopt` (l'owner che digita) e `reconcileDefaults` (l'aggiornamento che
- * passa) devono copiare **e registrare** nello stesso identico modo: due
- * copie di questo ciclo sarebbero libere di divergere proprio sul ramo che
- * nessuno guarda, e la meta' che si perde per prima e' `recordCopied` — cioe'
- * la regola 1 di `defaults-drift.ts`, quella che al giro dopo distingue «di
- * serie» da «tuo». Chi copia registra, sempre, da qui.
- */
+function fileMatchesFingerprint(path: string, fingerprint: string | null): boolean {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (fingerprint === null) return file === undefined;
+  return file?.isFile() === true && sha256(readFileSync(path)) === fingerprint;
+}
+
+/** Publishes and registers the defaults selected by `adopt` or `update`. */
 function copiaERegistra(
   home: string,
   checkoutRoot: string,
@@ -238,40 +236,48 @@ function copiaERegistra(
     let staging: string | undefined;
     let backup: string | null = null;
     try {
-      if (!lstatSync(src, { throwIfNoEntry: false })?.isFile()) {
-        throw new Error(`defaults/${d.path} non è un file regolare in questo checkout`);
+      const expected = d.copyFingerprint;
+      if (
+        expected === undefined ||
+        expected.shipped === null ||
+        !fileMatchesFingerprint(src, expected.shipped)
+      ) {
+        throw new Error(`default spedito cambiato o non disponibile dopo la diagnosi: ${src}`);
       }
-      const missing = d.status === 'missing';
-      const installed = lstatSync(dst, { throwIfNoEntry: false });
-      if (missing ? installed !== undefined : !installed?.isFile()) {
-        throw new Error(`destinazione cambiata o non regolare: ${dst}`);
+      if (!fileMatchesFingerprint(dst, expected.installed)) {
+        throw new Error(`destinazione cambiata dopo la diagnosi: ${dst}`);
       }
       if (!ensurePrivateDir(dirname(dst))) {
         throw new Error(`non posso scrivere in ${dirname(dst)}: directory privata non disponibile`);
       }
-      const previous = missing ? null : readFileSync(dst);
-      const shipped = readFileSync(src);
       staging = mkdtempSync(join(dirname(dst), '.muffin-adopt-'));
       const staged = join(staging, 'default');
       copy(src, staged);
       const content = readFileSync(staged);
-      if (!content.equals(shipped)) throw new Error('la copia non corrisponde al default spedito');
+      if (sha256(content) !== expected.shipped) {
+        throw new Error('la copia non corrisponde al default spedito nella diagnosi');
+      }
       chmodSync(staged, PRIVATE_FILE_MODE);
 
-      if (previous === null) {
-        // The atomic link fails if another writer installed the file first.
-        linkSync(staged, dst);
-      } else {
-        if (
-          !lstatSync(dst, { throwIfNoEntry: false })?.isFile() ||
-          !readFileSync(dst).equals(previous)
-        ) {
+      if (expected.installed !== null) {
+        if (!fileMatchesFingerprint(dst, expected.installed)) {
           throw new Error(`destinazione cambiata durante l'adozione: ${dst}`);
         }
         backup = backupOwnerConfigFile(home, dst);
-        if (backup === null || !readFileSync(backup).equals(previous)) {
+        if (backup === null || !fileMatchesFingerprint(backup, expected.installed)) {
           throw new Error(`backup non verificato per ${dst}`);
         }
+      }
+      if (!fileMatchesFingerprint(src, expected.shipped)) {
+        throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
+      }
+      if (!fileMatchesFingerprint(dst, expected.installed)) {
+        throw new Error(`destinazione cambiata durante l'adozione: ${dst}`);
+      }
+      if (expected.installed === null) {
+        // The atomic link fails if another writer installed the file first.
+        linkSync(staged, dst);
+      } else {
         renameSync(staged, dst);
       }
       registrare.push({ path: d.path, content, backup });
