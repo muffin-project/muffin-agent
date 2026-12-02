@@ -1,5 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -8,7 +18,7 @@ import {
   readDefaultsRegistry,
   recordCopied,
 } from '../core/config/defaults-drift.js';
-import { cmdAdopt } from './adopt.js';
+import { cmdAdopt, reconcileDefaults } from './adopt.js';
 
 /**
  * Repository Git veri, come `core/config/defaults-drift.test.ts` e per la
@@ -100,6 +110,64 @@ describe('muffin adopt — senza argomenti guarda e basta', () => {
 });
 
 describe('muffin adopt — adotta, e registra', () => {
+  it('keeps the installed bytes and registry if a backup cannot be created', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    writeFileSync(join(home, 'backups'), 'not a directory\n');
+    const registry = readDefaultsRegistry(home);
+
+    const result = run(home, checkout, ['persona.md']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('backup');
+    expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+  });
+
+  it('discards a failed staging copy without registering partial bytes', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    const registry = readDefaultsRegistry(home);
+    const out: string[] = [];
+
+    const code = cmdAdopt(home, ['persona.md'], {
+      checkoutRoot: checkout,
+      out: (line) => out.push(line),
+      copy: (_src, staged) => {
+        writeFileSync(staged, 'partial write');
+        throw new Error('injected write failure');
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(out.join('\n')).toContain('injected write failure');
+    expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+    expect(readdirSync(home).some((entry) => entry.startsWith('.muffin-adopt-'))).toBe(false);
+  });
+
+  it('keeps a file that appears while an update stages a missing default', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    const installed = join(home, 'persona.md');
+    rmSync(installed);
+    const registry = readDefaultsRegistry(home);
+
+    const result = reconcileDefaults(home, checkout, {
+      copy: (src, staged) => {
+        copyFileSync(src, staged);
+        writeFileSync(installed, 'locally created\n');
+      },
+    });
+
+    expect(result.installati).toEqual([]);
+    expect(result.falliti.map((failure) => failure.path)).toEqual(['persona.md']);
+    expect(readFileSync(installed, 'utf8')).toBe('locally created\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+  });
+
   it('copia il file spedito su quello installato', () => {
     const checkout = makeCheckout();
     const h = makeHome();
@@ -108,6 +176,13 @@ describe('muffin adopt — adotta, e registra', () => {
     const r = run(h, checkout, ['persona.md']);
     expect(r.code).toBe(0);
     expect(readFileSync(join(h, 'persona.md'), 'utf8')).toBe('v2\n');
+    const backups = join(h, 'backups');
+    const [backup] = readdirSync(backups);
+    expect(backup).toBeDefined();
+    const backupPath = join(backups, backup ?? '');
+    expect(r.out).toContain(backupPath);
+    expect(readFileSync(backupPath, 'utf8')).toBe('v1\n');
+    expect(statSync(backupPath).mode & 0o777).toBe(0o600);
     // Non ha toccato quello che non era stato nominato.
     expect(readFileSync(join(h, 'voice.md'), 'utf8')).toBe('v1 voice\n');
   });

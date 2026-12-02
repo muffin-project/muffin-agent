@@ -1,4 +1,5 @@
-import { copyFileSync, existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { constants, copyFileSync, existsSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
 
@@ -23,8 +24,15 @@ export function backupOwnerConfigFile(
     );
   }
   const stamp = now.toISOString().replace(/[:.]/g, '-');
-  const dest = join(dir, `${basename(sourcePath)}-${stamp}`);
-  copyFileSync(sourcePath, dest);
+  let dest = join(dir, `${basename(sourcePath)}-${stamp}`);
+  try {
+    copyFileSync(sourcePath, dest, constants.COPYFILE_EXCL);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    // Distinct defaults such as skills/*/SKILL.md can share a name and a timestamp.
+    dest = `${dest}-${randomUUID()}`;
+    copyFileSync(sourcePath, dest, constants.COPYFILE_EXCL);
+  }
   tightenPrivateFile(dest);
   return dest;
 }

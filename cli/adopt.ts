@@ -1,5 +1,14 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import {
+  chmodSync,
+  copyFileSync,
+  linkSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   type DefaultDrift,
@@ -10,6 +19,8 @@ import {
   recordCopied,
   shippedPathOf,
 } from '../core/config/defaults-drift.js';
+import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
+import { backupOwnerConfigFile } from '../core/rot/backup.js';
 import { findCurrentWorktreeRoot } from './git-root.js';
 import { findShippedDefaultsRoot } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
@@ -103,7 +114,7 @@ export type AdoptDeps = {
   /** Source of shipped bytes, separate from optional Git history. */
   sourceRoot?: string | null;
   git?: Git;
-  /** Iniettabile perché un test deve poter guardare *cosa* sarebbe stato copiato senza copiarlo. */
+  /** Stage a copy at a temporary path before publishing it. */
   copy?: (src: string, dst: string) => void;
 };
 
@@ -218,46 +229,83 @@ function copiaERegistra(
   copy: (src: string, dst: string) => void,
   nota: (path: string, esito: string) => void,
 ): { copiati: string[]; falliti: { path: string; why: string }[] } {
-  const registrare: { path: string; content: Buffer }[] = [];
+  const registrare: { path: string; content: Buffer; backup: string | null }[] = [];
   const falliti: { path: string; why: string }[] = [];
 
-  for (const d of scelti) {
+  for (const d of new Map(scelti.map((d) => [d.path, d])).values()) {
     const src = shippedPathOf(checkoutRoot, d.path);
     const dst = installedPathOf(home, d.path);
-    // Un percorso che il **registro** conosce ma che `defaults/` non spedisce
-    // piu' (un default ritirato): non e' un guasto, e non e' niente da copiare.
-    if (!existsSync(src)) {
-      falliti.push({ path: d.path, why: `defaults/${d.path} non esiste piu' in questo checkout` });
-      continue;
-    }
+    let staging: string | undefined;
+    let backup: string | null = null;
     try {
-      // `skills/<nome>/SKILL.md`: la cartella intermedia non esiste in una casa
-      // che quel default non l'ha mai avuto, ed e' esattamente il caso per cui
-      // questa funzione esiste.
-      mkdirSync(dirname(dst), { recursive: true });
-      copy(src, dst);
-    } catch (error) {
-      falliti.push({ path: d.path, why: (error as Error).message });
-      continue;
-    }
-    // Letto **dalla destinazione**, non dalla sorgente: e' l'hash di cio' che
-    // adesso sta davvero in casa che la regola 1 confrontera', e una copia
-    // andata storta a meta' deve registrarsi per com'e' finita.
-    try {
-      registrare.push({ path: d.path, content: readFileSync(dst) });
+      if (!lstatSync(src, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`defaults/${d.path} non è un file regolare in questo checkout`);
+      }
+      const missing = d.status === 'missing';
+      const installed = lstatSync(dst, { throwIfNoEntry: false });
+      if (missing ? installed !== undefined : !installed?.isFile()) {
+        throw new Error(`destinazione cambiata o non regolare: ${dst}`);
+      }
+      if (!ensurePrivateDir(dirname(dst))) {
+        throw new Error(`non posso scrivere in ${dirname(dst)}: directory privata non disponibile`);
+      }
+      const previous = missing ? null : readFileSync(dst);
+      const shipped = readFileSync(src);
+      staging = mkdtempSync(join(dirname(dst), '.muffin-adopt-'));
+      const staged = join(staging, 'default');
+      copy(src, staged);
+      const content = readFileSync(staged);
+      if (!content.equals(shipped)) throw new Error('la copia non corrisponde al default spedito');
+      chmodSync(staged, PRIVATE_FILE_MODE);
+
+      if (previous === null) {
+        // The atomic link fails if another writer installed the file first.
+        linkSync(staged, dst);
+      } else {
+        if (
+          !lstatSync(dst, { throwIfNoEntry: false })?.isFile() ||
+          !readFileSync(dst).equals(previous)
+        ) {
+          throw new Error(`destinazione cambiata durante l'adozione: ${dst}`);
+        }
+        backup = backupOwnerConfigFile(home, dst);
+        if (backup === null || !readFileSync(backup).equals(previous)) {
+          throw new Error(`backup non verificato per ${dst}`);
+        }
+        renameSync(staged, dst);
+      }
+      registrare.push({ path: d.path, content, backup });
     } catch (error) {
       falliti.push({
         path: d.path,
-        why: `copiato, ma non rileggibile per il registro: ${(error as Error).message}`,
+        why: `${(error as Error).message}${backup === null ? '' : ` · backup: ${backup}`}`,
       });
-      continue;
+    } finally {
+      if (staging !== undefined) {
+        try {
+          rmSync(staging, { recursive: true, force: true });
+        } catch (error) {
+          falliti.push({ path: d.path, why: `pulizia di ${staging}: ${(error as Error).message}` });
+        }
+      }
     }
-    nota(d.path, d.status === 'missing' ? 'installato (mancava)' : 'adottato');
   }
 
-  // Una sola scrittura del registro, alla fine, e solo con cio' che e' stato
-  // davvero copiato *e* riletto.
-  if (registrare.length > 0) recordCopied(home, registrare);
+  // Only register bytes that were verified and published.
+  try {
+    recordCopied(home, registrare);
+  } catch (error) {
+    for (const r of registrare) {
+      falliti.push({
+        path: r.path,
+        why: `copiato, registro non aggiornato: ${(error as Error).message}${r.backup === null ? '' : ` · backup: ${r.backup}`}`,
+      });
+    }
+    return { copiati: [], falliti };
+  }
+  for (const r of registrare) {
+    nota(r.path, r.backup === null ? 'installato (mancava)' : `adottato · backup: ${r.backup}`);
+  }
   return { copiati: registrare.map((r) => r.path), falliti };
 }
 
@@ -346,7 +394,7 @@ export function rigaRiconciliazione(e: EsitoRiconciliazione): string | null {
     pezzi.push(
       `${String(e.adottabili.length)} da aggiornare, mai modificati da te: \`muffin adopt --tutto\``,
     );
-  for (const f of e.falliti) pezzi.push(`${f.path} non installato: ${f.why}`);
+  for (const f of e.falliti) pezzi.push(`${f.path} — ${f.why}`);
   return pezzi.length > 0 ? pezzi.join(' · ') : null;
 }
 
