@@ -1995,6 +1995,14 @@ function defaultsDriftCheck(
   d: DefaultDrift,
 ): void {
   const name = `default ${d.path}`;
+  if (d.pendingCopy !== undefined) {
+    warn(
+      name,
+      d.detail,
+      'La copia è già presente. Rivedi il piano con `muffin migrate` e completa la registrazione con `muffin migrate --apply`.',
+    );
+    return;
+  }
   switch (d.status) {
     case 'up-to-date':
     case 'owner-modified':

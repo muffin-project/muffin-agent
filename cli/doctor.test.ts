@@ -16,6 +16,7 @@ import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
 import { loadConfig, paths, saveConfig, writeSecret } from '../core/config/config.js';
+import { recordCopied, recordDefaultCopyIntent } from '../core/config/defaults-drift.js';
 import { muffinWorkspace, WORKSPACE_ENV } from '../core/config/workspace.js';
 import { type ControlServer, serveControlSocket } from '../core/gateway/control-socket.js';
 import { GatewayLock } from '../core/gateway/lock.js';
@@ -30,7 +31,7 @@ import { MEMORY_SCHEMA } from '../core/memory/schema.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
 import { sealOwnerBinding } from '../core/rot/owner.js';
-import { seal } from '../core/rot/verify.js';
+import { seal, sha256 } from '../core/rot/verify.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import type { StatoSuperficie } from '../core/surface/salute.js';
@@ -1452,6 +1453,36 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
     expect(c?.level).toBe('ok');
     expect(c?.remedy).toBeUndefined();
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('guides migration to register an already published default without writing', async ({
+    onTestFinished,
+  }) => {
+    const dir = home();
+    const checkout = mkdtempSync(join(tmpdir(), 'muffin-doctor-pending-copy-'));
+    onTestFinished(() => {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(checkout, { recursive: true, force: true });
+    });
+    const path = 'persona.md';
+    const previous = 'previous shipped default\n';
+    const proposed = 'next shipped default\n';
+    const installed = join(dir, path);
+    mkdirSync(join(checkout, 'defaults'));
+    writeFileSync(join(checkout, 'defaults', path), proposed);
+    writeFileSync(installed, previous);
+    recordCopied(dir, [{ path, content: Buffer.from(previous) }]);
+    recordDefaultCopyIntent(dir, { path, previous: sha256(previous), proposed: sha256(proposed) });
+    writeFileSync(installed, proposed);
+    const manifest = paths(dir).defaultsManifest;
+    const before = readFileSync(manifest);
+
+    const check = await checkWith(dir, `default ${path}`, { checkoutRoot: checkout });
+    expect(check?.level).toBe('warn');
+    expect(check?.detail).toContain('copia da registrare');
+    expect(check?.remedy).toContain('`muffin migrate --apply`');
+    expect(readFileSync(installed, 'utf8')).toBe(proposed);
+    expect(readFileSync(manifest)).toEqual(before);
   });
 
   it('with no checkout resolvable and no registry, degrades to one declared line instead of staying silently green', async () => {
