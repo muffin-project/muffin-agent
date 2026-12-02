@@ -18,6 +18,15 @@ import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
+// Vitest's JSON report omits runner-level unhandled errors. Record their
+// count independently so an unrelated flaky assertion cannot mask one.
+export default class LedgerRunReporter {
+  onTestRunEnd(_testModules, unhandledErrors) {
+    const report = process.env.MUFFIN_LEDGER_UNHANDLED_REPORT;
+    if (report) writeFileSync(report, `${unhandledErrors.length}\n`);
+  }
+}
+
 const rel = (file) => (file.startsWith('/') ? relative(process.cwd(), file) : file);
 
 /** Failed tests as `file :: full name`; a file that failed to load counts as one entry. */
@@ -47,14 +56,15 @@ const key = (f) => `${f.file} :: ${f.test}`;
 /** @returns {{flaky: object[], broken: object[]}} */
 export function classify(first, rerun) {
   const stillFailing = new Set(failures(rerun).map(key));
-  const ran = new Set();
+  const passed = new Set();
   for (const file of rerun?.testResults ?? [])
     for (const a of file.assertionResults ?? [])
-      ran.add(`${rel(file.name ?? '')} :: ${a.fullName}`);
+      if (a.status === 'passed')
+        passed.add(`${rel(file.name ?? '')} :: ${a.fullName ?? a.title ?? '(unnamed)'}`);
   const flaky = [];
   const broken = [];
   for (const f of failures(first)) {
-    if (stillFailing.has(key(f)) || !ran.has(key(f))) broken.push(f);
+    if (stillFailing.has(key(f)) || !passed.has(key(f))) broken.push(f);
     else flaky.push(f);
   }
   return { flaky, broken };
