@@ -30,7 +30,12 @@ import { buildEndpointsUrl, parseEndpointTags } from '../core/config/endpoints.j
 import { repairStaleRouting, tagsToEvidence } from '../core/config/model-resolve.js';
 import { providerFor } from '../core/config/providers.js';
 import { schemaVersionOf } from '../core/db/migrate.js';
-import { askRaw } from '../core/gateway/control-socket.js';
+import {
+  askRaw,
+  type GatewayBootReadback,
+  readGatewayBoot,
+} from '../core/gateway/control-socket.js';
+import { writeInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { readGateway } from '../core/gateway/lock.js';
 import {
   checkSupervisor,
@@ -213,7 +218,7 @@ export function arrivalsSummary(args: {
 }
 
 type UpdateStep = { name: string; done: boolean; detail: string };
-export type UpdateResult = { steps: UpdateStep[]; code: number };
+export type UpdateResult = { steps: UpdateStep[]; code: number; installedSha?: string };
 
 type SpawnResult = { status: number; stdout: string; stderr: string };
 type GitRunner = (args: string[], cwd: string) => SpawnResult;
@@ -843,12 +848,18 @@ export async function waitForGatewayPid(
   return pid;
 }
 
-export type RestartVerdict = { restarted: boolean; line: string };
+export type RestartVerdict = {
+  restarted: boolean;
+  line: string;
+  observedBoot?: GatewayBootReadback | null;
+};
 
 export type GatewayRestartOptions = {
   restart?: (argv: string[], timeoutMs: number) => SpawnResult;
   readGatewayPid?: () => number | null;
   readGatewaySocketPid?: (timeoutMs: number) => Promise<number | null>;
+  expectedSha?: string;
+  readGatewayBoot?: (timeoutMs: number) => Promise<GatewayBootReadback | null>;
   sleep?: (ms: number) => Promise<void>;
   verifyAttempts?: number;
   verifyIntervalMs?: number;
@@ -868,6 +879,10 @@ export async function restartSupervisedGateway(
       const status = (await askRaw(home, { verb: 'status' }, limit)) as { pid?: number } | null;
       return status?.pid ?? null;
     });
+  const readBoot = opts.readGatewayBoot ?? ((limit: number) => readGatewayBoot(home, limit));
+  const expectedSha = opts.expectedSha;
+  const expectedHome = expectedSha === undefined ? undefined : realishPath(home);
+  let observedBoot: GatewayBootReadback | null = null;
   const restart = opts.restart ?? ((args, limit) => run(args[0]!, args.slice(1), home, limit));
   process.stderr.write(`${printable}\n`);
   const pidBefore = readPid();
@@ -887,18 +902,53 @@ export async function restartSupervisedGateway(
     async () => {
       const claimed = readPid();
       if (claimed === null || claimed === pidBefore) return claimed;
-      const limit = Math.max(1, Math.min(intervalMs, pollDeadline - performance.now()));
-      return (await readSocketPid(limit)) === claimed ? claimed : null;
+      const limit = Math.min(intervalMs, pollDeadline - performance.now());
+      if (limit <= 0) return null;
+      if (expectedSha === undefined) {
+        return (await readSocketPid(limit)) === claimed ? claimed : null;
+      }
+      const boot = await readBoot(limit);
+      if (boot === null || boot.pid !== claimed || realishPath(boot.home) !== expectedHome) {
+        return null;
+      }
+      if (readPid() !== claimed) return null;
+      observedBoot = boot;
+      return boot.ready && boot.verifiedBuild && boot.codeSha === expectedSha ? claimed : null;
     },
     pidBefore,
     { attempts, intervalMs, deadline: pollDeadline, sleep: opts.sleep },
   );
-  return restartVerdict({
+  const commandDetail = (command.stderr || command.stdout).trim();
+  const verdict = restartVerdict({
     pidBefore,
     pidAfter,
     commandOk: command.status === 0,
-    commandDetail: (command.stderr || command.stdout).trim(),
+    commandDetail,
   });
+  if (expectedSha === undefined) return verdict;
+  return {
+    ...verdict,
+    observedBoot,
+    line: verdict.restarted
+      ? `${verdict.line}\nGateway pronto sulla build ${expectedSha}.`
+      : `Riavvio non confermato entro il tempo di attesa. ${unconfirmedBoot(expectedSha, observedBoot)}` +
+        ' Controlla con `muffin gateway status`.' +
+        (command.status === 0
+          ? ''
+          : `\n${commandDetail || 'Il supervisore ha segnalato un errore.'}`),
+  };
+}
+
+function unconfirmedBoot(expectedSha: string, boot: GatewayBootReadback | null): string {
+  const expected = `Build attesa ${expectedSha}.`;
+  if (boot === null)
+    return `${expected} Nessuna risposta dal nuovo gateway di questa installazione.`;
+  if (!boot.verifiedBuild || boot.codeSha === null) {
+    return `${expected} Il nuovo gateway non ha fornito una prova della propria build.`;
+  }
+  if (boot.codeSha !== expectedSha)
+    return `${expected} L’ultima risposta indicava la build ${boot.codeSha}.`;
+  return `${expected} Il gateway non ha ancora completato l’avvio.`;
 }
 
 /**
@@ -951,6 +1001,10 @@ export function restartVerdict(args: {
  * pending migration runs. Said once, every time an immediate restart did not
  * happen.
  */
+export type GatewayRestartOffer =
+  | { outcome: 'deferred' }
+  | { outcome: 'verified' | 'unconfirmed'; verdict: RestartVerdict };
+
 export async function offerGatewayRestart(
   home: string,
   opts: {
@@ -961,7 +1015,7 @@ export async function offerGatewayRestart(
     supervisorProbes?: Partial<SupervisorProbes>;
     gatewayRunning?: boolean;
   } & GatewayRestartOptions,
-): Promise<void> {
+): Promise<GatewayRestartOffer> {
   const promptFn = opts.promptFn ?? promptLine;
   const readGatewayPid = opts.readGatewayPid ?? (() => currentGatewayPid(home));
   const status = checkSupervisor(
@@ -987,23 +1041,23 @@ export async function offerGatewayRestart(
   if (!status.engaged) {
     process.stderr.write(`nessun gateway supervisionato: ${status.detail}\n  → ${status.remedy}\n`);
     carryOn();
-    return;
+    return { outcome: 'deferred' };
   }
 
   const command = restartCommand(opts.platform);
   const { printable } = command;
-  const doRestart = async (): Promise<void> => {
+  const doRestart = async (): Promise<GatewayRestartOffer> => {
     const verdict = await restartSupervisedGateway(home, command, {
       ...opts,
       readGatewayPid,
     });
     process.stderr.write(`${verdict.line}\n`);
-    if (!verdict.restarted) carryOn();
+    if (!verdict.restarted && opts.expectedSha === undefined) carryOn();
+    return { outcome: verdict.restarted ? 'verified' : 'unconfirmed', verdict };
   };
 
   if (opts.yes) {
-    await doRestart();
-    return;
+    return doRestart();
   }
 
   const answer = await promptFn(
@@ -1012,14 +1066,14 @@ export async function offerGatewayRestart(
   if (answer === undefined) {
     process.stderr.write(`\nPer far girare il codice nuovo ora:\n  ${printable}\n`);
     carryOn();
-    return;
+    return { outcome: 'deferred' };
   }
   if (answer !== '' && !/^(y(es)?|s(i|ì)?)$/i.test(answer)) {
     process.stderr.write(`Va bene. Quando vuoi:\n  ${printable}\n`);
     carryOn();
-    return;
+    return { outcome: 'deferred' };
   }
-  await doRestart();
+  return doRestart();
 }
 
 function rollback(
@@ -1092,7 +1146,7 @@ function rollback(
         ? ` — launcher: ${owned.join(', ')}`
         : ' — nessun launcher trovato da flippare'),
   );
-  return { steps, code: 0 };
+  return { steps, code: 0, installedSha: previous.sha };
 }
 
 /**
@@ -1196,7 +1250,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   if (behind === 0) {
     step('aggiornamento', `già aggiornato: nessun commit di distanza da origin/${channel}`);
     lag();
-    return { steps, code: 0 };
+    return { steps, code: 0, installedSha: baseline.marker.sha };
   }
 
   const releaseDir = join(releasesDir(checkoutRoot), newShort);
@@ -1245,6 +1299,28 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     step(
       'smoke test',
       `\`node dist/cli/main.js --help\` non è uscito 0 nella release nuova — release cancellata, niente toccato.\n${tail(smokeRes.stderr || smokeRes.stdout)}`,
+      false,
+    );
+    return { steps, code: 1 };
+  }
+  const builtHead = gitRunner(['rev-parse', 'HEAD'], releaseDir);
+  const tracked = gitRunner(['status', '--porcelain', '--untracked-files=no'], releaseDir);
+  try {
+    if (
+      builtHead.status !== 0 ||
+      builtHead.stdout.trim() !== newSha ||
+      tracked.status !== 0 ||
+      tracked.stdout.trim() !== ''
+    ) {
+      throw new Error('il sorgente compilato non corrisponde al commit richiesto');
+    }
+    writeInstalledBuildSha(dirname(dirname(entry)), newSha);
+  } catch (error) {
+    gitRunner(['worktree', 'remove', '--force', releaseDir], checkoutRoot);
+    rmSync(releaseDir, { recursive: true, force: true });
+    step(
+      'smoke test',
+      `Non riesco a verificare la build candidata. ${(error as Error).message}`,
       false,
     );
     return { steps, code: 1 };
@@ -1371,7 +1447,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     step('dopo', riga);
   }
 
-  return { steps, code: 0 };
+  return { steps, code: 0, installedSha: newSha };
 }
 
 export const UPDATE_USAGE = `uso:
@@ -1491,6 +1567,11 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
 
   if (result.code !== 0 || values['dry-run']) return result.code;
 
-  await offerGatewayRestart(home, { yes: values.yes ?? false, platform: process.platform });
-  return 0;
+  if (result.installedSha === undefined) return 1;
+  const restart = await offerGatewayRestart(home, {
+    yes: values.yes ?? false,
+    platform: process.platform,
+    expectedSha: result.installedSha,
+  });
+  return restart.outcome === 'unconfirmed' ? 1 : 0;
 }

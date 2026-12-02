@@ -15,6 +15,8 @@ import { dirname, join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
+import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-socket.js';
+import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
   arrivalsSummary,
@@ -28,6 +30,7 @@ import {
   noteDopoLoSwing,
   offerGatewayRestart,
   repairRoutingStep,
+  restartSupervisedGateway,
   restartVerdict,
   run,
   runningInContainerImage,
@@ -49,6 +52,12 @@ type FakeResult = { status: number; stdout: string; stderr: string };
 type FakeGit = (args: string[], cwd: string) => FakeResult;
 
 const ok = (): FakeResult => ({ status: 0, stdout: '', stderr: '' });
+const compiled = (releaseDir: string): FakeResult => {
+  const entry = join(releaseDir, 'dist', 'cli', 'main.js');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, '// compiled fixture\n');
+  return ok();
+};
 const fail =
   (stderr: string): (() => FakeResult) =>
   () => ({ status: 1, stdout: '', stderr });
@@ -240,7 +249,7 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -266,6 +275,9 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
       entry: string;
     };
     expect(current.entry).toBe(join(releaseDir, 'dist', 'cli', 'main.js'));
+    expect(result.installedSha).toBe(current.sha);
+    expect(readInstalledBuildSha(dirname(current.entry))).toBe(current.sha);
+    expect(readInstalledBuildSha(dirname(entry0))).toBeNull();
     const previous = JSON.parse(
       readFileSync(join(f.installed, '.releases', 'previous'), 'utf8'),
     ) as { sha: string; entry: string };
@@ -292,7 +304,7 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 3,
     });
@@ -381,7 +393,7 @@ describe("runUpdate — le note dopo lo swing arrivano davvero in fondo all'upda
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -430,7 +442,7 @@ describe('runUpdate — failures never touch the running tree', () => {
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: fail('Error: Cannot find module'),
     });
 
@@ -438,6 +450,28 @@ describe('runUpdate — failures never touch the running tree', () => {
     expect(result.steps.find((s) => s.name === 'smoke test')?.done).toBe(false);
     expect(releaseDirNames(f.installed)).toEqual([]);
     expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+  });
+
+  it('refuses to stamp and activate a build whose tracked inputs changed', () => {
+    const f = makeFixture();
+    pushNewVersion(f, 'v2');
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const result = runUpdate({
+      moduleDir: f.installed,
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      npmCi: (releaseDir) => {
+        writeFileSync(join(releaseDir, 'version.txt'), 'other compiled input\n');
+        return compiled(releaseDir);
+      },
+      smokeTest: ok,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.installedSha).toBeUndefined();
+    expect(result.steps.find((s) => s.name === 'smoke test')?.detail).toContain('non corrisponde');
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+    expect(releaseDirNames(f.installed)).toEqual([]);
   });
 
   it('stops honestly, with the auth remedy, when git fetch fails — and touches nothing', () => {
@@ -505,7 +539,7 @@ describe('runUpdate — release pruning across cycles', () => {
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
@@ -556,7 +590,7 @@ describe('runUpdate --rollback', () => {
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
@@ -586,7 +620,7 @@ describe('runUpdate --rollback', () => {
         moduleDir: f.installed,
         home,
         bindirs: [bindir],
-        npmCi: ok,
+        npmCi: compiled,
         smokeTest: ok,
         readNewSchemaVersion: () => 1,
       }).code,
@@ -708,7 +742,7 @@ describe('restartVerdict — three outcomes, three sentences', () => {
 });
 
 describe('offerGatewayRestart', () => {
-  function captureErr(fn: () => Promise<void>): Promise<string> {
+  function captureErr(fn: () => Promise<unknown>): Promise<string> {
     let out = '';
     const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
       out += String(chunk);
@@ -904,6 +938,99 @@ describe('offerGatewayRestart', () => {
   });
 });
 
+describe('update gateway readback', () => {
+  const expectedSha = 'a'.repeat(40);
+  const otherSha = 'b'.repeat(40);
+  const request = { printable: 'fixture supervisor', argv: ['fixture'], timeoutMs: 2000 };
+
+  it('waits for the claimed gateway to become ready on the exact built release through the socket', async () => {
+    const home = dir('muffin-update-readback-');
+    let claimed = 1111;
+    let readbacks = 0;
+    const socket = await serveControlSocket(home, (verb) => {
+      if (verb !== 'identify') return { pid: 0 };
+      return {
+        protocol: CONTROL_PROTOCOL,
+        pid: claimed,
+        home,
+        codeSha: expectedSha,
+        verifiedBuild: true,
+        ready: ++readbacks >= 2,
+      };
+    });
+    try {
+      const verdict = await restartSupervisedGateway(home, request, {
+        expectedSha,
+        restart: () => {
+          claimed = 2222;
+          return ok();
+        },
+        readGatewayPid: () => claimed,
+        verifyAttempts: 2,
+        sleep: async () => {},
+      });
+      expect(readbacks).toBe(2);
+      expect(verdict.restarted).toBe(true);
+      expect(verdict.observedBoot).toMatchObject({ pid: 2222, codeSha: expectedSha, ready: true });
+      expect(verdict.line).toContain(`Gateway pronto sulla build ${expectedSha}`);
+    } finally {
+      await socket.close();
+    }
+  });
+
+  it.each([
+    ['wrong release', { codeSha: otherSha }, `ultima risposta indicava la build ${otherSha}`],
+    ['no build proof', { verifiedBuild: false }, 'non ha fornito una prova'],
+    ['still starting', { ready: false }, 'non ha ancora completato l’avvio'],
+    ['different home', { home: '/different/home' }, 'Nessuna risposta dal nuovo gateway'],
+    ['old socket process', { pid: 1111 }, 'Nessuna risposta dal nuovo gateway'],
+  ] as const)('reports an unconfirmed restart for %s', async (_label, fields, detail) => {
+    const home = dir('muffin-update-readback-');
+    let claimed = 1111;
+    const result = await restartSupervisedGateway(home, request, {
+      expectedSha,
+      restart: () => {
+        claimed = 2222;
+        return ok();
+      },
+      readGatewayPid: () => claimed,
+      readGatewayBoot: async () => ({
+        home,
+        pid: 2222,
+        codeSha: expectedSha,
+        ready: true,
+        verifiedBuild: true,
+        ...fields,
+      }),
+      verifyAttempts: 1,
+      sleep: async () => {},
+    });
+    expect(result.restarted).toBe(false);
+    expect(result.line).toContain(detail);
+    expect(result.line).not.toContain('Gateway pronto');
+  });
+
+  it('keeps the supervisor failure when the new process does not answer by the deadline', async () => {
+    const home = dir('muffin-update-readback-');
+    let claimed = 1111;
+    const result = await restartSupervisedGateway(home, request, {
+      expectedSha,
+      restart: () => {
+        claimed = 2222;
+        return fail('fixture supervisor failed')();
+      },
+      readGatewayPid: () => claimed,
+      readGatewayBoot: async () => null,
+      verifyAttempts: 1,
+      sleep: async () => {},
+    });
+    expect(result.restarted).toBe(false);
+    expect(result.observedBoot).toBeNull();
+    expect(result.line).toContain('Nessuna risposta');
+    expect(result.line).toContain('fixture supervisor failed');
+  });
+});
+
 describe('cmdUpdate — argument parsing', () => {
   it('returns 78 on an unrecognized flag, before touching anything', async () => {
     const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -1042,7 +1169,7 @@ function fakeDeps(): Parameters<typeof runUpdate>[0] {
     moduleDir: f.installed,
     home: dir('muffin-update-ux-'),
     bindirs: [bindir],
-    npmCi: ok,
+    npmCi: compiled,
     smokeTest: ok,
     readNewSchemaVersion: () => 1,
   };
@@ -1120,7 +1247,7 @@ describe('le release non si annidano', () => {
       moduleDir: f.installed,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -1135,7 +1262,7 @@ describe('le release non si annidano', () => {
       moduleDir: dentroLaPrima,
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -1157,7 +1284,7 @@ describe('le release non si annidano', () => {
     const deps = {
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
@@ -1398,7 +1525,7 @@ describe("runUpdate — l'elenco di cosa è arrivato", () => {
       moduleDir: f.installed,
       home: dir('muffin-novita-home-'),
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -1425,7 +1552,7 @@ describe("runUpdate — l'elenco di cosa è arrivato", () => {
       moduleDir: f.installed,
       home: dir('muffin-novita-home-'),
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
       git: senzaLog,

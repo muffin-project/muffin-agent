@@ -15,6 +15,7 @@ import { delimiter, dirname, join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, paths } from '../core/config/config.js';
+import { readGatewayBoot } from '../core/gateway/control-socket.js';
 import { GatewayLock, readGateway, STALE_AFTER_MS } from '../core/gateway/lock.js';
 import { describeSupervision } from '../core/gateway/notify.js';
 import { LAUNCHD_LABEL, STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
@@ -432,6 +433,13 @@ describe("cmdGatewayRun's own assembly", () => {
       } finally {
         db.close();
       }
+
+      expect(await readGatewayBoot(dir, 500)).toMatchObject({
+        home: dir,
+        pid: process.pid,
+        ready: true,
+        verifiedBuild: false,
+      });
 
       signals.emit('SIGTERM');
       await done;

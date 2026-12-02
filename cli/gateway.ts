@@ -26,6 +26,7 @@ import {
 } from '../core/gateway/control-socket.js';
 import type { ExecutionQuery } from '../core/gateway/forward.js';
 import { ForwardHost } from '../core/gateway/forward.js';
+import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { type GatewayInfo, GatewayLock, readGateway } from '../core/gateway/lock.js';
 import { createNotifier, describeSupervision } from '../core/gateway/notify.js';
 import {
@@ -1219,6 +1220,9 @@ export async function cmdGatewayRun(
   let stopNotices: (() => void) | null = null;
   let controlSocket: ControlServer | undefined;
   const avviatoAlle = new Date().toISOString();
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const installedShaAtBoot = readInstalledBuildSha(moduleDir);
+  const codeShaAtBoot = installedShaAtBoot ?? describeBuild(moduleDir)?.sha ?? null;
   const envTickMs = tickMsFromEnv(process.env['MUFFIN_GATEWAY_TICK_MS']);
   const gateway = new Gateway({
     ...(envTickMs === undefined ? {} : { tickMs: envTickMs }),
@@ -1292,8 +1296,10 @@ export async function cmdGatewayRun(
             protocol: CONTROL_PROTOCOL,
             pid: process.pid,
             home,
-            codeSha: describeBuild(dirname(fileURLToPath(import.meta.url)))?.sha ?? null,
+            codeSha: codeShaAtBoot,
             startedAt: avviatoAlle,
+            ready: gateway.isServing() && lock.isCurrentClaim(),
+            verifiedBuild: installedShaAtBoot !== null,
           };
         }
         if (verb === 'superfici') {

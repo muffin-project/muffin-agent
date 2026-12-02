@@ -180,7 +180,12 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
       moduleDir: installed,
       home,
       bindirs: [bindir],
-      npmCi: () => ({ status: 0, stdout: '', stderr: '' }),
+      npmCi: (releaseDir) => {
+        const entry = join(releaseDir, 'dist', 'cli', 'main.js');
+        mkdirSync(dirname(entry), { recursive: true });
+        writeFileSync(entry, '// v2 fixture\n');
+        return { status: 0, stdout: '', stderr: '' };
+      },
       smokeTest: () => ({ status: 0, stdout: '', stderr: '' }),
       readNewSchemaVersion: () => 1,
     });
