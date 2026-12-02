@@ -48,6 +48,8 @@ import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
+import { restrictUpdateSubmissionToCurrentOwner } from '../core/maintenance/update-owner.js';
+import type { SubmitUpdate } from '../core/maintenance/update-requests.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
   discordOwner,
@@ -145,6 +147,7 @@ type PortConnectContext = {
   readonly sealedOwner: SealedOwner;
   readonly gatewayAtBoot: { pid: number } | null;
   readonly onWork: (() => void) | undefined;
+  readonly submitUpdate: SubmitUpdate | undefined;
   /** Le righe d'avvio, per la porta che deve dire perché **non** parte. */
   readonly lines: string[];
   /** La ModelLane dell'execution owner — da `connectSurfaces`, mai ricostruita qui dentro. */
@@ -892,6 +895,7 @@ export function connectSurfaces(
    * serve», che e' il caso del gateway stesso e di `observe`.
    */
   gatewayServes?: () => { pid: number } | null,
+  submitUpdate?: SubmitUpdate,
 ): {
   lines: string[];
   /**
@@ -940,6 +944,10 @@ export function connectSurfaces(
    * ripete con il rimedio; qui basta che non sia silenzioso.
    */
   const sealedOwner = loadSealedOwner(home);
+  const submitOwnerUpdate =
+    submitUpdate === undefined
+      ? undefined
+      : restrictUpdateSubmissionToCurrentOwner(home, submitUpdate);
   if (sealedOwner.note !== undefined) log(`root of trust: ${sealedOwner.note}`);
   /**
    * I poller che il cancello governa — uno per superficie che ne ha uno.
@@ -1018,6 +1026,7 @@ export function connectSurfaces(
         sealedOwner,
         gatewayAtBoot,
         onWork,
+        submitUpdate: submitOwnerUpdate,
         lines,
         lane,
         telegramDelivery,
@@ -1371,6 +1380,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
+    submitUpdate: ctx.submitUpdate,
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
@@ -1626,6 +1636,7 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     lane,
     inbox,
     api,
+    submitUpdate: ctx.submitUpdate,
     vault: discordVault(runtime, vaultRoot),
     salute,
     config: {

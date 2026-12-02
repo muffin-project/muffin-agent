@@ -13,6 +13,7 @@ import type { LoopDeps } from '../../agent/loop.js';
 import { makeWaitTool } from '../../agent/tools/wait.js';
 import type { Provider } from '../../agent/providers/types.js';
 import { CONSERVATIVE } from '../../agent/profiles/profile.js';
+import { type SubmitUpdate, UpdateRequestStore } from '../../core/maintenance/update-requests.js';
 import { SessionStore } from '../../core/session/store.js';
 import { TurnStore, type DeliveryState } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
@@ -121,7 +122,7 @@ describe('who is speaking', () => {
   });
 });
 
-function harness(over: { attachment?: { filename: string; content: string }; outline?: string; suspend?: boolean; inPausa?: boolean } = {}) {
+function harness(over: { attachment?: { filename: string; content: string }; outline?: string; suspend?: boolean; inPausa?: boolean; submitUpdate?: SubmitUpdate } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-discord-connector-'));
   const sent: { channelId: string; text: string }[] = [];
   const delivered: [string, DeliveryState][] = [];
@@ -180,6 +181,7 @@ function harness(over: { attachment?: { filename: string; content: string }; out
     lane: new ModelLane(),
     inbox: new DiscordInbox(new DatabaseCtor(':memory:')),
     api,
+    submitUpdate: over.submitUpdate,
     config: { token: 't', ownerUserId: OWNER },
     ...(over.inPausa === undefined ? {} : { pausa: { attiva: () => over.inPausa === true, metti: () => {}, togli: () => {} } }),
     vault: {
@@ -199,6 +201,34 @@ async function deliver(h: ReturnType<typeof harness>, messages: DiscordMessage[]
   for (const m of messages) inbox.accept(m.id, m, new Date().toISOString());
   await (h.connector as unknown as { drain: () => Promise<void> }).drain();
 }
+
+it('routes only the paired owner authored Discord DM update through one durable request', async () => {
+  const db = new DatabaseCtor(':memory:');
+  try {
+    const updates = new UpdateRequestStore(db);
+    const h = harness({ submitUpdate: (origin, channel) => updates.submit(origin, channel) });
+    const message = {
+      id: '60', channel_id: '42', channel_type: 1, author: { id: OWNER }, content: '/update main',
+    };
+    await deliver(h, [
+      { ...message, id: '61', author: { id: '9' } },
+      { ...message, id: '62', message_snapshots: [{}] },
+      { ...message, id: '63', channel_type: 3 },
+      { ...message, id: '64', content: '/update' },
+    ]);
+    expect(updates.active()).toBeNull();
+    expect(h.sent.some((item) => item.text.includes('Scegli quale versione'))).toBe(true);
+    const before = h.calls.length;
+    await deliver(h, [message, message]);
+    expect(h.calls).toHaveLength(before);
+    expect(h.sent.filter((item) => item.text.includes('registrato la richiesta'))).toHaveLength(1);
+    expect(updates.active()).toMatchObject({
+      channel: 'main', origin: { surface: 'discord', directAddress: '42', ownerId: OWNER },
+    });
+  } finally {
+    db.close();
+  }
+});
 
 describe('handling a DM end to end', () => {
   it('answers and records the delivery on the turn', async () => {

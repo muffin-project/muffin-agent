@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import type { z } from 'zod';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import { type SubmitUpdate, updateCommandReply } from '../../core/maintenance/update-requests.js';
 import type { ModelLane } from '../../core/turns/model-lane.js';
 import type { SessionStore } from '../../core/session/store.js';
 import type { TrustTier } from '../../core/policy/types.js';
@@ -71,7 +72,8 @@ const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
  * nothing, for a connector whose own scope note above already says "a second
  * real surface, not a second chat platform's full feature set". Left
  * unbuilt on purpose (docs/decisions/0062-*.md) rather than reaching `/config`
- * here through some smaller, divergent path.
+ * here through some smaller, divergent path. A configured update worker can
+ * accept one exact maintenance command independently of those controls.
  */
 
 export type DiscordConfig = {
@@ -99,6 +101,7 @@ export type ConnectorDeps = {
   sessions: SessionStore;
   inbox: DiscordInbox;
   api: DiscordApi;
+  submitUpdate?: SubmitUpdate | undefined;
   /** Where attachments land. Absent means the connector still answers, and says plainly that it cannot keep files. */
   vault?: {
     root: string;
@@ -148,6 +151,7 @@ export type Incoming = {
   messageId: string;
   channelId: string;
   text: string;
+  authoredUpdateText?: string;
   /** Who sent it. `''` when Discord did not say (never a real snowflake). */
   fromId: string;
   /**
@@ -191,6 +195,14 @@ export function parseMessage(raw: DiscordMessage): Incoming | null {
   const text = raw.content ?? '';
   const attachment = raw.attachments?.[0];
   if (text.trim() === '' && attachment === undefined) return null;
+  const authoredUpdateText =
+    /^\/update(?:\s|$)/i.test(text.trim()) &&
+    attachment === undefined &&
+    raw.message_reference === undefined &&
+    raw.message_snapshots === undefined &&
+    raw.webhook_id === undefined
+      ? text
+      : undefined;
 
   return {
     messageId: raw.id,
@@ -198,6 +210,7 @@ export function parseMessage(raw: DiscordMessage): Incoming | null {
     text,
     fromId: raw.author.id,
     direct,
+    ...(authoredUpdateText === undefined ? {} : { authoredUpdateText }),
     ...(attachment ? { attachment } : {}),
   };
 }
@@ -283,8 +296,8 @@ export class DiscordConnector {
    * porta: un registro senza prefisso fonderebbe il turno Telegram e quello
    * Discord dell'owner in una corsia sola (§4 invariante 5).
    *
-   * Oggi nessun comando Discord la legge (`ingress.commands: false`, fetta
-   * 17); esiste perche' lo stadio `work` chiede un `AbortSignal` alla porta e
+   * Il comando opzionale di manutenzione non la legge. Esiste perche' lo
+   * stadio `work` chiede un `AbortSignal` alla porta e
    * un segnale finto sarebbe una leva che non ferma niente.
    */
   private readonly corsie = new LaneRegistry();
@@ -293,7 +306,7 @@ export class DiscordConnector {
   private readonly avvisi = new QueueNotices();
 
   constructor(private readonly deps: ConnectorDeps) {
-    this.port = discordPort(deps.api, deps.config.ownerUserId);
+    this.port = discordPort(deps.api, deps.config.ownerUserId, deps.submitUpdate !== undefined);
   }
 
   /**
@@ -661,8 +674,8 @@ export class DiscordConnector {
    *
    * Gli stadi che questa porta non ha sono `undefined`, non finti: il router
    * salta uno stadio il cui gancio manca, e un gancio che risponde sempre «no»
-   * direbbe la stessa cosa nascondendola. `command` manca perche'
-   * `ingress.commands` e' `false` (fetta 17); `remember` manca perche'
+   * direbbe la stessa cosa nascondendola. `command` esiste solo con un
+   * servizio di manutenzione configurato. `remember` manca perche'
    * `opensATurn` non ha un ramo che possa rifiutare.
    */
   private ganci(stored: StoredMessage, incoming: Incoming): IngressHooks & RecoverHooks {
@@ -677,6 +690,29 @@ export class DiscordConnector {
       // apre un turno. Non c'e' un ramo di gruppo da provare, ed e' per questo
       // che `gate` e `remember` sono divergenze ammesse e non buchi.
       opensATurn: () => true,
+      ...(this.deps.submitUpdate === undefined
+        ? {}
+        : {
+            command: async (ctx) => {
+              const { authoredUpdateText } = incoming;
+              if (authoredUpdateText === undefined || this.deps.submitUpdate === undefined)
+                return false;
+              const reply = updateCommandReply(
+                authoredUpdateText,
+                {
+                  surface: 'discord',
+                  principal: ctx.identity.principal,
+                  eventId: incoming.messageId,
+                  directAddress: incoming.channelId,
+                  authored: true,
+                },
+                this.deps.submitUpdate,
+              );
+              if (reply === null) return false;
+              await this.dilloA(incoming, reply);
+              return true;
+            },
+          }),
       laneState: (): LaneState => ({
         inPausa: this.deps.pausa?.attiva() === true,
         vivo: this.corsie.isLive(this.corsia(incoming.channelId)),

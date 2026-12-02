@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Controlli, Verbosity } from '../agent/comandi.js';
@@ -25,6 +26,11 @@ import {
   resolveExecutionOwner,
 } from '../core/gateway/ownership.js';
 import { TICK_MS } from '../core/gateway/service.js';
+import {
+  parseUpdateCommand,
+  type SubmitUpdate,
+  updateCommandReply,
+} from '../core/maintenance/update-requests.js';
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
 import { levaDelega } from '../core/runtime/delega.js';
@@ -451,6 +457,7 @@ export async function runRepl(
      * `process.stdin` in a test process has no such ending.
      */
     stdin?: NodeJS.ReadableStream;
+    submitUpdate?: SubmitUpdate;
   } = {},
 ): Promise<number> {
   // Sopra `buildRuntime` e sopra `connectSurfaces`, non accanto agli altri
@@ -1045,6 +1052,22 @@ export async function runRepl(
       }
       const line = esito.testo.trim();
       if (line === '') continue;
+
+      if (opts.submitUpdate !== undefined && parseUpdateCommand(line) !== null) {
+        const reply = updateCommandReply(
+          line,
+          {
+            surface: 'cli',
+            principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+            eventId: randomUUID(),
+          },
+          opts.submitUpdate,
+        );
+        if (reply !== null) {
+          status.line(reply);
+          continue;
+        }
+      }
 
       if (sembraComando(line)) {
         // Un posto solo per tutte le superfici (`agent/comandi.ts`): qui resta
