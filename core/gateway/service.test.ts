@@ -670,4 +670,30 @@ describe('ADR-0106 slice 1 — re-acquire, and the message', () => {
     expect(after.exited_at).toBe(h.now().toISOString());
     expect(after.exit_reason).toBe('SIGTERM');
   });
+
+  it.each(['markDraining', 'close', 'completeDrain'] as const)(
+    'settles serve without a clean departure when %s fails',
+    async (stage) => {
+      const failure = new Error(`synthetic ${stage} failure`);
+      const h = harness({
+        close: async () => {
+          if (stage === 'close') throw failure;
+        },
+      });
+      if (stage !== 'close') {
+        vi.spyOn(h.lock, stage).mockImplementation(() => {
+          throw failure;
+        });
+      }
+      const served = h.gateway.serve();
+      await h.gateway.drain('SIGTERM');
+
+      expect(await served).toBe(1);
+      expect(h.closed()).toBe(1);
+      expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+      expect(h.logs.join('\n')).toContain(failure.message);
+      expect(rowOf(h.db)).toMatchObject({ pid: 4242, exited_at: null, exit_reason: null });
+      h.db.close();
+    },
+  );
 });

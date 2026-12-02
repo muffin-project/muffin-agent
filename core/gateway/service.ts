@@ -156,7 +156,7 @@ export type GatewayDeps = {
   /** Read for the idle status line only — the scheduler owns the firing. */
   jobs: Pick<JobStore, 'list'>;
   /**
-   * Teardown, in the caller's order: surfaces before the runtime under them.
+   * Await surface teardown. Keep the claim's database open until `serve` ends.
    *
    * `remainingMs` is what is left of `drainBudgetMs` after the busy-wait below
    * has already spent some of it — not a second budget for the caller to
@@ -343,12 +343,39 @@ export class Gateway {
     this.tickTimer = null;
     // The watchdog timer deliberately survives this line — see its declaration.
 
-    // Before the wait and before release. One short fenced update: a token
-    // past the horizon that is still ours records drain, and a token that is
-    // no longer ours changes 0 rows. `heldBy` is not consulted. `taken_at`
-    // stays. Commit is this statement; the wait below does not hold it.
-    this.deps.lock.markDraining();
+    try {
+      let markFailed = false;
+      try {
+        // A short fenced write, outside the async wait. `taken_at` stays.
+        this.deps.lock.markDraining();
+      } catch (error) {
+        // A failed status write must not skip closing the connectors.
+        markFailed = true;
+        this.reportDrainFailure(error);
+      }
+      await this.closeAfterWork(reason);
+      // The CLI keeps the DB open through this final write. An earlier holder
+      // can only finish its own row; a failed teardown leaves no clean exit.
+      if (!markFailed) this.deps.lock.completeDrain(this.pid, this.now().toISOString(), reason);
+    } catch (error) {
+      this.reportDrainFailure(error);
+    } finally {
+      if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+      this.watchdogTimer = null;
+      // `tick` and signal handlers call drain without awaiting it; settle
+      // `serve` even on failure so it can remove listeners and close the DB.
+      this.stopped?.();
+    }
+  }
 
+  private reportDrainFailure(error: unknown): void {
+    this.exitCode = 1;
+    this.deps.log(
+      `gateway: arresto incompleto — ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+
+  private async closeAfterWork(reason: string): Promise<void> {
     this.deps.notify.stopping(STATUS.draining);
     this.deps.log(
       `gateway: ${reason} — drenaggio, nessun turno nuovo` +
@@ -376,19 +403,7 @@ export class Gateway {
     // busy-wait above may already have spent most or all of it, and `close`'s
     // own wait (a connector's in-flight request, `cli/gateway.ts`) has to fit
     // in what remains for the "fino a Xs" line above to stay true.
-    try {
-      await this.deps.close(Math.max(0, deadline - Date.now()));
-    } finally {
-      if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-      this.watchdogTimer = null;
-    }
-    // The CLI keeps the DB open through this final write, then closes it
-    // when `serve()` returns. An earlier holder can only finish its own row.
-    this.deps.lock.completeDrain(this.pid, this.now().toISOString(), reason);
-    // Every way out ends here, not only a signal: a claim taken over from under
-    // us also has to end `serve`, or the process stays up with no timers,
-    // scheduling nothing and reporting nothing.
-    this.stopped?.();
+    await this.deps.close(Math.max(0, deadline - Date.now()));
   }
 
   /**
