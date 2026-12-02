@@ -87,9 +87,10 @@ resta all'owner (ADR-0015).
 
 *Com'è fatto (F10).* Capability `outward.publish` (riga `outward`: `ask` all'owner, mai a
 un principal `system`: `forbiddenForSystem` la copre con `outward.*`). La card mostra
-`resource` = l'oggetto esatto che `approvalObject` del tool costruisce — repo, branch,
-HEAD, commit, diffstat, titolo e testo della PR — e **il sì è legato a quella stringa**
-(`approvalScope`): se il repo cambia fra la domanda e la ripresa, non pubblica. Gira
+`resource` = l'oggetto esatto che il tool prepara insieme allo scope — repo, branch,
+HEAD, commit base, conteggio dei commit, diffstat, titolo e testo della PR. Il sì è
+legato allo stesso snapshot anche con risposta immediata o delega attiva. Prima del
+push il tool verifica il commit base con GitHub e spinge lo SHA approvato. Gira
 sull'host con le credenziali che l'owner ha già (`git` + credential helper, `gh auth`),
 mai nella sandbox e mai nel contesto; se `gh` non è collegato dice di fare `gh auth
 login`. Rifiutato a codice: nessun `--force`/`+refspec`/cancellazione/tag/`--mirror`;
@@ -98,9 +99,12 @@ della PR; un remote che non sia l'unico `origin` su github.com; **la config loca
 repo con qualunque chiave fuori da un elenco chiuso** (`core.hooksPath`,
 `credential.helper`, `url.*.insteadOf`, `core.sshCommand`, `http.*`…: un comando in
 sandbox ha scritto nel progetto, e quelle chiavi sarebbero codice o rete sull'host con le
-credenziali); Git LFS; un branch che cambia file dal nome di segreto (`.env`, chiavi,
-certificati: lo stesso elenco di D-2). Hook disattivati e `--no-verify`. Dopo `gh pr
-create` la PR si **rilegge da GitHub** (branch e base devono coincidere) e si riporta
+credenziali); Git LFS rilevato negli attributi alla radice o in `info/attributes`;
+file dal nome di segreto in qualsiasi commit uscente (`.env`, chiavi, certificati:
+lo stesso elenco di D-2). Gli attributi si leggono con un limite e solo da file
+regolari. Hook disattivati e `--no-verify`. Dopo `gh pr
+create` la PR si **rilegge da GitHub** (branch, SHA del branch e nome del base devono
+coincidere) e si riporta
 quello, non l'output del comando. Il grant è `muffin progetto aggiungi <dir> --scrittura
 --git publish`. Residuo: i commit del branch sono visibili a chi ha accesso al repo — la
 card mostra il diffstat, non ogni riga; il controllo sui nomi dei segreti non vede un

@@ -59,16 +59,27 @@ const args = (repo: string, extra: Record<string, unknown> = {}) => ({
 
 type Call = { file: string; args: string[] };
 function fakeRunner(
+  repo: string,
   over: Partial<Record<string, { code: number; stdout?: string; stderr?: string }>> = {},
 ) {
   const calls: Call[] = [];
   const runner: PublishRunner = async (file, a) => {
     calls.push({ file, args: a });
     const key =
-      file === 'git' ? 'push' : a[0] === 'auth' ? 'gh auth' : `gh ${a[0]} ${a[1] ?? ''}`.trim();
+      file === 'git'
+        ? a[0] === 'ls-remote'
+          ? 'ls-remote'
+          : 'push'
+        : a[0] === 'auth'
+          ? 'gh auth'
+          : `gh ${a[0]} ${a[1] ?? ''}`.trim();
     const o = over[key];
     if (o) return { code: o.code, stdout: o.stdout ?? '', stderr: o.stderr ?? '' };
     if (key === 'gh auth') return { code: 0, stdout: '', stderr: '' };
+    if (key === 'ls-remote') {
+      const base = git(repo, 'rev-parse', 'refs/remotes/origin/main');
+      return { code: 0, stdout: `${base}\trefs/heads/main\n`, stderr: '' };
+    }
     if (key === 'gh pr list') return { code: 0, stdout: '\n', stderr: '' };
     if (key === 'push') return { code: 0, stdout: '', stderr: '' };
     if (key === 'gh pr create') {
@@ -80,6 +91,7 @@ function fakeRunner(
         stdout: JSON.stringify({
           url: 'https://github.com/owner/repo/pull/7',
           headRefName: 'feat/x',
+          headRefOid: git(repo, 'rev-parse', 'HEAD'),
           baseRefName: 'main',
           state: 'OPEN',
           isDraft: true,
@@ -90,6 +102,10 @@ function fakeRunner(
     return { code: 1, stdout: '', stderr: `unexpected ${key}` };
   };
   return { calls, runner };
+}
+
+function approvedContext(repo: string, registry: ProjectRegistry) {
+  return toolContext({ approvedScope: planPublish(registry, args(repo)).scope });
 }
 
 describe('git_publish: cosa si pubblica, e cosa mai', () => {
@@ -180,6 +196,30 @@ describe('git_publish: cosa si pubblica, e cosa mai', () => {
     expect(() => planPublish(w.registry, args(w.repo))).toThrow(/secrets/);
   });
 
+  it('refuses synthetic sensitive filenames anywhere in the outgoing history', () => {
+    const w = world();
+    const filename = 'unicode-é/.env';
+    mkdirSync(join(w.repo, 'unicode-é'));
+    writeFileSync(join(w.repo, filename), 'synthetic fixture only\n');
+    git(w.repo, 'add', '-f', filename);
+    git(w.repo, 'commit', '-q', '-m', 'add fixture');
+    git(w.repo, 'rm', filename);
+    git(w.repo, 'commit', '-q', '-m', 'remove fixture');
+    expect(() => planPublish(w.registry, args(w.repo))).toThrow(/secrets/);
+  });
+
+  it('refuses attribute metadata that is not a regular file', () => {
+    const w = world();
+    mkdirSync(join(w.repo, '.gitattributes'));
+    expect(() => planPublish(w.registry, args(w.repo))).toThrow(/attributes safely/);
+  });
+
+  it('refuses oversized attribute metadata', () => {
+    const w = world();
+    writeFileSync(join(w.repo, '.gitattributes'), ' '.repeat(1_000_001));
+    expect(() => planPublish(w.registry, args(w.repo))).toThrow(/attributes safely/);
+  });
+
   it('rifiuta un repo con Git LFS', () => {
     const w = world();
     writeFileSync(join(w.repo, '.gitattributes'), '*.bin filter=lfs diff=lfs merge=lfs -text\n');
@@ -206,34 +246,66 @@ describe('git_publish: cosa si pubblica, e cosa mai', () => {
 describe("git_publish: l'esecuzione", () => {
   it('gh controllato, poi push senza force, poi PR, poi riletta da GitHub', async () => {
     const w = world();
-    const { calls, runner } = fakeRunner();
+    const { calls, runner } = fakeRunner(w.repo);
     const tool = makeGitPublishTool(w.registry, runner);
-    const r = await tool.handler(args(w.repo), toolContext());
+    const r = await tool.handler(args(w.repo), approvedContext(w.repo, w.registry));
     expect(r.isError).not.toBe(true);
     expect(r.content).toContain('https://github.com/owner/repo/pull/7');
     expect(r.content).toContain('verificata su GitHub');
     expect(calls.map((c) => `${c.file} ${c.args[0]} ${c.args[1] ?? ''}`.trim())).toEqual([
       'gh auth status',
       'gh pr list',
-      expect.stringContaining('git -c core.hooksPath=/dev/null'),
+      'git ls-remote --exit-code',
+      'git --no-replace-objects -c',
       'gh pr create',
       'gh pr view',
     ]);
-    const push = calls.find((c) => c.file === 'git');
+    const push = calls.find((c) => c.file === 'git' && c.args.includes('push'));
     const all = push?.args.join(' ') ?? '';
     expect(all).toContain(
-      'push --no-verify --set-upstream origin refs/heads/feat/x:refs/heads/feat/x',
+      `push --no-verify --no-follow-tags --recurse-submodules=no https://github.com/owner/repo.git ${git(w.repo, 'rev-parse', 'HEAD')}:refs/heads/feat/x`,
     );
     expect(all).not.toMatch(/--force|-f\b|\+refs|--delete|--mirror|--tags/);
     const create = calls.find((c) => c.args[0] === 'pr' && c.args[1] === 'create');
     expect(create?.args).toContain('--draft');
     expect(create?.args).toContain('--head');
+    expect(create?.args).toContain('github.com/owner/repo');
+  });
+
+  it('refuses if the remote no longer confirms the approved base', async () => {
+    const w = world();
+    const { calls, runner } = fakeRunner(w.repo, {
+      'ls-remote': { code: 0, stdout: `${'a'.repeat(40)}\trefs/heads/main\n` },
+    });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('non conferma il commit base');
+    expect(calls.some((call) => call.args.includes('ls-remote'))).toBe(true);
+    expect(calls.some((call) => call.args.includes('push') || call.args.includes('create'))).toBe(
+      false,
+    );
+  });
+
+  it('requires a card-bound scope before any remote call', async () => {
+    const w = world();
+    const { calls, runner } = fakeRunner(w.repo);
+    const r = await makeGitPublishTool(w.registry, runner).handler(args(w.repo), toolContext());
+    expect(r.isError).toBe(true);
+    expect(calls).toEqual([]);
   });
 
   it('gh non collegato: non si pubblica niente e si dice di fare gh auth login', async () => {
     const w = world();
-    const { calls, runner } = fakeRunner({ 'gh auth': { code: 1, stderr: 'not logged in' } });
-    const r = await makeGitPublishTool(w.registry, runner).handler(args(w.repo), toolContext());
+    const { calls, runner } = fakeRunner(w.repo, {
+      'gh auth': { code: 1, stderr: 'not logged in' },
+    });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
     expect(r.isError).toBe(true);
     expect(r.content).toContain('gh auth login');
     expect(calls.some((c) => c.file === 'git')).toBe(false);
@@ -241,16 +313,13 @@ describe("git_publish: l'esecuzione", () => {
 
   it('se il repo è cambiato dopo il sì, non pubblica', async () => {
     const w = world();
-    const { calls, runner } = fakeRunner();
+    const { calls, runner } = fakeRunner(w.repo);
     const tool = makeGitPublishTool(w.registry, runner);
-    const approvedScope = tool.approvalScope?.(args(w.repo));
+    const approved = approvedContext(w.repo, w.registry);
     writeFileSync(join(w.repo, 'nuovo.txt'), 'x');
     git(w.repo, 'add', '.');
     git(w.repo, 'commit', '-q', '-m', 'dopo il sì');
-    const r = await tool.handler(
-      args(w.repo),
-      toolContext(approvedScope === undefined ? {} : { approvedScope }),
-    );
+    const r = await tool.handler(args(w.repo), approved);
     expect(r.isError).toBe(true);
     expect(r.content).toContain('cambiato dopo');
     expect(calls).toEqual([]);
@@ -258,13 +327,16 @@ describe("git_publish: l'esecuzione", () => {
 
   it('un push fallito non apre la PR, e il testo di git è ripulito dai token', async () => {
     const w = world();
-    const { calls, runner } = fakeRunner({
+    const { calls, runner } = fakeRunner(w.repo, {
       push: {
         code: 1,
         stderr: 'fatal: https://x:ghp_abcdefghijklmnopqrstuvwxyz0123456789@host.example denied',
       },
     });
-    const r = await makeGitPublishTool(w.registry, runner).handler(args(w.repo), toolContext());
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
     expect(r.isError).toBe(true);
     expect(r.content).not.toContain('ghp_');
     expect(r.tier).toBe(3);
@@ -273,23 +345,50 @@ describe("git_publish: l'esecuzione", () => {
 
   it("PR già aperta per il branch: aggiorna il push e non ne apre un'altra", async () => {
     const w = world();
-    const { calls, runner } = fakeRunner({
+    const { calls, runner } = fakeRunner(w.repo, {
       'gh pr list': { code: 0, stdout: 'https://github.com/owner/repo/pull/7\n' },
     });
-    const r = await makeGitPublishTool(w.registry, runner).handler(args(w.repo), toolContext());
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
     expect(r.content).toContain('già aperta');
     expect(calls.some((c) => c.args[0] === 'pr' && c.args[1] === 'create')).toBe(false);
   });
 
   it('se GitHub non conferma branch e base, non dice «aperta»', async () => {
     const w = world();
-    const { runner } = fakeRunner({
+    const { runner } = fakeRunner(w.repo, {
       'gh pr view': {
         code: 0,
         stdout: JSON.stringify({ url: 'u', headRefName: 'altro', baseRefName: 'main' }),
       },
     });
-    const r = await makeGitPublishTool(w.registry, runner).handler(args(w.repo), toolContext());
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
+    expect(r.isError).toBe(true);
+    expect(r.content).toContain('Non darla per aperta');
+  });
+
+  it('does not confirm a pull request with a different head revision', async () => {
+    const w = world();
+    const { runner } = fakeRunner(w.repo, {
+      'gh pr view': {
+        code: 0,
+        stdout: JSON.stringify({
+          url: 'https://github.com/owner/repo/pull/7',
+          headRefName: 'feat/x',
+          headRefOid: 'a'.repeat(40),
+          baseRefName: 'main',
+        }),
+      },
+    });
+    const r = await makeGitPublishTool(w.registry, runner).handler(
+      args(w.repo),
+      approvedContext(w.repo, w.registry),
+    );
     expect(r.isError).toBe(true);
     expect(r.content).toContain('Non darla per aperta');
   });

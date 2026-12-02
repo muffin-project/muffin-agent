@@ -1,7 +1,15 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import type { CapabilityDecl } from '../../core/policy/types.js';
@@ -184,11 +192,20 @@ const realRunner: PublishRunner = async (file, args, opts) => {
 function gitRead(repo: string, args: string[]): string {
   return execFileSync(
     'git',
-    ['--no-pager', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
+    [
+      '--no-pager',
+      '--no-replace-objects',
+      '-c',
+      'core.hooksPath=/dev/null',
+      '-c',
+      'core.fsmonitor=false',
+      ...args,
+    ],
     {
       cwd: repo,
       encoding: 'utf8',
       timeout: 15_000,
+      killSignal: 'SIGKILL',
       maxBuffer: 2_000_000,
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
@@ -198,7 +215,7 @@ function gitRead(repo: string, args: string[]): string {
         GIT_CONFIG_NOSYSTEM: '1',
       },
     },
-  ).trim();
+  );
 }
 
 function inside(root: string, path: string): boolean {
@@ -236,7 +253,9 @@ export type PublishPlan = {
   repo: string;
   branch: string;
   base: string;
+  baseHead: string;
   head: string;
+  remoteUrl: string;
   commits: number;
   fileCount: number;
   stat: string;
@@ -264,9 +283,10 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
   }
   const a = parsed.data;
   const project = projectForPublish(registry, a.cwd);
-  const git = (args: string[]) => {
+  const git = (args: string[], exact = false) => {
     try {
-      return gitRead(realpathSync(a.cwd), args);
+      const output = gitRead(realpathSync(a.cwd), args);
+      return exact ? output : output.trim();
     } catch (error) {
       const e = error as { stderr?: Buffer | string; message: string };
       throw new Error(
@@ -279,9 +299,16 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
   if (!inside(project.path, repoRoot)) {
     throw new Error('the repository of this cwd is not inside the granted project');
   }
+  const localAttributes = git([
+    'rev-parse',
+    '--path-format=absolute',
+    '--git-path',
+    'info/attributes',
+  ]);
   if (
-    existsSync(`${repoRoot}/.gitattributes`) &&
-    /filter=lfs/.test(safeRead(`${repoRoot}/.gitattributes`))
+    [join(repoRoot, '.gitattributes'), localAttributes].some((path) =>
+      /filter=lfs/.test(safeRead(path)),
+    )
   ) {
     throw new Error(
       'this repository uses Git LFS: pushing without its hooks would publish pointers without objects. Publish it by hand.',
@@ -346,8 +373,9 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
       `refusing to publish "${branch}": it is the base or a protected branch. Work on a feature branch and publish that.`,
     );
   }
+  let baseHead: string;
   try {
-    git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}`]);
+    baseHead = git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}^{commit}`]);
   } catch {
     throw new Error(
       `origin/${base} is not known to this clone: fetch it, or pass a \`base\` the clone has`,
@@ -355,30 +383,37 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
   }
 
   // 4. what would go out.
-  const head = git(['rev-parse', 'HEAD']);
-  const commits = Number(git(['rev-list', '--count', `refs/remotes/origin/${base}..HEAD`]));
+  const head = git(['rev-parse', '--verify', 'HEAD^{commit}']);
+  const outgoing = `${baseHead}..${head}`;
+  const range = `${baseHead}...${head}`;
+  const commits = Number(git(['rev-list', '--count', outgoing]));
   if (!Number.isFinite(commits) || commits < 1) {
     throw new Error(`nothing to publish: "${branch}" has no commit beyond origin/${base}`);
   }
-  const stat = git([
-    'diff',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--stat=100',
-    `refs/remotes/origin/${base}...HEAD`,
-  ]);
-  const names = git([
-    'diff',
-    '--no-ext-diff',
-    '--no-textconv',
-    '--name-only',
-    `refs/remotes/origin/${base}...HEAD`,
-  ])
-    .split('\n')
-    .filter((n) => n !== '');
-  // Un file che per nome è un segreto (.env, chiavi, certificati) non esce con il
-  // suo account, nemmeno se è già in un commit: lo stesso elenco di D-2.
-  const segreti = names.filter((n) => isSensitiveName(n.split('/').pop() ?? n));
+  const stat = git(['diff', '--no-ext-diff', '--no-textconv', '--stat=100', range]);
+  const names = git(['diff', '--no-ext-diff', '--no-textconv', '--name-only', '-z', range], true)
+    .split('\0')
+    .filter(Boolean);
+  // A file can be absent from the net diff and still be in the uploaded history.
+  const historyNames = new Set(
+    git(
+      [
+        'log',
+        '--format=',
+        '--name-only',
+        '-z',
+        '--no-renames',
+        '--no-ext-diff',
+        '--no-textconv',
+        '--diff-merges=separate',
+        outgoing,
+      ],
+      true,
+    )
+      .split('\0')
+      .filter(Boolean),
+  );
+  const segreti = [...historyNames].filter((n) => isSensitiveName(n.split('/').pop() ?? n));
   if (segreti.length > 0) {
     throw new Error(
       `the branch changes files that look like secrets (${segreti.slice(0, 5).join(', ')}): not publishing. Remove them from the commits first.`,
@@ -396,8 +431,8 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
 
   const object = [
     `Pubblica su GitHub con il TUO account: ${owner}/${repo}`,
-    `push:   ${branch} → origin/${branch}   (HEAD ${head.slice(0, 9)}, ${commits} commit)`,
-    `PR:     ${branch} → ${base}${draft ? ' (bozza)' : ''}`,
+    `push:   ${branch} → origin/${branch}   (HEAD ${head}, ${commits} commit)`,
+    `PR:     ${branch} → ${base}   (base ${baseHead})${draft ? ' (bozza)' : ''}`,
     `titolo: ${a.title}`,
     body === '' ? 'testo:  (vuoto)' : `testo:\n${body}`,
     `diff:\n${shown}${more}${last}`,
@@ -406,9 +441,7 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
     .filter((l) => l !== '')
     .join('\n');
   const scope = createHash('sha256')
-    .update(
-      JSON.stringify([repoRoot, owner, repo, branch, base, head, a.title, body, draft, names]),
-    )
+    .update(JSON.stringify([repoRoot, url, object]))
     .digest('hex');
 
   return {
@@ -417,7 +450,9 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
     repo,
     branch,
     base,
+    baseHead,
     head,
+    remoteUrl: url,
     commits,
     fileCount: names.length,
     stat,
@@ -431,10 +466,26 @@ export function planPublish(registry: ProjectRegistry, rawArgs: unknown): Publis
 }
 
 function safeRead(path: string): string {
+  const limit = 1_000_000;
+  let fd: number | undefined;
   try {
-    return execFileSync('cat', [path], { encoding: 'utf8', maxBuffer: 1_000_000 });
-  } catch {
-    return '';
+    if (!lstatSync(path).isFile()) throw new Error('not a regular file');
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const info = fstatSync(fd);
+    if (!info.isFile() || info.size > limit) throw new Error('not a bounded regular file');
+    const buffer = Buffer.alloc(limit + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const count = readSync(fd, buffer, offset, buffer.length - offset, offset);
+      if (count === 0) return buffer.toString('utf8', 0, offset);
+      offset += count;
+    }
+    throw new Error('file exceeded the size limit');
+  } catch (error) {
+    if (fd === undefined && (error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+    throw new Error('cannot inspect Git attributes safely; publish this repository by hand.');
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -450,8 +501,7 @@ export function makeGitPublishTool(
     spec: publishSpec,
     // The only text a throw can carry is ours (the plan's sentences, scrubbed git stderr).
     throwTier: 0,
-    approvalScope: (args) => planPublish(registry, args).scope,
-    approvalObject: (args) => planPublish(registry, args).object,
+    exactApproval: (args) => planPublish(registry, args),
     handler: async (args, ctx) => {
       let plan: PublishPlan;
       try {
@@ -463,7 +513,14 @@ export function makeGitPublishTool(
           tier: 0,
         };
       }
-      if (ctx.approvedScope !== undefined && ctx.approvedScope !== plan.scope) {
+      if (ctx.approvedScope === undefined) {
+        return {
+          content: 'Per pubblicare serve una card approvata per questo repository.',
+          isError: true,
+          tier: 0,
+        };
+      }
+      if (ctx.approvedScope !== plan.scope) {
         return {
           content:
             "Il repository è cambiato dopo che l'owner ha approvato. Non ho pubblicato niente: riprova e la card mostrerà lo stato nuovo.",
@@ -472,7 +529,7 @@ export function makeGitPublishTool(
         };
       }
       const cwd = plan.repoRoot;
-      const repoArg = `${plan.owner}/${plan.repo}`;
+      const repoArg = `github.com/${plan.owner}/${plan.repo}`;
       const t = 60_000;
 
       // gh first: don't push a branch we then cannot open a PR for.
@@ -512,18 +569,34 @@ export function makeGitPublishTool(
         ? found
         : '';
 
+      const baseRef = `refs/heads/${plan.base}`;
+      const remote = await runner(
+        'git',
+        ['ls-remote', '--exit-code', '--refs', plan.remoteUrl, baseRef],
+        { cwd, timeoutMs: t },
+      );
+      if (remote.code !== 0 || remote.stdout.trim() !== `${plan.baseHead}\t${baseRef}`) {
+        return {
+          content: `GitHub non conferma il commit base di origin/${plan.base} mostrato nella card. Aggiorna il riferimento locale e chiedi una nuova approvazione.`,
+          isError: true,
+          tier: 0,
+        };
+      }
+
       const push = await runner(
         'git',
         [
+          '--no-replace-objects',
           '-c',
           'core.hooksPath=/dev/null',
           '-c',
           'core.fsmonitor=false',
           'push',
           '--no-verify',
-          '--set-upstream',
-          'origin',
-          `refs/heads/${plan.branch}:refs/heads/${plan.branch}`,
+          '--no-follow-tags',
+          '--recurse-submodules=no',
+          plan.remoteUrl,
+          `${plan.head}:refs/heads/${plan.branch}`,
         ],
         { cwd, timeoutMs: 120_000 },
       );
@@ -576,13 +649,14 @@ export function makeGitPublishTool(
           '--repo',
           repoArg,
           '--json',
-          'url,headRefName,baseRefName,state,isDraft',
+          'url,headRefName,headRefOid,baseRefName,state,isDraft',
         ],
         { cwd, timeoutMs: t },
       );
       let facts: {
         url?: string;
         headRefName?: string;
+        headRefOid?: string;
         baseRefName?: string;
         state?: string;
         isDraft?: boolean;
@@ -592,7 +666,12 @@ export function makeGitPublishTool(
       } catch {
         // fall through: reported as unverified
       }
-      if (view.code !== 0 || facts.headRefName !== plan.branch || facts.baseRefName !== plan.base) {
+      if (
+        view.code !== 0 ||
+        facts.headRefName !== plan.branch ||
+        facts.headRefOid !== plan.head ||
+        facts.baseRefName !== plan.base
+      ) {
         return {
           content: `Push fatto, ma non sono riuscito a verificare la PR su GitHub (${url || 'nessun URL'}). Non darla per aperta: controlla il repository.`,
           isError: true,

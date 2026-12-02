@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../cli/init.js';
 import { cmdProgetto } from '../cli/progetto.js';
 import type { Principal } from '../core/policy/types.js';
@@ -17,7 +17,7 @@ import { makeGitPublishTool, type PublishRunner } from './tools/git-publish.js';
  * card porta l'oggetto esatto (repo, branch, diff, titolo, testo), un no non
  * esegue niente, un sì esegue push e PR, e una routine non può pubblicare.
  * `git` e `gh` di rete sono finti; il repo, il registro, il kernel, il loop e
- * `approvalObject` sono veri.
+ * la preparazione della card e dello scope sono veri.
  */
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
@@ -90,6 +90,13 @@ function world(grant = ['--scrittura', '--git', 'publish']) {
   const ran: string[] = [];
   const runner: PublishRunner = async (file, a) => {
     ran.push(`${file} ${a.join(' ')}`);
+    if (file === 'git' && a[0] === 'ls-remote') {
+      return {
+        code: 0,
+        stdout: `${git(repo, 'rev-parse', 'refs/remotes/origin/main')}\trefs/heads/main\n`,
+        stderr: '',
+      };
+    }
     if (a[0] === 'pr' && a[1] === 'list') return { code: 0, stdout: '', stderr: '' };
     if (a[0] === 'pr' && a[1] === 'create') {
       return { code: 0, stdout: 'https://github.com/owner/repo/pull/9\n', stderr: '' };
@@ -100,6 +107,7 @@ function world(grant = ['--scrittura', '--git', 'publish']) {
         stdout: JSON.stringify({
           url: 'https://github.com/owner/repo/pull/9',
           headRefName: 'feat/x',
+          headRefOid: git(repo, 'rev-parse', 'HEAD'),
           baseRefName: 'main',
           state: 'OPEN',
           isDraft: true,
@@ -122,6 +130,7 @@ async function turn(
   script: ChatResult[],
   answer: 'allow' | 'deny',
   principal: Principal = owner,
+  beforeAnswer?: () => void,
 ) {
   const requests: { capability: string; resource?: string | undefined; prompt: string }[] = [];
   const provider = new Scripted(script);
@@ -130,6 +139,7 @@ async function turn(
     provider,
     approve: async (req) => {
       requests.push({ capability: req.capability, resource: req.resource, prompt: req.prompt });
+      beforeAnswer?.();
       return answer;
     },
   };
@@ -172,6 +182,37 @@ describe('F10: git_publish attraversa il loop', () => {
     const w = world();
     const deps: LoopDeps = { ...w.runtime.deps, tools: w.tools };
     const { requests } = await turn(deps, 'pub-2', [call(args(w.repo))], 'deny');
+    expect(requests).toHaveLength(1);
+    expect(w.ran).toEqual([]);
+  });
+
+  it('refuses to publish if HEAD changes while the approval card is open', async () => {
+    const w = world();
+    const deps: LoopDeps = { ...w.runtime.deps, tools: w.tools };
+    const { requests, text } = await turn(
+      deps,
+      'pub-changed',
+      [call(args(w.repo))],
+      'allow',
+      owner,
+      () => {
+        writeFileSync(join(w.repo, 'later.txt'), 'ordinary fixture\n');
+        git(w.repo, 'add', 'later.txt');
+        git(w.repo, 'commit', '-q', '-m', 'later fixture');
+      },
+    );
+    expect(requests).toHaveLength(1);
+    expect(w.ran).toEqual([]);
+    expect(text).toContain('cambiato dopo');
+  });
+
+  it('shows a card even when the owner enabled delegation', async () => {
+    const w = world();
+    const delega = w.runtime.deps.delega;
+    if (delega === undefined) throw new Error('test runtime has no delegation store');
+    vi.spyOn(delega, 'modo').mockReturnValue('yolo');
+    const deps: LoopDeps = { ...w.runtime.deps, tools: w.tools };
+    const { requests } = await turn(deps, 'pub-yolo', [call(args(w.repo))], 'deny');
     expect(requests).toHaveLength(1);
     expect(w.ran).toEqual([]);
   });

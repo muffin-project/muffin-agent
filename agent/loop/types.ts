@@ -578,6 +578,8 @@ export type RegisteredTool = {
    * ripresa non coincide più e non esegue. Sincrono e senza effetti.
    */
   approvalObject?: (args: Record<string, unknown>) => string;
+  /** One snapshot for an exact approval card and its required execution scope. */
+  exactApproval?: (args: Record<string, unknown>) => { object: string; scope: string };
   /** Verify an exact deferred approval resource without doing the operation. */
   approvalScope?: (args: unknown) => string;
 };

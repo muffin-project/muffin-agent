@@ -537,9 +537,11 @@ export async function runTool(
       let invocation: ApprovalInvocation | undefined;
       let preparedScope: string | undefined;
       let oggettoCard: string | undefined;
+      const needsExactCard = tool.exactApproval !== undefined;
       try {
-        preparedScope = tool.approvalScope?.(call.args);
-        oggettoCard = tool.approvalObject?.(args);
+        const exact = tool.exactApproval?.(args);
+        preparedScope = exact?.scope ?? tool.approvalScope?.(call.args);
+        oggettoCard = exact?.object ?? tool.approvalObject?.(args);
         // A checkpoint deliberately redacts secrets. Leave a consent for a
         // command that cannot be recovered exactly on the existing retry path.
         if (preparedScope !== undefined) {
@@ -631,14 +633,18 @@ export async function runTool(
        * su questa risorsa. Senza, si richiederebbe la stessa cosa all'infinito
        * e il sì dell'owner non arriverebbe mai a valere.
        */
-      const gia = deps.approvals?.take(
-        {
-          turnId: ctx.turnId,
-          capability,
-          ...(request.resource === undefined ? {} : { resource: request.resource }),
-        },
-        (deps.now ?? (() => new Date()))(),
-      );
+      // Exact cards resume through the invocation digest above, rather than
+      // reusing a legacy approval row matched by its display text alone.
+      const gia = needsExactCard
+        ? null
+        : deps.approvals?.take(
+            {
+              turnId: ctx.turnId,
+              capability,
+              ...(request.resource === undefined ? {} : { resource: request.resource }),
+            },
+            (deps.now ?? (() => new Date()))(),
+          );
       if (gia === 'deny') return nega();
       /**
        * La delega dell'owner consuma l'ask (issue #740).
@@ -662,7 +668,7 @@ export async function runTool(
        */
       const delega = deps.delega?.modo(ctx.turnId) ?? 'manual';
       const adesso = (deps.now ?? (() => new Date()))();
-      if (delega === 'yolo' && gia !== 'allow' && deps.approvals !== undefined) {
+      if (!needsExactCard && delega === 'yolo' && gia !== 'allow' && deps.approvals !== undefined) {
         const consumato = deps.approvals.ask(
           {
             turnId: ctx.turnId,
@@ -823,6 +829,7 @@ export async function runTool(
         }
         if (answer === 'deny') return nega();
       }
+      if (needsExactCard) approvedScope = preparedScope;
       break; // approved: fall through to execution below, same as 'allow'
     }
     case 'allow':
