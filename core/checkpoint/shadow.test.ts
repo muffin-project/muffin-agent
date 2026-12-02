@@ -1,3 +1,5 @@
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   chmodSync,
   existsSync,
@@ -21,7 +23,105 @@ function setup(limits?: ConstructorParameters<typeof CheckpointStore>[2]) {
   return { base, work, store };
 }
 
+const gitInFixture: GitRunner = async (args, opts) => {
+  const result = spawnSync('git', args, { ...opts, encoding: 'utf8' });
+  return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
+};
+
 describe('git ombra', () => {
+  it('keeps both manifest updates when different stores capture the same workspace', async ({
+    onTestFinished,
+  }) => {
+    const { base, work, store } = setup();
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    const file = join(work, 'sample.txt');
+    writeFileSync(file, 'seed');
+    expect((await store.before({ turnId: 'seed', callId: '0', cause: 'pre-turn' })).ok).toBe(true);
+    writeFileSync(file, 'changed');
+
+    let enter = () => {};
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
+    let resume = () => {};
+    const release = new Promise<void>((resolve) => {
+      resume = resolve;
+    });
+    const first = new CheckpointStore(join(base, 'checkpoints'), work, {
+      git: async (args, opts) => {
+        if (args.includes('update-ref')) {
+          enter();
+          await release;
+        }
+        return gitInFixture(args, opts);
+      },
+    });
+    const second = new CheckpointStore(join(base, 'checkpoints'), work, { git: gitInFixture });
+    const a = first.before({ turnId: 'a', callId: '1', cause: 'pre-turn' });
+    await entered;
+    const b = second.before({ turnId: 'b', callId: '2', cause: 'pre-turn' });
+    // Let the synchronous fixture runner finish all ready Git operations
+    // while store A is paused after reading its manifest.
+    await new Promise<void>((done) => setImmediate(done));
+    resume();
+    expect((await Promise.all([a, b])).map((result) => result.ok)).toEqual([true, true]);
+    expect(
+      store
+        .turns()
+        .map(({ turnId }) => turnId)
+        .sort(),
+    ).toEqual(['a', 'b', 'seed']);
+  });
+
+  it('reports a busy lock and recovers after the holder process is killed', async ({
+    onTestFinished,
+  }) => {
+    const { base, work, store } = setup({ lockWaitMs: 0 });
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    writeFileSync(join(work, 'sample.txt'), 'seed');
+    expect((await store.before({ turnId: 'seed', callId: '0', cause: 'pre-turn' })).ok).toBe(true);
+
+    const child = spawn(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import Database from 'better-sqlite3';
+         const db = new Database(process.argv[1]);
+         db.exec('BEGIN IMMEDIATE');
+         process.stdout.write('locked');
+         process.stdin.resume();`,
+        join(store.dir, 'operation-lock.sqlite'),
+      ],
+      { stdio: ['pipe', 'pipe', 'inherit'] },
+    );
+    const exited = once(child, 'exit');
+    try {
+      const state = await Promise.race([
+        once(child.stdout, 'data').then(([chunk]) => String(chunk)),
+        exited.then(() => 'exited before locking'),
+      ]);
+      expect(state).toBe('locked');
+      const next = { turnId: 'next', callId: '1', cause: 'pre-turn' } as const;
+      expect(await store.before(next)).toMatchObject({
+        ok: false,
+        reason: 'git_failed',
+        detail: expect.stringContaining('occupato'),
+      });
+      expect(await store.preview('seed')).toMatchObject({ ok: false });
+      expect(await store.restore('seed', 'safety')).toMatchObject({ ok: false });
+      expect(store.has('next')).toBe(false);
+      expect(store.has('safety')).toBe(false);
+      child.kill('SIGKILL');
+      await exited;
+      expect((await store.before(next)).ok).toBe(true);
+      expect(store.has('next')).toBe(true);
+    } finally {
+      child.kill('SIGKILL');
+      await exited;
+    }
+  });
+
   it('un comando che cancella 3 file → il checkpoint pre-exec li riporta, e toglie ciò che è nato dopo', async () => {
     const { work, store } = setup();
     writeFileSync(join(work, 'a.txt'), 'A\n');

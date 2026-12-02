@@ -8,11 +8,12 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
-  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { isAbsolute, join, relative, sep } from 'node:path';
-import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import Database from 'better-sqlite3';
+import { ensurePrivateDir, tightenPrivateDb, tightenPrivateFile } from '../config/private-fs.js';
 
 /**
  * Git ombra: un checkpoint del workspace prima che qualcosa lo cambi
@@ -88,6 +89,8 @@ type TurnRecord = {
 type Manifest = { root: string; turns: Record<string, TurnRecord>; lastGcAt?: string };
 
 const ALWAYS_EXCLUDED = ['.git', 'node_modules'] as const;
+const LOCK_WAIT_MS = 30_000;
+const LOCK_RETRY_MS = 25;
 
 type RestoreCompanion = {
   paths: readonly string[];
@@ -139,7 +142,6 @@ export class CheckpointStore {
   readonly dir: string;
   private readonly gitDir: string;
   private readonly realRoot: string;
-  private chain: Promise<unknown> = Promise.resolve();
 
   constructor(
     baseDir: string,
@@ -148,6 +150,7 @@ export class CheckpointStore {
       limits?: Partial<CheckpointLimits>;
       now?: () => Date;
       git?: GitRunner;
+      lockWaitMs?: number;
     } = {},
   ) {
     this.realRoot = realpathSync(workRoot);
@@ -163,11 +166,59 @@ export class CheckpointStore {
     return (this.opts.now ?? (() => new Date()))();
   }
 
-  /** Le operazioni sul repo ombra una alla volta, in questo processo. */
-  private serial<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.chain.then(fn, fn);
-    this.chain = next.catch(() => undefined);
-    return next;
+  /**
+   * Serialize the manifest, shadow index and refs across processes. SQLite
+   * holds a writer lock on one stable file and releases it on process exit.
+   * The transaction stores no data. Never unlink the database to recover it.
+   */
+  private async acquireLock(): Promise<Database.Database> {
+    if (!ensurePrivateDir(this.dir))
+      throw new Error(`la directory ${this.dir} non è privata (symlink sulla catena)`);
+    const lockPath = join(this.dir, 'operation-lock.sqlite');
+    const existing = lstatSync(lockPath, { throwIfNoEntry: false });
+    if (existing !== undefined && !existing.isFile())
+      throw new Error('il lock del checkpoint non è un file regolare');
+    const db = new Database(lockPath, { timeout: 0 });
+    try {
+      tightenPrivateDb(lockPath);
+      const deadline = performance.now() + (this.opts.lockWaitMs ?? LOCK_WAIT_MS);
+      for (;;) {
+        try {
+          db.exec('BEGIN IMMEDIATE');
+          return db;
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (!code?.startsWith('SQLITE_BUSY') && !code?.startsWith('SQLITE_LOCKED')) throw error;
+          const remaining = deadline - performance.now();
+          if (remaining <= 0) throw new Error('il git ombra è ancora occupato');
+          await delay(Math.min(LOCK_RETRY_MS, remaining));
+        }
+      }
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  }
+
+  private async withLock<T>(fn: () => Promise<T>, unavailable?: (detail: string) => T): Promise<T> {
+    let db: Database.Database;
+    try {
+      db = await this.acquireLock();
+    } catch (error) {
+      if (unavailable === undefined) throw error;
+      return unavailable(error instanceof Error ? error.message : String(error));
+    }
+    try {
+      return await fn();
+    } finally {
+      db.close();
+    }
+  }
+
+  private tryLock<T>(fn: () => Promise<T>): Promise<T | Extract<CheckpointOutcome, { ok: false }>> {
+    return this.withLock<T | Extract<CheckpointOutcome, { ok: false }>>(fn, (detail) =>
+      failed(detail, 1),
+    );
   }
 
   private env(): NodeJS.ProcessEnv {
@@ -240,12 +291,6 @@ export class CheckpointStore {
   }
 
   private async ensureInit(): Promise<{ ok: true } | Extract<CheckpointOutcome, { ok: false }>> {
-    if (!ensurePrivateDir(this.dir))
-      return {
-        ok: false,
-        reason: 'git_failed',
-        detail: `la directory ${this.dir} non è privata (symlink sulla catena)`,
-      };
     if (!existsSync(join(this.gitDir, 'HEAD'))) {
       const r = await this.git(['init', '-q'], 30_000);
       if (r.code !== 0) return failed(r.stderr, r.code);
@@ -388,7 +433,7 @@ export class CheckpointStore {
     callId: string;
     cause: CheckpointCause;
   }): Promise<CheckpointOutcome> {
-    return this.serial(async () => {
+    return this.tryLock<CheckpointOutcome>(async () => {
       const manifest = this.readManifest();
       const existing = manifest.turns[info.turnId];
       if (existing !== undefined && info.cause === 'pre-turn')
@@ -511,7 +556,7 @@ export class CheckpointStore {
   ): Promise<
     { ok: true; changes: string[]; journalPaths: Set<string> } | { ok: false; detail: string }
   > {
-    return this.serial(async () => {
+    return this.tryLock(async () => {
       const rec = this.readManifest().turns[turnId];
       if (rec === undefined)
         return { ok: false as const, detail: `nessun checkpoint per ${turnId}` };
@@ -547,7 +592,7 @@ export class CheckpointStore {
     safetyTurnId: string,
     companion?: RestoreCompanion,
   ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
-    return this.serial(async () => {
+    return this.tryLock(async () => {
       const manifest = this.readManifest();
       const rec = manifest.turns[turnId];
       if (rec === undefined)
@@ -609,7 +654,8 @@ export class CheckpointStore {
 
   /** Dimentica i turni oltre la retention o oltre il tetto, e libera gli oggetti. */
   prune(): Promise<{ removed: number }> {
-    return this.serial(async () => {
+    if (!existsSync(this.manifestPath())) return Promise.resolve({ removed: 0 });
+    return this.withLock(async () => {
       const manifest = this.readManifest();
       const cutoff = this.now().getTime() - this.limits.retentionDays * 86_400_000;
       const entries = Object.entries(manifest.turns).sort(([, a], [, b]) => (a.at < b.at ? -1 : 1));
@@ -635,7 +681,7 @@ export class CheckpointStore {
 
   /** Toglie un turno dal registro (dopo un undo riuscito); gli oggetti li libera `prune`. */
   drop(turnId: string): Promise<void> {
-    return this.serial(async () => {
+    return this.withLock(async () => {
       const manifest = this.readManifest();
       const record = manifest.turns[turnId];
       if (record === undefined) return;
@@ -643,11 +689,6 @@ export class CheckpointStore {
       this.writeManifest(manifest);
       await this.dropSnapshotRefs(turnId, record);
     });
-  }
-
-  /** Cancella ogni checkpoint di questo workspace (per i test e per `muffin undo --dimentica`). */
-  forgetAll(): void {
-    rmSync(this.dir, { recursive: true, force: true });
   }
 }
 

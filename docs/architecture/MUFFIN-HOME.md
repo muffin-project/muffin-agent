@@ -206,6 +206,8 @@ For paths covered by the shadow tree, undo and redo use that tree's before-image
 The per-file journal supplies paths outside shadow coverage. If a journaled
 path changes coverage between the original and safety checkpoints, undo stops
 before modifying either set of files.
+Operations on a workspace's shadow repository serialize across gateway and CLI
+processes, including checkpoint capture, preview and retention.
 
 ## 4. Repository ↔ home boundary
 
