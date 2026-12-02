@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { publishStagedOwnerFile } from '../rot/staged-write.js';
 import { sha256 } from '../rot/verify.js';
 import { paths } from './config.js';
-import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
+import { ensurePrivateDir, isSelfOwned } from './private-fs.js';
 
 /**
  * Drift between what `muffin init` copied into `~/.muffin` and what the current
@@ -171,14 +172,7 @@ export function recordCopied(home: string, entries: { path: string; content: Buf
       ...(read?.unparsed ?? []),
     ],
   };
-  const file = paths(home).defaultsManifest;
-  if (!ensurePrivateDir(home)) {
-    throw new Error(
-      `non posso scrivere ${file}: la directory privata non è stata stabilita (symlink sulla catena)`,
-    );
-  }
-  writeFileSync(file, `${JSON.stringify(registry, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  tightenPrivateFile(file);
+  publishDefaultsRegistry(home, registry);
 }
 
 /**
@@ -195,9 +189,29 @@ export function recordSeeded(home: string, path: string, content: Buffer, by: st
     f.path === path ? { ...f, seededSha256: sha256(content), seededBy: by } : f,
   );
   const registry = { ...read.registry, files: [...files, ...read.unparsed] };
+  publishDefaultsRegistry(home, registry);
+}
+
+function publishDefaultsRegistry(home: string, registry: object): void {
   const file = paths(home).defaultsManifest;
-  writeFileSync(file, `${JSON.stringify(registry, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  tightenPrivateFile(file);
+  if (!ensurePrivateDir(home)) {
+    throw new Error(
+      `non posso scrivere ${file}: la directory privata non è stata stabilita (symlink sulla catena)`,
+    );
+  }
+  const contents = Buffer.from(`${JSON.stringify(registry, null, 2)}\n`);
+  publishStagedOwnerFile(file, contents, (staged) => {
+    if (!readFileSync(staged).equals(contents)) {
+      throw new Error(`la copia temporanea non corrisponde al registro da scrivere: ${file}`);
+    }
+    const live = lstatSync(file, { throwIfNoEntry: false });
+    if (live !== undefined && (!live.isFile() || !isSelfOwned(file))) {
+      throw new Error(
+        `non posso sostituire un registro non regolare o di un altro utente: ${file}`,
+      );
+    }
+    renameSync(staged, file);
+  });
 }
 
 /**
