@@ -553,7 +553,10 @@ export async function recall(
   const strategies: string[] = [];
   const gaps: RecallGap[] = [];
   // One deadline over the optional, awaited halves (semantic search, rerank).
-  const budgetMs = options.budgetMs === undefined ? RECALL_BUDGET_MS : options.budgetMs;
+  const budgetMs =
+    options.budgetMs === undefined
+      ? (deps.reranker?.budgetMs ?? RECALL_BUDGET_MS)
+      : options.budgetMs;
   const deadline = budgetMs === null ? Number.POSITIVE_INFINITY : Date.now() + budgetMs;
   const budgetLeft = (): number => deadline - Date.now();
   const ranked = new Map<string, { item: RecallItem; score: number }>();

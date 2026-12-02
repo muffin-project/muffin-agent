@@ -3,10 +3,12 @@ import type DatabaseCtor from 'better-sqlite3';
 import { ApprovalStore } from '../core/approvals/store.js';
 import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
+import { BackgroundTaskStore } from '../core/background/tasks.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
 import { makeCheckpointer } from '../core/checkpoint/checkpointer.js';
 import { CheckpointStore } from '../core/checkpoint/shadow.js';
+import { AuxiliaryHealth } from '../core/config/auxiliary.js';
 import {
   type Config,
   inferenceProvider,
@@ -34,7 +36,8 @@ import { makeEmbedder } from '../core/memory/embed.js';
 import { ingestPending } from '../core/memory/ingest.js';
 import { sweepDuplicates } from '../core/memory/maintenance.js';
 import type { RecallDeps } from '../core/memory/recall.js';
-import { LlmReranker } from '../core/memory/rerank.js';
+import { makeSignalAnnotator, type SignalAnnotator } from '../core/memory/recent-events.js';
+import { RERANK_COOLDOWN_MS, type Reranker } from '../core/memory/rerank.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
 import { type EgressPolicy, hostAllowed, loadEgress } from '../core/net/egress.js';
@@ -42,6 +45,7 @@ import { createDecide } from '../core/policy/decide.js';
 import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
@@ -78,6 +82,7 @@ import {
   selectSourcedProfile,
   withThinking,
 } from './profiles/profile.js';
+import { buildAuxiliaryReranker } from './providers/auxiliary.js';
 import type { ChainEvent } from './providers/chain.js';
 import { configuredProvider } from './providers/configured.js';
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
@@ -207,6 +212,12 @@ export type Runtime = {
   defaultChannel: () => string;
   /** Scheduled jobs, on the same connection as everything else (ADR-0022). */
   jobs: JobStore;
+  /**
+   * Work that outlives the turn that started it (ADR-0118, U3): the ledger a
+   * background process (F8) or an external harness (F12) registers in, and the
+   * one the completion notice and `/stato` read.
+   */
+  background: BackgroundTaskStore;
   /**
    * Durable definitions for non-time automation rules (#605).
    * Definition state only: execution remains in the RuntimeEvent/ActionRequest seam.
@@ -524,6 +535,7 @@ export function buildRuntime(
   migrate(db, { backupDir: join(p.home, 'backups') });
   const budget = new BudgetEngine(db, budgets.caps);
   const jobs = new JobStore(db);
+  const background = new BackgroundTaskStore(db);
   // Non-time automation definitions live beside jobs/turns on the one runtime
   // connection, but own neither clock nor execution state (#605).
   const automationRules = new AutomationRuleStore(db);
@@ -644,9 +656,18 @@ export function buildRuntime(
       light: source.models.light,
       fallbacks: source.fallbacks?.light ?? [],
     });
+  // The rerank's routes come from both chains and from `auxiliary`, so it
+  // follows more than the light lane does — without rebuilding the light lane.
+  const auxiliaryFingerprint = (source: Config): string =>
+    JSON.stringify({
+      light: lightChainFingerprint(source),
+      main: mainChainFingerprint(source),
+      auxiliary: source.auxiliary ?? null,
+    });
   let provider: Provider = createMainProvider(config);
   let providerFingerprint = mainChainFingerprint(config);
   let lightFingerprint = lightChainFingerprint(config);
+  let rerankFingerprint = auxiliaryFingerprint(config);
 
   const profileProblems: string[] = [];
   const sourcedProfiles = loadEffectiveProfiles(home, undefined, (line) =>
@@ -780,10 +801,28 @@ export function buildRuntime(
       vectors = undefined;
     }
   }
+  // `auxiliary.rerank` (ADR-0119, modelli ausiliari per compito): the routes
+  // come from the user's own chains and the latency guard lives per route, so
+  // it outlives a refresh of the light model.
+  const auxiliaryHealth = new AuxiliaryHealth(RERANK_COOLDOWN_MS);
+  const makeRerankerFor = (source: Config): Reranker | undefined =>
+    buildAuxiliaryReranker(source, {
+      home,
+      health: auxiliaryHealth,
+      profileFor: (model) => selectSourcedProfile(model, sourcedProfiles)?.profile,
+      record: (entry, link) =>
+        void recordSpendWithBaseUrl(
+          { ...entry, tenant: CONSOLIDATION_TENANT, capability: CONSOLIDATION_CAPABILITY },
+          link.provider.baseUrl,
+          link.provider.kind,
+        ),
+      onAttempt: reportLightAttempt,
+      onUnavailable: (line) => (opts.log ?? ((l: string) => process.stderr.write(`${l}\n`)))(line),
+    });
   const recallDeps: RecallDeps = {
     store: memoryStore,
     vectors,
-    reranker: new LlmReranker(light, config.models.light),
+    reranker: makeRerankerFor(config),
   };
 
   // One vault per runtime, shared by the tool that reads documents and by the
@@ -822,10 +861,18 @@ export function buildRuntime(
   const checkpointer = openCheckpointer(p.checkpoints, workspace);
   const guards = mandatoryGuards(home, workspace);
   const denyRead = [...guards.denyRead, ...(opts.extraDenyRead ?? [])];
+  // I progetti concessi dall'owner (ADR-0117, F1): un registro nella casa che
+  // nessun turno può scrivere, riletto a ogni chiamata dal confine dei tool
+  // file — una revoca vale dal comando successivo, senza riavviare il gateway.
+  const projects = ProjectRegistry.forHome(home);
   const scope: FsScope = {
     root: workspace,
     denyWrite: guards.denyWrite,
     denyRead,
+    rootsDeny: projects.hardDeny(),
+    get roots() {
+      return projects.scopeRoots();
+    },
   };
   /**
    * Ogni capacità spenta o tagliata a questo assemblaggio, riempito via `push`
@@ -1158,6 +1205,7 @@ export function buildRuntime(
    */
   const judgmentNotes: string[] = [];
   let judgment: ShadowJudge | undefined;
+  let eventSignals: SignalAnnotator | undefined;
   if (config.judgment !== undefined) {
     const chiave = (() => {
       try {
@@ -1171,22 +1219,36 @@ export function buildRuntime(
         '! system one: config presente ma il segreto manca — nessun giudizio shadow',
       );
     } else {
+      const port = new TypeSafePort({
+        apiKey: chiave,
+        ...(config.judgment.baseUrl === undefined ? {} : { baseUrl: config.judgment.baseUrl }),
+        ...(config.judgment.model === undefined ? {} : { model: config.judgment.model }),
+        ...(config.judgment.timeoutMs === undefined
+          ? {}
+          : { timeoutMs: config.judgment.timeoutMs }),
+        ...(config.judgment.maxRetries === undefined
+          ? {}
+          : { maxRetries: config.judgment.maxRetries }),
+      });
       judgment = makeShadowJudge({
-        port: new TypeSafePort({
-          apiKey: chiave,
-          ...(config.judgment.baseUrl === undefined ? {} : { baseUrl: config.judgment.baseUrl }),
-          ...(config.judgment.model === undefined ? {} : { model: config.judgment.model }),
-          ...(config.judgment.timeoutMs === undefined
-            ? {}
-            : { timeoutMs: config.judgment.timeoutMs }),
-          ...(config.judgment.maxRetries === undefined
-            ? {}
-            : { maxRetries: config.judgment.maxRetries }),
-        }),
+        port,
         store: new JudgmentStore(db),
         tracer,
         log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
       });
+      // Acceso a parte (`judgment.eventSignals`): manda frasi della memoria, non
+      // comandi di shell. Stesso provider, stessa chiave, stesso confine.
+      if (config.judgment.eventSignals === true) {
+        eventSignals = makeSignalAnnotator({
+          store: memoryStore,
+          port,
+          limits: config.recentEvents,
+          onFailure: (detail) =>
+            (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+              `system one: segnali degli eventi non disponibili (${detail}) — la routine procede senza stime`,
+            ),
+        });
+      }
     }
   }
 
@@ -1448,7 +1510,14 @@ export function buildRuntime(
     const persisted = loadConfig(home);
     const lightProviderConfig = inferenceProvider(persisted, 'light');
     const fingerprint = lightChainFingerprint(persisted);
-    if (fingerprint === lightFingerprint) return;
+    if (fingerprint === lightFingerprint) {
+      const nextRerankFingerprint = auxiliaryFingerprint(persisted);
+      if (nextRerankFingerprint !== rerankFingerprint) {
+        recallDeps.reranker = makeRerankerFor(persisted);
+        rerankFingerprint = nextRerankFingerprint;
+      }
+      return;
+    }
     const nextLightProvider = { ...lightProviderConfig };
     // Build the complete replacement before publishing any part of it. In
     // particular, resolving the selected lane's secret can throw; retaining
@@ -1475,11 +1544,12 @@ export function buildRuntime(
         ),
       onAttempt: reportLightAttempt,
     });
-    const nextReranker = new LlmReranker(nextLight, persisted.models.light);
+    const nextReranker = makeRerankerFor(persisted);
 
     lightRouteProvider = nextLightRouteProvider;
     light = nextLight;
     lightFingerprint = fingerprint;
+    rerankFingerprint = auxiliaryFingerprint(persisted);
     recallDeps.reranker = nextReranker;
     lightInfo.provider = nextLight;
     lightInfo.model = persisted.models.light;
@@ -1526,6 +1596,7 @@ export function buildRuntime(
     quietHours: budgets.quietHours,
     defaultChannel: () => readDefaultChannel(home, config.surfaces.default),
     jobs,
+    background,
     automationRules,
     jobFires,
     db,
@@ -1618,6 +1689,8 @@ export function buildRuntime(
       // System One in shadow (issue #740 fase 1): presente solo quando la
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
+      ...(eventSignals === undefined ? {} : { eventSignals }),
+      ...(config.recentEvents === undefined ? {} : { recentEvents: config.recentEvents }),
       /**
        * L'instradatore, e il fatto che sia qui e non su una superficie è la
        * proprietà: chi chiede è **la superficie da cui il turno è arrivato**,

@@ -9,8 +9,8 @@ homes. Load deeper material only when relevant; history is not startup context.
   does not establish current work.
 - Current work is observed from Git/GitHub and `scripts/agent/repo-state.mjs`.
 - Verify load-bearing claims against code, config or runtime; docs do not prove
-  HEAD still implements them.
-- Literal mechanics belong to code, schemas and shipped config, never to prose.
+  HEAD implements them.
+- Literal mechanics belong to code, schemas and config, never prose.
 
 ## Challenge the design before writing it
 
@@ -20,8 +20,8 @@ processes or durable schema, follow `docs/development/RESEARCH.md` **before** im
 A prior Muffin decision is a hypothesis, not binding fact; peer code is prior
 art, not authority. Simplifying or removing a mechanism is valid.
 
-A mechanical fix still requires tracing production, not a literature review; an
-exposed architectural assumption requires the full pass.
+A mechanical fix needs production tracing, not a literature review; an exposed
+architectural assumption needs the full pass.
 
 ## Classify the claim before implementing it
 
@@ -33,9 +33,9 @@ uses it. Prefer falsifying evidence; prove wiring when wiring is the guarantee.
 
 ## One shared plan
 
-Read `docs/development/PLAN.md` before choosing work: one ordered plan for every
-agent. Claim slices on GitHub; update the row in the PR that lands it. No other
-plan has authority.
+Start at `docs/development/STATO.md` (state, decisions, test bots), then read
+`docs/development/PLAN.md` before choosing work. Claim slices on GitHub; update
+the plan in the same PR as the work. No other plan has authority.
 
 ## Conventions that do not move
 
@@ -43,8 +43,7 @@ Follow ADR-0020 for language: code, identifiers, commits and outward technical
 interfaces are English; internal design material may be Italian. No duplicate
 bilingual copies.
 
-Never commit personal data or owner state; installation data belongs under the
-Muffin home.
+Never commit personal data or owner state.
 
 Muffin serves everyone: low-friction governance, defaults from the user's setup,
 nothing hardcoded: `docs/development/STANDING-RULES.md`.
@@ -55,11 +54,13 @@ Bring new evidence; a material reversal is a new ADR, not a rewrite of the old.
 ## Engineering harness
 
 Repository procedures live in `docs/development/` and the code/scripts that
-enforce them. Assistant-specific skills, commands and roles are optional local
-adapters; no particular coding assistant or command set is a contributor
-requirement. `scripts/agent/repo-state.mjs` summarizes GitHub issues, claims and
-open PRs, while the GitHub issue/PR graph owns contributor claims. There is no
-global `program/current` queue. Disjoint scopes may proceed in parallel.
+enforce them. Assistant-specific skills and roles are optional local adapters.
+`scripts/agent/repo-state.mjs` summarizes issues, claims and open PRs; the GitHub
+issue/PR graph owns claims. There is no global `program/current` queue. Disjoint
+scopes may proceed in parallel.
+
+**One merge owner:** only the independent reviewer agent merges to `dev`, one PR
+at a time; authors never, docs included.
 
 ## The failure pattern to remember
 

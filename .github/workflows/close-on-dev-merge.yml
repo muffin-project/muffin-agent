@@ -8,7 +8,7 @@ name: close-on-dev-merge
 # `pull_request_target` so that merged PRs from forks get a write token. The job
 # never checks out or runs PR code; the PR body only reaches a shell variable.
 on:
-  pull_request_target:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] no checkout, no PR code; title/body only reach env vars (see above)
     types: [closed]
     branches: [dev]
 
@@ -17,7 +17,7 @@ permissions: {}
 jobs:
   close:
     if: github.event.pull_request.merged == true
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
       issues: write

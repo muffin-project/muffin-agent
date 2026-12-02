@@ -26,6 +26,7 @@ import { type VerificationResult, verifyInferenceRoute } from '../agent/provider
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
 import { type Prerequisito, prerequisitiTrascrizione } from '../core/audio/trascrivi.js';
+import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -38,6 +39,7 @@ import {
   readSecret,
 } from '../core/config/config.js';
 import { type DefaultDrift, diagnoseDefaultsDrift } from '../core/config/defaults-drift.js';
+import { endpointLocality } from '../core/config/local-endpoint.js';
 import { diagnoseRoutingStaleness } from '../core/config/model-resolve.js';
 import { ALL_API_KEY_NAMES } from '../core/config/providers.js';
 import { describeWorkspace } from '../core/config/workspace.js';
@@ -502,6 +504,15 @@ export async function runDoctor(
     }
   }
 
+  // The side jobs (rerank, compaction, extraction, judge): where each one
+  // resolves, offline. `auxiliary` in config.json is optional; this line is how
+  // a person finds out what "auto" picked for them.
+  for (const check of diagnoseAuxiliary(config, home)) {
+    if (check.level === 'ok') ok(check.name, check.detail);
+    else if (check.level === 'warn') warn(check.name, check.detail, check.remedy);
+    else fail(check.name, check.detail, check.remedy ?? 'correggi auxiliary in config.json');
+  }
+
   // I pin di routing che derivano da un'altra era del modello (issue #501):
   // confronto offline contro il marcatore, senza rete. Quando non lo si può
   // provare si tace — un avviso che piange al lupo insegna a ignorare doctor.
@@ -831,6 +842,17 @@ export async function runDoctor(
       } catch {
         credentialFail('ChatGPT', 'Saved connection is unavailable', 'muffin chatgpt login');
       }
+    } else if (connection.auth === 'none') {
+      // Declared by the owner, never inferred. A key-less endpoint is the
+      // normal shape of a local server; on a public host it is worth a line.
+      const where = endpointLocality(connection.baseUrl);
+      if (where === 'remote')
+        credentialWarn(
+          'auth: none',
+          `${connection.baseUrl ?? 'endpoint'} is not on this machine or your LAN and no key is sent`,
+          "se il server vuole una chiave: `muffin secret set <nome>` e apiKeyRef al posto di auth: 'none'",
+        );
+      else credentialOk('auth: none', `nessuna chiave inviata (${where})`);
     } else if (connection.apiKeyRef === XAI_OAUTH_REF) {
       try {
         const status = new XaiOAuthConnection(home).status();
@@ -854,14 +876,15 @@ export async function runDoctor(
       }
     } else
       try {
-        const key = readSecret(connection.apiKeyRef, home);
-        const where = locateSecretAll(connection.apiKeyRef, home);
+        const ref = connection.apiKeyRef ?? '';
+        const key = readSecret(ref, home);
+        const where = locateSecretAll(ref, home);
         const answered = where[0];
         if (key.length === 0) {
           credentialFail(
             'api key',
             'secret file is empty',
-            secretStoreHint(connection.apiKeyRef.replace(/^secret:\/\//, '')),
+            secretStoreHint(ref.replace(/^secret:\/\//, '')),
           );
         } else if (where.length > 1) {
           credentialWarn(
@@ -872,7 +895,7 @@ export async function runDoctor(
         } else {
           credentialOk(
             'api key',
-            `${connection.apiKeyRef} (${answered?.backend}) — ${answered?.path}, ${key.length} chars, mai stampata`,
+            `${ref} (${answered?.backend}) — ${answered?.path}, ${key.length} chars, mai stampata`,
           );
         }
       } catch (error) {
@@ -896,7 +919,7 @@ export async function runDoctor(
     warn(
       'api key (nomi)',
       `esiste una chiave anche col nome ${altriNomi.map((a) => `\`${a.nome}\` (${a.path})`).join(', ')} — ` +
-        `collegamenti attivi: ${config.provider.apiKeyRef}, ${inferenceProvider(config, 'light').apiKeyRef}; altre credenziali restano disponibili per la selezione`,
+        `collegamenti attivi: ${config.provider.apiKeyRef ?? 'auth: none'}, ${inferenceProvider(config, 'light').apiKeyRef ?? 'auth: none'}; altre credenziali restano disponibili per la selezione`,
       'verifica i collegamenti dal menu `muffin config`; elimina un segreto solo quando hai scelto di disconnettere quel provider',
     );
   }

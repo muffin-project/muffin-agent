@@ -1,0 +1,53 @@
+# Seeds the npm download cache in the scope that pull requests can read.
+#
+# GitHub scopes a cache to the ref that created it. A cache written by a PR run
+# lives on `refs/pull/N/merge` and no other PR can restore it; a PR can restore
+# only its own ref, the base branch (`dev`) and the default branch (`main`)
+# (docs: "Dependency caching reference", "Restrictions for accessing a cache").
+# Nothing ran on `dev` after merges, so every PR missed and wrote its own copy
+# of the same ~90 MB `~/.npm` tarball cache: 95 identical entries, 8.5 GB of
+# the 10 GB repository limit, evicting everything else (observed 2026-12-01).
+#
+# This workflow runs on pushes to `dev` that change the lockfile (and when
+# dispatched, e.g. after the cache was evicted). It writes the entry under the
+# same key `actions/setup-node` computes in the required workflows, in the
+# `dev` scope. Pull requests then hit it exactly and save nothing.
+#
+# It is deliberately not a required check and has no `pull_request` trigger.
+# docs/development/CI.md has the measurements and the open question about
+# `merge_group` runs.
+
+name: cache-warm
+
+on:
+  push:
+    branches: [dev]
+    paths:
+      - 'package-lock.json'
+      - '.github/workflows/cache-warm.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  npm:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      # Same flags as the DCO job. The tarballs land in ~/.npm whether or not
+      # install scripts run, so the key and the content match the other jobs.
+      - run: npm ci --ignore-scripts --no-audit --no-fund

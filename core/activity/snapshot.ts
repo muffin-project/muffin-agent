@@ -277,3 +277,16 @@ export function activityLine(snapshot: ActivitySnapshot): string {
   if (open === 0) return 'niente in corso';
   return `${String(open)} in corso${owner > 0 ? ` · ${String(owner)} aspetta te` : ''} → /stato`;
 }
+
+/**
+ * Il contatore sul bordo del prompt della CLI: vuoto quando non c'è niente
+ * (il bordo resta com'era), altrimenti «2 in corso · 1 aspetta te». Stessi
+ * conti di `activityLine`, senza la strada per il dettaglio: il bordo è corto
+ * e il suggerimento `/stato` sta già nella riga sotto.
+ */
+export function footerCounter(snapshot: ActivitySnapshot): string {
+  const open = snapshot.items.filter((i) => i.state !== 'failed').length;
+  if (open === 0) return '';
+  const owner = snapshot.items.filter((i) => i.needsOwner).length;
+  return `${String(open)} in corso${owner > 0 ? ` · ${String(owner)} aspetta te` : ''}`;
+}

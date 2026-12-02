@@ -7,6 +7,7 @@ import {
   inferenceChain,
   readSecret,
 } from '../../core/config/config.js';
+import { keyRefOf } from '../../core/config/key-ref.js';
 import {
   chainStateWatcher,
   linkId,
@@ -39,9 +40,17 @@ export function connectionProvider(
       fetch ? { fetch } : {},
     );
   }
-  const key = isXaiLogin(selected)
-    ? xaiLoginToken(home, fetch)
-    : readSecret(selected.apiKeyRef, home);
+  const ref = keyRefOf(selected);
+  // `auth: 'none'` (openai-compat only, enforced by the schema): no secret is
+  // looked up and no bearer is sent. Absence of a ref is never read as "none".
+  const key =
+    selected.auth === 'none'
+      ? null
+      : ref === undefined
+        ? failMissingRef()
+        : isXaiLogin(selected)
+          ? xaiLoginToken(home, fetch)
+          : readSecret(ref, home);
   if (selected.kind === 'anthropic') {
     if (typeof key !== 'string') throw new Error('secret://xai_oauth is not an Anthropic key');
     return new AnthropicProvider(key, selected.baseUrl, fetch ? { fetch } : {});
@@ -50,7 +59,9 @@ export function connectionProvider(
   // hands the model its encrypted reasoning back (docs.x.ai, A10). A lookalike
   // host is not xAI (`speaksXai` is exact-host), and a `reasoningDialect` the
   // owner declared by hand is a statement about a Chat Completions endpoint.
+  // An explicit keyless connection also uses the generic Chat Completions wire.
   if (
+    key !== null &&
     selected.kind === 'openai-compat' &&
     speaksXai(selected.baseUrl) &&
     !selected.reasoningDialect
@@ -72,6 +83,10 @@ export function connectionProvider(
       ...(fetch ? { fetch, metadataFetch: fetch } : {}),
     },
   );
+}
+
+function failMissingRef(): never {
+  throw new Error("connection has neither apiKeyRef nor auth: 'none'");
 }
 
 /** An xAI connection that authenticates with the xAI login instead of a key (ADR-0113). */

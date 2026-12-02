@@ -450,6 +450,8 @@ export async function deliverTelegram(
   now: () => string,
   leaseIndex: number,
   canAttempt?: (part: TelegramDeliveryPart) => boolean,
+  /** Send without sound (`SendOptions.silent`). Not journaled: it only shapes the request. */
+  silent = false,
 ): Promise<TelegramDeliveryOutcome> {
   const parts = store.plan(turnId, requested, now(), leaseIndex);
   const transport = canAttempt === undefined ? undefined : { singleAttempt: true };
@@ -474,7 +476,7 @@ export async function deliverTelegram(
     try {
       const response =
         part.kind === 'rich'
-          ? await sendRich(api, part, transport)
+          ? await sendRich(api, part, transport, silent)
           : part.operation === 'edit'
             ? await api.editMessageText(part.chatId, part.editMessageId!, part.html, transport)
             : await api.sendMessage(part.chatId, part.html, {
@@ -482,6 +484,7 @@ export async function deliverTelegram(
                 // porta nel topic soltanto il messaggio che cita.
                 ...(part.threadId === null ? {} : { threadId: part.threadId }),
                 ...(part.replyTo === null ? {} : { replyTo: part.replyTo }),
+                ...(silent ? { silent: true } : {}),
                 ...transport,
               });
       const messageId =
@@ -549,6 +552,7 @@ function sendRich(
   api: TelegramApiLike,
   part: TelegramDeliveryPart,
   transport?: { singleAttempt: boolean },
+  silent = false,
 ): Promise<unknown> {
   if (part.rich === null)
     throw new Error(`telegram delivery: parte rich senza payload per ${part.turnId}`);
@@ -558,6 +562,7 @@ function sendRich(
   return api.sendRichMessage(part.chatId, part.rich, {
     ...(part.threadId === null ? {} : { threadId: part.threadId }),
     ...(part.replyTo === null ? {} : { replyTo: part.replyTo }),
+    ...(silent ? { silent: true } : {}),
     ...transport,
   });
 }

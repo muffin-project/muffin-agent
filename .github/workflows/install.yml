@@ -79,7 +79,7 @@ permissions:
 
 jobs:
   install:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
       # `fetch-depth: 0` e non il default 1: la prova crea un origin git da
@@ -88,6 +88,7 @@ jobs:
       # attraversare.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       # Serve al runner, NON alla prova: `evals/install/ubuntu.sh`
@@ -102,7 +103,9 @@ jobs:
       # unit che un container può davvero fare (stessa ragione per cui
       # `evals/acceptance/gate-linux.sh` lo installa).
       - name: systemd, per verificare la unit
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq systemd
+        run: |
+          sudo apt-get -o Acquire::Retries=5 update -qq
+          sudo apt-get -o Acquire::Retries=5 install -y -qq systemd
 
       # #702: la modalità è esplicita e i path sono riportati. Costa secondi —
       # non costruisce niente — e va prima del giro completo perché è la
@@ -143,11 +146,12 @@ jobs:
   # la decisione (secondi) e il job conclude `success` con lo step saltato —
   # nessun check pendente, e la superficie richiesta resta quella del workflow.
   docker:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - id: scope

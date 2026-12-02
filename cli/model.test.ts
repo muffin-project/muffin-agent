@@ -504,6 +504,44 @@ describe('muffin model', () => {
     expect(sentAuth).not.toContain('Bearer sk-or-fake');
   });
 
+  it('--no-auth connects a key-less local server and sends no credential at all', async () => {
+    const h = home();
+    const sentAuth: (string | null)[] = [];
+    const fetchImpl = (async (_input: string | URL | Request, init?: RequestInit) => {
+      sentAuth.push(new Headers(init?.headers).get('authorization'));
+      return new Response(JSON.stringify({ data: [{ id: 'qwen2.5:3b' }] }), { status: 200 });
+    }) as typeof globalThis.fetch;
+    expect(
+      await cmdModel(h, ['--endpoint', 'http://127.0.0.1:11434/v1', '--no-auth', 'qwen2.5:3b'], {
+        out: () => {},
+        fetchImpl,
+      }),
+    ).toBe(0);
+    const after = loadConfig(h);
+    expect(after.provider).toEqual({
+      kind: 'openai-compat',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      auth: 'none',
+    });
+    expect(after.models.main).toBe('qwen2.5:3b');
+    expect(sentAuth.every((a) => a === null)).toBe(true);
+  });
+
+  it('--no-auth needs --endpoint and refuses --key-ref next to it', async () => {
+    const h = home();
+    const out: string[] = [];
+    const deps = { out: (l: string) => void out.push(l) };
+    expect(await cmdModel(h, ['--no-auth', 'm'], deps)).toBe(2);
+    expect(
+      await cmdModel(
+        h,
+        ['--endpoint', 'http://127.0.0.1:11434/v1', '--no-auth', '--key-ref', 'k', 'm'],
+        deps,
+      ),
+    ).toBe(2);
+    expect(loadConfig(h).provider.auth).toBeUndefined();
+  });
+
   it('never sends the prior router credential when a custom host is selected without its own saved key', async () => {
     const h = home();
     const before = loadConfig(h);

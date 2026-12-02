@@ -188,7 +188,10 @@ copied on clone and can always be skipped, so policy lives on the server).
 | full local | `npm test`, `npm run gate:local` | minutes | the whole suite; the clean-clone gate |
 | CI (required) | `verifica`, `accettazione`, `collegamenti`, `strumenti`, `install`, `dco` | ≤ 20 min | everything, with the environment capabilities **required** |
 
-Activate the hook once per clone with `git config core.hooksPath .githooks`.
+`npm ci` (its `prepare` script) activates the hook for you by setting
+`core.hooksPath=.githooks` in a contributor clone; opt out with
+`MUFFIN_SKIP_GIT_HOOKS=1` or `git config --unset core.hooksPath`, and do it by
+hand with `git config core.hooksPath .githooks` if `prepare` did not run.
 It prints how long each step took and the total. If it goes past the ceiling,
 report it, because the hook needs trimming. CI partitions a few suites across
 the narrow required checks (see `.github/workflows/ci.yml`).

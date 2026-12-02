@@ -32,12 +32,33 @@ readonly BWRAP_URL="https://github.com/containers/bubblewrap/releases/download/v
 BWRAP_TMPDIR=''
 trap 'rm -rf -- "${BWRAP_TMPDIR:-}"' EXIT
 
+# The download is the one network step of the build. A hosted runner or a user's
+# network can answer 5xx or reset the connection for a moment (CI saw HTTP 500
+# from the release host and failed a required check with no code change), so
+# the fetch retries with backoff: `--retry` already covers HTTP 408/429/500/
+# 502/503/504 and timeouts (curl man page, `--retry`), `--retry-all-errors`
+# and `--retry-connrefused` cover resets and refusals. The sha256 below is the
+# integrity check, so retrying never weakens it: a wrong archive is still fatal,
+# after the same bounded number of attempts (`BWRAP_RETRY_SLEEP` scales the
+# pause between attempts; the tests set it to 0).
 bwrap_fetch_verified() { # <workdir> -> archive path on stdout
-  local workdir="$1" archive
+  local workdir="$1" archive attempt
   archive="$workdir/$BWRAP_ARCHIVE"
-  curl --fail --location --silent --show-error "$BWRAP_URL" --output "$archive"
-  printf '%s  %s\n' "$BWRAP_SHA256" "$archive" | sha256sum --check --status
-  printf '%s\n' "$archive"
+  for attempt in 1 2 3; do
+    if curl --fail --location --silent --show-error \
+      --retry 5 --retry-delay 3 --retry-connrefused --retry-all-errors \
+      --connect-timeout 20 --max-time 180 \
+      "$BWRAP_URL" --output "$archive" &&
+      printf '%s  %s\n' "$BWRAP_SHA256" "$archive" | sha256sum --check --status; then
+      printf '%s\n' "$archive"
+      return 0
+    fi
+    echo "bubblewrap.sh: download or checksum failed (attempt $attempt of 3)" >&2
+    rm -f -- "$archive"
+    [ "$attempt" -lt 3 ] && sleep $((attempt * ${BWRAP_RETRY_SLEEP:-5}))
+  done
+  echo "bubblewrap.sh: could not fetch a verified ${BWRAP_ARCHIVE}" >&2
+  return 1
 }
 
 bwrap_verify_binary() { # <binary>
