@@ -84,10 +84,11 @@ import type { StatoSuperficie } from '../core/surface/salute.js';
 import { describeInterrupted, readTurnHealth, readUndelivered } from '../core/turns/store.js';
 import { Vault, type VaultAudit, type VaultStore } from '../core/vault/vault.js';
 import { credentialRemedy, describeChain } from './fallback.js';
+import { findCurrentWorktreeRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import { secretStoreHint } from './prompt.js';
 import { PLAIN, type Style } from './ui.js';
-import { type BuildStamp, describeBuild, findCheckoutRoot } from './update.js';
+import { type BuildStamp, describeBuild } from './update.js';
 
 /**
  * Diagnosis that executes instead of assuming.
@@ -129,7 +130,7 @@ export type DoctorOptions = {
    */
   platform?: NodeJS.Platform;
   /**
-   * Test-only: overrides the real `findCheckoutRoot` (`cli/update.ts`)
+   * Test-only: overrides the running worktree lookup (`cli/git-root.ts`)
    * resolution the defaults-drift check below runs — `null` exercises the
    * declared-unknown path (rule 3) without needing a process actually
    * running outside a Git checkout.
@@ -702,7 +703,7 @@ export async function runDoctor(
   // never be confused.
   const moduleDir = dirname(fileURLToPath(import.meta.url));
   const checkoutRoot =
-    options.checkoutRoot !== undefined ? options.checkoutRoot : findCheckoutRoot(moduleDir);
+    options.checkoutRoot !== undefined ? options.checkoutRoot : findCurrentWorktreeRoot(moduleDir);
   // `rot/identity.md` is the identity check's below (ADR-0112): its home
   // copy is no longer the foundation, so "HEAD moved on" is not drift there.
   const drift = diagnoseDefaultsDrift(home, checkoutRoot).filter(

@@ -11,8 +11,7 @@ import {
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
@@ -1390,7 +1389,7 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
   /**
    * The property the task brief names as the one that matters most: a file
    * the owner edited must never come back proposing to overwrite it. Real
-   * repository, real checkout resolution (`findCheckoutRoot`, `cli/update.ts`)
+   * repository, real worktree resolution (`findCurrentWorktreeRoot`, `cli/git-root.ts`)
    * — the deep case-by-case logic already has its own thorough coverage in
    * `core/config/defaults-drift.test.ts`; what these tests hold onto is the
    * *wiring*: that `runDoctor` calls it, at all, and turns the verdict into
@@ -1399,18 +1398,9 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
 
   it('a fresh install reports every tracked default as up-to-date, ok — never a warn A10 does not expect', async () => {
     const dir = home();
-    // **Il checkout va detto, non lasciato all'ambiente.** Senza questo il test
-    // usa `findCheckoutRoot`, che per `muffin update` prende di proposito la
-    // *prima* riga di `git worktree list` — cioè sempre il checkout
-    // principale. Ma `runInit` qui sopra ha copiato i default da **questo**
-    // albero: dentro un worktree che tocca `defaults/`, il confronto è fra due
-    // checkout diversi e la riga esce `adoptable`. Il 28/08/2026 è successo
-    // esattamente questo, e il rosso sembrava un difetto della modifica invece
-    // che di dove girava il test. La proprietà che questo test vuole provare è
-    // «i file appena copiati risultano allineati alla sorgente da cui sono
-    // stati copiati», e quella sorgente è nota: non serve indovinarla.
-    const questoCheckout = join(dirname(fileURLToPath(import.meta.url)), '..');
-    const r = await runDoctor(dir, { checkoutRoot: questoCheckout });
+    // Init and doctor must agree on the tree the running CLI came from, even
+    // when the primary checkout has older defaults than this linked worktree.
+    const r = await runDoctor(dir);
     const defaultsChecks = r.checks.filter((c) => c.name.startsWith('default '));
     // At minimum the files the research doc measured — a fresh `muffin init`
     // just copied them from this very checkout, so every one must read as
