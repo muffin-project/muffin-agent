@@ -1,17 +1,17 @@
 import { readFileSync, statSync } from 'node:fs';
 import {
   DELIVERED,
-  fileModeFor,
-  notDelivered,
   type DeliveryOutcome,
   type FileSpec,
+  fileModeFor,
   type Negotiation,
+  notDelivered,
   type Place,
   type Surface,
 } from '../../core/surface/types.js';
+import { type IngressPort, makeIngressPort } from '../shared/ingress/types.js';
 import type { DiscordApi } from './api.js';
 import { DISCORD_MAX, renderForDiscord } from './render.js';
-import { makeIngressPort, type IngressPort } from '../shared/ingress/types.js';
 
 /**
  * Discord as a delivery target, separate from Discord as a listener — the
