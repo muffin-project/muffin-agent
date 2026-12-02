@@ -96,10 +96,10 @@ describe('git ombra', () => {
          const db = new Database(process.argv[1]);
          db.exec('BEGIN IMMEDIATE');
          process.stdout.write('locked');
-         process.stdin.resume();`,
+         setInterval(() => {}, 1000);`,
         join(store.dir, 'operation-lock.sqlite'),
       ],
-      { stdio: ['pipe', 'pipe', 'inherit'] },
+      { stdio: ['ignore', 'pipe', 'inherit'] },
     );
     const exited = once(child, 'exit');
     try {
