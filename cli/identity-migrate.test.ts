@@ -1,5 +1,7 @@
 import {
   existsSync,
+  fsyncSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -19,6 +21,16 @@ import { runInit } from './init.js';
 import { cmdMigrationPlan } from './migration-plan.js';
 import { runRotMigrate } from './rot-migrate.js';
 
+vi.mock('node:fs', async (importOriginal) => {
+  const fs = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...fs,
+    fsyncSync: vi.fn(fs.fsyncSync),
+    linkSync: vi.fn(fs.linkSync),
+    writeFileSync: vi.fn(fs.writeFileSync),
+  };
+});
+
 /**
  * ADR-0112, emendamento del 26/11/2026: il passaggio assistito da una
  * rot/identity.md modificata a mano a fondazione + user.md. Solo Home
@@ -27,6 +39,9 @@ import { runRotMigrate } from './rot-migrate.js';
 
 const roots: string[] = [];
 afterEach(() => {
+  vi.mocked(fsyncSync).mockReset();
+  vi.mocked(linkSync).mockReset();
+  vi.mocked(writeFileSync).mockReset();
   vi.unstubAllEnvs();
   for (const r of roots.splice(0)) rmSync(r, { recursive: true, force: true });
 });
@@ -98,6 +113,7 @@ describe('applyIdentityMigration', () => {
 
     if (done.backup === null) throw new Error('no backup');
     expect(readFileSync(done.backup)).toEqual(copyBefore);
+    expect(statSync(done.backup).mode & 0o777).toBe(0o600);
     expect(statSync(paths(home).user).mode & 0o777).toBe(0o600);
     const layers = resolveIdentityLayers(home);
     expect(layers.mode).toBe('foundation+user');
@@ -120,6 +136,57 @@ describe('applyIdentityMigration', () => {
     expect(existsSync(paths(home).user)).toBe(false);
   });
 
+  it('refuses changed legacy bytes even when the displayed preferences are identical', () => {
+    const home = freshHome();
+    handEdit(home, '- Risposte brevi (fixture).\n');
+    const plan = planIdentityMigration(home);
+    if (plan.kind !== 'ready') throw new Error('plan not ready');
+
+    handEdit(home, '- Risposte brevi (fixture).\n\n<!-- owner note -->\n');
+    expect(planIdentityMigration(home)).toMatchObject({ kind: 'ready', text: plan.text });
+    expect(() => applyIdentityMigration(home, plan)).toThrow(/dopo l’anteprima/);
+    expect(existsSync(paths(home).user)).toBe(false);
+    expect(readdirSync(join(home, 'backups'))).toEqual([]);
+  });
+
+  it('leaves the live identity intact when an overlay write fails after writing some bytes', async () => {
+    const home = freshHome();
+    handEdit(home, '- Risposte brevi (fixture).\n');
+    const plan = planIdentityMigration(home);
+    if (plan.kind !== 'ready') throw new Error('plan not ready');
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(writeFileSync).mockImplementation((path, data, options) => {
+      if (typeof data === 'string' && data.includes('Le tue preferenze personali')) {
+        fs.writeFileSync(path, '<!-- only the first bytes', options);
+        throw new Error('fixture short write');
+      }
+      fs.writeFileSync(path, data, options);
+    });
+
+    expect(() => applyIdentityMigration(home, plan)).toThrow('fixture short write');
+    expect(resolveIdentityLayers(home).mode).toBe('foundation+legacy-preferences');
+    expect(existsSync(paths(home).user)).toBe(false);
+    expect(readdirSync(home).filter((file) => file.startsWith('.muffin-owner-write-'))).toEqual([]);
+    const backups = join(home, 'backups');
+    const entries = readdirSync(backups);
+    expect(entries).toHaveLength(1);
+    expect(readFileSync(join(backups, entries[0] ?? ''))).toEqual(readFileSync(homeCopy(home)));
+  });
+
+  it('publishes neither overlay nor backup when the backup sync fails', () => {
+    const home = freshHome();
+    handEdit(home, '- Risposte brevi (fixture).\n');
+    const plan = planIdentityMigration(home);
+    if (plan.kind !== 'ready') throw new Error('plan not ready');
+    vi.mocked(fsyncSync).mockImplementationOnce(() => {
+      throw new Error('fixture backup sync failure');
+    });
+
+    expect(() => applyIdentityMigration(home, plan)).toThrow('fixture backup sync failure');
+    expect(existsSync(paths(home).user)).toBe(false);
+    expect(readdirSync(join(home, 'backups'))).toEqual([]);
+  });
+
   it('non sovrascrive un user.md comparso nel frattempo', () => {
     const home = freshHome();
     handEdit(home, '- Riga (fixture).\n');
@@ -128,6 +195,45 @@ describe('applyIdentityMigration', () => {
     writeFileSync(paths(home).user, 'scritto a mano nel frattempo\n');
     expect(() => applyIdentityMigration(home, plan)).toThrow(/esiste già/);
     expect(readFileSync(paths(home).user, 'utf8')).toBe('scritto a mano nel frattempo\n');
+  });
+
+  it('does not clobber an owner file created at the moment of publication', async () => {
+    const home = freshHome();
+    handEdit(home, '- Risposte brevi (fixture).\n');
+    const plan = planIdentityMigration(home);
+    if (plan.kind !== 'ready') throw new Error('plan not ready');
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(linkSync).mockImplementation((source, destination) => {
+      if (destination === plan.userFile) fs.writeFileSync(destination, 'owner won\n');
+      fs.linkSync(source, destination);
+    });
+
+    expect(() => applyIdentityMigration(home, plan)).toThrow(/esiste già/);
+    expect(readFileSync(plan.userFile, 'utf8')).toBe('owner won\n');
+    expect(readdirSync(home).filter((file) => file.startsWith('.muffin-owner-write-'))).toEqual([]);
+  });
+
+  it('keeps the approved source backup if the owner edits the legacy file during staging', async () => {
+    const home = freshHome();
+    handEdit(home, '- Risposte brevi (fixture).\n');
+    const before = readFileSync(homeCopy(home));
+    const plan = planIdentityMigration(home);
+    if (plan.kind !== 'ready') throw new Error('plan not ready');
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
+    vi.mocked(fsyncSync)
+      .mockImplementationOnce(fs.fsyncSync)
+      .mockImplementationOnce((fd) => {
+        handEdit(home, '- Il nuovo patto resta qui (fixture).\n');
+        fs.fsyncSync(fd);
+      });
+
+    expect(() => applyIdentityMigration(home, plan)).toThrow(/dopo l’anteprima/);
+    expect(existsSync(paths(home).user)).toBe(false);
+    expect(readFileSync(homeCopy(home), 'utf8')).toContain('Il nuovo patto resta qui');
+    const backups = join(home, 'backups');
+    const entries = readdirSync(backups);
+    expect(entries).toHaveLength(1);
+    expect(readFileSync(join(backups, entries[0] ?? ''))).toEqual(before);
   });
 });
 
