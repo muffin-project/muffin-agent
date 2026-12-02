@@ -202,6 +202,31 @@ describe('git ombra: attraversa il loop', () => {
     expect(fatto.testo).toContain('disfatto');
     expect(readFileSync(join(w.workspace, 'a.txt'), 'utf8')).toBe('a.txt\n');
     expect(readFileSync(join(w.workspace, 'b.txt'), 'utf8')).toBe('b.txt\n');
+    const redo = await eseguiComando(`/annulla conferma annulla-${result.turnId}`, ctx(w.home));
+    expect(redo.testo).toContain('disfatto');
+    expect(readFileSync(join(w.workspace, 'a.txt'), 'utf8')).toBe('cambiato\n');
+    expect(readFileSync(join(w.workspace, 'b.txt'), 'utf8')).toBe('cambiato\n');
+  });
+
+  it('restores and reapplies a turn where shell and file tools changed the same path', async () => {
+    const w = world();
+    const { result } = await turn(
+      { ...w.runtime.deps, tools: w.tools },
+      'cp-overlap',
+      [
+        call('x1', 'shell_run_write', { command: 'rm a b c' }),
+        call('w1', 'fs_write', { path: 'a.txt', content: 'cambiato\n' }),
+      ],
+      'pulisci e ricrea a',
+    );
+    const file = join(w.workspace, 'a.txt');
+    expect(readFileSync(file, 'utf8')).toBe('cambiato\n');
+    const undo = await eseguiComando(`/annulla conferma ${result.turnId}`, ctx(w.home));
+    expect(undo.testo).toContain('disfatto');
+    expect(readFileSync(file, 'utf8')).toBe('a.txt\n');
+    const redo = await eseguiComando(`/annulla conferma annulla-${result.turnId}`, ctx(w.home));
+    expect(redo.testo).toContain('disfatto');
+    expect(readFileSync(file, 'utf8')).toBe('cambiato\n');
   });
 
   it('/annulla è nel menu, e senza niente da disfare lo dice', async () => {

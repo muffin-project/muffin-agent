@@ -11,7 +11,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { join, relative } from 'node:path';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
 
 /**
@@ -80,12 +80,19 @@ type TurnRecord = {
   at: string;
   /** Lo stato **prima del primo effetto** del turno: è dove porta l'undo. */
   first: string;
+  /** Paths in the workspace omitted from the first tree, besides fixed exclusions. */
+  omitted?: string[];
   calls: { callId: string; cause: CheckpointCause; sha: string; at: string }[];
 };
 
 type Manifest = { root: string; turns: Record<string, TurnRecord>; lastGcAt?: string };
 
 const ALWAYS_EXCLUDED = ['.git', 'node_modules'] as const;
+
+type RestoreCompanion = {
+  paths: readonly string[];
+  saveSafety: (paths: ReadonlySet<string>) => string | null;
+};
 
 function projectId(realRoot: string): string {
   return createHash('sha256').update(realRoot).digest('hex').slice(0, 16);
@@ -258,16 +265,20 @@ export class CheckpointStore {
    * Cammina il workspace per contare e per nominare i file troppo grossi.
    * Non segue symlink e non entra in `ALWAYS_EXCLUDED`.
    */
-  private scan(): { files: number; bytes: number; big: string[] } | { tooMany: true } {
+  private scan():
+    | { files: number; bytes: number; big: string[]; omitted: string[] }
+    | { tooMany: true } {
     const { maxFiles, maxFileBytes } = this.limits;
     let files = 0;
     let bytes = 0;
     const big: string[] = [];
+    const omitted: string[] = [];
     const walk = (dir: string): boolean => {
       let names: string[];
       try {
         names = readdirSync(dir);
       } catch {
+        omitted.push(relative(this.realRoot, dir));
         return true;
       }
       for (const name of names) {
@@ -277,10 +288,14 @@ export class CheckpointStore {
         try {
           st = lstatSync(full);
         } catch {
+          omitted.push(relative(this.realRoot, full));
           continue;
         }
         if (st.isDirectory()) {
-          if (existsSync(join(full, '.git'))) continue; // repo annidato: gitlink, non contenuto
+          if (existsSync(join(full, '.git'))) {
+            omitted.push(relative(this.realRoot, full)); // gitlink, non contenuto
+            continue;
+          }
           if (!walk(full)) return false;
         } else if (st.isFile()) {
           files += 1;
@@ -288,16 +303,19 @@ export class CheckpointStore {
           // Un file oltre il tetto non entra nel checkpoint, quindi non pesa nel totale.
           if (st.size > maxFileBytes) big.push(relative(this.realRoot, full));
           else bytes += st.size;
+        } else if (!st.isSymbolicLink()) {
+          omitted.push(relative(this.realRoot, full));
         }
       }
       return true;
     };
-    return walk(this.realRoot) ? { files, bytes, big } : { tooMany: true };
+    return walk(this.realRoot) ? { files, bytes, big, omitted } : { tooMany: true };
   }
 
   /** `git add -A` con i tetti applicati: l'albero risultante, o il motivo per cui non si può. */
   private async stage(): Promise<
-    { ok: true; tree: string; skipped: string[] } | Extract<CheckpointOutcome, { ok: false }>
+    | { ok: true; tree: string; skipped: string[]; omitted: string[] }
+    | Extract<CheckpointOutcome, { ok: false }>
   > {
     const init = await this.ensureInit();
     if (!init.ok) return init;
@@ -322,7 +340,7 @@ export class CheckpointStore {
     const bigSpecs = scan.big.map((f) => `:(exclude,literal)${f}`);
     const pathspecs = [
       '.',
-      ...ALWAYS_EXCLUDED.map((n) => `:(exclude,glob)**/${n}/**`),
+      ...ALWAYS_EXCLUDED.flatMap((n) => [`:(exclude,glob)**/${n}`, `:(exclude,glob)**/${n}/**`]),
       ...bigSpecs,
     ];
     const specFile = join(this.dir, 'pathspec');
@@ -352,7 +370,12 @@ export class CheckpointStore {
     if (add.code !== 0) return failed(add.stderr, add.code);
     const tree = await this.git(['write-tree']);
     if (tree.code !== 0) return failed(tree.stderr, tree.code);
-    return { ok: true, tree: tree.stdout.trim(), skipped: scan.big };
+    return {
+      ok: true,
+      tree: tree.stdout.trim(),
+      skipped: scan.big,
+      omitted: [...scan.omitted, ...scan.big],
+    };
   }
 
   /**
@@ -375,7 +398,12 @@ export class CheckpointStore {
       const sha = await this.commitTree(staged.tree, info.turnId, info.cause);
       if (!sha.ok) return sha;
       const at = this.now().toISOString();
-      const record: TurnRecord = existing ?? { at, first: sha.sha, calls: [] };
+      const record: TurnRecord = existing ?? {
+        at,
+        first: sha.sha,
+        omitted: staged.omitted,
+        calls: [],
+      };
       record.calls.push({ callId: info.callId, cause: info.cause, sha: sha.sha, at });
       manifest.turns[info.turnId] = record;
       this.writeManifest(manifest);
@@ -440,16 +468,57 @@ export class CheckpointStore {
     return (this.readManifest().turns[turnId]?.calls ?? []).map((c) => c.callId);
   }
 
+  /**
+   * Paths absent from a covered tree may have been absent before the turn.
+   * They must still use that tree, rather than a mid-turn per-file copy.
+   */
+  private journalPathsFor(
+    paths: readonly string[],
+    baseline: TurnRecord,
+    currentOmissions: readonly string[],
+  ): { ok: true; paths: Set<string> } | { ok: false; detail: string } {
+    const journalOnly = new Set<string>();
+    for (const path of paths) {
+      const rel = relative(this.realRoot, path);
+      if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) {
+        journalOnly.add(path);
+        continue;
+      }
+      const fixed = rel
+        .split(sep)
+        .some((part) => (ALWAYS_EXCLUDED as readonly string[]).includes(part));
+      if (fixed) {
+        journalOnly.add(path);
+        continue;
+      }
+      if (baseline.omitted === undefined)
+        return { ok: false, detail: `il checkpoint non documenta la copertura di ${rel}` };
+      const omits = (entries: readonly string[]) =>
+        entries.some((entry) => entry === '' || entry === rel || rel.startsWith(`${entry}${sep}`));
+      const before = omits(baseline.omitted);
+      const now = omits(currentOmissions);
+      if (before !== now)
+        return { ok: false, detail: `la copertura del checkpoint è cambiata per ${rel}` };
+      if (before) journalOnly.add(path);
+    }
+    return { ok: true, paths: journalOnly };
+  }
+
   /** Cosa cambierebbe un undo: stato attuale contro lo stato prima del turno. */
   preview(
     turnId: string,
-  ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
+    paths: readonly string[] = [],
+  ): Promise<
+    { ok: true; changes: string[]; journalPaths: Set<string> } | { ok: false; detail: string }
+  > {
     return this.serial(async () => {
       const rec = this.readManifest().turns[turnId];
       if (rec === undefined)
         return { ok: false as const, detail: `nessun checkpoint per ${turnId}` };
       const staged = await this.stage();
       if (!staged.ok) return { ok: false as const, detail: staged.detail };
+      const journal = this.journalPathsFor(paths, rec, staged.omitted);
+      if (!journal.ok) return journal;
       const diff = await this.git([
         'diff-tree',
         '-r',
@@ -459,7 +528,11 @@ export class CheckpointStore {
         rec.first,
       ]);
       if (diff.code !== 0) return { ok: false as const, detail: diff.stderr.trim().slice(0, 200) };
-      return { ok: true as const, changes: describeChanges(diff.stdout) };
+      return {
+        ok: true as const,
+        changes: describeChanges(diff.stdout),
+        journalPaths: journal.paths,
+      };
     });
   }
 
@@ -472,6 +545,7 @@ export class CheckpointStore {
   restore(
     turnId: string,
     safetyTurnId: string,
+    companion?: RestoreCompanion,
   ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
     return this.serial(async () => {
       const manifest = this.readManifest();
@@ -494,19 +568,29 @@ export class CheckpointStore {
           ok: false as const,
           detail: dryRun.stderr.trim().slice(0, 300) || 'read-tree -n',
         };
-      const safety = await this.commitTree(staged.tree, safetyTurnId, 'pre-undo');
-      if (!safety.ok)
-        return {
-          ok: false as const,
-          detail: `non posso mettere da parte lo stato attuale (${safety.detail})`,
+      if (companion !== undefined) {
+        const journal = this.journalPathsFor(companion.paths, rec, staged.omitted);
+        if (!journal.ok) return journal;
+        const failure = companion.saveSafety(journal.paths);
+        if (failure !== null) return { ok: false as const, detail: failure };
+      }
+      // A retry after a partial restore must keep the original before-image.
+      if (manifest.turns[safetyTurnId] === undefined) {
+        const safety = await this.commitTree(staged.tree, safetyTurnId, 'pre-undo');
+        if (!safety.ok)
+          return {
+            ok: false as const,
+            detail: `non posso mettere da parte lo stato attuale (${safety.detail})`,
+          };
+        const at = this.now().toISOString();
+        manifest.turns[safetyTurnId] = {
+          at,
+          first: safety.sha,
+          omitted: staged.omitted,
+          calls: [{ callId: 'undo', cause: 'pre-exec', sha: safety.sha, at }],
         };
-      const at = this.now().toISOString();
-      manifest.turns[safetyTurnId] = {
-        at,
-        first: safety.sha,
-        calls: [{ callId: 'undo', cause: 'pre-exec', sha: safety.sha, at }],
-      };
-      this.writeManifest(manifest);
+        this.writeManifest(manifest);
+      }
       const diff = await this.git([
         'diff-tree',
         '-r',

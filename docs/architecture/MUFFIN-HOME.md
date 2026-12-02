@@ -202,6 +202,10 @@ files over 5 MiB and `node_modules` are not covered, a workspace over
 100,000 files or 1 GiB is not checkpointed at all, and turns are forgotten after
 30 days or beyond the newest 300. Restored by `muffin undo` / `/annulla`.
 An undo refuses to overwrite a path omitted from the safety checkpoint.
+For paths covered by the shadow tree, undo and redo use that tree's before-image.
+The per-file journal supplies paths outside shadow coverage. If a journaled
+path changes coverage between the original and safety checkpoints, undo stops
+before modifying either set of files.
 
 ## 4. Repository ↔ home boundary
 

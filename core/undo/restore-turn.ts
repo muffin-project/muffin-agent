@@ -4,7 +4,7 @@ import { migrate } from '../db/migrate.js';
 import { openDb } from '../db/open.js';
 import { MemoryStore } from '../memory/store.js';
 import { TurnStore } from '../turns/store.js';
-import type { UndoEntry, UndoJournal } from './journal.js';
+import type { Snapshot, UndoEntry, UndoJournal } from './journal.js';
 
 /**
  * Il ripristino di un turno dal journal per-file, estratto da `cli/undo.ts`
@@ -26,6 +26,30 @@ export function undoOfId(turnId: string): string {
   return `annulla-${turnId.slice(0, 48)}`;
 }
 
+/** Take one before-image per path. Retries keep the original before-image. */
+export function saveJournalSafety(
+  journal: UndoJournal,
+  safetyTurnId: string,
+  snapshots: readonly Snapshot[],
+): string | null {
+  const existing = journal.read(safetyTurnId);
+  const captured = new Set(existing?.snapshots.map((s) => s.path));
+  for (const snapshot of snapshots) {
+    if (captured.has(snapshot.path)) continue;
+    try {
+      journal.take(safetyTurnId, {
+        callId: snapshot.callId,
+        capability: 'sys.undo',
+        path: snapshot.path,
+      });
+      captured.add(snapshot.path);
+    } catch (error) {
+      return `non ho potuto mettere da parte ${snapshot.path} (${error instanceof Error ? error.message : String(error)}).`;
+    }
+  }
+  return null;
+}
+
 export function restoreJournalTurn(
   home: string,
   journal: UndoJournal,
@@ -40,21 +64,12 @@ export function restoreJournalTurn(
   // stesso. Un percorso una volta sola: due scritture nello stesso turno hanno
   // due copie, ma lo stato *attuale* è uno.
   const rete = undoOfId(bersaglio);
-  const visti = new Set<string>();
-  for (const s of entry.snapshots) {
-    if (visti.has(s.path)) continue;
-    visti.add(s.path);
-    try {
-      journal.take(rete, { callId: s.callId, capability: 'sys.undo', path: s.path });
-    } catch (error) {
-      // Qui ci si ferma, al contrario del loop: là rifiutare costa una
-      // scrittura di file, qui costerebbe il lavoro fatto dopo quel turno.
-      err(
-        `non ho potuto mettere da parte ${s.path} (${error instanceof Error ? error.message : String(error)}).\n` +
-          `Niente è stato toccato: senza rete non disfo, perché l'undo sovrascrive.\n`,
-      );
-      return { code: 1, lines };
-    }
+  const safetyFailure = saveJournalSafety(journal, rete, entry.snapshots);
+  if (safetyFailure !== null) {
+    err(
+      `${safetyFailure}\nNiente è stato toccato: senza rete non disfo, perché l'undo sovrascrive.\n`,
+    );
+    return { code: 1, lines };
   }
 
   const esito = journal.restore(bersaglio);

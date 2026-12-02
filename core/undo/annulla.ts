@@ -1,7 +1,13 @@
 import { type CheckpointStore, listCheckpointStores } from '../checkpoint/shadow.js';
 import { paths } from '../config/config.js';
 import { type UndoEntry, UndoJournal } from './journal.js';
-import { marcaDisfatto, restoreJournalTurn, type UndoLine, undoOfId } from './restore-turn.js';
+import {
+  marcaDisfatto,
+  restoreJournalTurn,
+  saveJournalSafety,
+  type UndoLine,
+  undoOfId,
+} from './restore-turn.js';
 
 /**
  * `muffin undo` e `/annulla`, le due porte della stessa operazione: disfare
@@ -86,17 +92,23 @@ export async function annulla(
   }
   const target = matches[0] as Candidate;
   const { turnId } = target;
+  const snapshots = target.entry?.snapshots ?? [];
+  const snapshotPaths = [...new Set(snapshots.map((s) => s.path))];
 
   if (!req.yes) {
     out(`disfare ${turnId} rimetterebbe:\n`);
+    let remaining = snapshots;
     if (target.store !== null) {
-      const p = await target.store.preview(turnId);
-      if (p.ok) for (const c of cap(p.changes)) out(`    ${c}\n`);
-      else err(`    (anteprima del workspace non disponibile: ${p.detail})\n`);
+      const p = await target.store.preview(turnId, snapshotPaths);
+      if (!p.ok) {
+        err(`    (anteprima del workspace non disponibile: ${p.detail})\n`);
+        return { code: 1, lines };
+      }
+      for (const c of cap(p.changes)) out(`    ${c}\n`);
+      remaining = snapshots.filter((s) => p.journalPaths.has(s.path));
     }
-    if (target.entry !== null)
-      for (const s of [...target.entry.snapshots].reverse())
-        out(`    ${s.path} — ${s.copy === null ? 'rimosso (non esisteva)' : 'ripristinato'}\n`);
+    for (const s of [...remaining].reverse())
+      out(`    ${s.path} — ${s.copy === null ? 'rimosso (non esisteva)' : 'ripristinato'}\n`);
     out(`\nlo stato attuale viene messo da parte come "${undoOfId(turnId)}".\n`);
     out(`aggiungi --yes per procedere.\n`);
     return { code: 1, lines };
@@ -106,19 +118,44 @@ export async function annulla(
   if (target.store !== null) {
     const rete = undoOfId(turnId);
     const callIds = target.store.callIds(turnId);
-    const r = await target.store.restore(turnId, rete);
+    let journalPaths: ReadonlySet<string> = new Set();
+    const r = await target.store.restore(turnId, rete, {
+      paths: snapshotPaths,
+      saveSafety: (paths) => {
+        journalPaths = paths;
+        return saveJournalSafety(
+          journal,
+          rete,
+          snapshots.filter((s) => paths.has(s.path)),
+        );
+      },
+    });
     if (!r.ok) {
       err(`non ho potuto ripristinare il workspace: ${r.detail}\n`);
       return { code: 1, lines };
     }
     for (const c of cap(r.changes)) out(`  ${c}\n`);
-    await target.store.drop(turnId);
-    const avviso = marcaDisfatto(home, turnId, callIds);
-    if (avviso !== null) err(avviso);
-    if (target.entry === null) {
-      out(`\ndisfatto ${turnId}. per tornare com'era: muffin undo ${rete} --yes\n`);
-      return { code: 0, lines };
+    if (journalPaths.size > 0) {
+      const restored = journal.restore(turnId, journalPaths);
+      if (restored === null) {
+        err(`\n${turnId} disfatto solo in parte: il journal non è disponibile.\n`);
+        return { code: 1, lines };
+      }
+      for (const path of restored.restored) out(`  ${path}\n`);
+      for (const problem of restored.problems) err(`  ! ${problem}\n`);
+      if (restored.problems.length > 0) {
+        err(`\n${turnId} disfatto solo in parte — le copie restano, riprova dopo aver risolto.\n`);
+        return { code: 1, lines };
+      }
     }
+    if (target.entry !== null) journal.forget(turnId);
+    await target.store.drop(turnId);
+    const avviso = marcaDisfatto(home, turnId, [
+      ...new Set([...callIds, ...snapshots.map((s) => s.callId)]),
+    ]);
+    if (avviso !== null) err(avviso);
+    out(`\ndisfatto ${turnId}. per tornare com'era: muffin undo ${rete} --yes\n`);
+    return { code: 0, lines };
   }
   if (target.entry !== null) {
     const j = restoreJournalTurn(home, journal, turnId, target.entry);
