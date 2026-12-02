@@ -227,7 +227,12 @@ export function runInit(options: InitOptions = {}): InitStep[] {
   let riferimento: string | undefined;
   let chiaveDettaglio: string;
   let chiaveOk = true;
-  const senzaChiave = options.auth === 'none' && !apiKey && effProviderKind === 'openai-compat';
+  const stessoEndpoint =
+    prior?.provider.kind === effProviderKind && prior.provider.baseUrl === effBaseUrl;
+  const senzaChiave =
+    !apiKey &&
+    effProviderKind === 'openai-compat' &&
+    (options.auth === 'none' || (stessoEndpoint && prior.provider.auth === 'none'));
   if (senzaChiave) {
     riferimento = undefined;
     chiaveDettaglio = 'nessuna — endpoint senza chiave (auth: none), niente segreto da custodire';

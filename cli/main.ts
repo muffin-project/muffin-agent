@@ -586,6 +586,19 @@ async function cmdInit(argv: string[]): Promise<number> {
     home = local;
   }
 
+  // Keep the installed provider unless explicitly changed. A corrupt config
+  // still fails closed with its original error when runInit reads it.
+  let priorProvider: ReturnType<typeof loadConfig>['provider'] | undefined;
+  try {
+    priorProvider = loadConfig(home).provider;
+  } catch {
+    priorProvider = undefined;
+  }
+  const keepKeyless =
+    priorProvider?.auth === 'none' &&
+    (providerFlag === undefined || providerFlag === priorProvider.kind) &&
+    (values['base-url'] === undefined || values['base-url'] === priorProvider.baseUrl);
+
   // "Durante l'installazione deve capire la macchina" (owner, verbatim) —
   // before any question, not instead of doctor. `SandboxExecutor.verify()`
   // runs a real init + contained round trip through the SAME door the runtime
@@ -658,14 +671,16 @@ async function cmdInit(argv: string[]): Promise<number> {
     // Ogni nome, non uno: questa riga gira prima che esista un `config.json`,
     // quindi non c'e' ancora un provider da cui dedurre come si chiami la chiave.
     const dove = values.local === undefined ? paths().home : home;
-    const gia =
-      ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, dove)).find((l) => l !== null) ??
-      null;
+    const gia = keepKeyless
+      ? null
+      : (ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, dove)).find(
+          (l) => l !== null,
+        ) ?? null);
     process.stderr.write(
       `MUFFIN_API_KEY non e piu una sorgente supportata: l'environment e un vettore generico, e un segreto non ci passa.\n` +
         `  Togli la variabile dall'ambiente (e dalla shell rc, se e li) e ruota la chiave se e stata esposta.\n`,
     );
-    if (gia === null) {
+    if (gia === null && !keepKeyless) {
       process.stderr.write(
         `  ${secretStoreHint(LEGACY_API_KEY_NAME)}\n` +
           `  Oppure passala a init:  echo -n "$KEY" | muffin init\n`,
@@ -674,9 +689,10 @@ async function cmdInit(argv: string[]): Promise<number> {
     }
     // Una chiave registrata c'e' gia': il comando non ha bisogno di quella
     // variabile per fare il suo lavoro, e fermarsi qui non protegge niente.
-    process.stderr.write(
-      `  (una chiave registrata c'e' gia' in ${gia.path} — proseguo senza guardare la variabile)\n`,
-    );
+    if (gia)
+      process.stderr.write(
+        `  (una chiave registrata c'e' gia' in ${gia.path} — proseguo senza guardare la variabile)\n`,
+      );
   }
   // stdin quando non e un terminale: il percorso di script e CI, lo stesso che
   // `secret set` usa da sempre.
@@ -691,10 +707,12 @@ async function cmdInit(argv: string[]): Promise<number> {
     );
     return 78;
   }
-  const stored = apiKey
-    ? null
-    : (ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, home)).find((l) => l !== null) ??
-      null);
+  const stored =
+    apiKey || keepKeyless
+      ? null
+      : (ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, home)).find(
+          (l) => l !== null,
+        ) ?? null);
   if (stored) {
     process.stderr.write(`✓ chiave già presente (${stored.backend}): ${stored.path}\n`);
   }
@@ -711,6 +729,7 @@ async function cmdInit(argv: string[]): Promise<number> {
     process.stdin.isTTY &&
     !providerFlag &&
     values['base-url'] === undefined &&
+    !keepKeyless &&
     !apiKey &&
     !stored
   ) {
@@ -727,7 +746,7 @@ async function cmdInit(argv: string[]): Promise<number> {
   }
 
   let openRouterOAuth = false;
-  if (!localRuntime && !apiKey && !stored && process.stdin.isTTY) {
+  if (!keepKeyless && !localRuntime && !apiKey && !stored && process.stdin.isTTY) {
     const baseFlag = values['base-url'];
     const offerOAuth =
       providerFlag !== 'anthropic' && (baseFlag === undefined || baseFlag === OPENROUTER_BASE_URL);
@@ -791,7 +810,11 @@ async function cmdInit(argv: string[]): Promise<number> {
           baseUrl: OPENROUTER_BASE_URL,
           reason: 'oauth' as const,
         }
-      : chooseProvider(providerFlag, keyForInference, values['base-url']);
+      : chooseProvider(
+          keepKeyless ? 'openai-compat' : providerFlag,
+          keyForInference,
+          keepKeyless ? priorProvider?.baseUrl : values['base-url'],
+        );
   process.stderr.write(
     describeProviderChoice(choice, openRouterOAuth ? undefined : keyForInference),
   );
@@ -803,7 +826,7 @@ async function cmdInit(argv: string[]): Promise<number> {
   let mainModel = values.model;
   let lightModel = values['light-model'];
   let modelReason: ModelChoiceReason = mainModel || lightModel ? 'explicit' : 'default';
-  if (!mainModel && process.stdin.isTTY) {
+  if (!mainModel && !keepKeyless && process.stdin.isTTY) {
     const pick = localRuntime
       ? await askModelChoice(
           localModelChoices(localRuntime.models),
@@ -825,28 +848,15 @@ async function cmdInit(argv: string[]): Promise<number> {
   });
   process.stderr.write(describeModelChoice(resolvedModels.main, resolvedModels.light, modelReason));
 
-  // An existing Home keeps its provider unless explicitly re-flagged: `choice`
-  // carries inference/defaults for fresh setup, and passing those through
-  // unconditionally would rename the provider out from under a working config
-  // (same clobber class as the 2026-09-18 incident — `runInit` itself now
-  // also prefers the prior provider, this keeps the intent explicit at the
-  // call site). A corrupt config reads as no-prior here; `runInit` then fails
-  // closed with the real error instead of silently rebuilding.
-  let priorProvider: { kind: ProviderKind; baseUrl?: string } | undefined;
-  try {
-    const prior = loadConfig(home);
-    priorProvider = {
-      kind: prior.provider.kind,
-      ...(prior.provider.baseUrl ? { baseUrl: prior.provider.baseUrl } : {}),
-    };
-  } catch {
-    priorProvider = undefined;
-  }
   const effProvider =
     providerFlag ?? (openRouterOAuth ? choice.provider : (priorProvider?.kind ?? choice.provider));
   const effBaseUrl =
     values['base-url'] ??
-    (openRouterOAuth ? choice.baseUrl : (priorProvider?.baseUrl ?? choice.baseUrl));
+    (keepKeyless
+      ? priorProvider?.baseUrl
+      : openRouterOAuth
+        ? choice.baseUrl
+        : (priorProvider?.baseUrl ?? choice.baseUrl));
   let steps: InitStep[];
   try {
     steps = runInit({

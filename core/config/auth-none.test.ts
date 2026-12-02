@@ -248,6 +248,26 @@ describe("auth: 'none' — init, doctor, chain", () => {
     }
   });
 
+  it('preserves an existing keyless connection on init even with an unrelated stored key', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-init-resume-none-'));
+    vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
+    try {
+      runInit({ home, provider: 'openai-compat', baseUrl: OLLAMA, auth: 'none' });
+      const { writeSecret } = await import('./config.js');
+      writeSecret('provider_api_key', 'synthetic-unrelated-key', home, 'home');
+      const steps = runInit({ home });
+      expect(steps.find((step) => step.name === 'api key')?.done).toBe(true);
+      expect(loadConfig(home).provider).toMatchObject({
+        kind: 'openai-compat',
+        baseUrl: OLLAMA,
+        auth: 'none',
+      });
+      expect(loadConfig(home).provider.apiKeyRef).toBeUndefined();
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it('doctor: a local key-less endpoint is ok, a public one is a warning', async () => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-doctor-none-'));
     vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
