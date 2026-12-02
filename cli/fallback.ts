@@ -87,10 +87,15 @@ function addLocalLink(
   deps: FallbackDeps,
 ): number {
   const baseUrl = (url ?? LOCAL_SERVERS[0]?.baseUrl ?? '').replace(/\/+$/, '');
-  try {
-    new URL(baseUrl);
-  } catch {
-    deps.out(`--url non è un indirizzo valido: ${baseUrl}`);
+  const parsed = URL.canParse(baseUrl) ? new URL(baseUrl) : null;
+  if (
+    parsed === null ||
+    (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') ||
+    parsed.hostname === '' ||
+    parsed.username !== '' ||
+    parsed.password !== ''
+  ) {
+    deps.out('--url richiede un endpoint HTTP(S) senza credenziali nell’indirizzo');
     return 2;
   }
   const link: FallbackLink = {
@@ -160,6 +165,10 @@ export function cmdFallback(home: string, argv: string[], deps: FallbackDeps): n
       return 2;
     }
     if (providerId === 'local') {
+      if (flags.account !== undefined) {
+        deps.out('--account non si applica ai collegamenti locali senza chiave');
+        return 2;
+      }
       return addLocalLink(config, home, lane, model, flags.url, deps);
     }
     if (flags.url !== undefined) {

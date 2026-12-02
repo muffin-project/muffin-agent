@@ -915,15 +915,15 @@ export async function runDoctor(
       'verifica i collegamenti dal menu `muffin config`; elimina un segreto solo quando hai scelto di disconnettere quel provider',
     );
   }
-  // A connection declared `auth: 'none'` is a local inference server: nothing in
-  // the secret store can say it is up, so ask it — loopback or LAN, no key, no
-  // cost, `GET /models` only. Never an ambient scan: only what the config names.
+  // A keyless server has no credential to inspect. Probe configured loopback
+  // and LAN endpoints with GET /models. Remote probes require --online.
   if (config !== null) {
     const asked = new Set<string>();
     for (const lane of ['main', 'light'] as const) {
       for (const link of inferenceChain(config, lane)) {
         const baseUrl = link.provider.baseUrl;
         if (link.provider.auth !== 'none' || baseUrl === undefined) continue;
+        if (!options.online && endpointLocality(baseUrl) === 'remote') continue;
         const key = `${baseUrl}|${link.model}`;
         if (asked.has(key)) continue;
         asked.add(key);

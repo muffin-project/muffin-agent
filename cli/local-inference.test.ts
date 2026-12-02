@@ -3,7 +3,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ConfigSchema, inferenceChain, loadConfig, saveConfig } from '../core/config/config.js';
 import { runDoctor } from './doctor.js';
 import { cmdFallback } from './fallback.js';
@@ -90,11 +90,28 @@ describe('muffin fallback add local', () => {
     expect(run('add', 'local', 'z', '--url', 'https://api.example.com/v1')).toBe(0);
     expect(out.join('\n')).toContain('né nella tua rete');
     expect(run('add', 'local', 'x', '--url', 'not a url')).toBe(2);
+    expect(run('add', 'local', 'x', '--url', 'file:///tmp/fixture')).toBe(2);
+    expect(run('add', 'local', 'x', '--url', 'http://user:fixture@127.0.0.1:8080/v1')).toBe(2);
+    expect(run('add', 'local', 'x', '--account', 'test')).toBe(2);
+    expect(out.join('\n')).not.toContain('user:fixture');
     expect(run('add', 'openrouter', 'x/y', '--url', 'http://a')).toBe(2);
   });
 });
 
 describe('doctor on a local connection', () => {
+  it('does not contact an explicitly configured remote keyless endpoint without --online', async () => {
+    const dir = home();
+    const baseUrl = 'https://remote.example/v1';
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ data: [] }));
+    try {
+      expect(cmdFallback(dir, ['add', 'local', 'x', '--url', baseUrl], { out: () => {} })).toBe(0);
+      await runDoctor(dir);
+      expect(fetch.mock.calls.some(([input]) => String(input).startsWith(baseUrl))).toBe(false);
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it('says up + model present, model absent, and unreachable — from the server itself', async () => {
     const dir = home();
     const up = await fakeLocal(['qwen3:1.7b']);
