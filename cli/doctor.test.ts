@@ -11,12 +11,12 @@ import {
 import { createServer } from 'node:http';
 import { createServer as createNetServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
 import { loadConfig, paths, saveConfig, writeSecret } from '../core/config/config.js';
+import { recordCopied, recordDefaultCopyIntent } from '../core/config/defaults-drift.js';
 import { muffinWorkspace, WORKSPACE_ENV } from '../core/config/workspace.js';
 import { type ControlServer, serveControlSocket } from '../core/gateway/control-socket.js';
 import { GatewayLock } from '../core/gateway/lock.js';
@@ -31,7 +31,7 @@ import { MEMORY_SCHEMA } from '../core/memory/schema.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
 import { sealOwnerBinding } from '../core/rot/owner.js';
-import { seal } from '../core/rot/verify.js';
+import { seal, sha256 } from '../core/rot/verify.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import type { StatoSuperficie } from '../core/surface/salute.js';
@@ -702,7 +702,7 @@ describe('doctor names the spend cap and where it came from', () => {
     seal(dir, '1', new Date());
     const c = await check(dir, 'endpoint non conteggiati');
     expect(c?.level).toBe('warn');
-    expect(c?.remedy).toMatch(/riavvia|muffin rot migrate|nessun sigillo/);
+    expect(c?.remedy).toMatch(/riavvia|muffin migrate|nessun sigillo/);
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -765,7 +765,7 @@ describe('doctor names the spend cap and where it came from', () => {
     const c = await check(dir, 'tetto di spesa');
     expect(c?.level).toBe('warn');
     expect(c?.detail).toContain('compilati');
-    expect(c?.remedy).toMatch(/riavvia|muffin rot migrate|nessun sigillo/);
+    expect(c?.remedy).toContain('`muffin migrate`');
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -1390,7 +1390,7 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
   /**
    * The property the task brief names as the one that matters most: a file
    * the owner edited must never come back proposing to overwrite it. Real
-   * repository, real checkout resolution (`findCheckoutRoot`, `cli/update.ts`)
+   * repository, real worktree resolution (`findCurrentWorktreeRoot`, `cli/git-root.ts`)
    * — the deep case-by-case logic already has its own thorough coverage in
    * `core/config/defaults-drift.test.ts`; what these tests hold onto is the
    * *wiring*: that `runDoctor` calls it, at all, and turns the verdict into
@@ -1399,18 +1399,9 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
 
   it('a fresh install reports every tracked default as up-to-date, ok — never a warn A10 does not expect', async () => {
     const dir = home();
-    // **Il checkout va detto, non lasciato all'ambiente.** Senza questo il test
-    // usa `findCheckoutRoot`, che per `muffin update` prende di proposito la
-    // *prima* riga di `git worktree list` — cioè sempre il checkout
-    // principale. Ma `runInit` qui sopra ha copiato i default da **questo**
-    // albero: dentro un worktree che tocca `defaults/`, il confronto è fra due
-    // checkout diversi e la riga esce `adoptable`. Il 28/08/2026 è successo
-    // esattamente questo, e il rosso sembrava un difetto della modifica invece
-    // che di dove girava il test. La proprietà che questo test vuole provare è
-    // «i file appena copiati risultano allineati alla sorgente da cui sono
-    // stati copiati», e quella sorgente è nota: non serve indovinarla.
-    const questoCheckout = join(dirname(fileURLToPath(import.meta.url)), '..');
-    const r = await runDoctor(dir, { checkoutRoot: questoCheckout });
+    // Init and doctor must agree on the tree the running CLI came from, even
+    // when the primary checkout has older defaults than this linked worktree.
+    const r = await runDoctor(dir);
     const defaultsChecks = r.checks.filter((c) => c.name.startsWith('default '));
     // At minimum the files the research doc measured — a fresh `muffin init`
     // just copied them from this very checkout, so every one must read as
@@ -1464,6 +1455,36 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
     rmSync(dir, { recursive: true, force: true });
   });
 
+  it('guides migration to register an already published default without writing', async ({
+    onTestFinished,
+  }) => {
+    const dir = home();
+    const checkout = mkdtempSync(join(tmpdir(), 'muffin-doctor-pending-copy-'));
+    onTestFinished(() => {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(checkout, { recursive: true, force: true });
+    });
+    const path = 'persona.md';
+    const previous = 'previous shipped default\n';
+    const proposed = 'next shipped default\n';
+    const installed = join(dir, path);
+    mkdirSync(join(checkout, 'defaults'));
+    writeFileSync(join(checkout, 'defaults', path), proposed);
+    writeFileSync(installed, previous);
+    recordCopied(dir, [{ path, content: Buffer.from(previous) }]);
+    recordDefaultCopyIntent(dir, { path, previous: sha256(previous), proposed: sha256(proposed) });
+    writeFileSync(installed, proposed);
+    const manifest = paths(dir).defaultsManifest;
+    const before = readFileSync(manifest);
+
+    const check = await checkWith(dir, `default ${path}`, { checkoutRoot: checkout });
+    expect(check?.level).toBe('warn');
+    expect(check?.detail).toContain('copia da registrare');
+    expect(check?.remedy).toContain('`muffin migrate --apply`');
+    expect(readFileSync(installed, 'utf8')).toBe(proposed);
+    expect(readFileSync(manifest)).toEqual(before);
+  });
+
   it('with no checkout resolvable and no registry, degrades to one declared line instead of staying silently green', async () => {
     const dir = home();
     // Wipe the registry `muffin init` just wrote, so this exercises the
@@ -1510,6 +1531,7 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
       expect(c?.level).toBe('warn');
       expect(c?.remedy).toBeTruthy();
       expect(c!.remedy).toContain('muffin rot migrate');
+      expect(c!.remedy).toContain('`muffin migrate`');
       expect(c!.remedy).toMatch(/ADR-0108|non serve un sigillo/);
       expect(c!.remedy).not.toContain('safe mode');
       expect(c!.remedy).not.toContain('rot reseal');
@@ -1566,6 +1588,7 @@ describe('doctor sees defaults drift (persona.md, voice.md, rot/*) — deriva-de
       expect(group?.detail).toContain('rot/policy.json');
       expect(group?.remedy).toBeTruthy();
       expect(group?.remedy).toContain('muffin rot migrate');
+      expect(group?.remedy).toContain('`muffin migrate`');
       expect(group?.remedy).toMatch(/ADR-0108|non serve un sigillo/);
       expect(group?.remedy).not.toContain('rot reseal');
       expect(group?.remedy).not.toContain('cp ');

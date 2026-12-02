@@ -1,12 +1,15 @@
-import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { resolveIdentityLayers, USER_OVERLAY_TOKEN_BUDGET } from '../agent/context/identity.js';
-import { migrateRotHome, readShippedBudgets } from '../core/rot/migrate.js';
-import { findCheckoutRoot } from './git-root.js';
+import {
+  applyRotBudgetPlan,
+  migrateRotHome,
+  type RotMigrateReport,
+  readShippedBudgets,
+} from '../core/rot/migrate.js';
 import { displayInHome } from './home-display.js';
 import {
   applyIdentityMigration,
@@ -14,6 +17,7 @@ import {
   planIdentityMigration,
 } from './identity-migrate.js';
 import { promptLine } from './prompt.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 
 export function rotMigrateUsage(home: string): string {
   const user = displayInHome(home, 'user.md');
@@ -28,14 +32,16 @@ export function rotMigrateUsage(home: string): string {
 export const ROT_MIGRATE_USAGE = rotMigrateUsage(join(homedir(), '.muffin'));
 
 function shippedRotDir(moduleDir: string): string | null {
-  const packaged = join(moduleDir, '..', 'defaults', 'rot');
-  if (existsSync(join(packaged, 'budgets.json'))) return packaged;
-  const checkout = findCheckoutRoot(moduleDir);
-  if (checkout !== null) {
-    const fromCheckout = join(checkout, 'defaults', 'rot');
-    if (existsSync(join(fromCheckout, 'budgets.json'))) return fromCheckout;
-  }
-  return null;
+  const { sourceRoot } = resolveShippedDefaultSources(moduleDir, 'rot/budgets.json');
+  return sourceRoot === null ? null : join(sourceRoot, 'defaults', 'rot');
+}
+
+export function inspectRotBudgets(home: string): RotMigrateReport | null {
+  const shippedDir = shippedRotDir(dirname(fileURLToPath(import.meta.url)));
+  if (shippedDir === null) return null;
+  return migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
+    apply: false,
+  });
 }
 
 export type RotMigrateDeps = {
@@ -69,17 +75,13 @@ export async function runRotMigrate(
     process.stderr.write(`${(error as Error).message}\nuso:\n${rotMigrateUsage(home)}\n`);
     return 78;
   }
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const shippedDir = shippedRotDir(moduleDir);
-  if (shippedDir === null) {
+  const preview = inspectRotBudgets(home);
+  if (preview === null) {
     process.stderr.write(
       'non trovo i default spediti (defaults/rot/budgets.json) né nel pacchetto né in un checkout.\n',
     );
     return 78;
   }
-  const preview = migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
-    apply: false,
-  });
   for (const line of preview.notes) out(line);
   if (preview.pendingWrite.length > 0) out(`da scrivere: ${preview.pendingWrite.join(', ')}`);
   if (!preview.writable) return 77;
@@ -112,15 +114,16 @@ export async function runRotMigrate(
   }
 
   if (needsBudgets) {
-    const report = migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
-      apply: true,
-    });
-    for (const line of report.notes) {
-      if (!preview.notes.includes(line)) out(line);
+    try {
+      const done = applyRotBudgetPlan(home, preview);
+      if (done !== null) {
+        out(`scritti: ${done.file}`);
+        out(`backup: ${done.backup}`);
+      }
+    } catch (error) {
+      out(`budget: ${(error as Error).message}`);
+      return 1;
     }
-    if (report.written.length > 0) out(`scritti: ${report.written.join(', ')}`);
-    if (report.backedUp.length > 0) out(`backup: ${report.backedUp.join(', ')}`);
-    if (!report.writable) return 77;
   }
 
   if (needsIdentity) {

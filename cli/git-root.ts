@@ -16,14 +16,23 @@ import { realpathSync } from 'node:fs';
  * locale per la stessa ragione — importare quello di `update.ts` sposterebbe
  * il ciclo invece di romperlo — con lo stesso contratto (timeout, mai throw).
  */
-export type GitRunner = (args: string[], cwd: string) => { status: number; stdout: string; stderr: string };
+export type GitRunner = (
+  args: string[],
+  cwd: string,
+) => { status: number; stdout: string; stderr: string };
 
-function realGitRunner(args: string[], cwd: string): { status: number; stdout: string; stderr: string } {
+function realGitRunner(
+  args: string[],
+  cwd: string,
+): { status: number; stdout: string; stderr: string } {
   const r = spawnSync('git', args, { cwd, encoding: 'utf8', timeout: 60_000 });
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
-export function findCheckoutRoot(moduleDir: string, gitRunner: GitRunner = realGitRunner): string | null {
+export function findCheckoutRoot(
+  moduleDir: string,
+  gitRunner: GitRunner = realGitRunner,
+): string | null {
   const wt = gitRunner(['worktree', 'list', '--porcelain'], moduleDir);
   if (wt.status === 0) {
     const prima = wt.stdout.split('\n').find((l) => l.startsWith('worktree '));
@@ -36,6 +45,14 @@ export function findCheckoutRoot(moduleDir: string, gitRunner: GitRunner = realG
       }
     }
   }
+  return findCurrentWorktreeRoot(moduleDir, gitRunner);
+}
+
+/** Use the tree the running CLI belongs to when comparing shipped defaults. */
+export function findCurrentWorktreeRoot(
+  moduleDir: string,
+  gitRunner: GitRunner = realGitRunner,
+): string | null {
   const r = gitRunner(['rev-parse', '--show-toplevel'], moduleDir);
   if (r.status !== 0) return null;
   const top = r.stdout.trim();

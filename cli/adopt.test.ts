@@ -1,14 +1,24 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   diagnoseDefaultsDrift,
   readDefaultsRegistry,
   recordCopied,
 } from '../core/config/defaults-drift.js';
-import { cmdAdopt } from './adopt.js';
+import { cmdAdopt, reconcileDefaults, rigaRiconciliazione } from './adopt.js';
 
 /**
  * Repository Git veri, come `core/config/defaults-drift.test.ts` e per la
@@ -88,6 +98,8 @@ describe('muffin adopt — senza argomenti guarda e basta', () => {
     expect(r.code).toBe(0);
     expect(r.out).toContain('persona.md');
     expect(r.out).toContain('muffin adopt --tutto');
+    expect(r.out).toContain('`muffin migrate`');
+    expect(r.out).toContain('`muffin migrate --apply`');
     // Il file installato e' ancora quello di prima.
     expect(readFileSync(join(h, 'persona.md'), 'utf8')).toBe('v1\n');
   });
@@ -100,6 +112,133 @@ describe('muffin adopt — senza argomenti guarda e basta', () => {
 });
 
 describe('muffin adopt — adotta, e registra', () => {
+  it('keeps the installed bytes and registry if a backup cannot be created', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    writeFileSync(join(home, 'backups'), 'not a directory\n');
+    const registry = readDefaultsRegistry(home);
+
+    const result = run(home, checkout, ['persona.md']);
+
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('backup');
+    expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+  });
+
+  it('discards a failed staging copy without registering partial bytes', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    const registry = readDefaultsRegistry(home);
+    const out: string[] = [];
+
+    const code = cmdAdopt(home, ['persona.md'], {
+      checkoutRoot: checkout,
+      out: (line) => out.push(line),
+      copy: (_src, staged) => {
+        writeFileSync(staged, 'partial write');
+        throw new Error('injected write failure');
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(out.join('\n')).toContain('injected write failure');
+    expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+    expect(readdirSync(home).some((entry) => entry.startsWith('.muffin-adopt-'))).toBe(false);
+  });
+
+  it('keeps an owner edit made after diagnosis and before its file is staged', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    commit(checkout, 'voice.md', 'v2 voice\n', 'voice v2');
+    const voice = join(home, 'voice.md');
+    const registry = readDefaultsRegistry(home);
+    const out: string[] = [];
+
+    const code = cmdAdopt(home, ['persona.md', 'voice.md'], {
+      checkoutRoot: checkout,
+      out: (line) => out.push(line),
+      copy: (src, staged) => {
+        if (src.endsWith('persona.md')) {
+          writeFileSync(voice, 'owner edit\n');
+          throw new Error('injected persona copy failure');
+        }
+        copyFileSync(src, staged);
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(readFileSync(voice, 'utf8')).toBe('owner edit\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+    expect(out.join('\n')).toContain('voice.md — destinazione cambiata');
+  });
+
+  it('keeps the installed bytes if the shipped source changes after staging', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    const registry = readDefaultsRegistry(home);
+    const out: string[] = [];
+
+    const code = cmdAdopt(home, ['persona.md'], {
+      checkoutRoot: checkout,
+      out: (line) => out.push(line),
+      copy: (src, staged) => {
+        copyFileSync(src, staged);
+        writeFileSync(src, 'different shipped bytes\n');
+      },
+    });
+
+    expect(code).toBe(1);
+    expect(readFileSync(join(home, 'persona.md'), 'utf8')).toBe('v1\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+    expect(out.join('\n')).toContain('default spedito cambiato');
+  });
+
+  it.skipIf(process.getuid === undefined)('refuses to replace a file owned by another UID', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    const installed = join(home, 'persona.md');
+    const registry = readDefaultsRegistry(home);
+    const uid = vi.spyOn(process, 'getuid').mockReturnValue(statSync(installed).uid + 1);
+
+    try {
+      const result = run(home, checkout, ['persona.md']);
+
+      expect(result.code).toBe(1);
+      expect(result.out).toContain('destinazione di un altro utente');
+      expect(readFileSync(installed, 'utf8')).toBe('v1\n');
+      expect(readDefaultsRegistry(home)).toEqual(registry);
+    } finally {
+      uid.mockRestore();
+    }
+  });
+
+  it('keeps a file that appears while an update stages a missing default', () => {
+    const checkout = makeCheckout();
+    const home = makeHome();
+    const installed = join(home, 'persona.md');
+    rmSync(installed);
+    const registry = readDefaultsRegistry(home);
+
+    const result = reconcileDefaults(home, checkout, {
+      copy: (src, staged) => {
+        copyFileSync(src, staged);
+        writeFileSync(installed, 'locally created\n');
+      },
+    });
+
+    expect(result.installati).toEqual([]);
+    expect(result.falliti.map((failure) => failure.path)).toEqual(['persona.md']);
+    expect(readFileSync(installed, 'utf8')).toBe('locally created\n');
+    expect(readDefaultsRegistry(home)).toEqual(registry);
+  });
+
   it('copia il file spedito su quello installato', () => {
     const checkout = makeCheckout();
     const h = makeHome();
@@ -108,6 +247,13 @@ describe('muffin adopt — adotta, e registra', () => {
     const r = run(h, checkout, ['persona.md']);
     expect(r.code).toBe(0);
     expect(readFileSync(join(h, 'persona.md'), 'utf8')).toBe('v2\n');
+    const backups = join(h, 'backups');
+    const [backup] = readdirSync(backups);
+    expect(backup).toBeDefined();
+    const backupPath = join(backups, backup ?? '');
+    expect(r.out).toContain(backupPath);
+    expect(readFileSync(backupPath, 'utf8')).toBe('v1\n');
+    expect(statSync(backupPath).mode & 0o777).toBe(0o600);
     // Non ha toccato quello che non era stato nominato.
     expect(readFileSync(join(h, 'voice.md'), 'utf8')).toBe('v1 voice\n');
   });
@@ -184,23 +330,32 @@ describe('muffin adopt — cosa si rifiuta di fare', () => {
     expect(readFileSync(join(h, 'persona.md'), 'utf8')).toBe('la mia versione\n');
   });
 
-  /**
-   * Adottare dentro `rot/` fa divergere l'hash sigillato e manda
-   * l'installazione in safe mode finche' non gira `muffin rot reseal` — un
-   * atto dell'autorita' dell'owner (ADR-0003). La porta sul sigillo resta una
-   * sola, e non e' questa.
-   */
-  it('non scrive mai dentro il sigillo, nemmeno se lo nomini', () => {
+  it('preserves owner configuration under rot/ even for a targeted adoption', () => {
     const checkout = makeCheckout();
     const h = makeHome();
     commit(checkout, 'rot/identity.md', 'v2 identity\n', 'identity v2');
 
     const r = run(h, checkout, ['rot/identity.md']);
     expect(r.code).toBe(1);
+    expect(r.out).toContain('`muffin migrate`');
     expect(r.out).toContain('muffin rot migrate');
     expect(r.out).not.toContain('safe mode');
     expect(r.out).not.toContain('muffin rot reseal');
     expect(readFileSync(join(h, 'rot', 'identity.md'), 'utf8')).toBe('v1 identity\n');
+  });
+
+  it('the update summary points to migration and keeps missing rot files in explicit recovery', () => {
+    const checkout = makeCheckout();
+    const h = makeHome();
+    commit(checkout, 'persona.md', 'v2\n', 'persona v2');
+    commit(checkout, 'rot/policy.json', '{"schemaVersion":1}\n', 'ship policy');
+
+    const summary = rigaRiconciliazione(reconcileDefaults(h, checkout));
+    expect(summary).toContain('`muffin migrate`');
+    expect(summary).toContain('rot/policy.json');
+    expect(summary).toContain('`muffin init`');
+    expect(summary).not.toContain('risigill');
+    expect(readFileSync(join(h, 'persona.md'), 'utf8')).toBe('v1\n');
   });
 
   it('e `--tutto` non lo tira dentro: lo nomina e lo lascia stare', () => {

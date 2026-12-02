@@ -86,8 +86,9 @@ import { Vault, type VaultAudit, type VaultStore } from '../core/vault/vault.js'
 import { credentialRemedy, describeChain } from './fallback.js';
 import { displayInHome } from './home-display.js';
 import { secretStoreHint } from './prompt.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
-import { type BuildStamp, describeBuild, findCheckoutRoot } from './update.js';
+import { type BuildStamp, describeBuild } from './update.js';
 
 /**
  * Diagnosis that executes instead of assuming.
@@ -129,7 +130,7 @@ export type DoctorOptions = {
    */
   platform?: NodeJS.Platform;
   /**
-   * Test-only: overrides the real `findCheckoutRoot` (`cli/update.ts`)
+   * Test-only: overrides the running worktree lookup (`cli/git-root.ts`)
    * resolution the defaults-drift check below runs — `null` exercises the
    * declared-unknown path (rule 3) without needing a process actually
    * running outside a Git checkout.
@@ -700,12 +701,13 @@ export async function runDoctor(
   // sources, as do the sealed identity and the skills. See defaultsDriftCheck
   // below for the two opposite verdicts this can reach and why they must
   // never be confused.
-  const moduleDir = dirname(fileURLToPath(import.meta.url));
-  const checkoutRoot =
-    options.checkoutRoot !== undefined ? options.checkoutRoot : findCheckoutRoot(moduleDir);
+  const { checkoutRoot, sourceRoot } =
+    options.checkoutRoot === undefined
+      ? resolveShippedDefaultSources(dirname(fileURLToPath(import.meta.url)))
+      : { checkoutRoot: options.checkoutRoot, sourceRoot: options.checkoutRoot };
   // `rot/identity.md` is the identity check's below (ADR-0112): its home
   // copy is no longer the foundation, so "HEAD moved on" is not drift there.
-  const drift = diagnoseDefaultsDrift(home, checkoutRoot).filter(
+  const drift = diagnoseDefaultsDrift(home, checkoutRoot, undefined, sourceRoot).filter(
     (d) => d.path !== 'rot/identity.md',
   );
   if (drift.length === 0) {
@@ -737,7 +739,7 @@ export async function runDoctor(
   if (installedCharacter.length > 0) {
     ok(
       'prompt sources',
-      `${installedCharacter.join(' e ')} ${installedCharacter.length === 1 ? 'è nel prompt owner' : 'sono nel prompt owner'}, insieme al patto. Assemblare il prompt non riscrive il sigillo.`,
+      `${installedCharacter.join(' e ')} ${installedCharacter.length === 1 ? 'è nel prompt owner' : 'sono nel prompt owner'}, insieme al patto.`,
     );
   }
   identityCheck(ok, warn, resolveIdentityLayers(home), home);
@@ -757,14 +759,14 @@ export async function runDoctor(
     warn(
       'tetto di spesa',
       `valori compilati (${budgets.caps.monthlyUsd}/${budgets.caps.perTenantDailyUsd} USD) — ${budgets.notes.join(' · ')}`,
-      'correggi rot/budgets.json oppure lancia `muffin rot migrate` per i campi additivi; il fuso già impostato resta, e non serve un sigillo',
+      'Controlla rot/budgets.json. `muffin migrate` mostra i campi additivi disponibili e conserva il fuso impostato.',
     );
   }
   if (budgets.quietSource === 'fallback') {
     warn(
       'quiet hours',
       `finestra compilata ${budgets.quietHours.from}-${budgets.quietHours.to} ${budgets.quietHours.timezone} — ${budgets.notes.join(' · ')}`,
-      'correggi rot/budgets.json oppure lancia `muffin rot migrate` per i campi additivi; il fuso già impostato resta, e non serve un sigillo',
+      'Controlla rot/budgets.json. `muffin migrate` mostra i campi additivi disponibili e conserva il fuso impostato.',
     );
   }
   // Shown only when there is something to say: declarations come from the
@@ -1876,51 +1878,29 @@ export function formatReport(report: DoctorReport, style: Style = PLAIN): string
 }
 
 /**
- * The remedy text for one or more sealed (`rot/`) files that are both
- * safe to adopt: what happens, what to type, only then the word for it.
- *
- * ADR-0108: drift against shipped defaults is information, not an incident.
- * The remedy names `muffin rot migrate` (additive fields, timezone and
- * identity preserved) and never a reseal or a safe-mode consequence.
- *
- * Takes a list so `sealedDriftGroupCheck` below can reuse it for several
- * files at once: one explanation, one list, one command sequence — not the
- * same paragraph repeated per file.
+ * Say which owner files have drifted from their shipped versions and link
+ * to the additive migration plan (ADR-0108).
  */
-function sealedAdoptRemedy(files: { path: string; cmd: string }[]): string {
-  const names = files.map((f) => f.path).join(', ');
+function rotDriftRemedy(paths: string[]): string {
+  const names = paths.join(', ');
   return (
-    `HEAD è andato avanti rispetto a ${names}. Non li sovrascrivo da solo e non serve un sigillo (ADR-0108). ` +
-    `\`muffin rot migrate\` applica solo i campi additivi (per esempio unmetered nei budget) e conserva il fuso e identity.md già presenti. ` +
-    `Per sostituire identity.md serve una tua scelta esplicita, non una copia dai default.`
+    `I default spediti per ${names} sono cambiati (ADR-0108). ` +
+    '`muffin migrate` mostra i campi aggiungibili. `muffin rot migrate` limita il piano a rot/ e conserva il fuso e il patto esistente.'
   );
 }
 
 /**
- * Several sealed files drifting at once used to print the same explanation
- * N times over — one `defaultsDriftCheck` call per file, each opening with
- * "questo file è dentro il sigillo" again. Same consequence, same remedy
- * shape every time, so one grouped check replaces the repetition: one
- * explanation, one list of files, one command sequence in the order the
- * owner can run it, `muffin rot migrate` once, without a reseal.
- *
- * Only called for 2+ files (see the call site in `runDoctor`) — a single
- * diverging sealed file already gets this shape from `defaultsDriftCheck`
- * itself, unrepeated by construction.
+ * Report several changed defaults under `rot/` together.
  */
 function sealedDriftGroupCheck(
   warn: (name: string, detail: string, remedy: string) => void,
   group: DefaultDrift[],
 ): void {
-  const files = group.map((d) => ({
-    path: d.path,
-    cmd: d.adoptCommand ?? `(comando non disponibile per ${d.path})`,
-  }));
+  const files = group.map((d) => d.path);
   warn(
     'default rot/*',
-    `${String(group.length)} file dentro il sigillo sono cambiati da come li ha copiati \`muffin init\`, e HEAD è ` +
-      `andato avanti: ${files.map((f) => f.path).join(', ')}`,
-    sealedAdoptRemedy(files),
+    `${String(group.length)} file di configurazione in rot/ differiscono dai default spediti (${files.join(', ')})`,
+    rotDriftRemedy(files),
   );
 }
 
@@ -1972,7 +1952,7 @@ export function identityCheck(
     case 'foundation+legacy-preferences':
       ok(
         'identità',
-        'fondazione dal prodotto + preferenze personali dalla configurazione precedente',
+        'fondazione dal prodotto + preferenze personali dalla configurazione precedente. `muffin migrate` mostra come salvarle in user.md.',
       );
       return;
     case 'legacy-home':
@@ -1988,7 +1968,7 @@ export function identityCheck(
         'identità',
         `${homeIdentity} è stato modificato a mano e sostituisce la fondazione spedita: gli aggiornamenti del carattere non arrivano a questa installazione`,
         `Puoi mantenere il patto attivo oppure adottare la fondazione aggiornata scegliendo quali preferenze riportare in ${userFile} (al massimo ~4000 caratteri). ` +
-          'Muffin conserva il patto finché non fai questa scelta.',
+          '`muffin migrate` mostra lo stato. Muffin conserva il patto finché non fai questa scelta.',
       );
       return;
     default: {
@@ -2007,10 +1987,7 @@ export function identityCheck(
  * `'adoptable'` and `'unknown'` carry a remedy — the first a real command,
  * the second an honest "I cannot tell" (ADR-0008: declared, never guessed).
  *
- * `'adoptable'` under `rot/` points at `muffin rot migrate`, never at a
- * blind `cp` plus reseal (ADR-0108). When several such files drift
- * together, the caller in `runDoctor` routes them to `sealedDriftGroupCheck`
- * instead of calling this once per file — see there for why.
+ * `rot/` is reported separately from ordinary defaults (ADR-0108).
  */
 function defaultsDriftCheck(
   ok: (name: string, detail: string) => void,
@@ -2018,30 +1995,26 @@ function defaultsDriftCheck(
   d: DefaultDrift,
 ): void {
   const name = `default ${d.path}`;
+  if (d.pendingCopy !== undefined) {
+    warn(
+      name,
+      d.detail,
+      'La copia è già presente. Rivedi il piano con `muffin migrate` e completa la registrazione con `muffin migrate --apply`.',
+    );
+    return;
+  }
   switch (d.status) {
     case 'up-to-date':
     case 'owner-modified':
       ok(name, d.detail);
       return;
     case 'missing':
-      // Il rimedio nomina il verbo che **registra** (`cli/adopt.ts`), non
-      // `muffin init`: init lo ricrea davvero, ma rifa' anche config, database
-      // e sigillo per un file che manca. Sotto `rot/` il verbo giusto resta
-      // init, perche' e' l'unico che copia dentro rot/ in un giro solo.
-      //
-      // Un default che manca non e' quasi mai una scelta: e' una casa nata
-      // prima che quel default esistesse (misurato sull'installazione
-      // dell'owner il 03/09/2026 — il suo registro elencava `persona.md` e
-      // basta, e le skill di serie non erano mai arrivate). `muffin update` ora
-      // lo ripara da solo; questa riga esiste per chi non lo ha ancora lanciato.
       warn(
         name,
         d.detail,
         d.sealed
-          ? "`muffin init` lo ricopia dentro il sigillo e risigilla — oppure, se l'hai tolto di proposito, ignora questa riga"
-          : '`muffin adopt ' +
-              d.path +
-              "` (o `muffin adopt --tutto`) lo installa e lo registra; `muffin update` lo fa da sé — oppure, se l'hai tolto di proposito, ignora questa riga",
+          ? 'Se ti serve, ripristinalo da un backup o con `muffin init` (ADR-0108).'
+          : ordinaryDefaultRemedy(d),
       );
       return;
     case 'unknown':
@@ -2051,25 +2024,24 @@ function defaultsDriftCheck(
         `confronta a mano con defaults/${d.path} nel repository, oppure ignora se preferisci gestirlo tu`,
       );
       return;
-    case 'adoptable': {
-      const cmd = d.adoptCommand ?? '(comando non disponibile)';
-      // Fuori dal sigillo il rimedio è un **verbo**, non un `cp` da incollare.
-      // Il `cp` funziona e resta scritto qui accanto, ma non aggiorna il
-      // registro d'installazione: chi lo incolla si ritrova il file marchiato
-      // `owner-modified` al giro dopo, e non più adottabile — vedi
-      // `cli/adopt.ts`. Nominare per primo il comando che fa la cosa giusta è
-      // l'unico modo per cui la cosa giusta è anche quella comoda.
-      const remedy = d.sealed
-        ? sealedAdoptRemedy([{ path: d.path, cmd }])
-        : `\`muffin adopt ${d.path}\` (o \`muffin adopt --tutto\`) — copia e registra. Il ${cmd} equivalente copia e basta.`;
-      warn(name, d.detail, remedy);
+    case 'adoptable':
+      warn(name, d.detail, d.sealed ? rotDriftRemedy([d.path]) : ordinaryDefaultRemedy(d));
       return;
-    }
     default: {
       const _exhaustive: never = d.status;
       throw new Error(`defaults drift: stato non gestito (${String(_exhaustive)})`);
     }
   }
+}
+
+function ordinaryDefaultRemedy(d: DefaultDrift): string {
+  if (d.copyFingerprint?.shipped == null) {
+    return 'Il file spedito non è disponibile. `muffin migrate` mostra il piano che si può verificare.';
+  }
+  return (
+    'Rivedi il piano con `muffin migrate` e applicalo con `muffin migrate --apply`. ' +
+    `Per questo solo file usa \`muffin adopt ${d.path}\`.`
+  );
 }
 
 /**

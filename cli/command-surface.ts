@@ -82,9 +82,14 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: 'update',
-    summary: 'aggiorna Muffin oppure torna alla release precedente',
+    summary: 'aggiorna o torna alla release precedente. Piano dei file con muffin migrate',
     audience: 'owner',
     primary: true,
+  },
+  {
+    name: 'migrate',
+    summary: 'mostra il piano per aggiornare i file di un’installazione esistente',
+    audience: 'recovery',
   },
   {
     name: 'status',

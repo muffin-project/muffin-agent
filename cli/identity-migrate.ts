@@ -1,8 +1,10 @@
-import { existsSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, lstatSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { resolveIdentityLayers } from '../agent/context/identity.js';
 import { paths } from '../core/config/config.js';
-import { tightenPrivateFile } from '../core/config/private-fs.js';
-import { backupOwnerConfigFile } from '../core/rot/backup.js';
+import { backupOwnerConfigSnapshot } from '../core/rot/backup.js';
+import { publishStagedOwnerFile } from '../core/rot/staged-write.js';
+import { sha256 } from '../core/rot/verify.js';
 import { displayInHome } from './home-display.js';
 
 /**
@@ -25,6 +27,7 @@ export type IdentityMigrationPlan =
   | {
       kind: 'ready';
       homeCopy: string;
+      sourceSha256: string;
       userFile: string;
       text: string;
       tokens: number;
@@ -44,6 +47,8 @@ function userFileText(text: string, now: Date, backup: string | null): string {
 }
 
 export function planIdentityMigration(home: string): IdentityMigrationPlan {
+  const homeCopy = join(paths(home).rot, 'identity.md');
+  const source = existsSync(homeCopy) ? readFileSync(homeCopy) : null;
   const layers = resolveIdentityLayers(home);
   switch (layers.mode) {
     case 'foundation':
@@ -68,9 +73,13 @@ export function planIdentityMigration(home: string): IdentityMigrationPlan {
     case 'foundation+legacy-preferences': {
       const overlay = layers.user;
       if (overlay === null) throw new Error('Missing legacy preferences');
+      if (source === null || !readFileSync(overlay.file).equals(source)) {
+        return { kind: 'needs-review', reason: 'il patto è cambiato durante l’anteprima: riprova' };
+      }
       return {
         kind: 'ready',
         homeCopy: overlay.file,
+        sourceSha256: sha256(source),
         userFile: paths(home).user,
         text: overlay.text,
         tokens: overlay.tokens,
@@ -92,19 +101,34 @@ export function applyIdentityMigration(
   plan: Extract<IdentityMigrationPlan, { kind: 'ready' }>,
   now: Date = new Date(),
 ): AppliedMigration {
-  if (existsSync(plan.userFile)) {
-    throw new Error(`${plan.userFile} esiste già: non lo sovrascrivo`);
+  const userFile = paths(home).user;
+  const existingUserFile = () => new Error(`${userFile} esiste già: non lo sovrascrivo`);
+  if (lstatSync(userFile, { throwIfNoEntry: false }) !== undefined) {
+    throw existingUserFile();
   }
   const current = planIdentityMigration(home);
-  if (current.kind !== 'ready' || current.text !== plan.text) {
-    throw new Error('le preferenze sono cambiate dopo l’anteprima: rivedi il patto e riprova');
+  const changed = () =>
+    new Error('le preferenze sono cambiate dopo l’anteprima: rivedi il patto e riprova');
+  if (
+    current.kind !== 'ready' ||
+    current.homeCopy !== plan.homeCopy ||
+    current.userFile !== plan.userFile ||
+    current.sourceSha256 !== plan.sourceSha256 ||
+    current.text !== plan.text
+  ) {
+    throw changed();
   }
-  const backup = backupOwnerConfigFile(home, current.homeCopy, now);
-  writeFileSync(current.userFile, userFileText(current.text, now, backup), {
-    encoding: 'utf8',
-    mode: 0o600,
-    flag: 'wx',
+  const source = readFileSync(current.homeCopy);
+  if (sha256(source) !== current.sourceSha256) throw changed();
+  const backup = backupOwnerConfigSnapshot(home, current.homeCopy, source, now);
+  publishStagedOwnerFile(userFile, userFileText(current.text, now, backup), (staged) => {
+    if (!readFileSync(current.homeCopy).equals(source)) throw changed();
+    try {
+      linkSync(staged, userFile);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw existingUserFile();
+      throw error;
+    }
   });
-  tightenPrivateFile(current.userFile);
-  return { userFile: current.userFile, backup };
+  return { userFile, backup };
 }

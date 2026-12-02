@@ -128,6 +128,7 @@ describe('una casa nata prima di un default lo riceve lo stesso', () => {
     );
     expect(riga?.level).toBe('warn');
     expect(riga?.remedy ?? '').toContain('muffin adopt');
+    expect(riga?.remedy).toContain('`muffin migrate --apply`');
   });
 });
 
