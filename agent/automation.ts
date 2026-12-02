@@ -1,7 +1,4 @@
-import type {
-  StoredAutomationAction,
-  StoredAutomationRule,
-} from '../core/automation/rules.js';
+import type { StoredAutomationAction, StoredAutomationRule } from '../core/automation/rules.js';
 
 /**
  * The executable waist owned by #605.
@@ -16,6 +13,7 @@ import type {
 export type RuntimeEventKind =
   | 'schedule.fire'
   | 'message.received'
+  | 'software.updated'
   | 'external.condition.matched';
 
 export type RuntimeEvent = {

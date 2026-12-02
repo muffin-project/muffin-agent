@@ -1,3 +1,4 @@
+import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
 import { isOwnerActivityAutonomous } from '../core/turns/activity-allowance.js';
 import type { LaneEvent, LaneRun } from '../core/turns/lane.js';
 import {
@@ -167,7 +168,9 @@ export function makeLaneRunner(
     if (before?.status === 'done') {
       const ownerFinal =
         before.jobId === null && before.ownerQuestionFinal === true && before.replyTo !== null;
-      if (before.jobId === null && !ownerFinal) return { refused: 'turn already finished' };
+      const updateFinal = before.replyTo !== null && isSoftwareUpdateSummary(before);
+      if (before.jobId === null && !ownerFinal && !updateFinal)
+        return { refused: 'turn already finished' };
       if (before.delivery !== 'pending') return { refused: 'delivery already reconciled' };
       const stopped = before.outcome ?? 'error';
       try {

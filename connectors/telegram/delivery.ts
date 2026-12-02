@@ -499,6 +499,10 @@ export async function deliverTelegram(
       }
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
+      if (transport?.singleAttempt && error instanceof TelegramError && error.status >= 500) {
+        store.possiblySent(turnId, part.partIndex, attemptId, reason, now());
+        return 'possibly_sent';
+      }
       // Un edit che Telegram rifiuta perché il testo è **già quello** non è
       // una consegna fallita: il messaggio sullo schermo è esattamente ciò
       // che volevamo scrivere. Succede a ogni riavvio del gateway: gli

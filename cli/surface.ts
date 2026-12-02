@@ -20,7 +20,8 @@ import { DISCORD_ID, discordSurface } from '../connectors/discord/surface.js';
 import type { IngressPort } from '../connectors/shared/ingress/types.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { type ConnectorDeps, TelegramConnector } from '../connectors/telegram/connector.js';
-import { TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
+import { deliverTelegram, TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
+import { splitHtml, toTelegramHtml } from '../connectors/telegram/render.js';
 import {
   TELEGRAM_ID,
   telegramAddress,
@@ -46,6 +47,7 @@ import { openDb } from '../core/db/open.js';
 import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
+import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
   discordOwner,
@@ -1463,6 +1465,42 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     surface: telegramSurface(api, ownerChatId, async (turn, address, text) => {
       const record = runtime.deps.turns.get(turn.id);
       if (record === null) throw new Error('turno schedulato non trovato');
+      if (turn.singleAttempt && isSoftwareUpdateSummary(record)) {
+        const canAttempt = (part: { chatId: number }): boolean => {
+          try {
+            return (
+              address.threadId === undefined &&
+              pairedPrivateChat() === address.chatId &&
+              part.chatId === address.chatId &&
+              loadConfig(home).surfaces.enabled.includes(TELEGRAM_ID) &&
+              readSecret('secret://telegram_token', home) === token
+            );
+          } catch {
+            return false;
+          }
+        };
+        if (!canAttempt(address)) return 'deferred';
+        const [html] = splitHtml(toTelegramHtml(text));
+        if (html === undefined) throw new Error('riepilogo vuoto');
+        return deliverTelegram(
+          delivery,
+          api,
+          turn.id,
+          [
+            {
+              operation: 'send',
+              chatId: address.chatId,
+              threadId: null,
+              replyTo: null,
+              editMessageId: null,
+              html,
+            },
+          ],
+          () => adesso().toISOString(),
+          record.leaseIndex,
+          canAttempt,
+        );
+      }
       // Older gateways could send without a journal. For a recovered terminal
       // turn, an empty journal cannot establish that those bytes never went out.
       if (
@@ -1644,7 +1682,19 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     // nessun codice di Discord leggeva ancora una `IngressPort`; dalla fetta
     // 15 il connettore la costruisce e la percorre.
     port: connector.ingressPort,
-    surface: discordSurface(api, ownerUserId),
+    surface: discordSurface(api, ownerUserId, () => {
+      try {
+        const current = loadConfig(home);
+        return (
+          ownerUserId !== undefined &&
+          current.surfaces.enabled.includes(DISCORD_ID) &&
+          discordOwner(loadSealedOwner(home), current.surfaces.discord).userId === ownerUserId &&
+          readSecret('secret://discord_token', home) === token
+        );
+      } catch {
+        return false;
+      }
+    }),
     start: avvia,
     // Fire-and-forget for the same reason Telegram's poller stop is. Stessa
     // ragione di Telegram: una sola gateway websocket per token, altrimenti

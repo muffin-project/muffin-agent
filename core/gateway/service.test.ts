@@ -194,10 +194,14 @@ describe('the gateway owns the scheduler', () => {
 
   it('holds the lock while it serves and lets it go when it stops', async () => {
     const h = harness();
+    expect(h.gateway.start().started).toBe(true);
+    expect(h.gateway.isServing()).toBe(false);
     const served = h.gateway.serve();
     await vi.waitFor(() => expect(readGateway(h.db, h.now(), () => true)?.pid).toBe(4242));
+    expect(h.gateway.isServing()).toBe(true);
 
     h.signals.emit('SIGTERM');
+    expect(h.gateway.isServing()).toBe(false);
     await served;
 
     expect(readGateway(h.db, h.now(), () => true)).toBeNull();

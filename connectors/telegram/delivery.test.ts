@@ -1,6 +1,6 @@
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
-import { type TelegramApiLike, TelegramError } from './api.js';
+import { TelegramApi, type TelegramApiLike, TelegramError } from './api.js';
 import {
   deliverTelegram,
   type TelegramDeliveryPlanPart,
@@ -27,6 +27,34 @@ function sendPart(html: string, index: number): TelegramDeliveryPlanPart {
 function apiWith(sendMessage: TelegramApiLike['sendMessage']): TelegramApiLike {
   return { sendMessage } as TelegramApiLike;
 }
+
+it('records a guarded Telegram 5xx as uncertain with one outbound request', async () => {
+  const db = new DatabaseCtor(':memory:');
+  const store = new TelegramDeliveryStore(db);
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockResolvedValue(
+      Response.json(
+        { ok: false, error_code: 503, description: 'unknown delivery result' },
+        { status: 503 },
+      ),
+    );
+  try {
+    const api = new TelegramApi('fixture', 'https://telegram.invalid', () => true);
+    const plan = [sendPart('Muffin si è aggiornato.', 0)];
+    expect(await deliverTelegram(store, api, 'one-shot', plan, at, 0, () => true)).toBe(
+      'possibly_sent',
+    );
+    expect(await deliverTelegram(store, api, 'one-shot', plan, at, 0, () => true)).toBe(
+      'possibly_sent',
+    );
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(store.parts('one-shot')[0]?.status).toBe('possibly_sent');
+  } finally {
+    fetch.mockRestore();
+    db.close();
+  }
+});
 
 describe('TelegramDeliveryStore — write ahead and crash recovery', () => {
   it('adds its schema to a populated production database without changing the durable inbox', () => {

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { UPDATE_SUMMARY_SURFACE } from '../gateway/software-update.js';
 import { heldBy, type Liveness } from '../lock/durable.js';
 import { holderLiveness, mintHolderId } from '../lock/incarnation.js';
 import type { Principal, TrustTier } from '../policy/types.js';
@@ -93,6 +94,12 @@ export type DeliveryState =
   | 'possibly_sent'
   | 'undeliverable'
   | `failed:${string}`;
+
+const SOFTWARE_UPDATE_DELIVERY = `
+  status = 'done' AND delivery = 'pending' AND job_id IS NULL AND reply_to IS NOT NULL
+  AND surface = @surface AND tenant = 'host'
+  AND length(id) = 80 AND id LIKE 'software-update-%'
+  AND json_extract(principal, '$.kind') = 'system' AND json_extract(principal, '$.source') = 'automation'`;
 
 /**
  * Counter ownership across execution leases — the P0-B reset contract.
@@ -901,6 +908,8 @@ export class TurnStore {
   private readonly ownerQuestionsStmt: Database.Statement;
   private readonly answerOwnerQuestionStmt: Database.Statement;
   private pendingOwnerQuestionFinalStmt?: Database.Statement;
+  private pendingSoftwareUpdateStmt?: Database.Statement;
+  private claimSoftwareUpdateStmt?: Database.Statement;
   private readonly suspendedCountStmt: Database.Statement;
   private readonly outcomesStmt: Database.Statement;
   private readonly undeliverableCountStmt: Database.Statement;
@@ -1869,6 +1878,34 @@ export class TurnStore {
     );
     const row = this.pendingOwnerQuestionFinalStmt.get() as Row | undefined;
     return row === undefined ? null : toRecord(row);
+  }
+
+  pendingSoftwareUpdateDelivery(): TurnRecord | null {
+    this.pendingSoftwareUpdateStmt ??= this.db.prepare(
+      `SELECT * FROM turns WHERE ${SOFTWARE_UPDATE_DELIVERY}
+       ORDER BY updated_at, rowid LIMIT 1`,
+    );
+    const row = this.pendingSoftwareUpdateStmt.get({ surface: UPDATE_SUMMARY_SURFACE }) as
+      | Row
+      | undefined;
+    return row === undefined ? null : toRecord(row);
+  }
+
+  /** After this before-send fence, a crash cannot authorize replay of a possible delivery. */
+  claimSoftwareUpdateDelivery(id: string, channel: 'telegram' | 'discord'): boolean {
+    this.claimSoftwareUpdateStmt ??= this.db.prepare(
+      `UPDATE turns SET delivery = 'possibly_sent', updated_at = @now,
+                        reply_to = json_set(reply_to, '$.channel', @channel)
+       WHERE id = @id AND ${SOFTWARE_UPDATE_DELIVERY}`,
+    );
+    return (
+      this.claimSoftwareUpdateStmt.run({
+        id,
+        surface: UPDATE_SUMMARY_SURFACE,
+        channel,
+        now: this.clock().toISOString(),
+      }).changes === 1
+    );
   }
 
   /**

@@ -1,3 +1,4 @@
+import { isSoftwareUpdateSummary } from '../../core/gateway/software-update.js';
 import { speakerAttributedContent } from '../../core/memory/authorship.js';
 import { recall, renderForPrompt } from '../../core/memory/recall.js';
 import { recallTaintOrigin, recallUntrustedTaint } from '../../core/memory/recall-taint.js';
@@ -194,6 +195,27 @@ export async function guidaIlTurno(
   options: DriveOptions,
   recupero: string[],
 ): Promise<TurnResult> {
+  if (isSoftwareUpdateSummary(record)) {
+    const summaryDeps: LoopDeps = {
+      ...deps,
+      tools: [],
+      memory: undefined,
+      sendWorkMessage: undefined,
+      sendInterimMessage: undefined,
+      istanza: undefined,
+      eventSignals: undefined,
+      onTurnEnd: undefined,
+      minimalPrompt:
+        'You are Muffin writing a brief update note for its owner. Summarize only the supplied release evidence in plain language. An item without clear evidence is unknown. Use no tools and do not invent features.',
+    };
+    return runClaimedTurn(
+      summaryDeps,
+      record,
+      turn,
+      { ...options, promptMode: 'minimal' },
+      recupero,
+    );
+  }
   if (record.counters.activityAllowance === undefined)
     return runClaimedTurn(deps, record, turn, options, recupero);
   const scoped = {

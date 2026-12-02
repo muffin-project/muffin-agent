@@ -49,7 +49,7 @@ export type DeliveryOutcome =
   | { delivered: true }
   | { delivered: false; why: string; status?: 'possibly_sent' | 'deferred' };
 
-export type DeliveryTurn = { id: string; recovered?: true };
+export type DeliveryTurn = { id: string; recovered?: true; singleAttempt?: true };
 
 /** The successful answer, named so call sites read as sentences. */
 export const DELIVERED: DeliveryOutcome = { delivered: true };

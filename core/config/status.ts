@@ -2,7 +2,13 @@ import { existsSync } from 'node:fs';
 import DatabaseCtor from 'better-sqlite3';
 import { activityLine, collectActivity } from '../activity/snapshot.js';
 import { readGateway } from '../gateway/lock.js';
+import {
+  type ActivatedSoftwareUpdate,
+  scanActivatedSoftwareUpdates,
+  softwareUpdateTurnId,
+} from '../gateway/software-update.js';
 import { type EgressPolicy, hostAllowed, loadEgress } from '../net/egress.js';
+import type { DeliveryState } from '../turns/store.js';
 import { describeChain } from './chain-describe.js';
 import { ChatGPTConnection } from './chatgpt-oauth.js';
 import { type Config, locateSecret, paths } from './config.js';
@@ -34,6 +40,11 @@ export type StatusReport = {
   memoria: string;
   /** Cosa sta facendo adesso (ADR-0118): un conteggio e la strada per il dettaglio. */
   attivita?: string;
+  aggiornamento?: {
+    sha: string;
+    activatedAt: string;
+    delivery: 'pending-private-delivery';
+  };
 };
 
 export type IdentityStatusLayers = {
@@ -48,6 +59,8 @@ export type StatusDeps = {
   /** Which channel contains this build; default: omit (no channel suffix). */
   channel?: () => string | null;
   now?: number;
+  /** Optional exact transition already attested by the local gateway. */
+  currentSoftwareUpdate?: () => ActivatedSoftwareUpdate | null;
   /**
    * One-line identity status. Required so this module stays free of `agent/`
    * imports; use `formatIdentityLine(resolveIdentityLayers(home))`.
@@ -197,11 +210,45 @@ function attivitaLine(home: string, now: number): string | undefined {
   }
 }
 
+function pendingUpdate(
+  home: string,
+  current: ActivatedSoftwareUpdate | null,
+): StatusReport['aggiornamento'] {
+  let db: DatabaseCtor.Database | undefined;
+  try {
+    const { receipts } = scanActivatedSoftwareUpdates(home, null, 24);
+    if (current === null && receipts.length === 0) return undefined;
+
+    db = new DatabaseCtor(paths(home).db, { readonly: true, fileMustExist: true });
+    const delivery = db.prepare('SELECT delivery FROM turns WHERE id = ?');
+    receipts.sort((a, b) => b.activatedAt.localeCompare(a.activatedAt));
+    if (current !== null) receipts.unshift(current);
+    for (const receipt of receipts) {
+      const turn = delivery.get(softwareUpdateTurnId(receipt)) as
+        | { delivery: DeliveryState }
+        | undefined;
+      if (turn !== undefined && turn.delivery !== 'pending') continue;
+      return {
+        sha: receipt.current,
+        activatedAt: receipt.activatedAt,
+        delivery: 'pending-private-delivery',
+      };
+    }
+    return undefined;
+  } catch {
+    // An unreadable receipt or Turn ledger cannot establish a pending delivery.
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
 export function collectStatus(home: string, config: Config, deps: StatusDeps): StatusReport {
   const now = deps.now ?? Date.now();
   const channel = deps.channel?.() ?? null;
   const chain = describeChain(config, 'main', home, now);
   const attivita = attivitaLine(home, now);
+  const aggiornamento = pendingUpdate(home, deps.currentSoftwareUpdate?.() ?? null);
   return {
     versione: channel === null ? deps.version : `${deps.version} · canale ${channel}`,
     home,
@@ -213,6 +260,7 @@ export function collectStatus(home: string, config: Config, deps: StatusDeps): S
     embedding: embeddingLine(config),
     memoria: memoryLine(home),
     ...(attivita === undefined ? {} : { attivita }),
+    ...(aggiornamento === undefined ? {} : { aggiornamento }),
   };
 }
 
@@ -230,6 +278,14 @@ export function formatStatus(r: StatusReport): string[] {
     row('embedding', r.embedding),
     row('memoria', r.memoria),
     ...(r.attivita === undefined ? [] : [row('attività', r.attivita)]),
+    ...(r.aggiornamento === undefined
+      ? []
+      : [
+          row(
+            'aggiornamento',
+            `build ${r.aggiornamento.sha.slice(0, 7)} avviata · avviso in attesa di consegna privata`,
+          ),
+        ]),
     '',
     'Dettagli e rimedi: muffin doctor',
   ];

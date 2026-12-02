@@ -10,13 +10,19 @@ import { runTurn } from '../agent/loop.js';
 import { attachMcp, buildRuntime } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import {
+  deliverSoftwareUpdateSummary,
+  enqueueSoftwareUpdateSummary,
+  isSoftwareUpdateDestination,
+  type SoftwareUpdateWake,
+} from '../agent/software-update.js';
+import {
   type AttachStream,
   type LaneDeliver,
   makeLaneRunner,
   NO_SURFACE,
 } from '../agent/turn-lane.js';
 import { startBackgroundNotices } from '../core/background/notify.js';
-import { ConfigError, paths } from '../core/config/config.js';
+import { ConfigError, loadConfig, paths } from '../core/config/config.js';
 import { ensurePrivateDir, tightenPrivateFile } from '../core/config/private-fs.js';
 import {
   askRaw,
@@ -26,6 +32,7 @@ import {
 } from '../core/gateway/control-socket.js';
 import type { ExecutionQuery } from '../core/gateway/forward.js';
 import { ForwardHost } from '../core/gateway/forward.js';
+import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { type GatewayInfo, GatewayLock, readGateway } from '../core/gateway/lock.js';
 import { createNotifier, describeSupervision } from '../core/gateway/notify.js';
 import {
@@ -34,6 +41,11 @@ import {
   Gateway,
   type GatewayDeps,
 } from '../core/gateway/service.js';
+import {
+  isSoftwareUpdateSummary,
+  markSoftwareUpdateActivated,
+  scanActivatedSoftwareUpdates,
+} from '../core/gateway/software-update.js';
 import {
   checkSupervisor,
   realSupervisorProbes,
@@ -56,6 +68,7 @@ import {
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
 import { Pausa } from '../core/runtime/pausa.js';
+import { inQuietHours } from '../core/scheduler/proactivity.js';
 import { type Deliver, Scheduler } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
 import type { SaluteSuperfici } from '../core/surface/salute.js';
@@ -70,6 +83,7 @@ import {
   restartCommand,
   restartSupervisedGateway,
   run,
+  softwareUpdateAtBoot,
   waitForGatewayPid,
 } from './update.js';
 
@@ -1161,6 +1175,7 @@ export async function cmdGatewayRun(
    * indirection is the seam B2's two-phase delivery attaches to.
    */
   let deliverFromLane: LaneDeliver = NO_SURFACE;
+  let softwareUpdateDestination: () => 'telegram' | 'discord' | null = () => null;
   /**
    * Late-bound for the same reason `deliverFromLane` is, immediately above:
    * the surfaces this call attaches to do not exist until `connectSurfaces`
@@ -1187,7 +1202,11 @@ export async function cmdGatewayRun(
   const turnLane = new TurnLane({
     turns: runtime.deps.turns,
     pendingReply: () =>
-      runtime.jobFires.pendingTelegramReply() ?? runtime.deps.turns.pendingOwnerQuestionFinal()?.id,
+      runtime.jobFires.pendingTelegramReply() ??
+      runtime.deps.turns.pendingOwnerQuestionFinal()?.id ??
+      (softwareUpdateDestination() === null
+        ? undefined
+        : runtime.deps.turns.pendingSoftwareUpdateDelivery()?.id),
     run: makeLaneRunner(
       runtime.deps,
       (turn, text, recovered) => deliverFromLane(turn, text, recovered),
@@ -1219,13 +1238,23 @@ export async function cmdGatewayRun(
   let stopNotices: (() => void) | null = null;
   let controlSocket: ControlServer | undefined;
   const avviatoAlle = new Date().toISOString();
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const installedShaAtBoot = readInstalledBuildSha(moduleDir);
+  const codeShaAtBoot = installedShaAtBoot ?? describeBuild(moduleDir)?.sha ?? null;
+  let wakeSoftwareUpdate: (now: Date) => void = () => {};
   const envTickMs = tickMsFromEnv(process.env['MUFFIN_GATEWAY_TICK_MS']);
   const gateway = new Gateway({
     ...(envTickMs === undefined ? {} : { tickMs: envTickMs }),
     ...gatewayOverrides,
     lock,
     notify,
-    scheduler,
+    scheduler: {
+      isRunning: () => scheduler.isRunning(),
+      tick: (now, afterWork) => {
+        wakeSoftwareUpdate(now ?? new Date());
+        scheduler.tick(now, afterWork);
+      },
+    },
     turnLane,
     jobs: runtime.jobs,
     close: async (remainingMs) => {
@@ -1292,8 +1321,10 @@ export async function cmdGatewayRun(
             protocol: CONTROL_PROTOCOL,
             pid: process.pid,
             home,
-            codeSha: describeBuild(dirname(fileURLToPath(import.meta.url)))?.sha ?? null,
+            codeSha: codeShaAtBoot,
             startedAt: avviatoAlle,
+            ready: gateway.isServing() && lock.isCurrentClaim(),
+            verifiedBuild: installedShaAtBoot !== null,
           };
         }
         if (verb === 'superfici') {
@@ -1350,7 +1381,31 @@ export async function cmdGatewayRun(
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot
   // sequence, and the honest direction inside it is "undelivered", not "sent".
-  deliverFromLane = surfaces.deliver;
+  softwareUpdateDestination = () => {
+    if (inQuietHours(new Date(), runtime.quietHours)) return null;
+    try {
+      const { enabled, default: channel } = loadConfig(home).surfaces;
+      return isSoftwareUpdateDestination(channel) &&
+        enabled.includes(channel) &&
+        surfaces.registry.find(channel) !== null
+        ? channel
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  deliverFromLane = async (turn, text, recovered) => {
+    if (!isSoftwareUpdateSummary(turn)) return surfaces.deliver(turn, text, recovered);
+    const channel = softwareUpdateDestination();
+    if (channel === null || !lock.isCurrentClaim()) return 'deferred';
+    return deliverSoftwareUpdateSummary(
+      runtime.deps.turns,
+      turn.id,
+      channel,
+      text,
+      surfaces.deliverToChannel,
+    );
+  };
   attachStreamFromLane = surfaces.attachStream;
   // The scheduler has been holding an indirection to this since before the
   // claim; from here on a due job reaches whatever is actually connected.
@@ -1396,6 +1451,55 @@ export async function cmdGatewayRun(
   // returns the lines to print alongside it, rather than trusting a snapshot
   // that predates this gateway's own two `attach*` calls.
   const exposureLines = runtime.recomputeExposure();
+
+  // The first serving tick happens after readiness and a successful claim.
+  // The same beat can pick up an owner destination configured after boot.
+  let updateReceiptCursor: string | null = null;
+  let updateWakeInFlight = false;
+  const reportedUpdateWaits = new Set<SoftwareUpdateWake | 'unreadable'>();
+  const reportUpdateWait = (result: SoftwareUpdateWake | 'unreadable') => {
+    if (reportedUpdateWaits.has(result)) return;
+    if (result === 'pending-destination') {
+      process.stderr.write(
+        'aggiornamento attivo: riepilogo in attesa di una destinazione privata dell’owner\n',
+      );
+    } else if (result === 'unreadable') {
+      process.stderr.write('aggiornamento: riepilogo in attesa di verifica della ricevuta\n');
+    }
+    reportedUpdateWaits.add(result);
+  };
+  wakeSoftwareUpdate = (now) => {
+    if (updateWakeInFlight || installedShaAtBoot === null) return;
+    updateWakeInFlight = true;
+    void (async () => {
+      try {
+        const intent = softwareUpdateAtBoot(home, moduleDir, () => installedShaAtBoot);
+        if (intent !== null) markSoftwareUpdateActivated(home, intent, now);
+      } catch {
+        reportUpdateWait('unreadable');
+      }
+      const page = scanActivatedSoftwareUpdates(home, updateReceiptCursor);
+      updateReceiptCursor = page.next;
+      if (page.unreadable) reportUpdateWait('unreadable');
+      for (const activated of page.receipts) {
+        if (!lock.isCurrentClaim()) return;
+        const result = await enqueueSoftwareUpdateSummary(
+          activated,
+          runtime.defaultChannel(),
+          (channel) => surfaces.registry.find(channel) !== null,
+          runtime.deps,
+        );
+        reportUpdateWait(result);
+        if (result === 'queued') break;
+      }
+    })()
+      .catch(() => {
+        reportUpdateWait('unreadable');
+      })
+      .finally(() => {
+        updateWakeInFlight = false;
+      });
+  };
 
   // Only when there is something to decide — see `reviewBootLine`.
   const review = reviewBootLine(runtime.db, CONSOLIDATION_TENANT);

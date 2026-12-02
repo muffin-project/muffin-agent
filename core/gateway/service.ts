@@ -218,6 +218,11 @@ export class Gateway {
     this.pid = deps.pid ?? process.pid;
   }
 
+  /** The polling loop is installed only after the caller has assembled the runtime. */
+  isServing(): boolean {
+    return this.tickTimer !== null && !this.stopping;
+  }
+
   /**
    * Take the lock, or name the gateway that already has it. Called before the
    * expensive half of boot in the CLI, so the loser of the race has not spawned

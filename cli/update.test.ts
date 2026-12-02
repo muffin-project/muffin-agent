@@ -15,12 +15,17 @@ import { dirname, join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
+import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-socket.js';
+import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
+import { GatewayLock } from '../core/gateway/lock.js';
+import { markSoftwareUpdateActivated } from '../core/gateway/software-update.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
   arrivalsSummary,
   atomicSymlink,
   channelLagNote,
   cmdUpdate,
+  currentActivatedUpdate,
   describeBuild,
   fetchFailureRemedy,
   findCheckoutRoot,
@@ -28,10 +33,12 @@ import {
   noteDopoLoSwing,
   offerGatewayRestart,
   repairRoutingStep,
+  restartSupervisedGateway,
   restartVerdict,
   run,
   runningInContainerImage,
   runUpdate,
+  softwareUpdateAtBoot,
 } from './update.js';
 
 /**
@@ -49,6 +56,12 @@ type FakeResult = { status: number; stdout: string; stderr: string };
 type FakeGit = (args: string[], cwd: string) => FakeResult;
 
 const ok = (): FakeResult => ({ status: 0, stdout: '', stderr: '' });
+const compiled = (releaseDir: string): FakeResult => {
+  const entry = join(releaseDir, 'dist', 'cli', 'main.js');
+  mkdirSync(dirname(entry), { recursive: true });
+  writeFileSync(entry, '// compiled fixture\n');
+  return ok();
+};
 const fail =
   (stderr: string): (() => FakeResult) =>
   () => ({ status: 1, stdout: '', stderr });
@@ -74,6 +87,14 @@ function realGit(args: string[], cwd: string): FakeResult {
 }
 
 type Fixture = { remote: string; seed: string; installed: string };
+
+function makeMuffinModuleDir(root: string): string {
+  const moduleDir = join(root, 'cli');
+  mkdirSync(moduleDir, { recursive: true });
+  writeFileSync(join(root, 'package.json'), '{"name":"muffin-agent"}\n');
+  writeFileSync(join(moduleDir, 'main.ts'), '// fixture\n');
+  return moduleDir;
+}
 
 /**
  * **`-b main` non e' cosmetico: senza, questo fixture prova la macchina di chi
@@ -103,6 +124,7 @@ function makeFixture(): Fixture {
   sh('git', ['init', '-q', '-b', 'main'], seed);
   sh('git', ['config', 'user.email', 't@t'], seed);
   sh('git', ['config', 'user.name', 't'], seed);
+  makeMuffinModuleDir(seed);
   writeFileSync(join(seed, 'version.txt'), 'v1\n');
   sh('git', ['add', '.'], seed);
   sh('git', ['commit', '-qm', 'v1'], seed);
@@ -230,6 +252,52 @@ describe('fetchFailureRemedy', () => {
 });
 
 describe('runUpdate — happy path (bootstrap: no prior release recorded)', () => {
+  it('attests the forward update only from its installed entry and matching build', () => {
+    const f = makeFixture();
+    const previous = sh('git', ['rev-parse', 'HEAD'], f.installed).trim();
+    pushNewVersion(f, 'Make startup simpler');
+    const current = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+    const { bindir } = seedLauncher(f.installed);
+    const home = dir('muffin-update-notice-');
+    const deps = {
+      moduleDir: join(f.installed, 'cli'),
+      home,
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+      readNewSchemaVersion: () => 1,
+    };
+    expect(runUpdate({ ...deps, dryRun: true }).code).toBe(0);
+    expect(runUpdate({ ...deps, smokeTest: fail('smoke test failed') }).code).toBe(1);
+    expect(existsSync(join(home, 'software-updates'))).toBe(false);
+
+    expect(runUpdate(deps).code).toBe(0);
+    const entry = readlinkSync(join(bindir, 'muffin'));
+    const cliDir = dirname(entry);
+    expect(softwareUpdateAtBoot(home, cliDir, () => previous)).toBeNull();
+    expect(softwareUpdateAtBoot(home, dirname(f.installed), () => current)).toBeNull();
+    const receipt = softwareUpdateAtBoot(home, cliDir, () => current);
+    expect(receipt).toEqual({
+      previous,
+      current,
+      channel: 'main',
+      count: 1,
+      subjects: ['Make startup simpler'],
+    });
+    expect(currentActivatedUpdate(home, cliDir)).toBeNull();
+    if (receipt === null) throw new Error('test intent missing');
+    const activated = markSoftwareUpdateActivated(home, receipt, new Date('2026-12-02T15:00:00Z'));
+    expect(currentActivatedUpdate(home, cliDir)).toEqual(activated);
+    expect(runUpdate(deps).code).toBe(0);
+    expect(readdirSync(join(home, 'software-updates'))).toHaveLength(1);
+
+    expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
+    expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry);
+    expect(softwareUpdateAtBoot(home, cliDir, () => current)).toBeNull();
+    expect(currentActivatedUpdate(home, cliDir)).toBeNull();
+  });
+
   it('builds a release worktree alongside, backs up, and flips the launcher without touching the main worktree', () => {
     const f = makeFixture();
     pushNewVersion(f, 'v2');
@@ -237,10 +305,10 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     const home = dir('muffin-update-home-');
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -266,10 +334,15 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
       entry: string;
     };
     expect(current.entry).toBe(join(releaseDir, 'dist', 'cli', 'main.js'));
+    expect(result.installedSha).toBe(current.sha);
+    expect(readInstalledBuildSha(dirname(current.entry))).toBe(current.sha);
+    expect(readInstalledBuildSha(dirname(entry0))).toBeNull();
     const previous = JSON.parse(
       readFileSync(join(f.installed, '.releases', 'previous'), 'utf8'),
     ) as { sha: string; entry: string };
     expect(previous.entry).toBe(entry0); // bootstrap: "previous" is the main worktree's own build
+    writeFileSync(current.entry, '// rebuilt in place without updating the witness\n');
+    expect(readInstalledBuildSha(dirname(current.entry))).toBeNull();
   });
 
   it('reports the backup scope and the migrations delta honestly', () => {
@@ -289,10 +362,10 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     db.close();
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 3,
     });
@@ -378,10 +451,10 @@ describe("runUpdate — le note dopo lo swing arrivano davvero in fondo all'upda
     const home = dir('muffin-update-home-');
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -405,7 +478,7 @@ describe('runUpdate — failures never touch the running tree', () => {
     const home = dir('muffin-update-home-');
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
       npmCi: fail('npm ERR! could not resolve dependency'),
@@ -427,10 +500,10 @@ describe('runUpdate — failures never touch the running tree', () => {
     const home = dir('muffin-update-home-');
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: fail('Error: Cannot find module'),
     });
 
@@ -438,6 +511,28 @@ describe('runUpdate — failures never touch the running tree', () => {
     expect(result.steps.find((s) => s.name === 'smoke test')?.done).toBe(false);
     expect(releaseDirNames(f.installed)).toEqual([]);
     expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+  });
+
+  it('refuses to stamp and activate a build whose tracked inputs changed', () => {
+    const f = makeFixture();
+    pushNewVersion(f, 'v2');
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const result = runUpdate({
+      moduleDir: join(f.installed, 'cli'),
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      npmCi: (releaseDir) => {
+        writeFileSync(join(releaseDir, 'version.txt'), 'other compiled input\n');
+        return compiled(releaseDir);
+      },
+      smokeTest: ok,
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.installedSha).toBeUndefined();
+    expect(result.steps.find((s) => s.name === 'smoke test')?.detail).toContain('non corrisponde');
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+    expect(releaseDirNames(f.installed)).toEqual([]);
   });
 
   it('stops honestly, with the auth remedy, when git fetch fails — and touches nothing', () => {
@@ -449,7 +544,12 @@ describe('runUpdate — failures never touch the running tree', () => {
         ? fail("fatal: Authentication failed for 'https://example/repo.git'")()
         : realGit(args, cwd);
 
-    const result = runUpdate({ moduleDir: f.installed, home, bindirs: [bindir], git: fakeGit });
+    const result = runUpdate({
+      moduleDir: join(f.installed, 'cli'),
+      home,
+      bindirs: [bindir],
+      git: fakeGit,
+    });
 
     expect(result.code).toBe(1);
     const step = result.steps.find((s) => s.name === 'fetch');
@@ -466,7 +566,20 @@ describe('runUpdate — failures never touch the running tree', () => {
     });
     expect(result.code).toBe(1);
     expect(result.steps[0]?.done).toBe(false);
-    expect(result.steps[0]?.detail).toMatch(/non sembra un checkout git/);
+    expect(result.steps[0]?.detail).toContain('non appartiene a un checkout Git di Muffin');
+  });
+
+  it('refuses to mutate a consumer Git checkout when running from its nested Muffin package', () => {
+    const root = dir('muffin-update-consumer-');
+    sh('git', ['init', '-q', '-b', 'main'], root);
+    const moduleDir = makeMuffinModuleDir(join(root, 'node_modules', 'muffin-agent'));
+    const git = vi.fn(realGit);
+    const result = runUpdate({ moduleDir, home: dir('muffin-update-home-'), git });
+
+    expect(result.code).toBe(1);
+    expect(result.steps[0]?.detail).toContain('non appartiene a un checkout Git di Muffin');
+    expect(git).not.toHaveBeenCalled();
+    expect(existsSync(join(root, '.releases'))).toBe(false);
   });
 });
 
@@ -476,7 +589,7 @@ describe('runUpdate — dry-run and already-updated', () => {
     pushNewVersion(f, 'v2');
     const home = dir('muffin-update-home-');
 
-    const result = runUpdate({ moduleDir: f.installed, home, dryRun: true });
+    const result = runUpdate({ moduleDir: join(f.installed, 'cli'), home, dryRun: true });
 
     expect(result.code).toBe(0);
     expect(result.steps.find((s) => s.name === 'dry-run')?.detail).toMatch(/dietro di 1 commit/);
@@ -487,12 +600,60 @@ describe('runUpdate — dry-run and already-updated', () => {
   it('reports already-updated and does nothing when there is nothing new on origin/main', () => {
     const f = makeFixture(); // never pushed a second commit
     const home = dir('muffin-update-home-');
+    const { entry0 } = seedLauncher(f.installed);
 
-    const result = runUpdate({ moduleDir: f.installed, home });
+    const result = runUpdate({ moduleDir: join(f.installed, 'cli'), home });
 
     expect(result.code).toBe(0);
+    expect(result.activated).toBe(false);
+    expect(readInstalledBuildSha(dirname(entry0))).toBeNull();
     expect(result.steps.some((s) => /già aggiornato/.test(s.detail))).toBe(true);
     expect(existsSync(join(f.installed, '.releases'))).toBe(false);
+  });
+
+  it('does not interpret an unavailable comparison as up to date', () => {
+    const f = makeFixture();
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const result = runUpdate({
+      moduleDir: join(f.installed, 'cli'),
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      git: (args, cwd) =>
+        args[0] === 'rev-list' && args[1] === '--count'
+          ? fail('unknown baseline commit')()
+          : realGit(args, cwd),
+    });
+    expect(result.code).toBe(1);
+    expect(result.installedSha).toBeUndefined();
+    expect(result.steps.some((step) => /già aggiornato/.test(step.detail))).toBe(false);
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+  });
+
+  it('reports an older channel without downgrading or requesting a restart', () => {
+    const f = makeFixture();
+    const { bindir } = seedLauncher(f.installed);
+    sh('git', ['checkout', '-b', 'dev'], f.seed);
+    writeFileSync(join(f.seed, 'version.txt'), 'dev build\n');
+    sh('git', ['commit', '-qam', 'dev build'], f.seed);
+    sh('git', ['push', '-q', 'origin', 'dev'], f.seed);
+    const deps = {
+      moduleDir: join(f.installed, 'cli'),
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+    };
+    const dev = runUpdate({ ...deps, channel: 'dev' });
+    expect(dev.code).toBe(0);
+    const installedEntry = readlinkSync(join(bindir, 'muffin'));
+
+    const older = runUpdate({ ...deps, channel: 'main' });
+    expect(older).toMatchObject({ code: 0, activated: false, installedSha: dev.installedSha });
+    expect(older.steps.find((step) => step.name === 'aggiornamento')?.detail).toContain(
+      'origin/main è alla build precedente',
+    );
+    expect(older.steps.some((step) => /già aggiornato/.test(step.detail))).toBe(false);
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(installedEntry);
   });
 });
 
@@ -502,10 +663,10 @@ describe('runUpdate — release pruning across cycles', () => {
     const { bindir } = seedLauncher(f.installed);
     const home = dir('muffin-update-home-');
     const deps = {
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
@@ -532,13 +693,48 @@ describe('runUpdate — release pruning across cycles', () => {
     expect(afterThird).not.toContain(releaseA); // pruned: neither current nor previous anymore
     expect(third.steps.find((s) => s.name === 'pulizia')?.detail).toContain(releaseA);
   });
+
+  it('keeps the original running release across two activations with restart deferred', () => {
+    const f = makeFixture();
+    const { bindir } = seedLauncher(f.installed);
+    const home = dir('muffin-update-home-');
+    const deps = {
+      moduleDir: join(f.installed, 'cli'),
+      home,
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+      backup: () => ({ file: join(home, 'fixture-backup.sqlite'), bytes: 1 }),
+      readNewSchemaVersion: () => null,
+    };
+
+    pushNewVersion(f, 'serving release');
+    const serving = runUpdate(deps);
+    expect(serving.code).toBe(0);
+    const servingEntry = readlinkSync(join(bindir, 'muffin'));
+    const db = new DatabaseCtor(join(home, 'muffin.db'));
+    try {
+      expect(new GatewayLock(db).claim(new Date(), 'serving fixture')).toHaveProperty('release');
+      pushNewVersion(f, 'defer first restart');
+      expect(runUpdate(deps).code).toBe(0);
+      pushNewVersion(f, 'defer second restart');
+      const current = runUpdate(deps);
+
+      expect(current.code).toBe(0);
+      expect(current.steps.find((step) => step.name === 'pulizia')?.detail).toContain('conservate');
+      expect(readInstalledBuildSha(dirname(servingEntry))).toBe(serving.installedSha);
+      expect(releaseDirNames(f.installed)).toHaveLength(3);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe('runUpdate --rollback', () => {
   it('refuses when there is no previous release recorded', () => {
     const f = makeFixture();
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home: dir('muffin-update-home-'),
       rollback: true,
     });
@@ -553,10 +749,10 @@ describe('runUpdate --rollback', () => {
     const { bindir, entry0 } = seedLauncher(f.installed);
     const home = dir('muffin-update-home-');
     const deps = {
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
@@ -575,6 +771,39 @@ describe('runUpdate --rollback', () => {
     expect(readlinkSync(join(bindir, 'muffin'))).toBe(releaseEntry);
   });
 
+  it('never rebuilds over the retained release after rolling back with a deferred restart', () => {
+    const f = makeFixture();
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const deps = {
+      moduleDir: join(f.installed, 'cli'),
+      home: dir('muffin-update-home-'),
+      bindirs: [bindir],
+      npmCi: compiled,
+      smokeTest: ok,
+    };
+    pushNewVersion(f, 'retained build');
+    const first = runUpdate(deps);
+    expect(first.code).toBe(0);
+    const staged = readlinkSync(join(bindir, 'muffin'));
+    expect(runUpdate({ ...deps, rollback: true }).code).toBe(0);
+    const before = ['current', 'previous'].map((name) =>
+      readFileSync(join(f.installed, '.releases', name)),
+    );
+    const npmCi = vi.fn(fail('fixture compile failure'));
+
+    const repeated = runUpdate({ ...deps, npmCi });
+    expect(repeated.code).toBe(1);
+    expect(repeated.steps.find((step) => step.name === 'release')?.detail).toContain(
+      '`muffin update --rollback`',
+    );
+    expect(npmCi).not.toHaveBeenCalled();
+    expect(readlinkSync(join(bindir, 'muffin'))).toBe(entry0);
+    expect(readInstalledBuildSha(dirname(staged))).toBe(first.installedSha);
+    expect(
+      ['current', 'previous'].map((name) => readFileSync(join(f.installed, '.releases', name))),
+    ).toEqual(before);
+  });
+
   it('refuses when the database is already migrated past the release being restored', () => {
     const f = makeFixture();
     const { bindir, entry0 } = seedLauncher(f.installed);
@@ -583,10 +812,10 @@ describe('runUpdate --rollback', () => {
     pushNewVersion(f, 'v2');
     expect(
       runUpdate({
-        moduleDir: f.installed,
+        moduleDir: join(f.installed, 'cli'),
         home,
         bindirs: [bindir],
-        npmCi: ok,
+        npmCi: compiled,
         smokeTest: ok,
         readNewSchemaVersion: () => 1,
       }).code,
@@ -603,7 +832,7 @@ describe('runUpdate --rollback', () => {
     db.close();
 
     const rb = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
       rollback: true,
@@ -708,7 +937,7 @@ describe('restartVerdict — three outcomes, three sentences', () => {
 });
 
 describe('offerGatewayRestart', () => {
-  function captureErr(fn: () => Promise<void>): Promise<string> {
+  function captureErr(fn: () => Promise<unknown>): Promise<string> {
     let out = '';
     const spy = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
       out += String(chunk);
@@ -904,6 +1133,99 @@ describe('offerGatewayRestart', () => {
   });
 });
 
+describe('update gateway readback', () => {
+  const expectedSha = 'a'.repeat(40);
+  const otherSha = 'b'.repeat(40);
+  const request = { printable: 'fixture supervisor', argv: ['fixture'], timeoutMs: 2000 };
+
+  it('waits for the claimed gateway to become ready on the exact built release through the socket', async () => {
+    const home = dir('muffin-update-readback-');
+    let claimed = 1111;
+    let readbacks = 0;
+    const socket = await serveControlSocket(home, (verb) => {
+      if (verb !== 'identify') return { pid: 0 };
+      return {
+        protocol: CONTROL_PROTOCOL,
+        pid: claimed,
+        home,
+        codeSha: expectedSha,
+        verifiedBuild: true,
+        ready: ++readbacks >= 2,
+      };
+    });
+    try {
+      const verdict = await restartSupervisedGateway(home, request, {
+        expectedSha,
+        restart: () => {
+          claimed = 2222;
+          return ok();
+        },
+        readGatewayPid: () => claimed,
+        verifyAttempts: 2,
+        sleep: async () => {},
+      });
+      expect(readbacks).toBe(2);
+      expect(verdict.restarted).toBe(true);
+      expect(verdict.observedBoot).toMatchObject({ pid: 2222, codeSha: expectedSha, ready: true });
+      expect(verdict.line).toContain(`Gateway pronto sulla build ${expectedSha}`);
+    } finally {
+      await socket.close();
+    }
+  });
+
+  it.each([
+    ['wrong release', { codeSha: otherSha }, `ultima risposta indicava la build ${otherSha}`],
+    ['no build proof', { verifiedBuild: false }, 'non ha fornito una prova'],
+    ['still starting', { ready: false }, 'non ha ancora completato l’avvio'],
+    ['different home', { home: '/different/home' }, 'Nessuna risposta dal nuovo gateway'],
+    ['old socket process', { pid: 1111 }, 'Nessuna risposta dal nuovo gateway'],
+  ] as const)('reports an unconfirmed restart for %s', async (_label, fields, detail) => {
+    const home = dir('muffin-update-readback-');
+    let claimed = 1111;
+    const result = await restartSupervisedGateway(home, request, {
+      expectedSha,
+      restart: () => {
+        claimed = 2222;
+        return ok();
+      },
+      readGatewayPid: () => claimed,
+      readGatewayBoot: async () => ({
+        home,
+        pid: 2222,
+        codeSha: expectedSha,
+        ready: true,
+        verifiedBuild: true,
+        ...fields,
+      }),
+      verifyAttempts: 1,
+      sleep: async () => {},
+    });
+    expect(result.restarted).toBe(false);
+    expect(result.line).toContain(detail);
+    expect(result.line).not.toContain('Gateway pronto');
+  });
+
+  it('keeps the supervisor failure when the new process does not answer by the deadline', async () => {
+    const home = dir('muffin-update-readback-');
+    let claimed = 1111;
+    const result = await restartSupervisedGateway(home, request, {
+      expectedSha,
+      restart: () => {
+        claimed = 2222;
+        return fail('fixture supervisor failed')();
+      },
+      readGatewayPid: () => claimed,
+      readGatewayBoot: async () => null,
+      verifyAttempts: 1,
+      sleep: async () => {},
+    });
+    expect(result.restarted).toBe(false);
+    expect(result.observedBoot).toBeNull();
+    expect(result.line).toContain('Nessuna risposta');
+    expect(result.line).toContain('fixture supervisor failed');
+  });
+});
+
 describe('cmdUpdate — argument parsing', () => {
   it('returns 78 on an unrecognized flag, before touching anything', async () => {
     const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
@@ -1039,10 +1361,10 @@ function fakeDeps(): Parameters<typeof runUpdate>[0] {
   pushNewVersion(f, 'v2');
   const { bindir } = seedLauncher(f.installed);
   return {
-    moduleDir: f.installed,
+    moduleDir: join(f.installed, 'cli'),
     home: dir('muffin-update-ux-'),
     bindirs: [bindir],
-    npmCi: ok,
+    npmCi: compiled,
     smokeTest: ok,
     readNewSchemaVersion: () => 1,
   };
@@ -1117,10 +1439,10 @@ describe('le release non si annidano', () => {
     const home = dir('muffin-nesting-');
 
     const primo = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -1132,10 +1454,10 @@ describe('le release non si annidano', () => {
     // Il secondo giro parte da dove il launcher punta adesso: dentro la release.
     pushNewVersion(f, 'v3');
     const secondo = runUpdate({
-      moduleDir: dentroLaPrima,
+      moduleDir: join(dentroLaPrima, 'dist', 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -1157,15 +1479,15 @@ describe('le release non si annidano', () => {
     const deps = {
       home,
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     };
 
-    runUpdate({ ...deps, moduleDir: f.installed });
+    runUpdate({ ...deps, moduleDir: join(f.installed, 'cli') });
     const dentro = join(f.installed, '.releases', releaseDirNames(f.installed)[0]!);
     pushNewVersion(f, 'v3');
-    runUpdate({ ...deps, moduleDir: dentro });
+    runUpdate({ ...deps, moduleDir: join(dentro, 'dist', 'cli') });
 
     const puntaA = readlinkSync(join(bindir, 'muffin'));
     // Un solo `.releases` nel percorso: due vorrebbero dire annidato.
@@ -1240,6 +1562,13 @@ describe('gli script fanno quello che dice il loro nome', () => {
 describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
   const MAIN = 'a'.repeat(40);
 
+  function channelRoot(prefix: string): string {
+    const root = dir(prefix);
+    sh('git', ['init', '-q', '-b', 'main'], root);
+    makeMuffinModuleDir(root);
+    return root;
+  }
+
   const canaleRunner =
     (map: Record<string, { status: number; stdout: string }>, root: string): FakeGit =>
     (args: string[]): FakeResult => {
@@ -1261,7 +1590,10 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
       {
         'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
         'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-        'rev-parse --short refs/remotes/origin/main': { status: 0, stdout: '5c49f1e\n' },
+        'rev-parse --short refs/remotes/origin/main': {
+          status: 0,
+          stdout: `${MAIN.slice(0, 7)}\n`,
+        },
         'rev-parse HEAD': { status: 0, stdout: `${MAIN}\n` },
         [`rev-list --count ${MAIN}..${MAIN}`]: { status: 0, stdout: '0\n' },
         'fetch origin +refs/heads/dev:refs/remotes/origin/dev': { status: 0, stdout: '' },
@@ -1274,9 +1606,9 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
     );
 
   it('«già aggiornato» nomina quanti commit aspettano, e su quale ramo', () => {
-    const root = dir('muffin-canale-');
+    const root = channelRoot('muffin-canale-');
     const result = runUpdate({
-      moduleDir: root,
+      moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
       git: settePronti(root),
     });
@@ -1294,10 +1626,10 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
   });
 
   it('la riga arriva anche a chi legge i passi mentre succedono, non solo nel riepilogo', () => {
-    const root = dir('muffin-canale-live-');
+    const root = channelRoot('muffin-canale-live-');
     const vivi: string[] = [];
     runUpdate({
-      moduleDir: root,
+      moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
       git: settePronti(root),
       onStep: (s) => void vivi.push(s.name),
@@ -1306,15 +1638,18 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
   });
 
   it('se il ramo a monte non si legge, dichiara di non saperlo invece di stampare zero', () => {
-    const root = dir('muffin-canale-cieco-');
+    const root = channelRoot('muffin-canale-cieco-');
     const result = runUpdate({
-      moduleDir: root,
+      moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
       git: canaleRunner(
         {
           'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
           'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-          'rev-parse --short refs/remotes/origin/main': { status: 0, stdout: '5c49f1e\n' },
+          'rev-parse --short refs/remotes/origin/main': {
+            status: 0,
+            stdout: `${MAIN.slice(0, 7)}\n`,
+          },
           'rev-parse HEAD': { status: 0, stdout: `${MAIN}\n` },
           [`rev-list --count ${MAIN}..${MAIN}`]: { status: 0, stdout: '0\n' },
           // il fetch di `dev` fallisce: rete, permessi, o il ramo non c'è.
@@ -1331,9 +1666,9 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
   });
 
   it("leggendo `dev` dice che non c'è nessun canale più avanti", () => {
-    const root = dir('muffin-canale-dev-');
+    const root = channelRoot('muffin-canale-dev-');
     const result = runUpdate({
-      moduleDir: root,
+      moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
       channel: 'dev',
       git: canaleRunner(
@@ -1395,10 +1730,10 @@ describe("runUpdate — l'elenco di cosa è arrivato", () => {
     const { bindir } = seedLauncher(f.installed);
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home: dir('muffin-novita-home-'),
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
     });
@@ -1422,10 +1757,10 @@ describe("runUpdate — l'elenco di cosa è arrivato", () => {
         : realGit(args, cwd);
 
     const result = runUpdate({
-      moduleDir: f.installed,
+      moduleDir: join(f.installed, 'cli'),
       home: dir('muffin-novita-home-'),
       bindirs: [bindir],
-      npmCi: ok,
+      npmCi: compiled,
       smokeTest: ok,
       readNewSchemaVersion: () => 1,
       git: senzaLog,
