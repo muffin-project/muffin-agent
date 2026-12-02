@@ -53,10 +53,9 @@ export function isEmbeddingModelId(id: string): boolean {
 /**
  * Which of the default local servers answer right now.
  *
- * Loopback only and in parallel: it never scans a network and never sends a
- * credential; any failure reads as "not there". `only` **replaces** the default
- * list (`MUFFIN_LOCAL_RUNTIME_URL`: an owner who moved the port, and a test that
- * must not depend on what happens to be running on the machine).
+ * The default probes run in parallel on fixed loopback ports. `only` replaces
+ * the defaults with explicitly configured endpoints. The probes send no
+ * credentials and an invalid or unreachable endpoint is treated as absent.
  */
 export async function detectLocalServers(
   opts: {
@@ -69,10 +68,12 @@ export async function detectLocalServers(
   const candidates: LocalServerEntry[] =
     opts.only === undefined
       ? [...LOCAL_SERVERS]
-      : opts.only.map(
-          (baseUrl) =>
+      : opts.only.flatMap((baseUrl) => {
+          if (!URL.canParse(baseUrl)) return [];
+          return [
             byUrl.get(baseUrl) ?? { id: 'custom' as const, label: new URL(baseUrl).host, baseUrl },
-        );
+          ];
+        });
   const answers = await Promise.all(
     candidates.map(
       async (entry): Promise<[LocalServerEntry, ModelDiscovery]> => [
