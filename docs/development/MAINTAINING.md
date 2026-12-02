@@ -46,7 +46,7 @@ close real intent.
 - **Closing keywords act only on the default branch**, so the `close-on-dev-merge` workflow closes issues named with `Closes #N` (title or body) when a PR merges into `dev`, with a comment linking the PR. `Refs #N` does not close.
 - Agents may answer external contributors for triage and PR status; ask the owner before a rejection, closing a contributor's PR or anything sensitive ([`STANDING-RULES.md`](STANDING-RULES.md) §6).
 - A PR from an external contributor needs a DCO sign-off ([`CONTRIBUTING.md`](../../CONTRIBUTING.md)); answer it or say what blocks it. A draft with no activity for 30 days gets a status comment, not a silent close.
-- Docs-only PRs need the required checks; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. **One merge owner, merge queue:** the independent reviewer agent is the only one that merges to `dev`, one PR at a time, through the `dev` merge queue ([`BRANCHING.md`](BRANCHING.md)); authors leave green PRs alone. Never `--admin`, never force-push, delete a branch only after its PR merged.
+- Docs-only PRs need the required checks; code needs full CI and an independent review ending in `Verdict: APPROVE` for the merged SHA. **One merge owner, merge queue:** the independent reviewer agent enqueues eligible PRs for `dev`. GitHub groups queue entries according to the active ruleset ([`BRANCHING.md`](BRANCHING.md)). Authors leave green PRs alone. Never `--admin`, never force-push, delete a branch only after its PR merged.
 
 ## Branches
 
