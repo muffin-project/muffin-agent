@@ -228,6 +228,26 @@ describe('muffin rot migrate (identità)', () => {
     expect(resolveIdentityLayers(home).mode).toBe('foundation+user');
   });
 
+  it('refuses to write budget fields when an owner edit invalidates the accepted preview', async () => {
+    const home = freshHome();
+    const budgets = join(paths(home).rot, 'budgets.json');
+    const initial = '{"schemaVersion":1,"monthlyUsd":81}';
+    const edited = '{"schemaVersion":1,"monthlyUsd":37}';
+    writeFileSync(budgets, initial);
+    const backups = join(home, 'backups');
+    const backupsBefore = readdirSync(backups).sort();
+
+    const result = await run(home, [], async () => {
+      writeFileSync(budgets, edited);
+      return 'sì';
+    });
+
+    expect(result.code).toBe(1);
+    expect(result.text).toContain('è cambiato dopo l’anteprima');
+    expect(readFileSync(budgets, 'utf8')).toBe(edited);
+    expect(readdirSync(backups).sort()).toEqual(backupsBefore);
+  });
+
   it('un flag sconosciuto è un errore d’uso, prima di toccare qualunque cosa', async () => {
     const home = freshHome();
     const r = await run(home, ['--force']);
@@ -236,7 +256,9 @@ describe('muffin rot migrate (identità)', () => {
 });
 
 describe('muffin migrate', () => {
-  it('lists safe defaults, explicit writes and private preferences without changing the home', () => {
+  const sourceRoot = dirname(dirname(dirname(SHIPPED_IDENTITY)));
+
+  it('previews without changes, applies the safe plan once and preserves owner values', () => {
     const home = freshHome();
     const checkoutRoot = join(dirname(home), 'checkout');
     const defaults = join(checkoutRoot, 'defaults');
@@ -275,7 +297,7 @@ describe('muffin migrate', () => {
     expect(text).toContain('Default mancanti installabili da muffin update: missing.md');
     expect(text).toContain('Default aggiornabili, mai modificati da te: untouched.md');
     expect(text).toContain('Default personalizzati o di origine incerta: custom.md');
-    expect(text).toContain('`muffin adopt <percorso>`');
+    expect(text).toContain('`muffin migrate --apply`');
     expect(text).toContain('campi da aggiungere a rot/budgets.json (unmetered)');
     expect(text).toContain('preferenze già attive');
     expect(text).toContain('`muffin rot migrate`');
@@ -284,6 +306,50 @@ describe('muffin migrate', () => {
     expect(readdirSync(backups).sort()).toEqual(backupsBefore);
     expect(existsSync(paths(home).user)).toBe(false);
     expect(existsSync(join(home, 'missing.md'))).toBe(false);
+
+    expect(cmdMigrationPlan(home, ['--apply'], { out, err, checkoutRoot })).toBe(0);
+    expect(readFileSync(join(home, 'untouched.md'), 'utf8')).toBe('new default\n');
+    expect(readFileSync(join(home, 'missing.md'), 'utf8')).toBe('new default\n');
+    expect(readFileSync(join(home, 'custom.md'), 'utf8')).toBe('owner version\n');
+    const next = JSON.parse(readFileSync(budgets, 'utf8'));
+    expect(next.quietHours.timezone).toBe('America/Toronto');
+    expect(next.unmetered).toEqual([]);
+    expect(resolveIdentityLayers(home).user?.text).toBe('- Private preference fixture.');
+    const backedUp = readdirSync(backups).sort();
+    const contents = backedUp.map((entry) => readFileSync(join(backups, entry), 'utf8'));
+    expect(contents).toEqual(expect.arrayContaining([before[0], before[1], 'old default\n']));
+
+    out.mockClear();
+    expect(cmdMigrationPlan(home, ['--apply'], { out, err, checkoutRoot })).toBe(0);
+    expect(out.mock.calls.flat().join('\n')).toContain('Nessuna modifica automatica da applicare');
+    expect(readdirSync(backups).sort()).toEqual(backedUp);
+  });
+
+  it('reports a partial run and retries only the budget that changed after the plan', () => {
+    const home = freshHome();
+    const budgets = join(paths(home).rot, 'budgets.json');
+    writeFileSync(budgets, '{"schemaVersion":1,"monthlyUsd":81}');
+    handEdit(home, '- Preference fixture.\n');
+    const edited = '{"schemaVersion":1,"monthlyUsd":37}';
+    const out = vi.fn((line: string) => {
+      if (line.startsWith('Identità: puoi salvare')) writeFileSync(budgets, edited);
+    });
+    const err = vi.fn<(line: string) => void>();
+    expect(cmdMigrationPlan(home, ['--apply'], { out, err, checkoutRoot: null, sourceRoot })).toBe(
+      1,
+    );
+    expect(out.mock.calls.flat().join('\n')).toContain('Budget: migrazione non completata');
+    expect(readFileSync(budgets, 'utf8')).toBe(edited);
+    expect(resolveIdentityLayers(home).user?.text).toBe('- Preference fixture.');
+    const userBefore = readFileSync(paths(home).user);
+
+    const retry = vi.fn<(line: string) => void>();
+    expect(
+      cmdMigrationPlan(home, ['--apply'], { out: retry, err, checkoutRoot: null, sourceRoot }),
+    ).toBe(0);
+    expect(retry.mock.calls.flat().join('\n')).toContain('Budget: aggiornato rot/budgets.json');
+    expect(JSON.parse(readFileSync(budgets, 'utf8')).monthlyUsd).toBe(37);
+    expect(readFileSync(paths(home).user)).toEqual(userBefore);
   });
 
   it('does not offer an identity migration for a fully rewritten pact', () => {
@@ -292,11 +358,54 @@ describe('muffin migrate', () => {
     writeFileSync(homeCopy(home), rewritten);
     const out = vi.fn<(line: string) => void>();
     const err = vi.fn<(line: string) => void>();
-    expect(cmdMigrationPlan(home, [], { out, err, checkoutRoot: null })).toBe(0);
+    expect(cmdMigrationPlan(home, [], { out, err, checkoutRoot: null, sourceRoot })).toBe(0);
     const text = out.mock.calls.flat().join('\n');
     expect(text).toContain('il patto personalizzato resta attivo');
     expect(text).not.toContain('`muffin rot migrate`');
+    expect(cmdMigrationPlan(home, ['--apply'], { out, err, checkoutRoot: null, sourceRoot })).toBe(
+      1,
+    );
     expect(readFileSync(homeCopy(home), 'utf8')).toBe(rewritten);
+    expect(existsSync(paths(home).user)).toBe(false);
+  });
+
+  it('discloses missing shipped defaults without turning the preview into a write', () => {
+    const home = freshHome();
+    const out = vi.fn<(line: string) => void>();
+    const err = vi.fn<(line: string) => void>();
+    expect(cmdMigrationPlan(home, [], { out, err, checkoutRoot: null, sourceRoot: null })).toBe(1);
+    expect(out.mock.calls.flat().join('\n')).toContain('Default: piano parziale');
+    expect(existsSync(paths(home).user)).toBe(false);
+  });
+
+  it('holds rot writes for corrupt config while still installing a safe packaged default', () => {
+    const home = freshHome();
+    const packaged = join(dirname(home), 'package');
+    const defaults = join(packaged, 'defaults');
+    mkdirSync(defaults, { recursive: true });
+    writeFileSync(join(defaults, 'new.md'), 'new default\n');
+    writeFileSync(join(home, 'config.json'), '{');
+    const budgets = join(paths(home).rot, 'budgets.json');
+    const old = '{"schemaVersion":1,"monthlyUsd":81}';
+    writeFileSync(budgets, old);
+    handEdit(home, '- Preference fixture.\n');
+    const out = vi.fn<(line: string) => void>();
+    const err = vi.fn<(line: string) => void>();
+
+    expect(
+      cmdMigrationPlan(home, ['--apply'], {
+        out,
+        err,
+        checkoutRoot: null,
+        sourceRoot: packaged,
+      }),
+    ).toBe(1);
+    const text = out.mock.calls.flat().join('\n');
+    expect(text).toContain('correggi config.json prima di migrare budget o identità');
+    expect(text).not.toContain('installabili da muffin update');
+    expect(text).not.toContain('`muffin rot migrate`');
+    expect(readFileSync(join(home, 'new.md'), 'utf8')).toBe('new default\n');
+    expect(readFileSync(budgets, 'utf8')).toBe(old);
     expect(existsSync(paths(home).user)).toBe(false);
   });
 });

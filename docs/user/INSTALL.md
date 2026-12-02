@@ -122,12 +122,15 @@ for adoption, which budget fields can be added, and whether your previous
 identity needs a decision. The overview is read-only and omits the text of
 your preferences.
 
-Follow the commands printed for changes you want. `muffin adopt` takes an
-explicit file or `--tutto`. `muffin rot migrate` previews the budget additions
-and any personal preferences eligible for `user.md`, then asks for confirmation
-on a terminal. It keeps existing budget values and the configured timezone.
-A rewritten identity stays active until you choose which preferences to carry
-forward.
+Run `muffin migrate --apply` to apply the eligible changes in one command. It
+keeps existing budget values and the configured timezone. A rewritten identity
+stays active until you choose which preferences to carry forward. The command
+reports the files it updated and any failures. If an operation fails after
+another has succeeded, review `muffin migrate` again before retrying.
+
+For a narrower change, `muffin adopt` takes an explicit file or `--tutto`.
+`muffin rot migrate` shows the personal preferences eligible for `user.md`
+and asks for confirmation on a terminal.
 
 ## Linux shell containment
 

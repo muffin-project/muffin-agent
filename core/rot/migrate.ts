@@ -1,6 +1,18 @@
-import { accessSync, constants, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  type Stats,
+} from 'node:fs';
 import { join } from 'node:path';
-import { backupOwnerConfigFile } from './backup.js';
+import { backupOwnerConfigSnapshot } from './backup.js';
+import { publishStagedOwnerFile } from './staged-write.js';
 
 export const ROT_OWNERSHIP_COMMAND = (home: string): string => {
   const rot = join(home, 'rot');
@@ -16,6 +28,7 @@ export type RotMigrateReport = {
   /** Files that would be written; populated even on a preview (`apply: false`). */
   pendingWrite: string[];
   pendingBudgetFields: string[];
+  budgetWrite?: BudgetWrite;
   backedUp: string[];
   preserved: string[];
   notes: string[];
@@ -38,6 +51,84 @@ type BudgetsFile = {
   unmetered?: unknown;
   [key: string]: unknown;
 };
+
+type BudgetSnapshot = { bytes: Buffer; file: Stats; directory: Stats };
+type BudgetWrite = {
+  source: BudgetSnapshot;
+  contents: string;
+};
+
+const BUDGETS_PATH = 'rot/budgets.json';
+
+function readBudgetSnapshot(home: string): BudgetSnapshot | null {
+  const directory = lstatSync(join(home, 'rot'));
+  if (!directory.isDirectory() || !lstatSync(home).isDirectory()) {
+    throw new Error('La home e rot/ devono essere directory reali.');
+  }
+  const path = join(home, BUDGETS_PATH);
+  const entry = lstatSync(path, { throwIfNoEntry: false });
+  if (entry === undefined) return null;
+  if (!entry.isFile()) throw new Error('rot/budgets.json deve essere un file regolare.');
+
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || file.ino !== entry.ino || file.dev !== entry.dev) {
+      throw new Error('rot/budgets.json è cambiato durante la lettura. Rivedi il piano.');
+    }
+    return { bytes: readFileSync(fd), file, directory };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function requireBudgetSource(home: string, source: BudgetSnapshot): void {
+  const current = readBudgetSnapshot(home);
+  if (
+    current === null ||
+    current.directory.dev !== source.directory.dev ||
+    current.directory.ino !== source.directory.ino ||
+    current.file.dev !== source.file.dev ||
+    current.file.ino !== source.file.ino ||
+    current.file.mode !== source.file.mode ||
+    current.file.uid !== source.file.uid ||
+    current.file.gid !== source.file.gid ||
+    !current.bytes.equals(source.bytes)
+  ) {
+    throw new Error('rot/budgets.json è cambiato dopo l’anteprima. Rivedi il piano.');
+  }
+}
+
+/** Use the bytes from the accepted preview. A retry builds a fresh plan. */
+export function applyRotBudgetPlan(
+  home: string,
+  preview: RotMigrateReport,
+  now: Date = new Date(),
+): { file: string; backup: string } | null {
+  const write = preview.budgetWrite;
+  if (!preview.writable || write === undefined) return null;
+  if (process.getuid !== undefined && write.source.file.uid !== process.getuid()) {
+    throw new Error('rot/budgets.json appartiene a un altro utente.');
+  }
+
+  requireBudgetSource(home, write.source);
+  const file = join(home, BUDGETS_PATH);
+  const backup = backupOwnerConfigSnapshot(home, file, write.source.bytes, now);
+  try {
+    publishStagedOwnerFile(
+      file,
+      write.contents,
+      (staged) => {
+        requireBudgetSource(home, write.source);
+        renameSync(staged, file);
+      },
+      write.source.file.mode & 0o777,
+    );
+  } catch (error) {
+    throw new Error(`${(error as Error).message} Backup: ${backup}`, { cause: error });
+  }
+  return { file: BUDGETS_PATH, backup };
+}
 
 function rotWritable(home: string): boolean {
   const rot = join(home, 'rot');
@@ -103,22 +194,23 @@ export function migrateRotHome(
     };
   }
 
-  const budgetsPath = join(home, 'rot', 'budgets.json');
+  const source = readBudgetSnapshot(home);
   let pendingBudgetFields: string[] = [];
-  if (existsSync(budgetsPath) && shippedBudgets !== null) {
-    const current = JSON.parse(readFileSync(budgetsPath, 'utf8')) as BudgetsFile;
+  let budgetWrite: BudgetWrite | undefined;
+  if (source !== null && shippedBudgets !== null) {
+    const current = JSON.parse(source.bytes.toString('utf8')) as BudgetsFile;
+    if (current === null || typeof current !== 'object' || Array.isArray(current)) {
+      throw new Error('rot/budgets.json deve contenere un oggetto JSON.');
+    }
     pendingBudgetFields = Object.keys(shippedBudgets).filter((key) => !Object.hasOwn(current, key));
     if (pendingBudgetFields.length > 0) {
-      pendingWrite.push('rot/budgets.json');
+      pendingWrite.push(BUDGETS_PATH);
       if (current.quietHours !== undefined) preserved.push('rot/budgets.json quietHours');
       if (current.monthlyUsd !== undefined) preserved.push('rot/budgets.json caps');
+      const next: BudgetsFile = { ...shippedBudgets, ...current };
+      budgetWrite = { source, contents: `${JSON.stringify(next, null, 2)}\n` };
       const fields = pendingBudgetFields.join(', ');
       if (apply) {
-        const next: BudgetsFile = { ...shippedBudgets, ...current };
-        const dest = backupOwnerConfigFile(home, budgetsPath, now);
-        if (dest !== null) backedUp.push(dest);
-        writeFileSync(budgetsPath, `${JSON.stringify(next, null, 2)}\n`, { encoding: 'utf8' });
-        written.push('rot/budgets.json');
         notes.push(`Campi aggiunti ai budget (${fields}). Fuso e tetti già impostati conservati.`);
       } else {
         notes.push(
@@ -126,10 +218,10 @@ export function migrateRotHome(
         );
       }
     } else {
-      preserved.push('rot/budgets.json');
+      preserved.push(BUDGETS_PATH);
       notes.push('rot/budgets.json già allineato nei campi operativi');
     }
-  } else if (!existsSync(budgetsPath)) {
+  } else if (source === null) {
     notes.push(
       'rot/budgets.json assente: non lo creo io; `muffin init` o un restore lo ripristinano',
     );
@@ -142,16 +234,25 @@ export function migrateRotHome(
     'rot/policy.json non è stato riscritto: il kernel già applica i pavimenti di policy sul file esistente',
   );
 
-  return {
+  const report: RotMigrateReport = {
     writable: true,
     ownershipCommand: null,
     written,
     pendingWrite,
     pendingBudgetFields,
+    ...(budgetWrite === undefined ? {} : { budgetWrite }),
     backedUp,
     preserved,
     notes,
   };
+  if (apply) {
+    const done = applyRotBudgetPlan(home, report, now);
+    if (done !== null) {
+      written.push(done.file);
+      backedUp.push(done.backup);
+    }
+  }
+  return report;
 }
 
 export function readShippedBudgets(defaultsRotDir: string): BudgetsFile | null {

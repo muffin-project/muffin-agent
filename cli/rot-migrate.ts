@@ -5,7 +5,12 @@ import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { resolveIdentityLayers, USER_OVERLAY_TOKEN_BUDGET } from '../agent/context/identity.js';
-import { migrateRotHome, type RotMigrateReport, readShippedBudgets } from '../core/rot/migrate.js';
+import {
+  applyRotBudgetPlan,
+  migrateRotHome,
+  type RotMigrateReport,
+  readShippedBudgets,
+} from '../core/rot/migrate.js';
 import { findCurrentWorktreeRoot } from './git-root.js';
 import { displayInHome } from './home-display.js';
 import {
@@ -38,15 +43,12 @@ function shippedRotDir(moduleDir: string): string | null {
   return null;
 }
 
-export function inspectRotBudgets(
-  home: string,
-): { shippedDir: string; preview: RotMigrateReport } | null {
+export function inspectRotBudgets(home: string): RotMigrateReport | null {
   const shippedDir = shippedRotDir(dirname(fileURLToPath(import.meta.url)));
   if (shippedDir === null) return null;
-  const preview = migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
+  return migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
     apply: false,
   });
-  return { shippedDir, preview };
 }
 
 export type RotMigrateDeps = {
@@ -80,14 +82,13 @@ export async function runRotMigrate(
     process.stderr.write(`${(error as Error).message}\nuso:\n${rotMigrateUsage(home)}\n`);
     return 78;
   }
-  const budgetPlan = inspectRotBudgets(home);
-  if (budgetPlan === null) {
+  const preview = inspectRotBudgets(home);
+  if (preview === null) {
     process.stderr.write(
       'non trovo i default spediti (defaults/rot/budgets.json) né nel pacchetto né in un checkout.\n',
     );
     return 78;
   }
-  const { shippedDir, preview } = budgetPlan;
   for (const line of preview.notes) out(line);
   if (preview.pendingWrite.length > 0) out(`da scrivere: ${preview.pendingWrite.join(', ')}`);
   if (!preview.writable) return 77;
@@ -120,15 +121,16 @@ export async function runRotMigrate(
   }
 
   if (needsBudgets) {
-    const report = migrateRotHome(home, readShippedBudgets(shippedDir), new Date(), {
-      apply: true,
-    });
-    for (const line of report.notes) {
-      if (!preview.notes.includes(line)) out(line);
+    try {
+      const done = applyRotBudgetPlan(home, preview);
+      if (done !== null) {
+        out(`scritti: ${done.file}`);
+        out(`backup: ${done.backup}`);
+      }
+    } catch (error) {
+      out(`budget: ${(error as Error).message}`);
+      return 1;
     }
-    if (report.written.length > 0) out(`scritti: ${report.written.join(', ')}`);
-    if (report.backedUp.length > 0) out(`backup: ${report.backedUp.join(', ')}`);
-    if (!report.writable) return 77;
   }
 
   if (needsIdentity) {

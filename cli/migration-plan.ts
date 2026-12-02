@@ -1,33 +1,32 @@
-import { existsSync } from 'node:fs';
-import { shippedPathOf } from '../core/config/defaults-drift.js';
-import { type AdoptDeps, inspectAdoptDefaults } from './adopt.js';
+import { loadConfig } from '../core/config/config.js';
+import { applyRotBudgetPlan, type RotMigrateReport } from '../core/rot/migrate.js';
+import { type AdoptDeps, inspectAdoptDefaults, runAdoptPlan } from './adopt.js';
 import { displayInHome } from './home-display.js';
-import { planIdentityMigration } from './identity-migrate.js';
+import { applyIdentityMigration, planIdentityMigration } from './identity-migrate.js';
 import { inspectRotBudgets } from './rot-migrate.js';
 
-export const MIGRATION_PLAN_USAGE = `uso: muffin migrate
-  Mostra il piano per questa installazione e i comandi da usare per applicarlo.
-  Non scrive e non chiede conferma.`;
+export const MIGRATION_PLAN_USAGE = `uso: muffin migrate [--apply]
+  Senza opzioni mostra il piano. Non scrive e non chiede conferma.
+  --apply mostra e applica i cambiamenti sicuri del piano corrente.`;
 
-type MigrationPlanDeps = Pick<AdoptDeps, 'checkoutRoot' | 'git' | 'out'> & {
+type MigrationPlanDeps = Pick<AdoptDeps, 'checkoutRoot' | 'sourceRoot' | 'git' | 'out'> & {
   err: (line: string) => void;
 };
 
-/** Inspect both owner-command plans without invoking either write path. */
+/** Review or apply one captured plan using the same guards as the focused commands. */
 export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPlanDeps): number {
-  if (argv.length > 0) {
+  const apply = argv.length === 1 && argv[0] === '--apply';
+  if (argv.length > 0 && !apply) {
     deps.err(MIGRATION_PLAN_USAGE);
     return 78;
   }
 
   const { out } = deps;
-  out('Piano di migrazione dell’installazione (anteprima)');
-  const { checkoutRoot, drift } = inspectAdoptDefaults(home, deps);
+  out('Piano di migrazione dell’installazione');
+  const adopt = inspectAdoptDefaults(home, deps);
+  const { checkoutRoot, sourceRoot, drift } = adopt;
   const ordinary = drift.filter((entry) => !entry.sealed);
-  const available =
-    checkoutRoot === null
-      ? []
-      : ordinary.filter((entry) => existsSync(shippedPathOf(checkoutRoot, entry.path)));
+  const available = ordinary.filter((entry) => entry.copyFingerprint?.shipped != null);
   const missing = available.filter((entry) => entry.status === 'missing');
   const adoptable = available.filter((entry) => entry.status === 'adoptable');
   const kept = ordinary.filter(
@@ -35,18 +34,12 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   );
 
   if (missing.length > 0) {
-    out(
-      `Default mancanti installabili da muffin update: ${missing.map((entry) => entry.path).join(', ')}`,
-    );
+    const installedByUpdate = checkoutRoot === null ? '' : ' installabili da muffin update';
+    out(`Default mancanti${installedByUpdate}: ${missing.map((entry) => entry.path).join(', ')}`);
   }
   if (adoptable.length > 0) {
     out(
       `Default aggiornabili, mai modificati da te: ${adoptable.map((entry) => entry.path).join(', ')}`,
-    );
-  }
-  if (missing.length > 0 || adoptable.length > 0) {
-    out(
-      '  Usa `muffin adopt <percorso>` per un file o `muffin adopt --tutto` per tutti i default elencati sopra.',
     );
   }
   if (kept.length > 0) {
@@ -54,8 +47,19 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
       `Default personalizzati o di origine incerta: ${kept.map((entry) => entry.path).join(', ')}`,
     );
   }
-  if (checkoutRoot === null || drift.length === 0) {
-    out('Default spediti: nessun checkout leggibile da cui ricostruire il piano completo.');
+  const incompleteDefaults =
+    sourceRoot === null ||
+    drift.length === 0 ||
+    ordinary.some(
+      (entry) =>
+        entry.status === 'unknown' ||
+        ((entry.status === 'missing' || entry.status === 'adoptable') &&
+          entry.copyFingerprint?.shipped == null),
+    );
+  if (incompleteDefaults) {
+    out(
+      'Default: piano parziale. Alcuni file spediti o la loro provenienza non sono verificabili.',
+    );
   }
   const missingRot = drift.filter((entry) => entry.sealed && entry.status === 'missing');
   if (missingRot.length > 0) {
@@ -64,27 +68,28 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
     );
   }
 
-  let canMigrateRot = false;
-  let budgetPending = false;
+  let configReady = true;
   try {
-    const budgets = inspectRotBudgets(home);
+    loadConfig(home);
+  } catch {
+    configReady = false;
+    out('Configurazione: correggi config.json prima di migrare budget o identità.');
+  }
+  let budgets: RotMigrateReport | null = null;
+  try {
+    budgets = inspectRotBudgets(home);
     if (budgets === null) {
       out('Budget: il default spedito non è disponibile.');
+    } else if (!budgets.writable) {
+      for (const note of budgets.notes) out(note);
+    } else if (budgets.pendingBudgetFields.length > 0) {
+      out(
+        `Budget: campi da aggiungere a rot/budgets.json (${budgets.pendingBudgetFields.join(', ')}). Fuso e valori esistenti restano.`,
+      );
+    } else if (budgets.preserved.includes('rot/budgets.json')) {
+      out('Budget: nessun campo da aggiungere.');
     } else {
-      const { preview } = budgets;
-      canMigrateRot = preview.writable;
-      budgetPending = preview.pendingBudgetFields.length > 0;
-      if (!canMigrateRot) {
-        for (const note of preview.notes) out(note);
-      } else if (budgetPending) {
-        out(
-          `Budget: campi da aggiungere a rot/budgets.json (${preview.pendingBudgetFields.join(', ')}). Fuso e valori esistenti restano.`,
-        );
-      } else if (preview.preserved.includes('rot/budgets.json')) {
-        out('Budget: nessun campo da aggiungere.');
-      } else {
-        out('Budget: rot/budgets.json non disponibile.');
-      }
+      out('Budget: rot/budgets.json non disponibile.');
     }
   } catch {
     out('Budget: piano non disponibile. Controlla che rot/budgets.json sia leggibile e valido.');
@@ -97,9 +102,49 @@ export function cmdMigrationPlan(home: string, argv: string[], deps: MigrationPl
   } else {
     out(`Identità: ${identity.reason}`);
   }
-  if (canMigrateRot && (budgetPending || identity.kind === 'ready')) {
-    out('  Rivedi e conferma con `muffin rot migrate`.');
+  const toAdopt = [...missing, ...adoptable].map((entry) => entry.path);
+  const writableBudgets = configReady && budgets?.writable ? budgets : null;
+  const pendingBudgetWrite = writableBudgets?.budgetWrite !== undefined;
+  const pendingIdentityWrite = writableBudgets !== null && identity.kind === 'ready';
+  const pending = toAdopt.length > 0 || pendingBudgetWrite || pendingIdentityWrite;
+  if (!apply) {
+    if (pending) out('Per applicare il piano usa `muffin migrate --apply`.');
+    if (pendingIdentityWrite) out('Per leggere le preferenze prima usa `muffin rot migrate`.');
+    return writableBudgets !== null && !incompleteDefaults ? 0 : 1;
   }
 
-  return canMigrateRot ? 0 : 1;
+  let failed = writableBudgets === null || incompleteDefaults || identity.kind === 'needs-review';
+  if (!pending) {
+    out('Nessuna modifica automatica da applicare.');
+    return failed ? 1 : 0;
+  }
+  if (toAdopt.length > 0) {
+    try {
+      if (runAdoptPlan(home, { paths: toAdopt, tutto: false }, adopt, deps) !== 0) failed = true;
+    } catch (error) {
+      out(`Default: adozione incompleta. ${(error as Error).message}`);
+      failed = true;
+    }
+  }
+  if (pendingBudgetWrite) {
+    try {
+      const done = applyRotBudgetPlan(home, writableBudgets);
+      if (done !== null) out(`Budget: aggiornato ${done.file}. Backup: ${done.backup}`);
+    } catch (error) {
+      out(`Budget: migrazione non completata. ${(error as Error).message}`);
+      failed = true;
+    }
+  }
+  if (pendingIdentityWrite) {
+    try {
+      const done = applyIdentityMigration(home, identity);
+      out(`Identità: scritto ${done.userFile}.`);
+      if (done.backup !== null) out(`Backup: ${done.backup}`);
+    } catch (error) {
+      out(`Identità: migrazione non completata. ${(error as Error).message}`);
+      failed = true;
+    }
+  }
+  if (failed) out('Rileggi il piano prima di riprovare con `muffin migrate`.');
+  return failed ? 1 : 0;
 }

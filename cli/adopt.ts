@@ -11,6 +11,7 @@ import {
   shippedPathOf,
 } from '../core/config/defaults-drift.js';
 import { findCurrentWorktreeRoot } from './git-root.js';
+import { findShippedDefaultsRoot } from './shipped-defaults-root.js';
 import { PLAIN, type Style } from './ui.js';
 
 /**
@@ -99,6 +100,8 @@ export type AdoptDeps = {
   style?: Style;
   /** `undefined` = risolvilo da solo. `null` = nessun checkout (il caso che va provato). */
   checkoutRoot?: string | null;
+  /** Source of shipped bytes, separate from optional Git history. */
+  sourceRoot?: string | null;
   git?: Git;
   /** Iniettabile perché un test deve poter guardare *cosa* sarebbe stato copiato senza copiarlo. */
   copy?: (src: string, dst: string) => void;
@@ -349,19 +352,38 @@ export function rigaRiconciliazione(e: EsitoRiconciliazione): string | null {
 
 export function inspectAdoptDefaults(
   home: string,
-  deps: Pick<AdoptDeps, 'checkoutRoot' | 'git'> = {},
-): { checkoutRoot: string | null; drift: DefaultDrift[] } {
+  deps: Pick<AdoptDeps, 'checkoutRoot' | 'sourceRoot' | 'git'> = {},
+): AdoptPlan {
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
   const checkoutRoot =
-    deps.checkoutRoot !== undefined
-      ? deps.checkoutRoot
-      : findCurrentWorktreeRoot(dirname(fileURLToPath(import.meta.url)));
-  return { checkoutRoot, drift: diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT) };
+    deps.checkoutRoot === undefined ? findCurrentWorktreeRoot(moduleDir) : deps.checkoutRoot;
+  const sourceRoot =
+    deps.sourceRoot !== undefined
+      ? deps.sourceRoot
+      : deps.checkoutRoot === undefined
+        ? findShippedDefaultsRoot(moduleDir, checkoutRoot)
+        : deps.checkoutRoot;
+  return {
+    checkoutRoot,
+    sourceRoot,
+    drift: diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT, sourceRoot),
+  };
 }
 
+type AdoptPlan = { checkoutRoot: string | null; sourceRoot: string | null; drift: DefaultDrift[] };
+
 export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number {
+  return runAdoptPlan(home, leggiArgv(argv), inspectAdoptDefaults(home, deps), deps);
+}
+
+export function runAdoptPlan(
+  home: string,
+  request: Richiesta,
+  { sourceRoot, drift }: AdoptPlan,
+  deps: AdoptDeps,
+): number {
   const out = deps.out;
   const style = deps.style ?? PLAIN;
-  const { checkoutRoot, drift } = inspectAdoptDefaults(home, deps);
 
   if (drift.length === 0) {
     // Stessa scelta di `cli/doctor.ts`: una riga dichiarata, non N righe mute.
@@ -369,7 +391,7 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
     return 1;
   }
 
-  const { tutto, paths } = leggiArgv(argv);
+  const { tutto, paths } = request;
   if (!tutto && paths.length === 0) return resoconto(drift, style, out);
 
   const perPath = new Map(drift.map((d) => [d.path, d] as const));
@@ -413,8 +435,8 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
       problemi += 1;
       continue;
     }
-    if (checkoutRoot === null) {
-      out(`${style.warn('!')} ${d.path} — nessun checkout da cui copiare`);
+    if (sourceRoot === null) {
+      out(`${style.warn('!')} ${d.path} — il default spedito non è disponibile`);
       problemi += 1;
       continue;
     }
@@ -422,11 +444,11 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
   }
 
   const fatto =
-    checkoutRoot === null || daCopiare.length === 0
+    sourceRoot === null || daCopiare.length === 0
       ? { copiati: [] as string[], falliti: [] as { path: string; why: string }[] }
       : copiaERegistra(
           home,
-          checkoutRoot,
+          sourceRoot,
           daCopiare,
           deps.copy ?? ((src, dst) => copyFileSync(src, dst)),
           (path, esito) => out(`${style.ok('↑')} ${path} ${esito}`),
