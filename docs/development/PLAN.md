@@ -5,6 +5,9 @@ l'owner. Risponde a una domanda: **in quale ordine si fanno le slice dei
 workstream grandi, e da cosa dipendono**. Decisione dell'owner del 2026-12-01
 ([ADR-0116](../decisions/0116-il-filo-e-il-contesto.md), §13).
 
+Prima di questo file, in una sessione nuova: [STATO.md](STATO.md) (stato, decisioni
+con data, bot di test, indice delle issue per slice).
+
 ## Cosa è e cosa non è
 
 Una fonte, un posto ([docs/README.md](../README.md)):
@@ -149,6 +152,20 @@ Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → 
 → F10 → F11 → F12 → F13. F2, F5, F6 e F9 sono indipendenti fra loro dopo F1 e
 possono andare in parallelo. Le dipendenze oltre F1 sono l'ordine consigliato,
 non vincoli verificati: chi prende una slice le riconferma sul codice.
+
+## Workstream U — Stato dell'attività (ADR-0118)
+
+Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da
+eventi, un solo messaggio di stato, un registro del lavoro staccato con avviso
+alla chat di origine, notifiche quiete di default.
+
+| Slice | Che cosa | Dipende da | Stato | Claim |
+|---|---|---|---|---|
+| U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | in lavorazione | — |
+| U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
+| U3 | Registro del lavoro staccato e avviso di fine | F8 | proposta | — |
+| U4 | Terminale: «N in sfondo» nel footer | U1, U3 | proposta | — |
+| U5 | Telegram: `disable_notification` sui messaggi non finali | — | proposta | — |
 
 ## Workstream E — Homelab e voce
 

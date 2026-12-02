@@ -358,12 +358,36 @@ export const ConfigSchema = z.object({
       timeoutMs: z.number().int().positive().optional(),
       /** Retries dopo il primo tentativo; assente = quello dell'adapter. */
       maxRetries: z.number().int().min(0).max(5).optional(),
+      /**
+       * Segnali tipizzati sugli **eventi recenti importanti** (ADR-0116 §6, D1):
+       * routine o singolare, peso emotivo, delicato, filo aperto — per le
+       * routine che parlano all'owner. **Spento per assenza e va acceso a
+       * parte**, perché è un flusso diverso da quello del shadow sugli ask:
+       * qui parte dalla macchina la frase di un fatto della memoria
+       * dell'owner (redatta) più i conteggi della sua linea di base, verso lo
+       * stesso provider. Senza questo campo le routine ricevono comunque
+       * l'elenco datato degli eventi importanti, solo senza stime.
+       */
+      eventSignals: z.boolean().optional(),
     })
     .optional(),
   // No `budget` here, deliberately. The caps are a rail, so they live inside the
   // seal (`rot/budgets.json`, read by `core/rot/budgets.ts`) and this file — which
   // the agent is meant to be able to change while talking (ADR-0036) — must not
   // carry a second copy of them.
+  /**
+   * Quanto è grande il blocco degli **eventi recenti importanti** che le
+   * routine dell'owner ricevono (ADR-0116 §6): quanti fatti «carichi»
+   * (importanza 2) e quanti «notevoli» (importanza 1). È la dimensione del
+   * prompt, non un giudizio su cosa conti. Assenti valgono 5 e 5; 0 spegne
+   * quella fascia.
+   */
+  recentEvents: z
+    .object({
+      charged: z.number().int().min(0).max(50).optional(),
+      notable: z.number().int().min(0).max(50).optional(),
+    })
+    .optional(),
   rot: z.object({ mode: z.enum(['hardened', 'single-user']) }),
   traces: z.object({ retentionDays: z.number().int().positive() }),
   /**
@@ -422,6 +446,13 @@ export const ConfigSchema = z.object({
         ownerUserId: z.number().int().optional(),
         /** Where to deliver. A room, which is a different question from who. */
         ownerChatId: z.number().int().optional(),
+        /**
+         * Which messages ring the phone (ADR-0118, U5). `important` (default):
+         * the final answer, approval cards, command replies and work
+         * messages; a queue confirmation or a conversational preamble arrive
+         * silently. `all`: every message rings, as before.
+         */
+        notifications: z.enum(['important', 'all']).optional(),
         /** The outstanding pairing code, hashed. Cleared the moment it matches. */
         pairing: z
           .object({

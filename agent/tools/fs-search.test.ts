@@ -2,7 +2,15 @@ import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { PathDenied, fsSearch, makeFsTools, type FsScope } from './fs.js';
+import { type FsScope, fsSearch as fsSearchAny, makeFsTools, PathDenied } from './fs.js';
+
+/**
+ * Questi test fissano il camminatore letterale (il ripiego senza ripgrep), che
+ * deve continuare a fare ciò che faceva: `rg: null` lo forza su ogni macchina.
+ * Il motore ripgrep ha i suoi in `fs-ripgrep.test.ts`.
+ */
+const fsSearch = (scope: FsScope, args: Parameters<typeof fsSearchAny>[1]): string =>
+  fsSearchAny(scope, args, { rg: null });
 
 /**
  * Cercare senza la shell.
@@ -36,7 +44,10 @@ beforeEach(() => {
   mkdirSync(join(root, 'secrets'), { recursive: true });
   mkdirSync(outside, { recursive: true });
   writeFileSync(join(root, 'nota.md'), 'la spesa\nricordami il pane\n');
-  writeFileSync(join(root, 'core', 'memory', 'recall.ts'), "import { fence } from './spotlight.js';\nconst pane = 1;\n");
+  writeFileSync(
+    join(root, 'core', 'memory', 'recall.ts'),
+    "import { fence } from './spotlight.js';\nconst pane = 1;\n",
+  );
   writeFileSync(join(root, 'core', 'memory', 'store.ts'), 'export const nulla = 0;\n');
   writeFileSync(join(root, 'secrets', 'provider_api_key'), 'sk-VERA-CHIAVE-pane\n');
   writeFileSync(join(outside, 'segreto.txt'), 'pane di fuori\n');
@@ -96,7 +107,7 @@ describe('non apre niente che `fs_read` non aprirebbe', () => {
     expect(fsSearch(scope, { name: 'provider_api_key' })).not.toContain('sk-VERA');
   });
 
-  it("e non esce dallo scope seguendo un symlink", () => {
+  it('e non esce dallo scope seguendo un symlink', () => {
     symlinkSync(outside, join(root, 'scorciatoia'));
     const out = fsSearch(scope, { query: 'pane' });
     expect(out).not.toContain('di fuori');
@@ -149,7 +160,10 @@ describe('quello che non guarda, lo dice', () => {
   });
 
   it('e salta i binari senza vomitarli nel contesto', () => {
-    writeFileSync(join(root, 'immagine.bin'), Buffer.from([0x89, 0x50, 0x00, 0x01, 0x70, 0x61, 0x6e, 0x65]));
+    writeFileSync(
+      join(root, 'immagine.bin'),
+      Buffer.from([0x89, 0x50, 0x00, 0x01, 0x70, 0x61, 0x6e, 0x65]),
+    );
     expect(fsSearch(scope, { query: 'pane' })).not.toContain('immagine.bin');
   });
 });
@@ -165,7 +179,7 @@ describe('come si presenta a chi la chiama', () => {
    * niente. `sys.shell` è `high`, e ogni `grep` gli costava una conferma.
    */
   it('è registrata come lettura, non come esecuzione', () => {
-    const tool = makeFsTools(scope).find((t) => t.spec.name === 'fs_search');
+    const tool = makeFsTools(scope, { ripgrep: null }).find((t) => t.spec.name === 'fs_search');
     expect(tool?.capability).toBe('fs.search');
     // Stesso tier in uscita di `fs_read`: sono byte del disco, senza provenienza.
     expect(tool?.throwTier).toBe(0);

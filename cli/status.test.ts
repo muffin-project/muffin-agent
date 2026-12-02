@@ -1,8 +1,10 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { paths } from '../core/config/config.js';
+import { TurnStore } from '../core/turns/store.js';
 import { cmdFallback } from './fallback.js';
 import { runInit } from './init.js';
 import { cmdModel } from './model.js';
@@ -165,5 +167,38 @@ describe('channelOf', () => {
   });
   it('build locale quando non è su nessuno dei due', () => {
     expect(channelOf('/repo/cli', git(null))).toContain('build locale');
+  });
+
+  it('con del lavoro in corso aggiunge una riga «attività» che rimanda a /stato', () => {
+    const home = freshHome();
+    const db = new DatabaseCtor(paths(home).db);
+    const turns = new TurnStore(db, () => new Date());
+    turns.create(
+      {
+        id: 't1',
+        principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+        tenant: 'host',
+        surface: 'cli',
+        sessionId: 's',
+        model: 'm',
+        messages: [],
+        taint: 0,
+        counters: {
+          iterations: 0,
+          recoveriesUsed: 0,
+          transportRetriesLeft: 2,
+          truncationsUsed: 0,
+          toolCallsMade: 0,
+          nudgedForCompletion: false,
+          usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
+          spentUsd: 0,
+          resumes: 0,
+          contextBuilt: false,
+        },
+      },
+      1,
+    );
+    db.close();
+    expect(row(status(home).lines, 'attività')).toContain('1 in corso → /stato');
   });
 });

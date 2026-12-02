@@ -75,6 +75,8 @@ export type PresentTarget = {
   threadId?: number;
   /** Il messaggio a cui rispondere, quando è una send. */
   replyTo?: number;
+  /** Senza suono (`SendOptions.silent`): una frase che non è la risposta. Solo per le send. */
+  silent?: boolean;
   /** Quando c'è, è un edit di quel messaggio invece di una send. */
   editMessageId?: number;
   /** Tastiera inline: sul messaggio ricco, o sull'ultimo pezzo legacy. */
@@ -137,6 +139,7 @@ export async function present(
           api.sendRichMessage(target.chatId, rich, {
             ...transport,
             ...topic,
+            ...(target.silent === true ? { silent: true } : {}),
             ...(target.replyTo === undefined ? {} : { replyTo: target.replyTo }),
             ...(target.keyboard === undefined ? {} : { keyboard: target.keyboard }),
           }),
@@ -171,6 +174,7 @@ export async function present(
           : undefined;
     const options = {
       ...transport,
+      ...(target.silent === true ? { silent: true } : {}),
       ...(primo && target.editMessageId === undefined && target.replyTo !== undefined
         ? { replyTo: target.replyTo }
         : {}),
