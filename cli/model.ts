@@ -21,6 +21,7 @@ import {
   writeAuthoritativeSecret,
 } from '../core/config/config.js';
 import { buildEndpointsUrl, parseEndpointTags } from '../core/config/endpoints.js';
+import { keyRefOf } from '../core/config/key-ref.js';
 import { type EndpointEvidence, resolveModelSwitch } from '../core/config/model-resolve.js';
 import { clearChainPauses, linkLabel } from '../core/config/provider-chain.js';
 import { PROVIDERS, type ProviderEntry, providerFor } from '../core/config/providers.js';
@@ -342,7 +343,12 @@ function endpointConfigFor(
   current: InferenceProviderConfig,
   baseUrl: string,
   keyRef?: string,
+  noAuth = false,
 ): InferenceProviderConfig {
+  // `--no-auth` is the owner's explicit statement that this server wants no
+  // key (a local Ollama / llama.cpp / LM Studio / vLLM). It is never implied by
+  // the URL: without it a custom endpoint still needs a stored key.
+  if (noAuth) return { kind: 'openai-compat', baseUrl, auth: 'none' };
   const sameEndpoint =
     current.kind === 'openai-compat' &&
     canonicalEndpoint(current.baseUrl) === canonicalEndpoint(baseUrl);
@@ -350,7 +356,11 @@ function endpointConfigFor(
   return {
     kind: 'openai-compat',
     baseUrl,
-    apiKeyRef: keyRef ? `secret://${keyRef}` : sameEndpoint ? current.apiKeyRef : generatedRef,
+    ...(keyRef
+      ? { apiKeyRef: `secret://${keyRef}` }
+      : sameEndpoint && current.auth === 'none'
+        ? { auth: 'none' as const }
+        : { apiKeyRef: sameEndpoint ? (current.apiKeyRef ?? generatedRef) : generatedRef }),
   };
 }
 
@@ -490,6 +500,13 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
   const providerFlagIndex = commandArgs.indexOf('--provider');
   const endpointFlagIndex = commandArgs.indexOf('--endpoint');
   const keyRefFlagIndex = commandArgs.indexOf('--key-ref');
+  const noAuthFlagIndex = commandArgs.indexOf('--no-auth');
+  if (noAuthFlagIndex >= 0 && (endpointFlagIndex < 0 || keyRefFlagIndex >= 0 || lane === 'embed')) {
+    out(
+      'uso: muffin model [main|light] --endpoint <url> --no-auth <slug|--list> (senza --key-ref)',
+    );
+    return 2;
+  }
   for (const [flag, index] of [
     ['--provider', providerFlagIndex],
     ['--endpoint', endpointFlagIndex],
@@ -560,7 +577,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     }
     args = commandArgs.filter((_, i) => i !== keyRefFlagIndex && i !== keyRefFlagIndex + 1);
   }
-  if (keyRefFlagIndex < 0 && requestedEndpoint !== undefined) {
+  if (keyRefFlagIndex < 0 && noAuthFlagIndex < 0 && requestedEndpoint !== undefined) {
     // A headless custom-host change must name the exact stored credential.
     // Guided mode assigns a per-endpoint ref and prompts before catalog access.
     const sameEndpoint =
@@ -579,6 +596,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
         ...(providerFlagIndex >= 0 ? [providerFlagIndex, providerFlagIndex + 1] : []),
         ...(endpointFlagIndex >= 0 ? [endpointFlagIndex, endpointFlagIndex + 1] : []),
         ...(keyRefFlagIndex >= 0 ? [keyRefFlagIndex, keyRefFlagIndex + 1] : []),
+        ...(noAuthFlagIndex >= 0 ? [noAuthFlagIndex] : []),
       ].includes(i),
   );
   const [primo, ...resto] = args;
@@ -603,7 +621,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
   }
   const selectedProvider =
     requestedEndpoint !== undefined
-      ? endpointConfigFor(laneProvider, requestedEndpoint, requestedKeyRef)
+      ? endpointConfigFor(laneProvider, requestedEndpoint, requestedKeyRef, noAuthFlagIndex >= 0)
       : requestedProvider === undefined
         ? laneProvider
         : providerConfigFor(laneProvider, requestedProvider);
@@ -622,9 +640,12 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     deps.interactive &&
     (requestedProvider !== undefined || requestedEndpoint !== undefined)
   ) {
-    if (keyForEndpoints(selectedProvider, home) === undefined) {
+    if (
+      keyRefOf(selectedProvider) !== undefined &&
+      keyForEndpoints(selectedProvider, home) === undefined
+    ) {
       const entryForSecret = providerFor(selectedProvider);
-      const name = selectedProvider.apiKeyRef.replace(/^secret:\/\//, '');
+      const name = (keyRefOf(selectedProvider) ?? '').replace(/^secret:\/\//, '');
       if (entryForSecret?.id === 'openrouter') {
         const outcome = await (deps.ensureOpenRouter ?? ensureOpenRouterSecret)({
           home,
@@ -656,6 +677,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
     const selectedEntry = providerFor(selectedProvider);
     if (
       (requestedEndpoint !== undefined || (slug !== '--list' && selectedEntry !== null)) &&
+      keyRefOf(selectedProvider) !== undefined &&
       keyForEndpoints(selectedProvider, home) === undefined
     ) {
       out(
@@ -1119,10 +1141,14 @@ async function guidedModelSelection(
   let authorizedOpenRouter = false;
   if (entry.id === 'openrouter' && deps.interactive) {
     const selected = providerConfigFor(current, entry.id);
-    if (selected && keyForEndpoints(selected, home) === undefined) {
+    if (
+      selected &&
+      keyRefOf(selected) !== undefined &&
+      keyForEndpoints(selected, home) === undefined
+    ) {
       const outcome = await (deps.ensureOpenRouter ?? ensureOpenRouterSecret)({
         home,
-        secretName: selected.apiKeyRef.replace(/^secret:\/\//, ''),
+        secretName: (keyRefOf(selected) ?? '').replace(/^secret:\/\//, ''),
         out: deps.out,
         ask,
         ssh: Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY),
@@ -1234,9 +1260,10 @@ export function keyForEndpoints(
 ): string | undefined {
   try {
     // The xAI login is a session, not a key: its current access token, if fresh.
-    if (provider.apiKeyRef === XAI_OAUTH_REF)
-      return new XaiOAuthConnection(home).cachedAccessToken();
-    return readSecret(provider.apiKeyRef, home);
+    const ref = keyRefOf(provider);
+    if (ref === undefined) return undefined; // auth: none — there is no key to find
+    if (ref === XAI_OAUTH_REF) return new XaiOAuthConnection(home).cachedAccessToken();
+    return readSecret(ref, home);
   } catch {
     return undefined;
   }

@@ -417,7 +417,7 @@ describe('a symlink cannot walk fs_read out of the containment the real runtime 
     // it — the same file `mandatoryGuards` puts in `denyRead`.
     const secretFile = join(
       secretDir('home', home),
-      loadConfig(home).provider.apiKeyRef.slice('secret://'.length),
+      (loadConfig(home).provider.apiKeyRef ?? '').slice('secret://'.length),
     );
     symlinkSync(secretFile, join(workspace, 'link-al-segreto'));
 

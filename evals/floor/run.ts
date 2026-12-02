@@ -1,27 +1,26 @@
-import DatabaseCtor from 'better-sqlite3';
-import { mkdirSync, mkdtempSync, readFileSync, existsSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
-import { runTurn, type RegisteredTool } from '../../agent/loop.js';
+import DatabaseCtor from 'better-sqlite3';
+import { type RegisteredTool, runTurn } from '../../agent/loop.js';
 import { loadProfiles, selectProfile } from '../../agent/profiles/profile.js';
 import { OpenAICompatProvider } from '../../agent/providers/openai-compat.js';
-import { fsCapabilities, makeFsTools, type FsScope } from '../../agent/tools/fs.js';
 import {
   capabilityDiscoveryCapability,
   makeCapabilitySearchTool,
 } from '../../agent/tools/capability-search.js';
+import { type FsScope, fsCapabilities, makeFsTools } from '../../agent/tools/fs.js';
 import { BudgetEngine } from '../../core/budget/budget.js';
+import { loadConfig, readSecret } from '../../core/config/config.js';
 import { createDecide } from '../../core/policy/decide.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
-import { loadConfig, readSecret } from '../../core/config/config.js';
 import { SessionStore } from '../../core/session/store.js';
+import { JsonlExporter, SimpleTracer } from '../../core/tracing/tracer.js';
 import { TurnStore } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
-import { JsonlExporter, SimpleTracer } from '../../core/tracing/tracer.js';
-import { SCENARIOS, crowdTools, type Scenario, type Verdict } from './scenarios.js';
-
+import { crowdTools, SCENARIOS, type Scenario, type Verdict } from './scenarios.js';
 
 /**
  * One prompt for both classes: the floor eval measures tool-calling, not
@@ -132,7 +131,10 @@ async function runScenario(
         // invece di essere subito: il profilo resta quello vero per tutto il
         // resto (recovery, sampling, thinking), e cambia solo il numero.
         profile: ((): ReturnType<typeof selectProfile> => {
-          const base = selectProfile(model, loadProfiles(join(import.meta.dirname, '..', '..', 'agent', 'profiles')));
+          const base = selectProfile(
+            model,
+            loadProfiles(join(import.meta.dirname, '..', '..', 'agent', 'profiles')),
+          );
           return sweep.tools === undefined ? base : { ...base, maxToolsExposed: sweep.tools };
         })(),
         model,
@@ -141,7 +143,12 @@ async function runScenario(
         // score is only comparable across runs if the matrix it was measured
         // against is the same one. An owner-tightened `policy.json` would move
         // the floor silently, which is the one thing a floor may not do.
-        decide: createDecide({ capabilities: decls, matrix: POLICY_FLOOR, budgetExhausted: () => budget.exhausted(), hardened: true }),
+        decide: createDecide({
+          capabilities: decls,
+          matrix: POLICY_FLOOR,
+          budgetExhausted: () => budget.exhausted(),
+          hardened: true,
+        }),
         capabilities: decls,
         tracer: new SimpleTracer(new JsonlExporter(home)),
         sessions,
@@ -168,7 +175,8 @@ async function runScenario(
       result,
       toolCalls: observed,
       workDir,
-      read: (rel) => (existsSync(join(workDir, rel)) ? readFileSync(join(workDir, rel), 'utf8') : null),
+      read: (rel) =>
+        existsSync(join(workDir, rel)) ? readFileSync(join(workDir, rel), 'utf8') : null,
     });
 
     return {
@@ -227,7 +235,7 @@ const apiKey = ((): string => {
   const fromEnv = process.env['LLM_API_KEY'] ?? process.env['OPENROUTER_API_KEY'] ?? '';
   if (fromEnv !== '') return fromEnv;
   try {
-    return readSecret(loadConfig().provider.apiKeyRef);
+    return readSecret(loadConfig().provider.apiKeyRef ?? '');
   } catch {
     return '';
   }
@@ -283,5 +291,6 @@ const failedIds = [...new Set(all.filter((o) => !o.pass).map((o) => o.scenario))
 if (failedIds.length > 0) {
   process.stderr.write(`floor NON superato: ${failedIds.join(', ')}\n`);
 }
-if (values.json) process.stdout.write(`${JSON.stringify({ model, reps, outcomes: all }, null, 2)}\n`);
+if (values.json)
+  process.stdout.write(`${JSON.stringify({ model, reps, outcomes: all }, null, 2)}\n`);
 process.exitCode = failedIds.length === 0 ? 0 : 1;

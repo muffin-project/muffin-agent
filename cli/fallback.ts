@@ -7,6 +7,7 @@ import {
 } from '../core/config/chain-describe.js';
 import {
   type Config,
+  FALLBACK_CHAIN_MAX,
   type InferenceLane,
   inferenceChain,
   loadConfig,
@@ -118,8 +119,8 @@ export function cmdFallback(home: string, argv: string[], deps: FallbackDeps): n
       deps.out(`${linkLabel(link)} è già nella catena ${lane}`);
       return 0;
     }
-    if (current.length >= 4) {
-      deps.out('la catena ha già 4 ripieghi: togline uno prima');
+    if (current.length >= FALLBACK_CHAIN_MAX) {
+      deps.out(`la catena ha già ${FALLBACK_CHAIN_MAX} ripieghi: togline uno prima`);
       return 1;
     }
     const next: Config = {

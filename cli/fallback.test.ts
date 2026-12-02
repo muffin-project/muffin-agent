@@ -130,7 +130,7 @@ describe('muffin fallback', () => {
     vi.stubEnv('XDG_CONFIG_HOME', join(home, 'xdg'));
     run('add', 'xai', 'grok-4.7');
     const config = loadConfig(home);
-    const primaryRef = config.provider.apiKeyRef.replace(/^secret:\/\//, '');
+    const primaryRef = (config.provider.apiKeyRef ?? '').replace(/^secret:\/\//, '');
     pausedPrimary(home, Date.now() + 3_600_000);
     writeAuthoritativeSecret('xai_api_key', 'synthetic-xai', home);
     expect(describeChain(loadConfig(home), 'main', home).degraded).toBe(true);

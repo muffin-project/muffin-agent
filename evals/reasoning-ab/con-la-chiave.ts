@@ -10,7 +10,7 @@ import { loadConfig, muffinHome, readSecret } from '../../core/config/config.js'
 
 const home = muffinHome();
 const cfg = loadConfig(home);
-const chiave = readSecret(cfg.provider.apiKeyRef, home);
+const chiave = readSecret(cfg.provider.apiKeyRef ?? '', home);
 if (!chiave) {
   process.stderr.write('chiave provider vuota o assente\n');
   process.exit(78);

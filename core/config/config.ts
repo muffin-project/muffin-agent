@@ -71,8 +71,23 @@ export const InferenceProviderSchema = z
     /** Explicit, never inferred from the URL: a wrong guess fails at the first call. */
     kind: z.enum(['anthropic', 'openai-compat', 'openai-chatgpt']),
     baseUrl: z.string().url().optional(),
-    /** `secret://name` — resolved through the secret store, never inlined here. */
-    apiKeyRef: z.string().min(1),
+    /**
+     * `secret://name` — resolved through the secret store, never inlined here.
+     * Obbligatoria **a meno che** il collegamento dichiari `auth: 'none'`
+     * (vedi sotto): l'assenza non è mai un default silenzioso.
+     */
+    apiKeyRef: z.string().min(1).optional(),
+    /**
+     * `none` = questo endpoint non vuole una chiave (Ollama, llama.cpp,
+     * LM Studio, vLLM senza `--api-key`, un proxy di rete fidato): nessun
+     * header `Authorization` parte e nessun segreto viene cercato.
+     *
+     * È una dichiarazione **esplicita** dell'owner, mai dedotta dall'URL: un
+     * `baseUrl` remoto senza `apiKeyRef` e senza `auth: 'none'` resta un
+     * errore di config, come prima. Solo `openai-compat`: Anthropic e
+     * ChatGPT hanno un'identità che è la chiave o il login.
+     */
+    auth: z.literal('none').optional(),
     /**
      * Come dire a un endpoint che **non** è OpenRouter di ragionare meno o
      * niente (#789). Dichiarato dall'owner, mai dedotto dall'URL: la deduzione
@@ -142,6 +157,29 @@ export const InferenceProviderSchema = z
     routingForFamily: z.string().min(1).optional(),
   })
   .superRefine((provider, ctx) => {
+    if (provider.auth === 'none') {
+      if (provider.apiKeyRef !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          message: "auth: 'none' and apiKeyRef are mutually exclusive — pick one",
+          path: ['auth'],
+        });
+      }
+      if (provider.kind !== 'openai-compat') {
+        ctx.addIssue({
+          code: 'custom',
+          message: "auth: 'none' is only for openai-compat endpoints",
+          path: ['auth'],
+        });
+      }
+    } else if (provider.apiKeyRef === undefined) {
+      ctx.addIssue({
+        code: 'custom',
+        message:
+          "apiKeyRef is required (secret://name) unless the connection declares auth: 'none'",
+        path: ['apiKeyRef'],
+      });
+    }
     if (provider.kind !== 'openai-chatgpt') return;
     if (
       provider.baseUrl !== 'https://api.openai.com/v1' ||
@@ -177,7 +215,7 @@ export const FallbackLinkSchema = z.object({
 });
 
 /** At most a handful of links: each failed link costs one round trip. */
-const FALLBACK_CHAIN_MAX = 4;
+export const FALLBACK_CHAIN_MAX = 4;
 
 export const ConfigSchema = z.object({
   schemaVersion: z.number().int().positive(),
@@ -512,6 +550,8 @@ export type Config = z.infer<typeof ConfigSchema>;
 
 export type InferenceLane = 'main' | 'light';
 export type InferenceProviderConfig = Config['provider'];
+
+export { keyRefOf } from './key-ref.js';
 
 /** Older/programmatic configurations use the same explicit connection on both lanes. */
 export function inferenceProvider(
