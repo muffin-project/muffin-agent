@@ -154,6 +154,12 @@ export const COMMANDS: readonly CommandSpec[] = [
     subcommands: ['reindex', 'add', 'ls', 'check'],
   },
   {
+    name: 'calendar',
+    summary: 'calendario selezionato per l’agenda',
+    audience: 'operator',
+    subcommands: ['select', 'connect', 'status', 'disconnect'],
+  },
+  {
     name: 'mcp',
     summary: 'gestione operator di server MCP',
     audience: 'operator',

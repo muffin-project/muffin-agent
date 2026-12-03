@@ -955,6 +955,27 @@ export function secretDir(backend: SecretBackend, home = muffinHome()): string {
 
 export type SecretLocation = { backend: SecretBackend; path: string };
 
+const secretNamePattern = /^[a-z0-9_]+$/i;
+
+export function requireOrdinarySecretName(name: string): void {
+  if (!secretNamePattern.test(name)) {
+    throw new ConfigError('Invalid secret name.', 'Use letters, digits and underscores.');
+  }
+  // Private OAuth files belong to their adapters on case-folding volumes too.
+  switch (name.toLowerCase()) {
+    case 'xai_oauth':
+      throw new ConfigError(
+        'secret://xai_oauth is the xAI login session, not an API key',
+        'Use `muffin auth login xai` for the session or `muffin secret set xai_api_key` for an API key.',
+      );
+    case 'google_calendar_oauth_session':
+      throw new ConfigError(
+        'The Google Calendar authorization is reserved for the agenda adapter.',
+        'Manage it with `muffin calendar status` or `muffin calendar connect`.',
+      );
+  }
+}
+
 /**
  * Which backend answers for this name, without reading the value.
  *
@@ -995,14 +1016,7 @@ export function locateSecretAll(ref: string, home = muffinHome()): SecretLocatio
  */
 export function readSecret(ref: string, home = muffinHome()): string {
   const name = requireSecretRef(ref);
-  // The xAI login session (ADR-0113) holds a refresh token: it is never a
-  // value to paste into a header. Only `XaiOAuthConnection` reads it.
-  if (name === 'xai_oauth') {
-    throw new ConfigError(
-      'secret://xai_oauth is the xAI login session, not an API key',
-      'use it only as an xAI provider connection (`muffin fallback add xai <model>`)',
-    );
-  }
+  requireOrdinarySecretName(name);
   const found = locateSecret(ref, home);
   if (!found) {
     throw new ConfigError(
@@ -1019,6 +1033,7 @@ export function writeSecret(
   home = muffinHome(),
   backend: SecretBackend = 'home',
 ): string {
+  requireOrdinarySecretName(name);
   const dir = secretDir(backend, home);
   mkdirSync(dir, { recursive: true });
   chmodSync(dir, 0o700);
@@ -1047,7 +1062,7 @@ export function writeAuthoritativeSecret(name: string, value: string, home = muf
 
 export function requireSecretRef(ref: string): string {
   const name = ref.startsWith('secret://') ? ref.slice('secret://'.length) : null;
-  if (!name || !/^[a-z0-9_]+$/i.test(name)) {
+  if (!name || !secretNamePattern.test(name)) {
     throw new ConfigError(`malformed secret reference: ${ref}`, 'expected secret://<name>');
   }
   return name;

@@ -88,6 +88,7 @@ import { configuredProvider } from './providers/configured.js';
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
 import type { Provider } from './providers/types.js';
 import { diagnoseConfiguredSearch } from './search-readiness.js';
+import { calendarAgendaCapability, makeCalendarAgendaTool } from './tools/calendar-agenda.js';
 import {
   capabilityDiscoveryCapability,
   makeCapabilitySearchTool,
@@ -395,6 +396,7 @@ export function baseToolOrder(input: {
     'schedule_recurring',
     'schedule_once',
     'sys_inspect',
+    'calendar_agenda',
   ];
 }
 
@@ -1064,7 +1066,7 @@ export function buildRuntime(
   } catch {
     egress = { allow: [] };
   }
-  tools.push(makeHttpTool());
+  tools.push(makeHttpTool(), makeCalendarAgendaTool(home));
 
   // Search is registered only when it is configured, so an unconfigured install
   // has no `web_search` in its tool list rather than one that fails at the first
@@ -1129,6 +1131,7 @@ export function buildRuntime(
       shellCapability,
       shellWriteCapability,
       httpCapability,
+      calendarAgendaCapability,
       ...processCapabilities,
       skillCapability,
       inspectCapability,
