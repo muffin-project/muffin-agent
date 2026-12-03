@@ -1,10 +1,10 @@
-import DatabaseCtor from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { startFakeProvider, type FakeProvider, type FakeProviderOptions } from './provider.js';
+import DatabaseCtor from 'better-sqlite3';
+import { type FakeProvider, type FakeProviderOptions, startFakeProvider } from './provider.js';
 
 /**
  * The installation an owner would have, driven the way an owner drives it.
@@ -99,7 +99,11 @@ function spawnAsync(
     // nothing", the least debuggable failure a scenario can produce. Say what
     // actually happened instead. Guarded against a double resolve: Node does
     // not guarantee 'error' and 'close' are mutually exclusive.
-    const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error): void => {
+    const finish = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      spawnError?: Error,
+    ): void => {
       if (settled) return;
       settled = true;
       const suffix =
@@ -218,13 +222,10 @@ export async function install(options: InstallOptions): Promise<Install> {
   const run = (args: string[], stdin = ''): Promise<Run> =>
     spawnAsync(args, env, workspace, stdin, entry);
 
-  const init = await run([
-    'init',
-    '--provider',
-    'openai-compat',
-    '--base-url',
-    provider.baseUrl,
-  ], 'sk-acceptance-fake-key');
+  const init = await run(
+    ['init', '--provider', 'openai-compat', '--base-url', provider.baseUrl],
+    'sk-acceptance-fake-key',
+  );
   if (init.code !== 0) {
     await provider.close();
     throw new Error(`muffin init è uscito con ${init.code}:\n${init.err}`);
@@ -261,7 +262,9 @@ export async function install(options: InstallOptions): Promise<Install> {
         kill: () => child.kill('SIGKILL'),
         // Attached now, not on demand: a child that dies before the caller
         // awaits would otherwise resolve nothing and hang the scenario.
-        exited: new Promise<number | null>((resolveExit) => child.on('exit', (code) => resolveExit(code))),
+        exited: new Promise<number | null>((resolveExit) =>
+          child.on('exit', (code) => resolveExit(code)),
+        ),
       };
     },
     gateway: async () => {
@@ -290,7 +293,11 @@ export async function install(options: InstallOptions): Promise<Install> {
               resolvePromise(match[0]);
             } else if (Date.now() - started > timeoutMs) {
               clearInterval(poll);
-              reject(new Error(`il gateway non ha mai scritto ${pattern}\n--- stderr ---\n${err}\n--- stdout ---\n${out}`));
+              reject(
+                new Error(
+                  `il gateway non ha mai scritto ${pattern}\n--- stderr ---\n${err}\n--- stdout ---\n${out}`,
+                ),
+              );
             }
           }, 100);
         });
@@ -322,7 +329,11 @@ export async function install(options: InstallOptions): Promise<Install> {
  * A fixed sleep is either flaky or slow, and both cost the same in a suite that
  * runs on every PR.
  */
-export async function until(check: () => boolean, timeoutMs = 15_000, everyMs = 200): Promise<void> {
+export async function until(
+  check: () => boolean,
+  timeoutMs = 15_000,
+  everyMs = 200,
+): Promise<void> {
   const started = Date.now();
   for (;;) {
     if (check()) return;
