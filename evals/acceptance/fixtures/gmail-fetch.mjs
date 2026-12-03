@@ -24,6 +24,8 @@ https.request = (options, callback) => {
     options.hostname !== pinned ||
     options.servername !== host ||
     options.port !== 443 ||
+    options.agent !== false ||
+    Object.keys(options.headers).some((key) => key.toLowerCase() === 'authorization') ||
     options.headers.host !== host ||
     options.headers['accept-encoding'] !== 'identity'
   ) {

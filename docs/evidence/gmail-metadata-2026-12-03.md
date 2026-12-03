@@ -38,7 +38,9 @@ general Message resource's internal timestamp. Field projection, the page size a
 any later local filters reduce exposure inside Muffin independently of OAuth.
 
 To verify the boundary, enter through the compiled owner CLI and gateway with
-a local synthetic provider. A wrong account, removed grant or disabled egress
+a local synthetic provider. Check that authorization reaches the synthetic
+service but is absent from the Node HTTPS constructor options used by its debug
+logger. A wrong account, removed grant or disabled egress
 must preclude mailbox requests. In-flight results must be discarded when the
 grant changes. A missing capability, broader request, partial result presented
 as complete or echoed bearer would falsify the claim. Provider consent, scope

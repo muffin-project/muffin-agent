@@ -106,6 +106,10 @@ export async function defaultPinnedFetch(
     throw new Error(`scheme not allowed: ${url.protocol}`);
   }
   const headers = new Headers(init?.headers);
+  // Node can print the constructor options with NODE_DEBUG=https. Apply
+  // authorization to the request itself before sending any headers instead.
+  const authorization = headers.get('authorization');
+  headers.delete('authorization');
   if (!headers.has('user-agent')) headers.set('user-agent', 'muffin/0.2 (+personal-agent)');
   const hostHeader = headers.get('host') ?? url.host;
   headers.set('host', hostHeader);
@@ -124,6 +128,9 @@ export async function defaultPinnedFetch(
     method: init?.method ?? 'GET',
     headers: plainHeaders,
     signal: init?.signal as AbortSignal | undefined,
+    // Authenticated requests use a direct agent even if Node is configured
+    // to route its default HTTPS agent through an environment proxy.
+    ...(authorization !== null ? { agent: false as const } : {}),
     auth:
       url.username !== ''
         ? `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`
@@ -171,6 +178,7 @@ export async function defaultPinnedFetch(
       ? httpsRequest({ ...baseOptions, servername }, onResponse)
       : httpRequest(baseOptions, onResponse);
     req.on('error', (error) => reject(error instanceof Error ? error : new Error(String(error))));
+    if (authorization !== null) req.setHeader('authorization', authorization);
     req.end();
   });
 }
