@@ -28,6 +28,22 @@ const rotated = 'fixture-rotated-renewal-credential';
 const initial = 'fixture-initial-bearer';
 const renewed = 'fixture-renewed-bearer';
 const providerError = 'fixture-untrusted-provider-error';
+
+function assertCaseInsensitive(directory: string) {
+  const probe = mkdtempSync(join(directory, 'case-folding-'));
+  try {
+    const original = join(probe, 'Marker');
+    const alias = join(probe, 'marker');
+    writeFileSync(original, 'fixture marker', { flag: 'wx' });
+    expect(existsSync(alias), 'Calendar OAuth CI requires a case-insensitive secret volume').toBe(
+      true,
+    );
+    expect(statSync(alias).ino).toBe(statSync(original).ino);
+  } finally {
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
+
 type Mode =
   | 'deny'
   | 'wrong-state'
@@ -368,13 +384,33 @@ it('connects through a local browser and renews the selected agenda through the 
         '/',
       ]);
       expect(statSync(session).mode & 0o777).toBe(0o600);
+      const persistentDir = join(inst.xdg, 'muffin', 'secrets');
+      // The existing extended workflow passes this lane through to Vitest.
+      if (process.env.LANE === 'macos-acceptance') {
+        assertCaseInsensitive(dirname(session));
+        assertCaseInsensitive(persistentDir);
+      }
+      const configPath = join(inst.home, 'config.json');
+      const savedConfig = readFileSync(configPath, 'utf8');
       const privateState = readFileSync(session, 'utf8');
-      for (const name of ['google_calendar_oauth_session', 'Google_Calendar_OAuth_Session']) {
-        const reserved = await run(['secret', 'set', name], 'fixture ordinary value');
-        expect(reserved.code).toBe(78);
-        expect(reserved.err).toContain('muffin calendar connect');
+      const persistentNames = readdirSync(persistentDir).sort();
+      try {
+        for (const name of ['google_calendar_oauth_session', 'Google_Calendar_OAuth_Session']) {
+          const config = JSON.parse(savedConfig);
+          config.provider.apiKeyRef = `secret://${name}`;
+          writeFileSync(configPath, JSON.stringify(config));
+          const diagnostic = await run(['doctor']);
+          expect(diagnostic.code).toBe(2);
+          expect(diagnostic.out).toContain('reserved for the agenda');
+          const reserved = await run(['secret', 'set', name], 'fixture ordinary value');
+          expect(reserved.code).toBe(78);
+          expect(reserved.err).toContain('muffin calendar connect');
+        }
+      } finally {
+        writeFileSync(configPath, savedConfig);
       }
       expect(readFileSync(session, 'utf8') === privateState).toBe(true);
+      expect(readdirSync(persistentDir).sort()).toEqual(persistentNames);
       expect((await run(['calendar', 'status'])).out).toContain('authorization saved');
       expect((await run(['model', 'embed', 'off'])).code).toBe(0);
       const gateway = await inst.gateway();
