@@ -1064,7 +1064,13 @@ export async function runRepl(
           budget: runtime.budget,
           attivita: () => {
             const adesso = new Date();
-            return formatActivity(collectActivity(runtime.db, adesso), adesso);
+            return formatActivity(
+              collectActivity(runtime.db, adesso, 'host', {
+                sessionId: session.id,
+                owner: { kind: 'owner', connector: 'cli', externalId: 'local' },
+              }),
+              adesso,
+            );
           },
           sessionId: session.id,
           verbosity,

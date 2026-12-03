@@ -9,7 +9,7 @@ import type {
   Update,
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
-import { COMANDI, type Controlli } from '../../agent/comandi.js';
+import { COMANDI } from '../../agent/comandi.js';
 import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
 import type {
   ApprovalRequest,
@@ -46,6 +46,7 @@ import { composeTurnText as sharedComposeTurnText } from '../shared/ingress/comp
 import { type Arrival, ingestAttachment } from '../shared/ingress/ingest.js';
 import {
   controlliPerCorsia,
+  type EseguiComando,
   LaneRegistry,
   laneKey,
   QueueNotices,
@@ -82,6 +83,7 @@ import {
   formatoSticker,
   type MediaSpec,
   safeVaultName,
+  sendDocument,
 } from './media.js';
 import { telegramPort } from './surface.js';
 
@@ -135,7 +137,7 @@ import { startTranscript, type Transcript } from './transcript.js';
  */
 const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
 
-import { present, presentationOf, presentationOfHtml } from './present.js';
+import { present, presentationOf, presentationOfHtml, presentationOfPlainText } from './present.js';
 import { escapeHtml, splitHtml, toTelegramHtml } from './render.js';
 import {
   normalizeInboundRich,
@@ -272,11 +274,7 @@ export type ConnectorDeps = {
    * `/spend` esiste due volte, una per superficie, e che la seconda diverge
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
-  comandi?: (
-    riga: string,
-    sessionId: string,
-    controlli: Controlli,
-  ) => Promise<{ testo: string } | null>;
+  comandi?: EseguiComando;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.
@@ -3445,7 +3443,8 @@ export class TelegramConnector {
    * modello come una frase qualunque, che è quello che è.
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
-    if (!this.deps.comandi || comandoPerNoi(incoming.text, this.meUsername) === '') return false;
+    const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 
     // Stessa chiave del turno qui sopra, e dalla stessa funzione: `/new` deve
@@ -3479,21 +3478,49 @@ export class TelegramConnector {
         delega,
       ),
       esegui: this.deps.comandi,
+      ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
       // Il dialetto resta qui. La politica di presentazione (rich-first, con
       // il ripiego legacy a pezzi sotto il limite) è di `present`: `/model
       // --list` supera i 4096 caratteri con una manciata di modelli, e la
       // citazione sta sul primo pezzo — è lì che si vede a quale messaggio si
       // sta rispondendo.
       rispondi: async (testo) => {
-        await present(
-          this.deps.api,
-          {
-            chatId: incoming.chatId,
-            ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
-            replyTo: incoming.messageId,
-          },
-          presentationOf(testo),
-        );
+        const { chatId, fromId, threadId, messageId: replyTo } = incoming;
+        const target = { chatId, replyTo, ...(threadId === undefined ? {} : { threadId }) };
+        if (command !== 'stato') {
+          await present(this.deps.api, target, presentationOf(testo));
+          return;
+        }
+        const canAttempt = () => fromId === chatId && this.currentOwnerChat() === chatId;
+        if (!canAttempt()) return;
+        const presentation = presentationOfPlainText(testo);
+        if (presentation !== null) {
+          await present(this.deps.api, { ...target, canAttempt }, presentation);
+          return;
+        }
+        try {
+          await sendDocument(
+            this.deps.api,
+            chatId,
+            new Blob([testo], { type: 'text/plain;charset=utf-8' }),
+            {
+              ...target,
+              filename: 'stato.txt',
+              caption: 'Testo completo di /stato.',
+            },
+          );
+        } catch {
+          if (canAttempt()) {
+            await this.deps.api.sendMessage(
+              chatId,
+              'Invio del testo completo di /stato non confermato.',
+              {
+                ...target,
+                singleAttempt: true,
+              },
+            );
+          }
+        }
       },
     });
   }
