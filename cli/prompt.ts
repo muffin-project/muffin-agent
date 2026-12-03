@@ -94,9 +94,9 @@ export async function promptSecret(
     const read = await readHiddenLine(question, input, output);
     if (read === 'no-tty' || read === 'eof') return undefined;
     if (read !== 'empty') return read.value;
-    const confirm = await promptLine('Invio vuoto: saltare davvero? [y/N] ', input, output);
-    if (confirm === undefined) return undefined;
-    if (SKIP_SECRET.test(confirm)) return undefined;
+    const confirm = await readHiddenLine('Invio vuoto: saltare davvero? [y/N] ', input, output);
+    if (confirm === 'no-tty' || confirm === 'eof') return undefined;
+    if (confirm !== 'empty' && SKIP_SECRET.test(confirm.value)) return undefined;
   }
 }
 
