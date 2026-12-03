@@ -461,10 +461,14 @@ export class JobStore {
     // adesso, cioè dovuta al prossimo tick. `markRan` non lo interpreta mai
     // perché un `once` disattiva invece di avanzare.
     const once = spec.once === true;
-    const next = spec.cron === 'once' ? now : nextFire(spec.cron, spec.timezone, now); // throws before any write
-    if (spec.cron === 'once' && !once) {
-      throw new JobError(`cron "once" solo per un job armato una volta (--once)`);
+    const immediate = spec.cron === 'once';
+    if (immediate) {
+      if (!once) {
+        throw new JobError(`cron "once" solo per un job armato una volta (--once)`);
+      }
+      assertTimezone(spec.timezone);
     }
+    const next = immediate ? now : nextFire(spec.cron, spec.timezone, now);
     const origin = spec.origin;
     const common = {
       id: randomUUID(),
