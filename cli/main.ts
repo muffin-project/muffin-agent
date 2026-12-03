@@ -13,6 +13,7 @@ import {
   locateSecretAll,
   type ProviderKind,
   paths,
+  requireOrdinarySecretName,
   writeAuthoritativeSecret,
 } from '../core/config/config.js';
 import { ALL_API_KEY_NAMES, LEGACY_API_KEY_NAME } from '../core/config/providers.js';
@@ -1453,16 +1454,11 @@ async function cmdSecret(argv: string[]): Promise<number> {
     );
     return 78;
   }
-  if (name === 'google_calendar_oauth_session') {
-    process.stderr.write('Use muffin calendar connect to save Google Calendar authorization.\n');
-    return 78;
-  }
-  if (name === 'xai_oauth') {
-    // Login sessions have their own writer and refresh lock; a pasted value
-    // here would corrupt them. The API key for xAI is `xai_api_key`.
-    process.stderr.write(
-      'xai_oauth is the xAI login session: use `muffin auth login xai`, or `muffin secret set xai_api_key` for a key\n',
-    );
+  try {
+    requireOrdinarySecretName(name);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    process.stderr.write(`${error.message}\n${error.remedy}\n`);
     return 78;
   }
   // Value from the masked TTY prompt or from piped stdin — never from argv

@@ -279,9 +279,6 @@ it('connects through a local browser and renews the selected agenda through the 
       expect(authorize).toBeUndefined();
       expect((await run(['calendar', 'connect'])).err).toContain('consent cancelled');
       expect(authorize).toBeUndefined();
-      expect((await run(['secret', 'set', 'google_calendar_oauth_session'], 'invalid')).code).toBe(
-        78,
-      );
       expect(
         (
           await run(
@@ -371,6 +368,13 @@ it('connects through a local browser and renews the selected agenda through the 
         '/',
       ]);
       expect(statSync(session).mode & 0o777).toBe(0o600);
+      const privateState = readFileSync(session, 'utf8');
+      for (const name of ['google_calendar_oauth_session', 'Google_Calendar_OAuth_Session']) {
+        const reserved = await run(['secret', 'set', name], 'fixture ordinary value');
+        expect(reserved.code).toBe(78);
+        expect(reserved.err).toContain('muffin calendar connect');
+      }
+      expect(readFileSync(session, 'utf8') === privateState).toBe(true);
       expect((await run(['calendar', 'status'])).out).toContain('authorization saved');
       expect((await run(['model', 'embed', 'off'])).code).toBe(0);
       const gateway = await inst.gateway();

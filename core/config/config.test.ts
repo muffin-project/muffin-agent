@@ -198,6 +198,36 @@ describe('config migration', () => {
 });
 
 describe('the secret chain says which link answered', () => {
+  it.each([
+    ['xai_oauth', 'Xai_OAuth'],
+    ['google_calendar_oauth_session', 'Google_Calendar_OAuth_Session'],
+  ])('reserves private OAuth state in every casing (%s)', (reserved, alias) => {
+    const dir = mkdtempSync(join(tmpdir(), 'muffin-private-state-'));
+    const muffinHome = join(dir, '.muffin');
+    const privateDir = secretDir('home', muffinHome);
+    const state = join(privateDir, reserved);
+    vi.stubEnv('XDG_CONFIG_HOME', join(dir, 'xdg'));
+    try {
+      mkdirSync(privateDir, { recursive: true });
+      writeFileSync(state, 'fixture state');
+      for (const name of [reserved, alias]) {
+        expect(() => readSecret(`secret://${name}`, muffinHome)).toThrow(/login session|reserved/);
+        expect(() => writeSecret(name, 'fixture ordinary value', muffinHome)).toThrow(ConfigError);
+        expect(() => writeAuthoritativeSecret(name, 'fixture ordinary value', muffinHome)).toThrow(
+          ConfigError,
+        );
+      }
+      expect(readFileSync(state, 'utf8') === 'fixture state').toBe(true);
+      expect(existsSync(secretDir('persistent', muffinHome))).toBe(false);
+      expect(writeSecret('Fixture_Key', 'ordinary value', muffinHome)).toBe(
+        join(privateDir, 'Fixture_Key'),
+      );
+      expect(readSecret('secret://Fixture_Key', muffinHome)).toBe('ordinary value');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('finds the persistent key when the home has been wiped — the dev loop', () => {
     // `muffin uninstall --yes && muffin init`, which is how the owner re-tests
     // onboarding. It used to work because the key sat in a `.env` in the working
