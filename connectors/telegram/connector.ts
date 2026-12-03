@@ -136,7 +136,7 @@ import { startTranscript, type Transcript } from './transcript.js';
  */
 const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
 
-import { present, presentationOf, presentationOfHtml } from './present.js';
+import { present, presentationOf, presentationOfHtml, presentationOfPlainText } from './present.js';
 import { escapeHtml, splitHtml, toTelegramHtml } from './render.js';
 import {
   normalizeInboundRich,
@@ -3442,7 +3442,8 @@ export class TelegramConnector {
    * modello come una frase qualunque, che è quello che è.
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
-    if (!this.deps.comandi || comandoPerNoi(incoming.text, this.meUsername) === '') return false;
+    const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 
     // Stessa chiave del turno qui sopra, e dalla stessa funzione: `/new` deve
@@ -3489,7 +3490,7 @@ export class TelegramConnector {
             ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
             replyTo: incoming.messageId,
           },
-          presentationOf(testo),
+          command === 'stato' ? presentationOfPlainText(testo) : presentationOf(testo),
         );
       },
     });

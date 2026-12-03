@@ -1,5 +1,5 @@
 import { type InlineButton, type TelegramApiLike, TelegramError } from './api.js';
-import { splitHtml, toTelegramHtml } from './render.js';
+import { escapeHtml, splitHtml, TELEGRAM_MAX, toTelegramHtml } from './render.js';
 import {
   countRich,
   type OutboundRich,
@@ -67,6 +67,22 @@ export function presentationOfHtml(html: string): Presentation {
 /** Testo/markdown: la conversione è quella di sempre (`renderForTelegram`). */
 export function presentationOf(markdown: string): Presentation {
   return presentationOfHtml(toTelegramHtml(markdown));
+}
+
+/** Literal text uses HTML escaping only. Each code point and its escape stay together. */
+export function presentationOfPlainText(text: string): Presentation {
+  const fallback: string[] = [];
+  let piece = '';
+  for (const character of text) {
+    const escaped = escapeHtml(character);
+    if (piece.length + escaped.length > TELEGRAM_MAX) {
+      fallback.push(piece);
+      piece = '';
+    }
+    piece += escaped;
+  }
+  if (piece !== '') fallback.push(piece);
+  return { rich: null, fallback };
 }
 
 export type PresentTarget = {

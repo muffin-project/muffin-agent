@@ -1,9 +1,11 @@
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
+import { TELEGRAM_MAX } from '../../../connectors/telegram/render.js';
 import { ApprovalStore } from '../../../core/approvals/store.js';
 import { seal } from '../../../core/rot/verify.js';
 import { OWNER_SESSION_KEY } from '../../../core/surface/types.js';
+import { redactText } from '../../../core/tracing/redact.js';
 import { type NewTurn, TurnStore } from '../../../core/turns/store.js';
 import { install, until } from '../harness.js';
 import { privateMessage, startFakeTelegram } from '../telegram.js';
@@ -20,6 +22,14 @@ const counters: NewTurn['counters'] = {
   resumes: 0,
   contextBuilt: false,
 };
+
+function decodeMessage(html: string): string {
+  expect(html.length).toBeLessThanOrEqual(TELEGRAM_MAX);
+  expect(html.replace(/&(?:amp|lt|gt);/g, '')).not.toMatch(/[&<>\uD800-\uDFFF]/u);
+  return html.replace(/&(amp|lt|gt);/g, (_, entity) =>
+    entity === 'amp' ? '&' : entity === 'lt' ? '<' : '>',
+  );
+}
 
 it('shows complete authored /stato text on the compiled CLI and Telegram without other chat details', async () => {
   const inst = await install({ compiled: true, env: { MUFFIN_EXEC_LOCAL: '' }, main: [] });
@@ -45,10 +55,10 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
     const pid = Number(banner.split(' ').at(-1));
     const cliText = `CLI-START ${'testo sintetico '.repeat(16)} CLI-END`;
     const resumableText = `TG-RESUMABLE ${'lavoro sintetico '.repeat(12)} RESUME-END`;
-    const telegramLines = Array.from(
-      { length: 240 },
-      (_, i) => `TG-LINE-${i} testo sintetico con accenti e emoji èà 🙂`,
-    );
+    const syntheticToken = 'ghp_syntheticfixture0000000000000';
+    const telegramText =
+      `TG-START ${'&'.repeat(2600)}  🙂 e\u0301 <letterale>  \n` +
+      `**testo letterale** ${syntheticToken}\n\n  TG-END  `;
     const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
     try {
       const turns = new TurnStore(db);
@@ -77,7 +87,7 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
           pid,
         );
       create('status-cli', 'cli', 'local', cliText);
-      create('status-telegram', 'telegram', String(owner.id), telegramLines.join('\n'));
+      create('status-telegram', 'telegram', String(owner.id), telegramText);
       create('status-resumable', 'telegram', String(owner.id), resumableText);
       db.prepare("UPDATE turns SET status = 'continuable' WHERE id = ?").run('status-resumable');
       create('status-old-owner', 'telegram', '424243', 'OLD-CHAT-TEXT');
@@ -97,7 +107,7 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
     const terminal = await inst.muffin(['repl'], '/stato\n');
     expect(terminal.code, terminal.err).toBe(0);
     expect(terminal.out + terminal.err).toContain(cliText);
-    expect(terminal.out + terminal.err).not.toMatch(/TG-LINE|INTERNAL-|OLD-CHAT-TEXT/);
+    expect(terminal.out + terminal.err).not.toMatch(/TG-START|INTERNAL-|OLD-CHAT-TEXT/);
 
     telegram.deliver(privateMessage(owner, '/stato'));
     const messages = () =>
@@ -106,11 +116,14 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
         .filter(({ method }) => method === 'sendMessage')
         .map(({ payload }) => String(payload.text ?? ''));
     await until(() =>
-      ['RESUME-END', 'TG-LINE-239'].every((end) => messages().some((text) => text.includes(end))),
+      ['RESUME-END', 'TG-END'].every((end) => messages().some((text) => text.includes(end))),
     );
-    const reply = messages().join('\n');
-    expect(messages().filter((text) => text.includes('TG-LINE-')).length).toBeGreaterThan(1);
-    for (const line of telegramLines) expect(reply).toContain(line);
+    expect(messages().length).toBeGreaterThan(1);
+    const reply = messages().map(decodeMessage).join('');
+    const start = reply.indexOf('«TG-START ') + 1;
+    expect(start).toBeGreaterThan(0);
+    expect(reply.slice(start, reply.indexOf('», da ', start))).toBe(redactText(telegramText));
+    expect(reply).not.toContain(syntheticToken);
     expect(reply).toContain('aspetto te');
     expect(reply).toContain(`in sfondo (continuable) — «${resumableText}»`);
     expect(reply).not.toMatch(/CLI-START|INTERNAL-|OLD-CHAT-TEXT/);
