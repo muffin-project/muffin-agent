@@ -233,7 +233,9 @@ export class AuxiliaryHealth {
 
   /** Pause a route; `forMs` overrides the default pause (a quota reset is not a slow answer). */
   markSlow(key: string, forMs: number = this.cooldownMs): void {
-    this.slowUntil.set(key, this.now() + forMs);
+    const until = this.now() + forMs;
+    // Concurrent calls can fail for different reasons. Keep the latest deadline.
+    this.slowUntil.set(key, Math.max(this.slowUntil.get(key) ?? until, until));
   }
 
   isHealthy(key: string): boolean {
