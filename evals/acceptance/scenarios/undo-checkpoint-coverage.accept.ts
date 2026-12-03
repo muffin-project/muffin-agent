@@ -1,0 +1,187 @@
+import { execFileSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { expect, it } from 'vitest';
+import { CheckpointStore, DEFAULT_LIMITS } from '../../../core/checkpoint/shadow.js';
+import { paths } from '../../../core/config/config.js';
+import { capability, withReason } from '../../../test-support/requires.js';
+import { install } from '../harness.js';
+import type { ScriptedReply } from '../provider.js';
+import { HEADLESS_TURN_TIMEOUT_SECONDS, headlessTestTimeoutMs } from '../turn-budget.js';
+
+const COVERED = 'covered.txt';
+const EXCLUDED = 'excluded.bin';
+const BEFORE = 'before\n';
+const AFTER = 'after\n';
+const OWNER_EDIT = 'owner edit after the checkpoint\n';
+
+async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
+  const tool = producer === 'shell' ? 'shell_run_write' : 'fs_edit';
+  const main: ScriptedReply[] =
+    producer === 'shell'
+      ? [{ tool: { name: tool, args: { cwd: '.', command: "printf 'after\\n' > covered.txt" } } }]
+      : [
+          {
+            tool: {
+              name: 'capability_search',
+              args: { query: 'edit one exact block of text inside a file', max_results: 1 },
+            },
+          },
+          { tool: { name: tool, args: { path: COVERED, oldText: 'before', newText: 'after' } } },
+        ];
+  main.push({ text: 'Synthetic edit complete.' });
+
+  const inst = await install({ compiled: true, env: { MUFFIN_EXEC_LOCAL: '' }, main });
+  try {
+    const covered = join(inst.workspace, COVERED);
+    const excluded = join(inst.workspace, EXCLUDED);
+    const oversized = Buffer.alloc(DEFAULT_LIMITS.maxFileBytes + 1, 65);
+    writeFileSync(covered, BEFORE);
+    writeFileSync(excluded, oversized);
+    const gateway = await inst.gateway();
+    await gateway.waitFor(/muffin gateway/, 20_000);
+    const run =
+      producer === 'shell'
+        ? await inst.muffin(['repl'], 'write the synthetic file\ns\n')
+        : await inst.muffin([
+            'run',
+            '--timeout',
+            String(HEADLESS_TURN_TIMEOUT_SECONDS),
+            'edit the synthetic file',
+          ]);
+    expect(run.code, run.err).toBe(0);
+    if (producer === 'shell') {
+      expect(run.err + run.out).toContain('esecuzione: gateway (pid ');
+      expect(run.err).toContain('Vuoi che esegua questo comando?');
+      expect(run.err).toContain('comando: consentito');
+    } else {
+      expect(run.err).toContain('esecuzione sul gateway');
+    }
+    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    const effect = () =>
+      inst.db(
+        (db) =>
+          db
+            .prepare(
+              `SELECT calls.turn_id AS id, calls.is_error AS error, calls.undone_at AS undoneAt, turns.status
+           FROM turn_tool_calls AS calls JOIN turns ON turns.id = calls.turn_id
+           WHERE calls.tool = ? AND turns.surface = 'cli'`,
+            )
+            .all(tool) as Array<{
+            id: string;
+            error: number;
+            undoneAt: string | null;
+            status: string;
+          }>,
+      );
+    const effects = effect();
+    expect(effects).toEqual([{ id: expect.any(String), error: 0, undoneAt: null, status: 'done' }]);
+    const [turn] = effects;
+    if (!turn) throw new Error('missing gateway effect');
+    const undo = (...flags: string[]) => inst.muffin(['undo', turn.id, ...flags]);
+    const catalog = () => inst.muffin(['undo']);
+    const undoable = await catalog();
+    expect(undoable.code, undoable.err).toBe(0);
+    expect(undoable.out).toContain(turn.id);
+    expect(undoable.out).toContain('workspace con checkpoint');
+
+    writeFileSync(excluded, OWNER_EDIT);
+    const preview = await undo();
+    expect(preview.code).toBe(1);
+    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    expect(readFileSync(excluded, 'utf8')).toBe(OWNER_EDIT);
+    const refusal = await undo('--yes');
+    expect({ code: refusal.code, preserved: existsSync(excluded) }, refusal.err).toEqual({
+      code: 1,
+      preserved: true,
+    });
+    for (const result of [preview, refusal]) {
+      expect(result.err).toContain(`il ripristino toccherebbe il percorso escluso ${EXCLUDED}`);
+    }
+    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    expect(readFileSync(excluded, 'utf8')).toBe(OWNER_EDIT);
+    expect(effect()).toEqual([turn]);
+    expect((await catalog()).out).not.toContain(`annulla-${turn.id}`);
+
+    writeFileSync(excluded, oversized);
+    const ordinaryPreview = await undo();
+    expect(ordinaryPreview.code).toBe(1);
+    expect(ordinaryPreview.out).toContain(`ripristinato: ${COVERED}`);
+    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    const restored = await undo('--yes');
+    expect(restored.code, restored.err).toBe(0);
+    expect(readFileSync(covered, 'utf8')).toBe(BEFORE);
+    expect(readFileSync(excluded).equals(oversized)).toBe(true);
+    expect(effect()[0]?.undoneAt).toEqual(expect.any(String));
+    await gateway.stop();
+  } finally {
+    await inst.cleanup();
+  }
+}
+
+it(
+  'undo follows a real gateway editor checkpoint and preserves an excluded file',
+  () => checkGatewayUndo('editor'),
+  headlessTestTimeoutMs(1),
+);
+
+const nativeShell = capability('shell-boundary');
+it.skipIf(!nativeShell.ok)(
+  withReason('undo follows a checkpoint before an approved native shell write', nativeShell),
+  () => checkGatewayUndo('shell'),
+  headlessTestTimeoutMs(1),
+);
+
+it(
+  'reads a genuine legacy checkpoint and refuses an ambiguous removal',
+  async () => {
+    const inst = await install({ compiled: true, main: [] });
+    try {
+      const fixture = JSON.parse(
+        readFileSync(new URL('../fixtures/undo-legacy-checkpoint.json', import.meta.url), 'utf8'),
+      ) as { turns: Record<string, { omitted?: string[] }>; bundle: string };
+      const root = realpathSync(inst.workspace);
+      const store = new CheckpointStore(paths(inst.home).checkpoints, root);
+      const bundle = join(inst.home, 'synthetic-legacy.bundle');
+      // Keep the writer's exact turns and objects. Only the workspace path is local.
+      expect(fixture.turns.legacy).toBeDefined();
+      expect(fixture.turns.legacy).not.toHaveProperty('omitted');
+      mkdirSync(store.dir, { recursive: true });
+      writeFileSync(bundle, Buffer.from(fixture.bundle, 'base64'));
+      execFileSync('git', ['clone', '--mirror', bundle, join(store.dir, 'git')], {
+        cwd: inst.workspace,
+        stdio: 'pipe',
+      });
+      writeFileSync(
+        join(store.dir, 'manifest.json'),
+        JSON.stringify({ root, turns: fixture.turns }),
+      );
+
+      const covered = join(root, COVERED);
+      const excluded = join(root, EXCLUDED);
+      writeFileSync(covered, AFTER);
+      writeFileSync(excluded, OWNER_EDIT);
+      for (const flags of [[], ['--yes']]) {
+        const result = await inst.muffin(['undo', 'legacy', ...flags]);
+        expect(result.code, result.err).toBe(1);
+        expect(result.err).toContain(
+          'il checkpoint non documenta la copertura di un percorso da rimuovere',
+        );
+        expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+        expect(readFileSync(excluded, 'utf8')).toBe(OWNER_EDIT);
+      }
+      expect((await inst.muffin(['undo'])).out).not.toContain('annulla-legacy');
+
+      // If the omitted path remains outside coverage, the known modification can be restored.
+      const oversized = Buffer.alloc(DEFAULT_LIMITS.maxFileBytes + 1, 65);
+      writeFileSync(excluded, oversized);
+      const restored = await inst.muffin(['undo', 'legacy', '--yes']);
+      expect(restored.code, restored.err).toBe(0);
+      expect(readFileSync(covered, 'utf8')).toBe(BEFORE);
+      expect(readFileSync(excluded).equals(oversized)).toBe(true);
+    } finally {
+      await inst.cleanup();
+    }
+  },
+  headlessTestTimeoutMs(1),
+);
