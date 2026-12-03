@@ -63,6 +63,7 @@ export type ActivitySnapshot = {
 type ActivityAudience = {
   sessionId: string;
   owner: Extract<Principal, { kind: 'owner' }>;
+  threadId?: number;
 };
 
 /** Quanto indietro si guarda per i turni falliti: oltre, l'owner l'ha già letto o non gli serve più. */
@@ -164,6 +165,7 @@ export function collectActivity(
           AND json_extract(principal, '$.kind') = 'owner'
           AND json_extract(principal, '$.connector') = @connector
           AND json_extract(principal, '$.externalId') = @owner
+          AND (@connector != 'telegram' OR json_extract(reply_to, '$.threadId') IS @thread)
         ))
         AND (status != 'done' OR (turn_outcome IN ('error','cap','budget','aborted') AND updated_at >= @since))
       ORDER BY created_at ASC`,
@@ -173,6 +175,7 @@ export function collectActivity(
       session: audience?.sessionId ?? null,
       connector: audience?.owner.connector ?? null,
       owner: audience?.owner.externalId ?? null,
+      thread: audience?.threadId ?? null,
     },
   );
   const questions = new Map<string, OpenQuestion>();

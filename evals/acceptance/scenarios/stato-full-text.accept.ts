@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
-import { TELEGRAM_MAX } from '../../../connectors/telegram/render.js';
+import { escapeHtml, TELEGRAM_MAX } from '../../../connectors/telegram/render.js';
 import { ApprovalStore } from '../../../core/approvals/store.js';
 import { seal } from '../../../core/rot/verify.js';
 import { OWNER_SESSION_KEY } from '../../../core/surface/types.js';
@@ -36,6 +36,29 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
   const telegram = await startFakeTelegram();
   try {
     const owner = { id: 424242 };
+    const threadId = 37;
+    const request = (id: number) => {
+      const update = privateMessage(owner, '/stato');
+      return {
+        ...update,
+        update_id: id,
+        message: {
+          ...(update.message as Record<string, unknown>),
+          message_id: id,
+          is_topic_message: true,
+          message_thread_id: threadId,
+        },
+      };
+    };
+    const processed = (id: number) =>
+      inst.db(
+        (db) =>
+          db
+            .prepare(
+              'SELECT 1 FROM telegram_updates WHERE update_id = ? AND processed_at IS NOT NULL',
+            )
+            .get(id) !== undefined,
+      );
     const token = await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only');
     expect(token.code, token.err).toBe(0);
     const enabled = await inst.muffin([
@@ -67,6 +90,7 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
         connector: 'cli' | 'telegram',
         externalId: string,
         text: string,
+        topic = threadId,
       ) =>
         turns.create(
           {
@@ -75,6 +99,7 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
             surface: connector,
             sessionId: OWNER_SESSION_KEY,
             model: 'fixture',
+            ...(connector === 'telegram' ? { replyTo: { chatId: owner.id, threadId: topic } } : {}),
             principal: { kind: 'owner', connector, externalId },
             inputText: 'INTERNAL-COMPOSED-CONTEXT',
             providerLease: {
@@ -91,6 +116,7 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
       create('status-resumable', 'telegram', String(owner.id), resumableText);
       db.prepare("UPDATE turns SET status = 'continuable' WHERE id = ?").run('status-resumable');
       create('status-old-owner', 'telegram', '424243', 'OLD-CHAT-TEXT');
+      create('other-topic', 'telegram', String(owner.id), 'OTHER-TOPIC-TEXT', threadId + 1);
       new ApprovalStore(db).ask(
         {
           turnId: 'status-telegram',
@@ -109,15 +135,13 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
     expect(terminal.out + terminal.err).toContain(cliText);
     expect(terminal.out + terminal.err).not.toMatch(/TG-START|INTERNAL-|OLD-CHAT-TEXT/);
 
-    telegram.deliver(privateMessage(owner, '/stato'));
+    telegram.deliver(request(91));
     const messages = () =>
       telegram
         .sent()
         .filter(({ method }) => method === 'sendMessage')
         .map(({ payload }) => String(payload.text ?? ''));
-    await until(() =>
-      ['RESUME-END', 'TG-END'].every((end) => messages().some((text) => text.includes(end))),
-    );
+    await until(() => processed(91));
     expect(messages().length).toBeGreaterThan(1);
     const reply = messages().map(decodeMessage).join('');
     const start = reply.indexOf('«TG-START ') + 1;
@@ -127,6 +151,75 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
     expect(reply).toContain('aspetto te');
     expect(reply).toContain(`in sfondo (continuable) — «${resumableText}»`);
     expect(reply).not.toMatch(/CLI-START|INTERNAL-|OLD-CHAT-TEXT/);
+    expect(telegram.documents()).toEqual([]);
+
+    // Place 250 spaces on either side of the old cut. Model TDLib edge trim
+    // independently on every chat message, after decoding its HTML.
+    const labelEnd = reply.indexOf('», da ', start);
+    const lead = 'DOC-START ';
+    const budget = TELEGRAM_MAX - escapeHtml(reply.slice(0, start) + lead).length - 250;
+    const lossy =
+      lead +
+      '&'.repeat(Math.floor(budget / 5)) +
+      'A'.repeat(budget % 5) +
+      ' '.repeat(500) +
+      `DOC-END 🙂 e\u0301 <testo> ${syntheticToken}\n  `;
+    const expected = reply.slice(0, start) + redactText(lossy) + reply.slice(labelEnd);
+    const updateDb = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+    try {
+      updateDb
+        .prepare('UPDATE turns SET messages = ? WHERE id = ?')
+        .run(
+          JSON.stringify([{ role: 'user', origin: 'owner', authoredText: lossy }]),
+          'status-telegram',
+        );
+    } finally {
+      updateDb.close();
+    }
+    const deliveries = (from: number) =>
+      telegram
+        .sent()
+        .slice(from)
+        .filter(({ method }) => method === 'sendMessage' || method === 'sendDocument');
+    const first = telegram.sent().length;
+    telegram.deliver(request(92));
+    await until(() => processed(92));
+    const [delivery, ...duplicates] = deliveries(first);
+    if (delivery?.method !== 'sendDocument') {
+      const normalized = deliveries(first)
+        .map(({ payload }) => decodeMessage(String(payload.text)).replace(/^[ \n]+|[ \n]+$/g, ''))
+        .join('');
+      expect(normalized.length, 'text length after modeled TDLib edge trimming').toBe(
+        expected.length,
+      );
+    }
+    expect(duplicates).toEqual([]);
+    expect(delivery?.method).toBe('sendDocument');
+    expect(delivery?.payload).toMatchObject({
+      chat_id: String(owner.id),
+      message_thread_id: String(threadId),
+      reply_parameters: JSON.stringify({ message_id: 92 }),
+      caption: 'Testo completo di /stato.',
+    });
+    const document = delivery?.files?.document;
+    expect(document?.filename).toBe('stato.txt');
+    expect(document?.body).toEqual(Buffer.from(expected, 'utf8'));
+    expect(expected).not.toMatch(/OTHER-TOPIC-TEXT|OLD-CHAT-TEXT|INTERNAL-|ghp_syntheticfixture/);
+
+    telegram.guasta('sendDocument', 400, 'fixture: upload rejected');
+    const rejected = telegram.sent().length;
+    telegram.deliver(request(93));
+    await until(() => processed(93));
+    expect(deliveries(rejected).map(({ method }) => method)).toEqual([
+      'sendDocument',
+      'sendMessage',
+    ]);
+    expect(deliveries(rejected)[1]?.payload).toMatchObject({
+      chat_id: owner.id,
+      message_thread_id: threadId,
+      reply_parameters: { message_id: 93 },
+      text: 'Invio del testo completo di /stato non confermato.',
+    });
     expect(inst.provider.main()).toHaveLength(0);
     await gateway.stop();
   } finally {

@@ -739,7 +739,7 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
 function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<ConnectorDeps['comandi']> {
-  return async (riga, sessionId, controlli, owner) => {
+  return async (riga, sessionId, controlli, owner, threadId) => {
     const esito = await eseguiComando(riga, {
       home,
       // Le leve sul turno vivo le tiene il connettore, che sa quale chat è
@@ -757,7 +757,11 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
       attivita: () => {
         const adesso = new Date();
         return formatActivity(
-          collectActivity(runtime.db, adesso, 'host', { sessionId, owner }),
+          collectActivity(runtime.db, adesso, 'host', {
+            sessionId,
+            owner,
+            ...(threadId === undefined ? {} : { threadId }),
+          }),
           adesso,
         );
       },

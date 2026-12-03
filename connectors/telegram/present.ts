@@ -69,11 +69,17 @@ export function presentationOf(markdown: string): Presentation {
   return presentationOfHtml(toTelegramHtml(markdown));
 }
 
-/** Literal text uses HTML escaping only. Each code point and its escape stay together. */
-export function presentationOfPlainText(text: string): Presentation {
+const TDLIB_NORMALIZED_CHARACTERS =
+  '\u030a\u0333\u033f\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e';
+
+/** Literal chat text, or null when Telegram's normalization could change it. */
+export function presentationOfPlainText(text: string): Presentation | null {
+  // TDLib cleans control characters even inside a message, then trims its edges.
   const fallback: string[] = [];
   let piece = '';
   for (const character of text) {
+    if ((character < ' ' && character !== '\n') || TDLIB_NORMALIZED_CHARACTERS.includes(character))
+      return null;
     const escaped = escapeHtml(character);
     if (piece.length + escaped.length > TELEGRAM_MAX) {
       fallback.push(piece);
@@ -82,7 +88,7 @@ export function presentationOfPlainText(text: string): Presentation {
     piece += escaped;
   }
   if (piece !== '') fallback.push(piece);
-  return { rich: null, fallback };
+  return fallback.some((chunk) => chunk.trim() !== chunk) ? null : { rich: null, fallback };
 }
 
 export type PresentTarget = {

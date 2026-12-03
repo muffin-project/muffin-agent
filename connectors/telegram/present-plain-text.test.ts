@@ -16,9 +16,9 @@ describe('literal command output', () => {
     }
   });
 
-  it('keeps spaces and line breaks at a chunk boundary', () => {
+  it('declines chat delivery when normalization would remove whitespace', () => {
     const first = `${'x'.repeat(TELEGRAM_MAX - 1)} `;
-    const second = '  \n\n**letterale**  ';
-    expect(presentationOfPlainText(first + second).fallback).toEqual([first, second]);
+    expect(presentationOfPlainText(first + '  \n\n**letterale**')).toBeNull();
+    expect(presentationOfPlainText('testo\tcon tab')).toBeNull();
   });
 });

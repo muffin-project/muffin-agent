@@ -83,6 +83,7 @@ import {
   formatoSticker,
   type MediaSpec,
   safeVaultName,
+  sendDocument,
 } from './media.js';
 import { telegramPort } from './surface.js';
 
@@ -3477,21 +3478,49 @@ export class TelegramConnector {
         delega,
       ),
       esegui: this.deps.comandi,
+      ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
       // Il dialetto resta qui. La politica di presentazione (rich-first, con
       // il ripiego legacy a pezzi sotto il limite) è di `present`: `/model
       // --list` supera i 4096 caratteri con una manciata di modelli, e la
       // citazione sta sul primo pezzo — è lì che si vede a quale messaggio si
       // sta rispondendo.
       rispondi: async (testo) => {
-        await present(
-          this.deps.api,
-          {
-            chatId: incoming.chatId,
-            ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
-            replyTo: incoming.messageId,
-          },
-          command === 'stato' ? presentationOfPlainText(testo) : presentationOf(testo),
-        );
+        const { chatId, fromId, threadId, messageId: replyTo } = incoming;
+        const target = { chatId, replyTo, ...(threadId === undefined ? {} : { threadId }) };
+        if (command !== 'stato') {
+          await present(this.deps.api, target, presentationOf(testo));
+          return;
+        }
+        const canAttempt = () => fromId === chatId && this.currentOwnerChat() === chatId;
+        if (!canAttempt()) return;
+        const presentation = presentationOfPlainText(testo);
+        if (presentation !== null) {
+          await present(this.deps.api, { ...target, canAttempt }, presentation);
+          return;
+        }
+        try {
+          await sendDocument(
+            this.deps.api,
+            chatId,
+            new Blob([testo], { type: 'text/plain;charset=utf-8' }),
+            {
+              ...target,
+              filename: 'stato.txt',
+              caption: 'Testo completo di /stato.',
+            },
+          );
+        } catch {
+          if (canAttempt()) {
+            await this.deps.api.sendMessage(
+              chatId,
+              'Invio del testo completo di /stato non confermato.',
+              {
+                ...target,
+                singleAttempt: true,
+              },
+            );
+          }
+        }
       },
     });
   }

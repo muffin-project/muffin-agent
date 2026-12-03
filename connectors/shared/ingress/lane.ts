@@ -242,6 +242,7 @@ export type EseguiComando = (
   sessionId: string,
   controlli: Controlli,
   owner: Extract<Principal, { kind: 'owner' }>,
+  threadId?: number,
 ) => Promise<Pick<EsitoComando, 'testo'> | null>;
 
 export type ControlCommandRequest = {
@@ -250,6 +251,7 @@ export type ControlCommandRequest = {
   readonly text: string;
   /** The conversation `/new` must archive — the same `sessionKey` the turn would use, resolved by the port. */
   readonly sessionId: string;
+  readonly threadId?: number;
   readonly controlli: Controlli;
   /** Absent where the installation wired no commands: the text goes on to the model, unchanged. */
   readonly esegui: EseguiComando | undefined;
@@ -271,7 +273,13 @@ export type ControlCommandRequest = {
 export async function tryControlCommand(req: ControlCommandRequest): Promise<boolean> {
   if (req.esegui === undefined || !sembraComando(req.text)) return false;
   if (req.principal.kind !== 'owner') return false;
-  const esito = await req.esegui(req.text, req.sessionId, req.controlli, req.principal);
+  const esito = await req.esegui(
+    req.text,
+    req.sessionId,
+    req.controlli,
+    req.principal,
+    req.threadId,
+  );
   if (esito === null) return false;
   await req.rispondi(esito.testo);
   return true;
