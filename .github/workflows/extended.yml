@@ -84,7 +84,7 @@ jobs:
       - id: suite
         name: suite intera (con classificazione dei fallimenti)
         env:
-          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze'
+          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze,socket-temp-root'
           LANE: linux-node-${{ matrix.node }}
           OUT: ${{ runner.temp }}/ledger
         run: bash scripts/ci/run-with-ledger.sh "$LANE" "$OUT"
@@ -121,7 +121,7 @@ jobs:
       # runner cannot provide them the run fails loudly instead of skipping.
       - name: suite intera (con classificazione dei fallimenti)
         env:
-          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,plutil'
+          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,plutil,socket-temp-root'
           LANE: macos-unit
           OUT: ${{ runner.temp }}/ledger-unit
         run: bash scripts/ci/run-with-ledger.sh "$LANE" "$OUT"

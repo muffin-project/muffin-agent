@@ -28,7 +28,8 @@
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { platform, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { assertTrustedSocketTempRoot, socketPathFor } from '../core/gateway/control-socket.js';
 import { planUnit, systemdDiagnosticsForUnit } from '../core/gateway/unit.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
@@ -145,6 +146,27 @@ function probePlutil(): Probe {
   return { ok: true, reason: 'plutil disponibile' };
 }
 
+/**
+ * Check only the filesystem prerequisite for the long-path socket test.
+ * The test itself still binds, verifies permissions and reads via the pointer.
+ */
+function probeSocketTempRoot(): Probe {
+  const uid = process.getuid?.();
+  if (uid === undefined) return { ok: false, reason: 'il fallback richiede un UID POSIX' };
+
+  try {
+    const { path } = socketPathFor(`/muffin-test/${'x'.repeat(100)}`);
+    const root = dirname(dirname(path));
+    assertTrustedSocketTempRoot(root, uid);
+    return { ok: true, reason: 'radice temporanea del socket e antenati conformi' };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `fallback socket non disponibile: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+}
+
 export async function probeAll(): Promise<Record<CapabilityName, Probe>> {
   const sandbox = await probeSandbox();
   return {
@@ -152,5 +174,6 @@ export async function probeAll(): Promise<Record<CapabilityName, Probe>> {
     'shell-boundary': await probeShellBoundary(sandbox),
     'systemd-analyze': probeSystemdAnalyze(),
     plutil: probePlutil(),
+    'socket-temp-root': probeSocketTempRoot(),
   };
 }

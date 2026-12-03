@@ -20,6 +20,7 @@ const probes = (over: Partial<Probes> = {}): Probes => ({
   'shell-boundary': { ok: false, reason: 'richiede sandbox — fixture' },
   'systemd-analyze': { ok: true, reason: 'systemd-analyze verify funziona su questo host' },
   plutil: { ok: false, reason: 'plutil esiste solo su macOS (qui: linux)' },
+  'socket-temp-root': { ok: false, reason: 'proprietario non conforme — fixture' },
   ...over,
 });
 
@@ -69,6 +70,25 @@ describe('registro delle capacità: decisione', () => {
       new Set(),
     );
     expect(missingRequired).toEqual(['sandbox']);
+  });
+
+  it('reports the socket prerequisite locally and rejects its absence when required', () => {
+    const name = 'socket-temp-root';
+    const local = decide(probes(), new Set(), new Set());
+    expect(withReason('pointer', local.report[name])).toContain(
+      'saltato: proprietario non conforme',
+    );
+
+    const required = new Set<CapabilityName>([name]);
+    expect(decide(probes(), required, new Set()).missingRequired).toEqual([name]);
+    const native = decide(
+      probes({ [name]: { ok: true, reason: 'trusted root' } }),
+      required,
+      new Set(),
+    );
+    expect(native.missingRequired).toEqual([]);
+    expect(native.report[name].ok).toBe(true);
+    expect(withReason('pointer', native.report[name])).toBe('pointer [richiede socket-temp-root]');
   });
 
   it('forzata: i test girano, il motivo vero resta scritto e la richiesta non scatta', () => {
@@ -160,7 +180,7 @@ describe('conteggio dei test marcati dal report JSON', () => {
   it('un etichetta con un nome sconosciuto è un refuso da segnalare', () => {
     const s = tallyMarked([t('a [richiede sandbx] uno', 'passed')]);
     expect(judgeMarked(s, new Set(), {})).toEqual([
-      'etichetta sconosciuta [richiede sandbx]: note sandbox, shell-boundary, systemd-analyze, plutil',
+      'etichetta sconosciuta [richiede sandbx]: note sandbox, shell-boundary, systemd-analyze, plutil, socket-temp-root',
     ]);
   });
 });

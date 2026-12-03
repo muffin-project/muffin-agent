@@ -204,7 +204,7 @@ jobs:
       # resta la suite intera; la partizione è una proprietà della CI.
       - name: suite
         env:
-          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze'
+          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze,socket-temp-root'
         run: npx vitest run --reporter=dot --reporter=github-actions --reporter=json --outputFile.json=${{ runner.temp }}/suite.json --exclude 'docs/collegamenti*.test.ts' --exclude '**/.claude/**/*.test.ts'
 
       # La seconda cintura. Il globalSetup ferma la run se una capacità
@@ -215,7 +215,7 @@ jobs:
       # sparito senza dirlo diventano rossi qui, non un conteggio da leggere.
       - name: test marcati per capacità (nessun salto delle capacità richieste, minimi rispettati)
         env:
-          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze'
+          MUFFIN_REQUIRE_CAPABILITIES: 'sandbox,shell-boundary,systemd-analyze,socket-temp-root'
         run: npx tsx scripts/test-capability-report.ts --ci "${{ runner.temp }}/suite.json"
 
       # Mutation proof for the AppArmor hook rules: remove the shared
