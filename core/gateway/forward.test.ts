@@ -404,3 +404,24 @@ describe('forward — il canale non conia turni da token che sono percorsi (#638
     },
   );
 });
+
+it('does not fall back to an ordinary run when an older gateway declines project selection', async () => {
+  const h = home();
+  const verbs: string[] = [];
+  aperti.push(
+    await serveControlSocket(h, (verb) => {
+      verbs.push(verb);
+      return null;
+    }),
+  );
+  await expect(
+    runViaGateway(
+      h,
+      { text: 'fixture text', sessionId: 'owner', project: 'fixture' },
+      {
+        approve: async () => 'unavailable',
+      },
+    ),
+  ).rejects.toThrow('il gateway non supporta --project');
+  expect(verbs).toEqual(['run-project']);
+});

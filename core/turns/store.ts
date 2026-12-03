@@ -4,6 +4,7 @@ import { UPDATE_SUMMARY_SURFACE } from '../gateway/software-update.js';
 import { heldBy, type Liveness } from '../lock/durable.js';
 import { holderLiveness, mintHolderId } from '../lock/incarnation.js';
 import type { Principal, TrustTier } from '../policy/types.js';
+import { type ProjectSelection, ProjectSelectionSchema } from '../projects/registry.js';
 import { redactText } from '../tracing/redact.js';
 import {
   type ActivityAllowance,
@@ -398,6 +399,7 @@ export type TurnRecord = {
   sessionId: string;
   /** Canonical semantic text of the ingress; null only for legacy/non-text rows. */
   inputText: string | null;
+  projectSelection?: ProjectSelection;
   /**
    * State owned by the provider execution lease. The semantic turn record
    * carries identity, authority and lifecycle; the provider payload is kept
@@ -634,6 +636,7 @@ type NewTurnFields = {
   sessionId: string;
   /** Provider-independent ingress text, stored with the turn before projections run. */
   inputText?: string | undefined;
+  projectSelection?: ProjectSelection | undefined;
   taint: TrustTier;
   counters: TurnCounters;
   replyTo?: Record<string, unknown> | undefined;
@@ -707,6 +710,7 @@ type Row = {
   surface: string;
   session_id: string;
   input_text: string | null;
+  project_selection?: string | null;
   model: string;
   messages: string;
   taint: number;
@@ -745,6 +749,9 @@ function toRecord(row: Row): TurnRecord {
     surface: row.surface,
     sessionId: row.session_id,
     inputText: row.input_text ?? null,
+    ...(row.project_selection == null
+      ? {}
+      : { projectSelection: ProjectSelectionSchema.parse(JSON.parse(row.project_selection)) }),
     providerLease: { model: row.model, checkpoint: JSON.parse(row.messages) as unknown },
     taint: row.taint as TrustTier,
     counters,
@@ -973,9 +980,9 @@ export class TurnStore {
       options.readOnly === true
         ? null
         : db.prepare(
-            `INSERT INTO turns (id, principal, tenant, surface, session_id, input_text, model, messages, taint, counters,
+            `INSERT INTO turns (id, principal, tenant, surface, session_id, input_text, project_selection, model, messages, taint, counters,
                           reply_to, job_id, status, claimed_by, claimed_at, claim_token, delivery, created_at, updated_at)
-       VALUES (@id, @principal, @tenant, @surface, @sessionId, @inputText, @model, @messages, @taint, @counters,
+       VALUES (@id, @principal, @tenant, @surface, @sessionId, @inputText, @projectSelection, @model, @messages, @taint, @counters,
                @replyTo, @jobId, @status, @pid, @claimedAt, @claimToken, @delivery, @now, @now)`,
           );
     this.getStmt = db.prepare(`SELECT * FROM turns WHERE id = ?`);
@@ -1392,6 +1399,8 @@ export class TurnStore {
         surface: spec.surface,
         sessionId: spec.sessionId,
         inputText: spec.inputText == null ? null : redactText(spec.inputText),
+        projectSelection:
+          spec.projectSelection === undefined ? null : JSON.stringify(spec.projectSelection),
         model: providerLease.model,
         messages: serializzaCheckpoint(providerLease.checkpoint),
         taint: spec.taint,
