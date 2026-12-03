@@ -30,6 +30,7 @@ export const TURN_TABLE_SCHEMA = `CREATE TABLE IF NOT EXISTS turns (
   -- session (PR #707). Durable on purpose: the in-RAM map it replaced lost the
   -- mapping on every gateway restart.
   continuation_candidates TEXT,
+  project_selection TEXT,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL
 )`;

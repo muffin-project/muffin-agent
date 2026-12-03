@@ -12,6 +12,7 @@ import type {
   TenantId,
   TrustTier,
 } from '../../core/policy/types.js';
+import type { ProjectSelection } from '../../core/projects/registry.js';
 import type { Delega } from '../../core/runtime/delega.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
@@ -571,6 +572,7 @@ export type RegisteredTool = {
 };
 
 export type LoopDeps = {
+  resolveProjectSelection?: (id: string) => ProjectSelection | undefined;
   /** Telegram gateway's journaled progress delivery, addressed by the canonical turn. */
   sendWorkMessage?:
     | ((
@@ -823,6 +825,7 @@ export type LoopDeps = {
 };
 
 export type TurnInput = {
+  projectSelection?: ProjectSelection | undefined;
   principal: Principal;
   tenant: TenantId;
   surface: string;
@@ -1197,7 +1200,7 @@ export const MAX_RESUMES = 3;
 /** Why a resume could not happen. Never a throw: the caller has to be able to say so. */
 export type ResumeRefusal = {
   turnId: string;
-  why: 'not_found' | 'claimed' | 'model_changed' | 'exhausted' | 'finished' | 'continuable';
+  why: 'not_found' | 'claimed' | 'model_changed' | 'exhausted' | 'finished' | 'continuable' | 'project_unavailable';
   detail: string;
 };
 

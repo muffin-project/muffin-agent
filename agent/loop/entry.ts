@@ -70,6 +70,7 @@ import {
  * step, and `counters.contextBuilt` is how it knows it has not yet.
  */
 export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
+  requireCurrentTerminalProject(deps, input);
   deps.prepareTurn?.();
   const id = input.id ?? randomBytes(16).toString('hex');
   deps.turns.enqueue({
@@ -79,6 +80,7 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
     surface: input.surface,
     sessionId: input.session.id,
     inputText: input.text,
+    ...(input.projectSelection === undefined ? {} : { projectSelection: input.projectSelection }),
     providerLease: {
       model: deps.model,
       checkpoint: [
@@ -101,7 +103,8 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
 /** The counters of a turn that has not started. */
 function freshCounters(deps: LoopDeps, input: TurnInput): TurnCounters {
   return {
-    ...(input.principal.kind === 'owner' &&
+    ...(input.projectSelection === undefined &&
+    input.principal.kind === 'owner' &&
     (input.inputOrigin ?? 'owner') === 'owner' &&
     deps.profile.activity !== undefined
       ? { activityAllowance: newActivityAllowance(deps.profile.activity) }
@@ -120,6 +123,31 @@ function freshCounters(deps: LoopDeps, input: TurnInput): TurnCounters {
   };
 }
 
+function projectSelectionIsCurrent(
+  deps: LoopDeps,
+  selection: TurnRecord['projectSelection'],
+): boolean {
+  if (selection === undefined) return true;
+  const current = deps.resolveProjectSelection?.(selection.id);
+  return current?.path === selection.path && current.version === selection.version;
+}
+
+function requireCurrentTerminalProject(deps: LoopDeps, input: TurnInput): void {
+  if (input.projectSelection === undefined) return;
+  if (
+    input.principal.kind !== 'owner' ||
+    input.principal.connector !== 'cli' ||
+    input.tenant !== 'host' ||
+    input.surface !== 'cli' ||
+    !projectSelectionIsCurrent(deps, input.projectSelection)
+  ) {
+    throw new Error(PROJECT_UNAVAILABLE);
+  }
+}
+
+const PROJECT_UNAVAILABLE =
+  'Il progetto scelto non è più disponibile. Apri un nuovo lavoro con un grant attivo.';
+
 /** Freeze model-facing runtime facts with the provider/model/profile snapshot. */
 function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
   const profile = { ...deps.profile };
@@ -131,6 +159,7 @@ function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
 }
 
 export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult> {
+  requireCurrentTerminalProject(deps, input);
   deps.prepareTurn?.();
   // Provider/model/profile are one per-turn snapshot. Runtime refreshes may
   // replace them for the next turn, but never move a retry or later round.
@@ -181,6 +210,7 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
     surface: input.surface,
     sessionId: input.session.id,
     inputText: input.text,
+    ...(input.projectSelection === undefined ? {} : { projectSelection: input.projectSelection }),
     // Pinned here and never re-derived: a resume onto a different model sends
     // back thinking signatures it cannot read, and ADR-0037 records that this
     // fails silently rather than loudly.
@@ -526,6 +556,13 @@ export async function resumeTurn(
    * click differito è un esito del turno come gli altri, e prima usciva di
    * qui senza lasciare traccia nel trace.
    */
+  if (!projectSelectionIsCurrent(deps, record.projectSelection)) {
+    const detail = PROJECT_UNAVAILABLE + codaMaiVista(record);
+    closeRow(deps, span, record, 'error', detail);
+    span.end({ status: 'error', error: 'project_unavailable' });
+    return { turnId, why: 'project_unavailable', detail };
+  }
+
   const aperta = deps.approvals?.open(record.id) ?? null;
   const decisioneDaConsumare = deps.approvals?.decidedUnconsumed(record.id) ?? false;
   const barriera = decodeWaitFor(existing.waitFor);
@@ -636,7 +673,7 @@ export async function resumeTurn(
  */
 export type ContinuationRefusal = {
   turnId: string;
-  why: 'not_found' | 'not_continuable' | 'claimed' | 'model_changed' | 'unstarted' | 'dead_route';
+  why: 'not_found' | 'not_continuable' | 'claimed' | 'model_changed' | 'unstarted' | 'dead_route' | 'project_unavailable';
   detail: string;
 };
 
@@ -709,6 +746,8 @@ export async function continueTurn(
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
   }
+  if (!projectSelectionIsCurrent(deps, existing.projectSelection))
+    return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
   if (existing.status !== 'continuable') {
     return {
       turnId,
@@ -787,7 +826,8 @@ export async function continueTurn(
       newLeaseStartedAt: now().toISOString(),
       ...(opts.automatic === true
         ? { automatic: true }
-        : existing.principal.kind === 'owner' && deps.profile.activity !== undefined
+        : existing.projectSelection === undefined &&
+          existing.principal.kind === 'owner' && deps.profile.activity !== undefined
           ? { activityExtension: deps.profile.activity }
           : {}),
     },
@@ -959,6 +999,8 @@ async function drive(
    */
   const residue = (): string[] => [...recupero.splice(0), ...(options.steer?.() ?? [])];
 
+  // A project selector is a label for this Work, never a tool or filesystem grant.
+  if (record.projectSelection !== undefined) deps = { ...deps, tools: [] };
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);

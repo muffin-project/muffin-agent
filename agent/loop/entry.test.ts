@@ -979,3 +979,22 @@ describe('#762 — il referto di risveglio dice il vero', () => {
     expect(span).toBeDefined();
   });
 });
+
+it('closes queued project Work when its grant is gone so the next tick can reach other work', async () => {
+  const w = world([answer('must not be called')]);
+  let grant: import('../../core/projects/registry.js').ProjectSelection | undefined = {
+    id: 'fixture', path: '/fixture', version: 'fixture-version',
+  };
+  w.deps.resolveProjectSelection = () => grant;
+  const input = {
+    principal: owner, tenant: 'host', surface: 'cli',
+    session: w.sessions.open('project-queue'), text: 'fixture',
+  };
+  const id = barrel.enqueueTurn(w.deps, { ...input, projectSelection: grant });
+  const next = barrel.enqueueTurn(w.deps, { ...input, id: 'next-work' });
+  grant = undefined;
+  expect(await barrel.resumeTurn(w.deps, id)).toMatchObject({ why: 'project_unavailable' });
+  expect(w.turns.get(id)).toMatchObject({ status: 'done', outcome: 'error' });
+  expect(w.turns.due(NOW(), 1).map(({ id }) => id)).toEqual([next]);
+  expect((w.deps.provider as Scripted).seen).toEqual([]);
+});

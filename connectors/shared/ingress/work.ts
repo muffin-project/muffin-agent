@@ -277,8 +277,10 @@ async function runAgentWork(
       });
       // Lost the grant race after the re-check (narrow, but real under two
       // overlapping drains): same road as above — defer, never recompute.
-      if ('why' in continued && continued.why !== 'dead_route')
-        throw new ContinuationGone(req.workId);
+      if (
+        'why' in continued && continued.why !== 'dead_route' &&
+        continued.why !== 'project_unavailable'
+      ) throw new ContinuationGone(req.workId);
       if ('why' in continued) {
         // The loop refused a fourth doomed lease on a route that has not
         // answered three times with no new work. That refusal IS the answer
@@ -291,7 +293,7 @@ async function runAgentWork(
           traceId: target,
           turnId: target,
           stopped: 'continuable' as const,
-          reason: 'dead_route',
+          reason: continued.why,
           taint: row.taint,
           usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
         };

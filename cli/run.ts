@@ -18,6 +18,7 @@ import { describeAbort } from './abort.js';
 
 export type RunOptions = {
   goal: string;
+  project?: string;
   json?: boolean;
   sessionId?: string;
   timeoutSeconds?: number;
@@ -31,40 +32,43 @@ export type RunExit = 0 | 1 | 3 | 4 | 5 | 6 | 7;
 
 export async function runHeadless(options: RunOptions): Promise<RunExit> {
   const home = options.home ?? paths().home;
-  let runtime;
+  let runtime: ReturnType<typeof buildRuntime> | undefined;
   try {
-    runtime = buildRuntime(home);
+    if (options.project === undefined) runtime = buildRuntime(home);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
 
-  if (runtime.safeMode) {
-    process.stderr.write(
-      `! safe mode: root of trust diverged (${runtime.safeMode.reason}: ${runtime.safeMode.diverged.join(', ')})\n` +
-        `  capabilities above low risk are denied — \`muffin rot verify\` for detail\n`,
-    );
-  }
+  if (runtime !== undefined) {
+    if (runtime.safeMode) {
+      process.stderr.write(
+        `! safe mode: root of trust diverged (${runtime.safeMode.reason}: ${runtime.safeMode.diverged.join(', ')})\n` +
+          `  capabilities above low risk are denied — \`muffin rot verify\` for detail\n`,
+      );
+    }
 
-  for (const line of runtime.bootLines) process.stderr.write(`${line}\n`);
-  // Same MCP surface as the REPL: headless work has the same hands, and a
-  // suspended server is reported on stderr where the script's operator looks.
-  try {
-    for (const line of await attachMcp(runtime, home)) process.stderr.write(`${line}\n`);
-  } catch (error) {
-    process.stderr.write(`mcp: ${error instanceof Error ? error.message : String(error)}\n`);
+    for (const line of runtime.bootLines) process.stderr.write(`${line}\n`);
+    // Same MCP surface as the REPL: headless work has the same hands, and a
+    // suspended server is reported on stderr where the script's operator looks.
+    try {
+      for (const line of await attachMcp(runtime, home)) process.stderr.write(`${line}\n`);
+    } catch (error) {
+      process.stderr.write(`mcp: ${error instanceof Error ? error.message : String(error)}\n`);
+    }
+    // `bootLines` above was rendered before `attachMcp` registered anything —
+    // `recomputeExposure` redoes the `maxToolsExposed` cut against what is
+    // actually registered now, so an MCP tool that tips a small profile over
+    // the line is named here instead of staying invisible until a turn hits it.
+    for (const line of runtime.recomputeExposure()) process.stderr.write(`! ${line}\n`);
   }
-  // `bootLines` above was rendered before `attachMcp` registered anything —
-  // `recomputeExposure` redoes the `maxToolsExposed` cut against what is
-  // actually registered now, so an MCP tool that tips a small profile over
-  // the line is named here instead of staying invisible until a turn hits it.
-  for (const line of runtime.recomputeExposure()) process.stderr.write(`! ${line}\n`);
 
   // A headless turn gets its own thread unless asked to continue one: a script
   // run in a loop should not silently accumulate a conversation.
-  const session = runtime.deps.sessions.open(
-    options.sessionId ?? `run-${new Date().toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`,
-  );
+  const sessionId =
+    options.sessionId ?? `run-${new Date().toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`;
+
+  const session = runtime?.deps.sessions.open(sessionId);
 
   // Le immagini si caricano **prima** di aprire qualunque cosa verso il
   // provider: un percorso sbagliato deve costare un messaggio, non un turno
@@ -76,7 +80,7 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     const caricata = loadImage(percorso);
     if (!caricata.ok) {
       process.stderr.write(`immagine non usabile (${percorso}): ${caricata.why}\n`);
-      runtime.close();
+      runtime?.close();
       return 1;
     }
     images.push(caricata.block);
@@ -93,17 +97,17 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
   // nessuno esegue qui: fail closed con il rimedio (solo l'hatch di test
   // MUFFIN_EXEC_LOCAL=1 ripristina l'esecuzione locale). Un conflitto non
   // esegue affatto.
-  const proprietario = await resolveExecutionOwner(home, runtime.db);
+  const proprietario = await resolveExecutionOwner(home, runtime?.db);
   if (proprietario.kind === 'conflict') {
     process.stderr.write(`non eseguo: ${proprietario.reason}\n→ ${proprietario.remedy}\n`);
     if (timeout) clearTimeout(timeout);
-    runtime.close();
+    runtime?.close();
     return 1;
   }
-  if (proprietario.kind === 'local' && !localExecAllowed()) {
+  if (proprietario.kind === 'local' && (options.project !== undefined || !localExecAllowed())) {
     process.stderr.write(`non eseguo: ${NO_GATEWAY_REMEDY}\n`);
     if (timeout) clearTimeout(timeout);
-    runtime.close();
+    runtime?.close();
     return 1;
   }
   if (proprietario.kind === 'gateway') {
@@ -116,34 +120,40 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
 
   let result: TurnResult;
   try {
-    result =
-      proprietario.kind === 'gateway'
-        ? await runViaGateway(
-            home,
-            {
-              id: mintExecutionId(),
-              text: options.goal,
-              sessionId: session.id,
-              ...(images.length > 0 ? { images } : {}),
-            },
-            {
-              onFile: (file) => process.stderr.write(`[allegato pronto: ${file.absolutePath}]\n`),
-              // Headless non ha un canale per chiedere: come in locale (dove
-              // `deps.approve` è assente), un `ask` ferma il turno con exit 3
-              // invece di inventare un consenso.
-              approve: async () => 'unavailable',
-              signal: controller.signal,
-            },
-          )
-        : await runTurn(runtime.deps, {
-            principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
-            tenant: 'host',
-            surface: 'cli',
-            session,
-            text: options.goal,
-            ...(images.length > 0 ? { images } : {}),
-            signal: controller.signal,
-          });
+    if (proprietario.kind === 'gateway') {
+      result = await runViaGateway(
+        home,
+        {
+          id: mintExecutionId(),
+          ...(options.project === undefined ? {} : { project: options.project }),
+          text: options.goal,
+          sessionId,
+          ...(images.length > 0 ? { images } : {}),
+        },
+        {
+          onProject: ({ id, path }) =>
+            process.stderr.write(`progetto selezionato: ${id} (${JSON.stringify(path)}) — turno senza strumenti\n`),
+          onFile: (file) => process.stderr.write(`[allegato pronto: ${file.absolutePath}]\n`),
+          // Headless non ha un canale per chiedere: come in locale (dove
+          // `deps.approve` è assente), un `ask` ferma il turno con exit 3
+          // invece di inventare un consenso.
+          approve: async () => 'unavailable',
+          signal: controller.signal,
+        },
+      );
+    } else if (runtime !== undefined && session !== undefined) {
+      result = await runTurn(runtime.deps, {
+        principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: options.goal,
+        ...(images.length > 0 ? { images } : {}),
+        signal: controller.signal,
+      });
+    } else {
+      throw new Error(NO_GATEWAY_REMEDY);
+    }
   } catch (error) {
     if (error instanceof UnknownOutcomeError) {
       process.stderr.write(
@@ -156,11 +166,11 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     return 1;
   } finally {
     if (timeout) clearTimeout(timeout);
-    runtime.close();
+    runtime?.close();
   }
 
   if (options.json) {
-    process.stdout.write(`${JSON.stringify({ ...result, session: session.id }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...result, session: sessionId }, null, 2)}\n`);
   } else {
     process.stdout.write(`${result.text}\n`);
   }
@@ -171,7 +181,7 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
       // The write line is what stops the first turn reading as "cache broken":
       // it pays to fill the cache the next turn reads from.
       `${result.usage.cacheWriteTokens > 0 ? ` · ${result.usage.cacheWriteTokens} scritti in cache` : ''}` +
-      ` · sessione ${session.id} · trace ${result.traceId.slice(0, 12)}\n`,
+      ` · sessione ${sessionId} · trace ${result.traceId.slice(0, 12)}\n`,
   );
 
   switch (result.stopped) {

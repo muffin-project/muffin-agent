@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   existsSync,
@@ -49,6 +50,13 @@ const ProjectSchema = z
 const FileSchema = z
   .object({ schemaVersion: z.literal(1), projects: z.array(ProjectSchema) })
   .strict();
+
+export const ProjectSelectionSchema = z.object({
+  id: z.string(),
+  path: z.string(),
+  version: z.string(),
+}).strict();
+export type ProjectSelection = z.infer<typeof ProjectSelectionSchema>;
 
 export type Project = z.infer<typeof ProjectSchema>;
 export type ProjectInput = {
@@ -125,7 +133,7 @@ export class ProjectRegistry {
     let key: string;
     try {
       const st = statSync(this.file);
-      key = `${st.mtimeMs}:${st.size}`;
+      key = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
     } catch {
       return [];
     }
@@ -161,6 +169,22 @@ export class ProjectRegistry {
       out.push({ path: p.path, access: p.access, id: p.id });
     }
     return out;
+  }
+
+  /** The explicit CLI selector is a grant ID. The caller supplies no path or permissions. */
+  select(id: string): ProjectSelection | undefined {
+    const grant = this.active().find((project) => project.id === id);
+    if (grant === undefined || !this.scopeRoots().some((root) => root.id === id && root.path === grant.path)) return undefined;
+    try {
+      const stat = statSync(grant.path, { bigint: true });
+      if (!stat.isDirectory() || realishPath(grant.path) !== grant.path) return undefined;
+      const version = createHash('sha256')
+        .update(JSON.stringify([grant, stat.dev.toString(), stat.ino.toString()]))
+        .digest('hex');
+      return { id, path: grant.path, version };
+    } catch {
+      return undefined;
+    }
   }
 
   /** Cartelle da non leggere mai attraverso un grant: la casa di Muffin. */
@@ -217,7 +241,10 @@ export class ProjectRegistry {
 
     const existing = this.all();
     const vivo = existing.find((p) => p.revokedAt === undefined && p.path === path);
-    const now = new Date().toISOString();
+    const previous = vivo === undefined ? Number.NaN : Date.parse(vivo.grantedAt);
+    // An explicit replacement gets a new revision even in the same millisecond.
+    const now = new Date(Number.isFinite(previous) ? Math.max(Date.now(), previous + 1) : Date.now())
+      .toISOString();
     const base = slug(input.name ?? (isHome ? 'home' : basename(path)));
     let id = base;
     for (let n = 2; existing.some((p) => p.id === id); n++) id = `${base}-${n}`;
