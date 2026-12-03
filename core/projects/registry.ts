@@ -31,10 +31,15 @@ import { isSameOrNestedPath, realishPath } from '../config/workspace.js';
  */
 
 export const PROJECTS_FILE = 'projects.json';
+const PROJECT_ID_MAX_LENGTH = 41;
+export const ProjectIdSchema = z
+  .string()
+  .max(PROJECT_ID_MAX_LENGTH)
+  .regex(/^[a-z0-9][a-z0-9-]*$/);
 
 const ProjectSchema = z
   .object({
-    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/),
+    id: ProjectIdSchema,
     /** Cartella reale (symlink risolti) al momento della concessione. */
     path: z.string().min(1),
     access: z.enum(['read', 'write']),
@@ -53,7 +58,7 @@ const FileSchema = z
 
 export const ProjectSelectionSchema = z
   .object({
-    id: z.string(),
+    id: ProjectIdSchema,
     path: z.string(),
     version: z.string(),
   })
@@ -186,7 +191,7 @@ export class ProjectRegistry {
     return out;
   }
 
-  /** The explicit CLI selector is a grant ID. The caller supplies no path or permissions. */
+  /** An explicit selector is a grant ID. The caller supplies no path or permissions. */
   select(id: string): ProjectSelection | undefined {
     const grant = this.active().find((project) => project.id === id);
     if (
@@ -267,7 +272,10 @@ export class ProjectRegistry {
     ).toISOString();
     const base = slug(input.name ?? (isHome ? 'home' : basename(path)));
     let id = base;
-    for (let n = 2; existing.some((p) => p.id === id); n++) id = `${base}-${n}`;
+    for (let n = 2; existing.some((p) => p.id === id); n++) {
+      const suffix = `-${n}`;
+      id = `${base.slice(0, PROJECT_ID_MAX_LENGTH - suffix.length)}${suffix}`;
+    }
     const project: Project = {
       id: vivo?.id ?? id,
       path,

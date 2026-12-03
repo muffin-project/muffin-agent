@@ -1,13 +1,18 @@
 import type { TurnDelta, TurnEvent, TurnResult } from '../../../agent/loop.js';
 import { CONTINUATION_TTL_MS, ContinuationGone } from '../../../agent/loop.js';
-import { PROJECT_UNAVAILABLE, type ProjectSelection, ProjectUnavailableError } from '../../../core/projects/registry.js';
-import type { TurnRecord } from '../../../core/turns/store.js';
+import {
+  PROJECT_UNAVAILABLE,
+  ProjectIdSchema,
+  type ProjectSelection,
+  ProjectUnavailableError,
+} from '../../../core/projects/registry.js';
 import { identify, type SurfaceIdentity } from '../../../core/surface/types.js';
+import type { TurnRecord } from '../../../core/turns/store.js';
 import { composeTurnText } from './compose.js';
 import type { Arrival } from './ingest.js';
 import type { LaneState, QueueNotices } from './lane.js';
-import { runWork, type WorkDeps } from './work.js';
 import { contentTierOf, type InboundEvent, type IngressPart, type IngressPort } from './types.js';
+import { runWork, type WorkDeps } from './work.js';
 
 /**
  * Slice 14 of the ingress decomposition
@@ -89,14 +94,22 @@ export type IngressOutcome =
   | { readonly kind: 'ignored'; readonly stage: 'gate'; readonly remembered: boolean }
   | { readonly kind: 'commanded' }
   | { readonly kind: 'queued'; readonly why: 'paused' }
-  | { readonly kind: 'answered'; readonly workId: string; readonly delivery: 'sent' | 'possibly_sent' }
+  | {
+      readonly kind: 'answered';
+      readonly workId: string;
+      readonly delivery: 'sent' | 'possibly_sent';
+    }
   | { readonly kind: 'suspended'; readonly workId: string }
   | {
       readonly kind: 'recovered';
       readonly workId: string;
       readonly delivery: 'sent' | 'possibly_sent' | 'undeliverable' | 'already';
     }
-  | { readonly kind: 'deferred'; readonly workId: string | undefined; readonly why: DeferralReason };
+  | {
+      readonly kind: 'deferred';
+      readonly workId: string | undefined;
+      readonly why: DeferralReason;
+    };
 
 /** Why an event was handed back rather than finished. `bind-lost` is the one the caller turns into a `recover`. */
 export type DeferralReason = 'bind-lost' | 'still-running' | 'delivery-deferred';
@@ -150,6 +163,8 @@ export type IngressHooks = {
   readonly notices: QueueNotices;
   /** How this port says one sentence back, unprompted. Rendering and splitting stay in the port: they are dialect. */
   readonly say: (ctx: Ingressing, text: string) => Promise<void>;
+  /** Reply to a project request under its incoming event's delivery identity. */
+  readonly replyToProjectRequest?: ((text: string) => Promise<void>) | undefined;
   /** Downloads and indexes this event's attachment, when it has one. `null` for an event with nothing attached. */
   readonly ingest?: ((ctx: Ingressing) => Promise<Arrival | null>) | undefined;
   /** Mints and commits the durable work identity — the port's own `bind`. */
@@ -164,9 +179,16 @@ export type IngressHooks = {
   readonly wake?: (() => void) | undefined;
   readonly openLive: (ctx: Ingressing) => Promise<LiveWork>;
   /** The port's write-ahead delivery plan (§2.4), never `SurfaceRegistry.deliver`. */
-  readonly deliver: (ctx: Ingressing, workId: string, text: string) => Promise<'sent' | 'possibly_sent' | 'deferred'>;
+  readonly deliver: (
+    ctx: Ingressing,
+    workId: string,
+    text: string,
+  ) => Promise<'sent' | 'possibly_sent' | 'deferred'>;
   /** Bookkeeping on the turn row. Not allowed to fail the delivery — the port already wraps it. */
-  readonly recordDelivery: (workId: string, delivery: 'sent' | 'possibly_sent' | 'undeliverable' | `failed:${string}`) => void;
+  readonly recordDelivery: (
+    workId: string,
+    delivery: 'sent' | 'possibly_sent' | 'undeliverable' | `failed:${string}`,
+  ) => void;
   /** Settle this event's fire, then mark it processed — always in that order (§4 invariant 3). */
   readonly finish: (ctx: Ingressing) => void;
   /** Settle alone, for the path that records the delivery between the two writes. */
@@ -208,7 +230,11 @@ export type Ingressing = {
  * so a port could satisfy it by calling it. Nothing outside this module can
  * make these visits happen.
  */
-export type IngressVisit = { readonly portId: string; readonly eventId: string; readonly stage: IngressStage };
+export type IngressVisit = {
+  readonly portId: string;
+  readonly eventId: string;
+  readonly stage: IngressStage;
+};
 
 export type IngressWitness = (visit: IngressVisit) => void;
 
@@ -244,7 +270,11 @@ type StageOutcome = IngressOutcome | undefined;
  * The loop is the point: `INGRESS_STAGES` is read, not restated, so what the
  * parity test asserts about the array is a fact about production.
  */
-export async function receive(port: IngressPort, event: InboundEvent, hooks: IngressHooks): Promise<IngressOutcome> {
+export async function receive(
+  port: IngressPort,
+  event: InboundEvent,
+  hooks: IngressHooks,
+): Promise<IngressOutcome> {
   const ctx: Ingressing = {
     port,
     event,
@@ -267,7 +297,11 @@ export async function receive(port: IngressPort, event: InboundEvent, hooks: Ing
  * already had their say — so it re-enters at `compose`, which is exactly where
  * Telegram's `resolveBound` re-entered `runFresh`.
  */
-async function walk(ctx: Ingressing, hooks: IngressHooks, from: IngressStage): Promise<IngressOutcome> {
+async function walk(
+  ctx: Ingressing,
+  hooks: IngressHooks,
+  from: IngressStage,
+): Promise<IngressOutcome> {
   assertPortHonest(ctx.port, hooks);
   let live: LiveWork | undefined;
   const openLive = async (): Promise<LiveWork> => {
@@ -344,7 +378,9 @@ function assertPortHonest(port: IngressPort, hooks: IngressHooks): void {
   );
 }
 
-type Step = { readonly kind: 'step'; readonly outcome: StageOutcome } | { readonly kind: 'divert'; readonly to: IngressStage };
+type Step =
+  | { readonly kind: 'step'; readonly outcome: StageOutcome }
+  | { readonly kind: 'divert'; readonly to: IngressStage };
 
 const step = (outcome: StageOutcome): Step => ({ kind: 'step', outcome });
 
@@ -375,7 +411,8 @@ async function runStage(
       // through the turn itself, and writing an episode here as well would
       // double every group message Muffin actually answers.
       if (!viaDivert) return step(CONTINUE);
-      if (hooks.remember === undefined) return step({ kind: 'ignored', stage: 'gate', remembered: false });
+      if (hooks.remember === undefined)
+        return step({ kind: 'ignored', stage: 'gate', remembered: false });
       hooks.remember(ctx);
       return step({ kind: 'ignored', stage: 'gate', remembered: true });
     }
@@ -425,14 +462,12 @@ async function runStage(
       // The arrival line is generated by Muffin while ingesting bytes; it is
       // status, not something the sender said. Keep it separate from the
       // attachment's content/provenance so neither can be mined as owner speech.
-      const statusPart: IngressPart =
-        {
-          source: 'derived',
-          tier: 0,
-          text: arrival.line,
-          detail:
-            'stato generato da Muffin durante l ingest dell allegato — non parole del mittente',
-        };
+      const statusPart: IngressPart = {
+        source: 'derived',
+        tier: 0,
+        text: arrival.line,
+        detail: 'stato generato da Muffin durante l ingest dell allegato — non parole del mittente',
+      };
       const arrivalParts: IngressPart[] = [statusPart];
       if (arrival.part !== undefined) arrivalParts.push(arrival.part);
       ctx.parts = [...arrivalParts, ...ctx.parts];
@@ -443,12 +478,12 @@ async function runStage(
       const project = authoredProjectRequest(ctx);
       if (project !== undefined) {
         if (project === null) {
-          await hooks.say(ctx, 'Scrivi: /progetto <ID> <obiettivo>');
+          await hooks.replyToProjectRequest?.('Scrivi: /progetto <ID> <obiettivo>');
           return step({ kind: 'commanded' });
         }
         const selection = hooks.work.loop.resolveProjectSelection?.(project.id);
         if (selection === undefined) {
-          await hooks.say(ctx, PROJECT_UNAVAILABLE);
+          await hooks.replyToProjectRequest?.(PROJECT_UNAVAILABLE);
           return step({ kind: 'commanded' });
         }
         ctx.projectSelection = selection;
@@ -461,8 +496,10 @@ async function runStage(
       // this call minted was never written anywhere — so the caller resolves
       // the winner's id through `recover`, exactly as if it had found the
       // event already bound.
-      if (claim.kind === 'taken') return step({ kind: 'deferred', workId: claim.workId, why: 'bind-lost' });
-      if (ctx.text === undefined) throw new Error('ingress: the work stage ran without a composed text');
+      if (claim.kind === 'taken')
+        return step({ kind: 'deferred', workId: claim.workId, why: 'bind-lost' });
+      if (ctx.text === undefined)
+        throw new Error('ingress: the work stage ran without a composed text');
       // Letta una volta, prima dei sink vivi: è la decisione che il router
       // possiede (vedi `WorkRequest.enqueueNow`) e apre il ramo che non tocca
       // la linea del turno in corso.
@@ -498,14 +535,14 @@ async function runStage(
         if (result.reason === 'project_unavailable') {
           // No lease started. The frozen delivery on the older lease is its
           // own answer; a refusal belongs to this incoming message instead.
-          await hooks.say(ctx, result.text);
+          await hooks.replyToProjectRequest?.(result.text);
           hooks.finish(ctx);
           return step({ kind: 'commanded' });
         }
         ctx.result = result;
       } catch (error) {
         if (error instanceof ProjectUnavailableError) {
-          await hooks.say(ctx, error.message);
+          await hooks.replyToProjectRequest?.(error.message);
           hooks.finish(ctx);
           return step({ kind: 'commanded' });
         }
@@ -514,7 +551,11 @@ async function runStage(
         // `recover` resolves it against the durable row — already delivered,
         // or still running elsewhere and re-checked on the next drain.
         if (error instanceof ContinuationGone) {
-          return step({ kind: 'deferred', workId: ctx.workId ?? claim.workId, why: 'still-running' });
+          return step({
+            kind: 'deferred',
+            workId: ctx.workId ?? claim.workId,
+            why: 'still-running',
+          });
         }
         throw error;
       }
@@ -527,7 +568,8 @@ async function runStage(
     case 'deliver': {
       const result = ctx.result;
       const workId = ctx.workId;
-      if (result === undefined || workId === undefined) throw new Error('ingress: the deliver stage ran without a turn');
+      if (result === undefined || workId === undefined)
+        throw new Error('ingress: the deliver stage ran without a turn');
       // A suspended turn has produced nothing to deliver. Rendering `''` would
       // send an empty message and record `sent` on a turn that has not
       // answered — the owner would read it as the answer. The lane delivers
@@ -535,7 +577,8 @@ async function runStage(
       if (result.stopped === 'suspended') return step(CONTINUE);
       try {
         const outcome = await hooks.deliver(ctx, workId, result.text);
-        if (outcome === 'deferred') return step({ kind: 'deferred', workId, why: 'delivery-deferred' });
+        if (outcome === 'deferred')
+          return step({ kind: 'deferred', workId, why: 'delivery-deferred' });
         if (outcome === 'possibly_sent') {
           hooks.finish(ctx);
           hooks.recordDelivery(workId, 'possibly_sent');
@@ -547,7 +590,10 @@ async function runStage(
         // run again, because that doubles it. Rethrown unchanged, so the event
         // stays pending — retried by `recover`, never by a second call into
         // the model.
-        hooks.recordDelivery(workId, `failed:${error instanceof Error ? error.message : String(error)}`);
+        hooks.recordDelivery(
+          workId,
+          `failed:${error instanceof Error ? error.message : String(error)}`,
+        );
         throw error;
       }
       // The send landed — settle this event's fire *before* the bookkeeping
@@ -560,7 +606,8 @@ async function runStage(
     case 'settle': {
       const result = ctx.result;
       const workId = ctx.workId;
-      if (result === undefined || workId === undefined) throw new Error('ingress: the settle stage ran without a turn');
+      if (result === undefined || workId === undefined)
+        throw new Error('ingress: the settle stage ran without a turn');
       if (result.stopped === 'suspended') {
         // The *event* is nonetheless fully handled: a turn exists, is bound,
         // and has been handed to the turn lane. Settling here is what stops
@@ -590,11 +637,14 @@ function authoredProjectRequest(ctx: Ingressing): { id: string; goal: string } |
     part?.source !== 'author' ||
     part.tier !== 0 ||
     part.attachment !== undefined
-  ) return undefined;
+  )
+    return undefined;
   const text = part.text.trim();
   if (!/^\/progetto(?:\s|$)/.test(text)) return undefined;
-  const parsed = /^\/progetto\s+([a-z0-9][a-z0-9-]{0,40})\s+([\s\S]+)$/.exec(text);
-  return parsed?.[1] && parsed[2] ? { id: parsed[1], goal: parsed[2] } : null;
+  const parsed = /^\/progetto\s+(\S+)\s+([\s\S]+)$/.exec(text);
+  if (parsed?.[1] === undefined || parsed[2] === undefined) return null;
+  const id = ProjectIdSchema.safeParse(parsed[1]);
+  return id.success ? { id: id.data, goal: parsed[2] } : null;
 }
 
 /** What a port already wrote as this event's durable reply address. */
@@ -618,7 +668,11 @@ export type RecoverHooks = {
   /** `true` when the port's write-ahead plan holds a part it could not confirm. */
   readonly wireWasUncertain: (workId: string) => boolean;
   /** Redelivery of an already-computed answer, to the address on the durable row. */
-  readonly redeliver: (workId: string, replyTo: Record<string, unknown>, text: string) => Promise<'sent' | 'possibly_sent' | 'deferred'>;
+  readonly redeliver: (
+    workId: string,
+    replyTo: Record<string, unknown>,
+    text: string,
+  ) => Promise<'sent' | 'possibly_sent' | 'deferred'>;
   /**
    * This process's clock, for the one decision `recover` makes on time:
    * whether a yielded lease is older than the invitation TTL. Optional so
@@ -655,7 +709,9 @@ export async function recover(
   const existing = hooks.turn(workId);
   if (existing === null) {
     if (authoredProjectRequest(ctx) !== undefined) {
-      await hooks.say(ctx, 'La scelta del progetto non è stata salvata. Invia di nuovo la richiesta.');
+      await hooks.replyToProjectRequest?.(
+        'La scelta del progetto non è stata salvata. Invia di nuovo la richiesta.',
+      );
       hooks.finish(ctx);
       return { kind: 'commanded' };
     }
@@ -665,6 +721,22 @@ export async function recover(
     // second one. Re-enters at `compose`, because pairing, the gate and the
     // commands already had their say when this event was first seen.
     return walk(ctx, { ...hooks, claim: async () => ({ kind: 'mine', workId }) }, 'compose');
+  }
+  const project = existing.projectSelection;
+  if (
+    hooks.replyToProjectRequest !== undefined &&
+    project !== undefined &&
+    stored.settledAt === null &&
+    event.address.record.messageId !== existing.replyTo?.messageId
+  ) {
+    // The inbox bound this new request to the old Work before any refusal
+    // could be planned. Its reply is separate from the prior lease's receipt.
+    const current = hooks.work.loop.resolveProjectSelection?.(project.id);
+    if (current?.version !== project.version || current.path !== project.path) {
+      await hooks.replyToProjectRequest(PROJECT_UNAVAILABLE);
+      hooks.finish(ctx);
+      return { kind: 'commanded' };
+    }
   }
   if (existing.status === 'continuable') {
     // A yielded lease is not "still running": the diagnostic it produced was
@@ -708,7 +780,9 @@ export async function recover(
     }
     // Fresh, not delivered: a crash window between the yield and the
     // diagnostic. The next drain re-checks once it is delivered or expires.
-    hooks.log?.(`evento ${stored.eventId} già legato al turno ${workId.slice(0, 12)} (continuable) — rimando`);
+    hooks.log?.(
+      `evento ${stored.eventId} già legato al turno ${workId.slice(0, 12)} (continuable) — rimando`,
+    );
     return { kind: 'deferred', workId, why: 'still-running' };
   }
   if (existing.status !== 'done') {
@@ -716,7 +790,9 @@ export async function recover(
     // the turn's own resume machinery now (reclaim, the turn lane), not to a
     // second call into the model for the same event. The event stays pending,
     // and the next drain re-checks once the turn is actually `done`.
-    hooks.log?.(`evento ${stored.eventId} già legato al turno ${workId.slice(0, 12)} (${existing.status}) — rimando`);
+    hooks.log?.(
+      `evento ${stored.eventId} già legato al turno ${workId.slice(0, 12)} (${existing.status}) — rimando`,
+    );
     return { kind: 'deferred', workId, why: 'still-running' };
   }
   // `done`: the model already ran. Resolve delivery without ever recomputing.
@@ -756,7 +832,10 @@ export async function recover(
       return { kind: 'recovered', workId, delivery: 'possibly_sent' };
     }
   } catch (error) {
-    hooks.recordDelivery(workId, `failed:${error instanceof Error ? error.message : String(error)}`);
+    hooks.recordDelivery(
+      workId,
+      `failed:${error instanceof Error ? error.message : String(error)}`,
+    );
     throw error; // stays pending; the next drain retries the send, not the model
   }
   hooks.settle(ctx);

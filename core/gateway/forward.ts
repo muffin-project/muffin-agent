@@ -8,7 +8,7 @@ import type {
   TurnInput,
   TurnResult,
 } from '../../agent/loop/types.js';
-import type { ProjectSelection } from '../projects/registry.js';
+import { ProjectIdSchema, type ProjectSelection } from '../projects/registry.js';
 import type { SessionRef } from '../session/store.js';
 import type { DeliveryOutcome, FileSpec } from '../surface/types.js';
 import { LANE_TURNS, type ModelLane } from '../turns/model-lane.js';
@@ -499,7 +499,7 @@ function readRunRequest(first: Record<string, unknown>): RunRequest | null {
   if (verb !== 'run' && verb !== 'run-project') return null;
   const project = first.project;
   if (verb === 'run-project') {
-    if (typeof project !== 'string' || !/^[a-z0-9][a-z0-9-]{0,40}$/.test(project)) return null;
+    if (!ProjectIdSchema.safeParse(project).success) return null;
   } else if (project !== undefined) {
     return null;
   }

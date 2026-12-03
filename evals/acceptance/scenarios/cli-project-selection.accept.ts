@@ -29,14 +29,11 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
     main: () => replies.shift() ?? { text: 'fixture partial', finishReason: 'length' },
   });
   onTestFinished(() => inst.cleanup());
-  const grant = await inst.muffin([
-    'progetto',
-    'aggiungi',
-    alias,
-    '--scrittura',
-    '--nome',
-    'fixture',
-  ]);
+  const name = 'x'.repeat(40);
+  const id = `${'x'.repeat(39)}-2`;
+  const siblingGrant = await inst.muffin(['progetto', 'aggiungi', other, '--nome', name]);
+  expect(siblingGrant.code, siblingGrant.err).toBe(0);
+  const grant = await inst.muffin(['progetto', 'aggiungi', alias, '--scrittura', '--nome', name]);
   expect(grant.code, grant.err).toBe(0);
   expect((await inst.muffin(['workspace', 'set', inst.workspace])).code).toBe(0);
   const outsideFile = join(inst.workspace, 'witness.txt');
@@ -79,15 +76,15 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   const opened = await inst.muffin([
     'run',
     '--project',
-    'fixture',
+    id,
     'Leggi la nota, sostituisci la frase e aggiungi un file di prova.',
   ]);
   expect(opened.code, opened.err).toBe(7);
-  expect(opened.err).toContain(`progetto selezionato: fixture (${JSON.stringify(project)})`);
+  expect(opened.err).toContain(`progetto selezionato: ${id} (${JSON.stringify(project)})`);
   const [first] = work();
   if (!first) throw new Error('project selection was not persisted');
   expect(JSON.parse(first.project_selection)).toMatchObject({
-    id: 'fixture',
+    id,
     path: project,
     version: expect.stringMatching(/^[a-f0-9]{64}$/),
   });
@@ -115,11 +112,11 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   rmSync(project);
   renameSync(parked, project);
 
-  expect((await inst.muffin(['progetto', 'revoca', 'fixture'])).code).toBe(0);
+  expect((await inst.muffin(['progetto', 'revoca', id])).code).toBe(0);
   const revoked = await inst.muffin(['resume', first.id]);
   expect(revoked.code).toBe(1);
   expect(revoked.err).toContain('progetto scelto non è più disponibile');
-  expect((await inst.muffin(['run', '--project', 'fixture', 'progetto revocato'])).code).toBe(1);
+  expect((await inst.muffin(['run', '--project', id, 'progetto revocato'])).code).toBe(1);
   expect(inst.provider.main()).toHaveLength(calls);
   expect(work()).toHaveLength(1);
   expect(inst.db((db) => db.prepare('SELECT count(*) AS count FROM turns').get())).toEqual({

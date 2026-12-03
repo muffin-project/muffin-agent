@@ -20,7 +20,6 @@ import type {
   TurnEvent,
 } from '../../agent/loop.js';
 import { routeContinuationTarget } from '../../agent/loop.js';
-import { projectSelectionNotice } from '../../core/projects/registry.js';
 import { recoveredText } from '../../agent/recovered-text.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import type { Voce } from '../../core/audio/voce.js';
@@ -30,6 +29,7 @@ import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import type { TrustTier } from '../../core/policy/types.js';
+import { projectSelectionNotice } from '../../core/projects/registry.js';
 import { levaDelega } from '../../core/runtime/delega.js';
 import type { SessionStore } from '../../core/session/store.js';
 import {
@@ -1870,23 +1870,24 @@ export class TelegramConnector {
       const receipt = this.deps.delivery.recordedOutcome(turnId, record.leaseIndex);
       if (receipt !== undefined) return receipt;
     }
-    const checkAuthority = record?.ownerQuestionFinal || record?.projectSelection !== undefined
-      ? (destination: number): true => {
-          const current = this.deps.loop.turns.get(turnId);
-          if (
-            destination !== chatId ||
-            current === null ||
-            (record.ownerQuestionFinal === true && current.ownerQuestionFinal !== true) ||
-            (record.projectSelection !== undefined &&
-              current.projectSelection?.version !== record.projectSelection.version) ||
-            current.leaseIndex !== record.leaseIndex ||
-            !this.canSendWork(current, chatId)
-          ) {
-            throw new Error('Work reply is no longer authorized for this chat');
+    const checkAuthority =
+      record?.ownerQuestionFinal || record?.projectSelection !== undefined
+        ? (destination: number): true => {
+            const current = this.deps.loop.turns.get(turnId);
+            if (
+              destination !== chatId ||
+              current === null ||
+              (record.ownerQuestionFinal === true && current.ownerQuestionFinal !== true) ||
+              (record.projectSelection !== undefined &&
+                current.projectSelection?.version !== record.projectSelection.version) ||
+              current.leaseIndex !== record.leaseIndex ||
+              !this.canSendWork(current, chatId)
+            ) {
+              throw new Error('Work reply is no longer authorized for this chat');
+            }
+            return true;
           }
-          return true;
-        }
-      : undefined;
+        : undefined;
     checkAuthority?.(chatId);
     // #784 — il turno è terminale (la risposta che stiamo per consegnare lo
     // dice): le domande ritirate non hanno più nessuno che le decida, e le
@@ -2835,6 +2836,12 @@ export class TelegramConnector {
       return;
     }
 
+    if (this.deps.delivery.parts(`project-reply:${stored.updateId}`, 0).length > 0) {
+      await this.deliverProjectReply(stored, incoming);
+      this.finish(stored.updateId, this.now());
+      return;
+    }
+
     let esito =
       stored.turnId !== null
         ? await recover(this.port, riga, stored.turnId, evento, ganci)
@@ -2974,6 +2981,7 @@ export class TelegramConnector {
       }),
       notices: this.avvisi,
       say: (_ctx, testo) => this.dilloA(incoming, testo),
+      replyToProjectRequest: (text) => this.deliverProjectReply(stored, incoming, text),
       ...(spec === undefined
         ? {}
         : {
@@ -2994,14 +3002,17 @@ export class TelegramConnector {
         // instead of minting a competing identity. The resolver is shared
         // (`agent/loop/continuation.ts`) — this only invokes it, and `runWork`
         // re-verifies before executing anything.
-        const target = ctx.projectSelection === undefined ? routeContinuationTarget({
-          turns: this.deps.loop.turns,
-          principal: ctx.identity.principal,
-          sessionId: ctx.identity.sessionKey,
-          text: ctx.text ?? '',
-          hasAttachment: ctx.arrival !== null,
-          nowMs: Date.parse(this.now()),
-        }) : null;
+        const target =
+          ctx.projectSelection === undefined
+            ? routeContinuationTarget({
+                turns: this.deps.loop.turns,
+                principal: ctx.identity.principal,
+                sessionId: ctx.identity.sessionKey,
+                text: ctx.text ?? '',
+                hasAttachment: ctx.arrival !== null,
+                nowMs: Date.parse(this.now()),
+              })
+            : null;
         const minted = target ?? randomBytes(16).toString('hex');
         const winner = this.deps.inbox.bind(stored.updateId, minted);
         // Fault point 2, made observable: a real crash here lands after `bind`
@@ -3045,6 +3056,43 @@ export class TelegramConnector {
         this.deps.delivery.parts(id).some((part) => part.status === 'possibly_sent'),
       redeliver: (id, replyTo, text) => this.deliverTo(id, replyTo, text),
     };
+  }
+
+  private async deliverProjectReply(
+    stored: StoredUpdate,
+    incoming: Incoming,
+    text?: string,
+  ): Promise<void> {
+    const deliveryId = `project-reply:${stored.updateId}`;
+    const existing = this.deps.delivery.parts(deliveryId, 0)[0];
+    const html = text === undefined ? existing?.html : escapeHtml(text);
+    if (html === undefined) throw new Error('Missing project reply');
+    const outcome = await deliverTelegram(
+      this.deps.delivery,
+      this.deps.api,
+      deliveryId,
+      [
+        {
+          operation: 'send',
+          chatId: incoming.chatId,
+          threadId: null,
+          replyTo: incoming.messageId,
+          editMessageId: null,
+          html,
+        },
+      ],
+      () => this.now(),
+      0,
+      (part) =>
+        !this.stopping &&
+        incoming.isPrivate &&
+        incoming.threadId === undefined &&
+        incoming.fromId === incoming.chatId &&
+        part.chatId === incoming.chatId &&
+        this.currentOwnerChat() === incoming.chatId,
+      this.quiet(),
+    );
+    if (outcome === 'deferred') throw new Error('Project reply is still pending');
   }
 
   /** Una frase sola, non richiesta, nella stanza da cui è arrivato questo update. */
