@@ -92,9 +92,11 @@ parallelo). Seguono A0 e A1, A2 e A4 in parallelo, quindi A3, A5 e A6. A7 e
 A8 sono indipendenti. **A5 e A6 seguono A2 e A4.** L'ADR-0116 resta
 **proposto** per il disegno complessivo. La tabella indica le parti integrate.
 
-Il reset del menu alla compattazione segue #1118. Per il recall restano
-l'annullamento della fetch dell'embedder (#1119) e la configurabilità di tempi
-e cooldown (#1145). Il limite della catena di ripieghi segue #1116.
+Il reset del menu alla compattazione segue #1118. Per il recall, la prova di
+#1119 verifica sul gateway che il budget chiuda la richiesta HTTP lenta
+all'embedder, mantenga il ripiego testuale e scarti un vettore arrivato dopo
+la scadenza. Il collaudo su Muffin Test resta L3. La configurabilità di tempi
+e cooldown segue #1145. Il limite della catena di ripieghi segue #1116.
 
 Il contesto del primo incontro (#1057) e i
 [probe di carattere](../../evals/character/README.md) per il saluto al primo

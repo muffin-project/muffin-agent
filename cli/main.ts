@@ -15,6 +15,7 @@ import {
   paths,
   writeAuthoritativeSecret,
 } from '../core/config/config.js';
+import { endpointLocality } from '../core/config/local-endpoint.js';
 import { ALL_API_KEY_NAMES, LEGACY_API_KEY_NAME } from '../core/config/providers.js';
 import { checkTemporalWindow, EVERY_INSTANT, normaliseDate } from '../core/memory/recall.js';
 import type { TrustTier } from '../core/policy/types.js';
@@ -540,6 +541,10 @@ function readKeyFromStdin(): string | undefined {
   return value === '' ? undefined : value;
 }
 
+function quoteInitHome(path: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
+}
+
 async function cmdInit(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -877,6 +882,29 @@ async function cmdInit(argv: string[]): Promise<number> {
       : openRouterOAuth
         ? choice.baseUrl
         : (priorProvider?.baseUrl ?? choice.baseUrl));
+  const localHomeArgument = values.local ? quoteInitHome(home) : undefined;
+  if (localNoKey && (effProvider !== choice.provider || effBaseUrl !== choice.baseUrl)) {
+    // The saved provider can take precedence over the endpoint selected in the wizard.
+    const modelCommand =
+      localHomeArgument === undefined
+        ? 'muffin model'
+        : `MUFFIN_HOME=${localHomeArgument} muffin model`;
+    process.stderr.write(
+      '! Il runtime locale scelto è diverso dal collegamento salvato. ' +
+        `Usa \`${modelCommand}\` per cambiare il collegamento prima della verifica.\n`,
+    );
+    return 1;
+  }
+  // An unsuccessful first probe leaves a saved keyless connection. Interactive
+  // retries must verify it again before advancing, without redoing discovery.
+  const retryLocalProbe =
+    keepKeyless &&
+    process.stdin.isTTY &&
+    providerFlag === undefined &&
+    values['base-url'] === undefined &&
+    effProvider === 'openai-compat' &&
+    endpointLocality(effBaseUrl) === 'loopback';
+  const verifyLocalRoute = localNoKey || retryLocalProbe;
   let steps: InitStep[];
   try {
     steps = runInit({
@@ -907,8 +935,10 @@ async function cmdInit(argv: string[]): Promise<number> {
     process.stderr.write(`${s.done ? '✓' : '!'} ${s.name.padEnd(16)} ${s.detail}\n`);
   const incomplete = steps.filter((s) => !s.done);
   if (incomplete.length > 0) {
+    const retry =
+      localHomeArgument === undefined ? 'muffin init' : `muffin init --local ${localHomeArgument}`;
     process.stderr.write(
-      `\nRilancia \`muffin init\` quando è risolto — riprende da dove si era fermato.\n`,
+      `\nRilancia \`${retry}\` quando è risolto — riprende da dove si era fermato.\n`,
     );
     return 1;
   }
@@ -920,21 +950,26 @@ async function cmdInit(argv: string[]): Promise<number> {
       method: 'oauth-pkce',
       secretName: 'openrouter_api_key',
     });
+  }
+  // A model in the local catalog is not proof that the chosen route can run it.
+  if (openRouterOAuth || verifyLocalRoute) {
     const probeCode = await probeSavedRoute(home, (line) => process.stderr.write(`${line}\n`));
     if (probeCode !== 0) {
       process.stderr.write(
-        'La chiave è salvata. Riprova la prova con `muffin doctor --online` senza ripetere il login.\n',
+        verifyLocalRoute
+          ? `La configurazione è salvata in ${home}. Riprova con \`muffin doctor --online\` usando questa Home.\n`
+          : 'La chiave è salvata. Riprova la prova con `muffin doctor --online` senza ripetere il login.\n',
       );
       return 1;
     }
   }
 
-  if (values.local) {
+  if (localHomeArgument !== undefined) {
     // Never `offerGateway()` here: it installs a *system* unit pointed at
     // `paths().home` unconditionally (`cli/gateway.ts`'s `planUnit`) — the
     // real home, not this one — which is exactly backwards for a directory
     // that exists to be thrown away.
-    process.stderr.write(`\nPer usarla: export MUFFIN_HOME=${home}\n`);
+    process.stderr.write(`\nPer usarla: export MUFFIN_HOME=${localHomeArgument}\n`);
   } else {
     await offerGateway();
   }

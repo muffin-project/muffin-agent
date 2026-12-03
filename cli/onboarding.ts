@@ -185,17 +185,18 @@ export async function probeLocalRuntime(
 /**
  * The one question the owner asked for verbatim: "chiedere se si vuole andare
  * in locale o in API" — but only once a probe already found something to
- * offer; `cmdInit` never calls this when `probeLocalRuntime` came back empty,
- * so there is never a question with only one real answer.
+ * offer. A server that lists no chat models cannot be selected as the
+ * conversational provider during automatic setup.
  */
 export async function askLocalOrApi(
   local: Extract<LocalRuntimeProbe, { available: true }> & { label?: string },
   input: NodeJS.ReadStream = process.stdin,
   output: NodeJS.WriteStream = process.stdout,
 ): Promise<{ baseUrl: string; models: readonly string[] } | undefined> {
-  const count = local.models.length > 0 ? ` (${local.models.length} modelli)` : '';
+  if (local.models.length === 0) return undefined;
+
   const answer = await promptLine(
-    `\nTrovato un runtime locale${local.label === undefined ? '' : ` (${local.label})`} su ${local.baseUrl}${count}. Usarlo invece di una chiave API? [Y/n] `,
+    `\nTrovato un runtime locale${local.label === undefined ? '' : ` (${local.label})`} su ${local.baseUrl} (${local.models.length} modelli). Usarlo invece di una chiave API? [Y/n] `,
     input,
     output,
   );

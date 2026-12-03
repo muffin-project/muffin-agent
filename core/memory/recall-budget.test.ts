@@ -1,6 +1,6 @@
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
-import type { Embedder } from './embed.js';
+import type { Embedder, EmbeddingBudget } from './embed.js';
 import { RECALL_BUDGET_MS, recall } from './recall.js';
 import { RERANK_MIN_CANDIDATES, type Reranker, type RerankOutcome } from './rerank.js';
 import { MemoryStore } from './store.js';
@@ -69,31 +69,56 @@ describe('recall budget — a slow optional half degrades to full text instead o
     expect(r.strategies).not.toContain('vector');
   });
 
-  it('a semantic timeout consumes the shared budget even if the sampled clock has not caught up', async () => {
-    const { store, vectors } = populated(true);
-    let called = false;
-    const reranker: Reranker = {
-      id: 'lento',
-      rerank: async (_q, c, k) => {
-        called = true;
-        return { items: c.slice(0, k), reordered: true };
-      },
-    };
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const wallClock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(NOW));
-    const monotonicClock = vi.spyOn(performance, 'now').mockReturnValue(0);
-    try {
-      const result = recall({ store, vectors, reranker }, HOST, 'commercialista', { budgetMs: 60 });
-      await vi.advanceTimersByTimeAsync(60);
-      const r = await result;
-      expect(called).toBe(false);
-      expect(r.strategies).toContain('rerank(lento) non riuscito: budget di 60ms già esaurito');
-    } finally {
-      monotonicClock.mockRestore();
-      wallClock.mockRestore();
-      vi.useRealTimers();
-    }
-  });
+  it.each(['timer', 'clock'] as const)(
+    'skips rerank and a late vector when the %s expires first',
+    async (first) => {
+      const { db, store } = populated();
+      let releaseVector!: (value: Float32Array[]) => void;
+      const late = new Promise<Float32Array[]>((resolve) => {
+        releaseVector = resolve;
+      });
+      const embed = vi.fn((_texts: string[], _budget?: EmbeddingBudget) => late);
+      const vectors = new VectorIndex(db, { ...hangingEmbedder, embed });
+      const prepare = vi.spyOn(db, 'prepare');
+      let called = false;
+      const reranker: Reranker = {
+        id: 'lento',
+        rerank: async (_q, c, k) => {
+          called = true;
+          return { items: c.slice(0, k), reordered: true };
+        },
+      };
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const wallClock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse(NOW));
+      const monotonicClock = vi.spyOn(performance, 'now').mockReturnValue(0);
+      try {
+        const result = recall({ store, vectors, reranker }, HOST, 'commercialista', {
+          budgetMs: 60,
+        });
+        if (first === 'timer') {
+          await vi.advanceTimersByTimeAsync(60);
+        } else {
+          // Resolve the HTTP continuation after the deadline, before serving the timer.
+          monotonicClock.mockReturnValue(60);
+          releaseVector([Float32Array.of(1, 0, 0, 0)]);
+        }
+        const r = await result;
+        expect(called).toBe(false);
+        expect(r.strategies).toContain('vector-non-disponibile(budget di 60ms superato)');
+        expect(r.strategies).toContain('rerank(lento) non riuscito: budget di 60ms già esaurito');
+        expect(embed.mock.calls[0]?.[1]?.signal.aborted).toBe(true);
+        if (first === 'timer') releaseVector([Float32Array.of(1, 0, 0, 0)]);
+        await late;
+        expect(prepare.mock.calls.some(([sql]) => sql.includes('FROM chunks_vec v'))).toBe(false);
+      } finally {
+        prepare.mockRestore();
+        db.close();
+        monotonicClock.mockRestore();
+        wallClock.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
 
   it('a fast rerank inside the budget is used as before', async () => {
     const { store } = populated();
