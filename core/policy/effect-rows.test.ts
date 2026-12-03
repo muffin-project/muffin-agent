@@ -82,7 +82,11 @@ const ALL: readonly CapabilityDecl[] = [
   waitCapability,
   scheduleCapability,
   vaultWriteCapability,
-  mcpCapabilityFor('esempio', { name: 'scrivi', description: 'd', inputSchema: { type: 'object' } }),
+  mcpCapabilityFor('esempio', {
+    name: 'scrivi',
+    description: 'd',
+    inputSchema: { type: 'object' },
+  }),
   // Il gemello read-only (ADR-0074 punto 5): stessa riga `external`, altro
   // `reversible` — l'oracolo sopra lo vuole `allow` sotto il soffitto, e così
   // la cella della riga resta provata in entrambe le direzioni.
