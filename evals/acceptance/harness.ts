@@ -83,9 +83,10 @@ function spawnAsync(
   env: Record<string, string>,
   cwd: string,
   stdin: string,
+  entry: readonly string[],
 ): Promise<Run> {
   return new Promise((resolvePromise) => {
-    const child = spawn('node', ['--import', TSX, CLI, ...args], {
+    const child = spawn('node', [...entry, ...args], {
       env: { ...process.env, ...env },
       cwd,
       timeout: 120_000,
@@ -174,6 +175,8 @@ type Gateway = {
 };
 
 export type InstallOptions = FakeProviderOptions & {
+  /** Exercise the same emitted CLI that ships in an installation. */
+  compiled?: boolean;
   /** Extra environment for every child — used by scenarios that need a clock or a flag. */
   env?: Record<string, string>;
 };
@@ -186,6 +189,7 @@ export type InstallOptions = FakeProviderOptions & {
  * whole suite red instead of one line of it.
  */
 export async function install(options: InstallOptions): Promise<Install> {
+  const entry = options.compiled ? [join(REPO, 'dist', 'cli', 'main.js')] : ['--import', TSX, CLI];
   const root = mkdtempSync(join(tmpdir(), 'muffin-accept-'));
   // `.muffin`, not `home`: la home reale di un owner è `~/.muffin`, quindi ogni
   // percorso assoluto sotto di essa contiene un segmento che inizia con un
@@ -211,7 +215,8 @@ export async function install(options: InstallOptions): Promise<Install> {
     ...(options.env ?? {}),
   };
 
-  const run = (args: string[], stdin = ''): Promise<Run> => spawnAsync(args, env, workspace, stdin);
+  const run = (args: string[], stdin = ''): Promise<Run> =>
+    spawnAsync(args, env, workspace, stdin, entry);
 
   const init = await run([
     'init',
@@ -234,7 +239,7 @@ export async function install(options: InstallOptions): Promise<Install> {
     provider,
     muffin: run,
     muffinAt: (homeOverride, args, stdin = '') =>
-      spawnAsync(args, { ...env, MUFFIN_HOME: homeOverride }, workspace, stdin),
+      spawnAsync(args, { ...env, MUFFIN_HOME: homeOverride }, workspace, stdin, entry),
     db: (read) => {
       const db = new DatabaseCtor(join(home, 'muffin.db'), { readonly: true });
       try {
@@ -244,7 +249,7 @@ export async function install(options: InstallOptions): Promise<Install> {
       }
     },
     spawnRaw: (args) => {
-      const child = spawn('node', ['--import', TSX, CLI, ...args], {
+      const child = spawn('node', [...entry, ...args], {
         env: { ...process.env, ...env },
         cwd: workspace,
         // Inherited output would interleave with vitest's own; a scenario that
@@ -260,7 +265,7 @@ export async function install(options: InstallOptions): Promise<Install> {
       };
     },
     gateway: async () => {
-      const child = spawn('node', ['--import', TSX, CLI, 'gateway', 'run'], {
+      const child = spawn('node', [...entry, 'gateway', 'run'], {
         env: { ...process.env, ...env },
         cwd: workspace,
       });

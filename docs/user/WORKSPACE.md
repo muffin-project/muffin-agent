@@ -49,3 +49,33 @@ Writing and editing files are reversible and do not prompt. Running a command
 with `shell_run` is high-risk and irreversible, so every command asks for
 approval (ADR-0091). `muffin run` has no terminal to ask in and exits with code
 3; use the REPL or Telegram to approve. This is deliberate, not a bug.
+
+## GitHub reads
+
+A GitHub repository grant is separate from local project access and the
+account used for Git operations. In this setup the owner supplies a dedicated
+credential created on GitHub outside Muffin. Select one repository and read
+permissions for Issues, Pull requests, Checks and Commit statuses. Allow
+`api.github.com` in the Home's existing `rot/egress.json` policy if you want
+Muffin to reach it.
+
+```sh
+muffin secret set github_read_token
+muffin github connect OWNER/REPO
+muffin github status --verify
+```
+
+Enter the credential at the masked prompt or supply it via stdin. Ask Muffin
+to read a numbered issue or the state and checks of a numbered pull request
+in that repository. The PR response includes its head commit, up to 20 recent
+check runs and commit statuses, and a separate diagnostic for an unavailable
+check or status read. `muffin github status` and `muffin doctor` inspect local
+setup offline. `status --verify` checks repository metadata. The provider
+checks each operation's read permission at use. GitHub's REST reads address
+the repository by owner and name. Muffin checks its saved repository ID
+before fetching and before showing the result. Use a credential granted to
+that repository on GitHub so the provider also limits account access.
+
+`muffin github disconnect` removes this Home's grant immediately. Revoke the
+credential separately in GitHub. Browser account linking and automatic
+credential renewal require a supported owner authorization flow.
