@@ -357,23 +357,35 @@ describe('askLocalOrApi — the local-or-API question, asked only once a probe f
   it('"y" also accepts, same convention offerGateway already uses for its Y/n', async () => {
     const { input, output } = fakeTty();
     const pending = askLocalOrApi(
-      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [] },
+      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: ['a'] },
       input,
       output,
     );
     input.write('y\n');
-    await expect(pending).resolves.toEqual({ baseUrl: 'http://127.0.0.1:11434/v1', models: [] });
+    await expect(pending).resolves.toEqual({ baseUrl: 'http://127.0.0.1:11434/v1', models: ['a'] });
   });
 
   it('"n" declines — the caller falls through to the ordinary API-key prompt', async () => {
     const { input, output } = fakeTty();
     const pending = askLocalOrApi(
-      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [] },
+      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: ['a'] },
       input,
       output,
     );
     input.write('n\n');
     await expect(pending).resolves.toBeUndefined();
+  });
+
+  it('skips the local offer when discovery found no chat models', async () => {
+    const { input, output } = fakeTty();
+    await expect(
+      askLocalOrApi(
+        { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [] },
+        input,
+        output,
+      ),
+    ).resolves.toBeUndefined();
+    expect(output.read()).toBeNull();
   });
 });
 
