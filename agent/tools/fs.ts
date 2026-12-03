@@ -2351,17 +2351,30 @@ export function fsPatch(
 
   // Scrittura, con ripristino in memoria se un'operazione I/O fallisce.
   const done: PatchStep[] = [];
+  let pendingMoveTarget: string | undefined;
   try {
     for (const step of steps) {
       if (step.after === null) unlinkSync(step.full);
       else {
         writeFileNoFollow(step.target, step.after, step.op.path);
-        if (step.target !== step.full) unlinkSync(step.full);
+        if (step.target !== step.full) {
+          pendingMoveTarget = step.target;
+          unlinkSync(step.full);
+          pendingMoveTarget = undefined;
+        }
       }
       done.push(step);
     }
   } catch (error) {
     const failed: string[] = [];
+    // The destination was written, but the source did not move. Leave it intact.
+    if (pendingMoveTarget !== undefined) {
+      try {
+        unlinkSync(pendingMoveTarget);
+      } catch {
+        failed.push(relative(scope.root, pendingMoveTarget));
+      }
+    }
     for (const step of done.reverse()) {
       try {
         if (step.before === null) unlinkSync(step.target);
