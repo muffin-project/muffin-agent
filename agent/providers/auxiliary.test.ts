@@ -108,6 +108,53 @@ const deps = (h: string, fetch: typeof globalThis.fetch, notes: string[] = []) =
 });
 
 describe('buildAuxiliaryReranker', () => {
+  it.each([
+    { setting: undefined, pause: 300_000 },
+    { setting: 200, pause: 200 },
+    { setting: 600_000, pause: 600_000 },
+  ])('uses a $pause ms budget-overrun cooldown (setting: $setting)', async ({ setting, pause }) => {
+    const h = home();
+    writeSecret('openrouter', 'k2', h);
+    const { asked, fetch } = endpoint();
+    let now = 1_000;
+    const reranker = buildAuxiliaryReranker(
+      config({
+        auxiliary: {
+          rerank: 'light',
+          ...(setting === undefined ? {} : { rerankCooldownMs: setting }),
+        },
+      }),
+      { ...deps(h, fetch), health: new AuxiliaryHealth(300_000, () => now) },
+    );
+    if (reranker === undefined) throw new Error('light reranker missing');
+
+    await reranker.rerank('q', items(20), 3, undefined, AbortSignal.abort('recall_budget'));
+    const callsBeforeProbe = asked.length;
+    now += pause - 1;
+    const paused = await reranker.rerank('q', items(20), 3);
+    expect(paused.why).toContain('saltato');
+    expect(asked).toHaveLength(callsBeforeProbe);
+
+    now++;
+    expect((await reranker.rerank('q', items(20), 3)).reordered).toBe(true);
+    expect(asked).toHaveLength(callsBeforeProbe + 1);
+  });
+
+  it.each([1, 86_400_000])('accepts a rerank cooldown boundary (%s ms)', (rerankCooldownMs) => {
+    const parsed = ConfigSchema.safeParse({ ...config(), auxiliary: { rerankCooldownMs } });
+    expect(parsed.success).toBe(true);
+  });
+
+  it.each([0, -1, 1.5, 86_400_001])(
+    'rejects an invalid rerank cooldown (%s ms)',
+    (rerankCooldownMs) => {
+      const parsed = ConfigSchema.safeParse({ ...config(), auxiliary: { rerankCooldownMs } });
+      expect(parsed.success).toBe(false);
+      if (!parsed.success)
+        expect(parsed.error.issues[0]?.path).toEqual(['auxiliary', 'rerankCooldownMs']);
+    },
+  );
+
   it('auto asks the fast route first: the main model, not the free light one', async () => {
     const h = home();
     writeSecret('xai', 'k1', h);

@@ -170,6 +170,7 @@ async function chatWithTransportRetries(
   requestId: string,
   onAttempt?: ((attempt: LightAttemptReport) => void) | undefined,
 ): Promise<ChatResult> {
+  if (call.deadlineExpired?.()) throw new DOMException('Caller deadline exceeded', 'AbortError');
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort('light_request_deadline'), requestDeadlineMs);
   // The request's own lifetime must bound the work, not keep an otherwise
@@ -209,7 +210,7 @@ async function chatWithTransportRetries(
         // la lifetime logica della richiesta, non il muro del turno —
         // questa corsia non entra in quella gabbia).
         await sleep(Math.max(retryDelayMs(backoffAttempt), error.retryAfterMs ?? 0), requestSignal);
-        if (call.signal?.aborted) throw error;
+        if (call.deadlineExpired?.() || call.signal?.aborted) throw error;
         if (deadline.signal.aborted) throw deadlineExceeded();
       }
     }

@@ -166,15 +166,21 @@ each one can have its own model. You do not have to configure anything.
 }
 ```
 
-Each value is `auto`, `main`, `light`, `off`, or `{ "model", "provider"?, "fallbacks"?, "budgetMs"? }`
+Each task setting is `auto`, `main`, `light`, `off`, or `{ "model", "provider"?, "fallbacks"?, "budgetMs"? }`
 (an explicit object uses only itself and its own fallbacks; with no `provider`
 it runs on the light lane's connection). `muffin doctor` prints one line per job
 showing where it resolves and what is missing. Today `rerank` is wired; `compaction`
 is accepted and validated, and takes effect when the compaction work lands.
 
-The rerank has a latency guard: it shares the recall budget (3 s; `budgetMs`
-changes it). A route that exceeds it is paused for 5 minutes and the next route is
-used; when all are paused, search keeps the full-text order and says so.
+Rerank shares the 3-second recall budget for turns. Set `auxiliary.rerank.budgetMs`
+in an explicit route to change it (250–60,000 ms, integer). An explicit
+`muffin memory search` at the terminal can wait beyond the turn budget.
+
+A route that exceeds the budget is paused for 5 minutes (300,000 ms) by default.
+Set `auxiliary.rerankCooldownMs` to change that pause for any rerank route
+selection (1–86,400,000 ms, integer). Faults such as a provider rate limit keep
+their own pause. If every route is paused, memory search keeps the order it had
+before reranking and reports the skip.
 
 ## Embedding selection
 

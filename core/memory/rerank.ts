@@ -1,5 +1,5 @@
 import type { Provider } from '../../agent/providers/types.js';
-import { REASONING_HEADROOM } from '../../agent/providers/types.js';
+import { ProviderError, REASONING_HEADROOM } from '../../agent/providers/types.js';
 import type { AuxiliaryHealth } from '../config/auxiliary.js';
 import type { FailoverReason } from '../config/provider-chain.js';
 import type { RecallItem } from './recall.js';
@@ -83,6 +83,8 @@ export interface Reranker {
      * spending on the light lane for as long as the provider takes.
      */
     signal?: AbortSignal,
+    /** Refresh the budget signal against its monotonic deadline if the timer has not run. */
+    deadlineExpired?: () => boolean,
   ): Promise<RerankOutcome>;
 }
 
@@ -140,6 +142,7 @@ export class LlmReranker implements Reranker {
     topK: number,
     jobId?: string,
     signal?: AbortSignal,
+    deadlineExpired?: () => boolean,
   ): Promise<RerankOutcome> {
     const asIs = (why: string, usage?: RerankOutcome['usage']): RerankOutcome => ({
       items: candidates.slice(0, topK),
@@ -190,6 +193,7 @@ export class LlmReranker implements Reranker {
         temperature: 0,
         stream: false,
         ...(signal === undefined ? {} : { signal }),
+        ...(deadlineExpired === undefined ? {} : { deadlineExpired }),
         // Attribution only: the light lane copies it into the spend row. It is
         // absent when recall is not a job's turn, which is most of the time.
         ...(jobId === undefined ? {} : { jobId }),
@@ -205,7 +209,12 @@ export class LlmReranker implements Reranker {
       // is a worse answer, not no answer. Ma peggiore va **detto**: chi legge
       // `strategies` deve poter distinguere «riordinato dal modello» da
       // «l'ordine è quello di prima».
-      const fault = this.classify(error);
+      // A wire status is still evidence of a provider fault if the recall
+      // deadline cut a retry short. An abort alone is a budget timeout.
+      const fault =
+        signal?.aborted && !(error instanceof ProviderError && error.status !== undefined)
+          ? null
+          : this.classify(error);
       return {
         ...asIs(
           `il modello non ha risposto: ${error instanceof Error ? error.message : String(error)}`,
@@ -271,6 +280,7 @@ export class GuardedReranker implements Reranker {
     readonly budgetMs?: number,
     /** How long a route stays paused after a fault of that kind (the chain's own times, ADR-0110). */
     private readonly faultPauseMs: (reason: FailoverReason) => number = () => RERANK_COOLDOWN_MS,
+    private readonly slowCooldownMs?: number,
   ) {}
 
   get id(): string {
@@ -283,6 +293,7 @@ export class GuardedReranker implements Reranker {
     topK: number,
     jobId?: string,
     signal?: AbortSignal,
+    deadlineExpired?: () => boolean,
   ): Promise<RerankOutcome> {
     const route = this.health.pick(this.routes);
     if (route === undefined) {
@@ -292,18 +303,38 @@ export class GuardedReranker implements Reranker {
         why:
           this.routes.length === 0
             ? 'nessun modello ausiliario configurato per il rerank'
-            : 'saltato: ogni modello del rerank ha superato il budget da poco, riprovo allo scadere della pausa',
+            : 'saltato: tutti i modelli del rerank sono in pausa',
+      };
+    }
+    if (deadlineExpired?.()) {
+      return {
+        items: candidates.slice(0, topK),
+        reordered: false,
+        why: 'budget del rerank esaurito prima della chiamata',
       };
     }
     this.last = route;
-    const outcome = await route.reranker.rerank(query, candidates, topK, jobId, signal);
-    // The budget aborts the call, whether it threw or settled late: same route, same verdict.
-    // A fault of the route itself (quota, sign-in, rate limit, outage) pauses it for as
-    // long as the provider chain would (ADR-0110), instead of paying a failed round trip per search.
-    if (signal?.aborted) this.health.markSlow(route.key);
-    else if (outcome.fault !== undefined) {
-      this.health.markSlow(route.key, this.faultPauseMs(outcome.fault));
+    const pauseOnTimeout = () => this.health.markSlow(route.key, this.slowCooldownMs);
+    if (signal?.aborted) pauseOnTimeout();
+    else signal?.addEventListener('abort', pauseOnTimeout, { once: true });
+    try {
+      const outcome = await route.reranker.rerank(
+        query,
+        candidates,
+        topK,
+        jobId,
+        signal,
+        deadlineExpired,
+      );
+      if (outcome.fault !== undefined) {
+        this.health.markSlow(route.key, this.faultPauseMs(outcome.fault));
+      }
+      return outcome;
+    } finally {
+      // A late response can settle before the timer fires. Refresh the signal
+      // before removing the listener so this route still enters cooldown.
+      deadlineExpired?.();
+      signal?.removeEventListener('abort', pauseOnTimeout);
     }
-    return outcome;
   }
 }
