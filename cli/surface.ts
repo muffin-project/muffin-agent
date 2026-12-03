@@ -1,7 +1,7 @@
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { loadAudio } from '../agent/audio.js';
-import { aiuto, type Controlli, eseguiComando } from '../agent/comandi.js';
+import { aiuto, eseguiComando } from '../agent/comandi.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
 import { audioAccettato, immagineAccettata } from '../agent/providers/modalita.js';
@@ -738,11 +738,8 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * stesso motivo per cui lo fa il REPL: senza, il turno dopo continuerebbe a
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
-function comandiPerTelegram(
-  runtime: Runtime,
-  home: string,
-): (riga: string, sessionId: string, controlli: Controlli) => Promise<{ testo: string } | null> {
-  return async (riga, sessionId, controlli) => {
+function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<ConnectorDeps['comandi']> {
+  return async (riga, sessionId, controlli, owner) => {
     const esito = await eseguiComando(riga, {
       home,
       // Le leve sul turno vivo le tiene il connettore, che sa quale chat è
@@ -759,7 +756,10 @@ function comandiPerTelegram(
       budget: runtime.budget,
       attivita: () => {
         const adesso = new Date();
-        return formatActivity(collectActivity(runtime.db, adesso), adesso);
+        return formatActivity(
+          collectActivity(runtime.db, adesso, 'host', { sessionId, owner }),
+          adesso,
+        );
       },
       sessionId,
       // Telegram non ha una riga di stato né un footer dove metterli: il

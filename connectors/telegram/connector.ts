@@ -9,7 +9,7 @@ import type {
   Update,
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
-import { COMANDI, type Controlli } from '../../agent/comandi.js';
+import { COMANDI } from '../../agent/comandi.js';
 import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
 import type {
   ApprovalRequest,
@@ -46,6 +46,7 @@ import { composeTurnText as sharedComposeTurnText } from '../shared/ingress/comp
 import { type Arrival, ingestAttachment } from '../shared/ingress/ingest.js';
 import {
   controlliPerCorsia,
+  type EseguiComando,
   LaneRegistry,
   laneKey,
   QueueNotices,
@@ -272,11 +273,7 @@ export type ConnectorDeps = {
    * `/spend` esiste due volte, una per superficie, e che la seconda diverge
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
-  comandi?: (
-    riga: string,
-    sessionId: string,
-    controlli: Controlli,
-  ) => Promise<{ testo: string } | null>;
+  comandi?: EseguiComando;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.

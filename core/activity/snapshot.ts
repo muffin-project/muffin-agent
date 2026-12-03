@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3';
+import type { Principal } from '../policy/types.js';
+import { redactText } from '../tracing/redact.js';
 
 /**
  * Cosa sta facendo Muffin adesso, letto da righe durevoli (ADR-0118, U1).
@@ -41,7 +43,7 @@ type ActivityItem = {
   turnId: string;
   /** Da dove è arrivato: `telegram`, `cli`, o il nome di un job. */
   origin: string;
-  /** Una riga che dice di cosa si tratta, già accorciata. */
+  /** Testo della richiesta visibile a chi legge. */
   label: string;
   /** Dal quando lo stato corrente è vero. */
   since: string;
@@ -58,6 +60,11 @@ export type ActivitySnapshot = {
   nextJob: NextJob | null;
 };
 
+type ActivityAudience = {
+  sessionId: string;
+  owner: Extract<Principal, { kind: 'owner' }>;
+};
+
 /** Quanto indietro si guarda per i turni falliti: oltre, l'owner l'ha già letto o non gli serve più. */
 const FAILED_WINDOW_MS = 60 * 60 * 1000;
 const LABEL_MAX = 80;
@@ -69,6 +76,7 @@ type TurnRow = {
   turn_outcome: string | null;
   delivery: string | null;
   input_text: string | null;
+  authored_text: string | null;
   job_id: string | null;
   wake_at: string | null;
   claimed_at: string | null;
@@ -131,18 +139,41 @@ export function collectActivity(
   db: Database.Database,
   now: Date,
   tenant = 'host',
+  audience?: ActivityAudience,
 ): ActivitySnapshot {
   const since = new Date(now.getTime() - FAILED_WINDOW_MS).toISOString();
   const turns = all<TurnRow>(
     db,
     `SELECT id, surface, status, turn_outcome, delivery, input_text, job_id, wake_at,
-            claimed_at, updated_at, created_at
+            claimed_at, updated_at, created_at,
+            CASE WHEN @session IS NOT NULL THEN (
+              SELECT CASE
+                WHEN json_extract(value, '$.origin') = 'owner'
+                  AND json_type(value, '$.authoredText') = 'text'
+                THEN json_extract(value, '$.authoredText')
+              END
+              FROM json_each(CASE WHEN json_valid(turns.messages) THEN turns.messages END)
+              WHERE type = 'object' AND json_extract(value, '$.role') = 'user'
+                AND json_extract(value, '$.origin') IN ('owner', 'external')
+              ORDER BY key LIMIT 1
+            ) END AS authored_text
        FROM turns
-      WHERE tenant = ?
-        AND (status != 'done' OR (turn_outcome IN ('error','cap','budget','aborted') AND updated_at >= ?))
+      WHERE tenant = @tenant
+        AND (@session IS NULL OR (
+          session_id = @session AND job_id IS NULL
+          AND json_extract(principal, '$.kind') = 'owner'
+          AND json_extract(principal, '$.connector') = @connector
+          AND json_extract(principal, '$.externalId') = @owner
+        ))
+        AND (status != 'done' OR (turn_outcome IN ('error','cap','budget','aborted') AND updated_at >= @since))
       ORDER BY created_at ASC`,
-    tenant,
-    since,
+    {
+      tenant,
+      since,
+      session: audience?.sessionId ?? null,
+      connector: audience?.owner.connector ?? null,
+      owner: audience?.owner.externalId ?? null,
+    },
   );
   const questions = new Map<string, OpenQuestion>();
   for (const q of all<OpenQuestion>(
@@ -171,13 +202,18 @@ export function collectActivity(
       openQuestion: question !== undefined,
       openCall: call !== undefined,
     });
+    // The composed input can include quoted text and harness context.
     const label =
-      question !== undefined
-        ? shorten(question.prompt, 'una conferma')
-        : shorten(
-            row.input_text,
-            row.job_id !== null ? (jobGoals.get(row.job_id) ?? row.job_id) : 'senza testo',
-          );
+      audience !== undefined
+        ? row.authored_text?.trim()
+          ? redactText(row.authored_text)
+          : 'testo originale non disponibile'
+        : question !== undefined
+          ? shorten(question.prompt, 'una conferma')
+          : shorten(
+              row.input_text,
+              row.job_id !== null ? (jobGoals.get(row.job_id) ?? row.job_id) : 'senza testo',
+            );
     const detail =
       state === 'tool' && call !== undefined
         ? call.tool
@@ -211,7 +247,9 @@ export function collectActivity(
   return {
     items,
     nextJob:
-      next === undefined ? null : { label: shorten(next.goal, next.id), at: next.next_fire_at },
+      audience !== undefined || next === undefined
+        ? null
+        : { label: shorten(next.goal, next.id), at: next.next_fire_at },
   };
 }
 

@@ -212,4 +212,46 @@ describe('collectActivity su righe vere', () => {
     h.turns.create(spec('t-altro', { tenant: 'altro' }), 1);
     expect(collectActivity(h.db, NOW).items).toEqual([]);
   });
+
+  it('keeps the owner request whole in its conversation, including while awaiting approval', () => {
+    const h = harness();
+    const safeText = `Richiesta precisa: ${'dettagli sintetici '.repeat(12)}\nfine della richiesta`;
+    const token = 'ghp_syntheticfixture0000000000000';
+    h.turns.create(
+      spec('visible', {
+        inputText: 'Internal composed context',
+        providerLease: {
+          model: 'm',
+          checkpoint: [{ role: 'user', origin: 'owner', authoredText: `${safeText}\n${token}` }],
+        },
+      }),
+      1,
+    );
+    h.approvals.ask(
+      { turnId: 'visible', capability: 'sys.shell', prompt: 'Internal approval prompt', taint: 0 },
+      NOW,
+    );
+    h.turns.create(spec('other-session', { sessionId: 's2' }), 2);
+    h.turns.create(spec('former-owner', { principal: { ...owner, externalId: '2' } }), 3);
+    h.turns.create(spec('other-surface', { principal: { ...owner, connector: 'cli' } }), 4);
+    h.turns.create(spec('other-tenant', { tenant: 'another' }), 5);
+    const job = h.jobs.add({
+      cron: '0 8 * * *',
+      timezone: 'Europe/Rome',
+      channel: 'cli',
+      kind: 'goal',
+      goal: 'Internal scheduled prompt',
+    });
+    h.turns.create(spec('job', { jobId: job.id }), 6);
+
+    const detailed = collectActivity(h.db, NOW, 'host', { sessionId: 's1', owner });
+    expect(detailed.items.map(({ turnId, state }) => ({ turnId, state }))).toEqual([
+      { turnId: 'visible', state: 'waiting_approval' },
+    ]);
+    const rendered = formatActivity(detailed, NOW);
+    expect(rendered).toContain(safeText);
+    expect(rendered).not.toMatch(/Internal|ghp_syntheticfixture/);
+    expect(detailed.nextJob).toBeNull();
+    expect(footerCounter(collectActivity(h.db, NOW))).toBe('5 in corso · 1 aspetta te');
+  });
 });

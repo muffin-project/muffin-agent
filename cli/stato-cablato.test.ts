@@ -20,7 +20,7 @@ describe('/stato è cablato su ogni superficie che esegue comandi', () => {
       const calls = src.split('eseguiComando(').length - 1;
       expect(calls).toBeGreaterThan(0);
       expect(src.split('attivita: () =>').length - 1).toBe(calls);
-      expect(src).toContain('formatActivity(collectActivity(runtime.db');
+      expect(src).toMatch(/formatActivity\(\s*collectActivity\(runtime\.db/);
     });
   }
 });
