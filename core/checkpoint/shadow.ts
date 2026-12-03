@@ -10,7 +10,7 @@ import {
   renameSync,
   writeFileSync,
 } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { isAbsolute, join, posix, relative, sep } from 'node:path';
 import { tightenPrivateFile } from '../config/private-fs.js';
 import { acquireSqliteMutex } from '../lock/sqlite-mutex.js';
 
@@ -520,6 +520,64 @@ export class CheckpointStore {
     return { ok: true, paths: journalOnly };
   }
 
+  private async changesForRestore(
+    baseline: TurnRecord,
+    current: { tree: string; omitted: string[] },
+  ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
+    const omitted = new Set(
+      [...(baseline.omitted ?? []), ...current.omitted].map((path) => path.split(sep).join('/')),
+    );
+    const diff = await this.git([
+      'diff-tree',
+      '-r',
+      '--name-status',
+      '-z',
+      '--no-renames',
+      current.tree,
+      baseline.first,
+    ]);
+    if (diff.code !== 0) {
+      return { ok: false, detail: diff.stderr.trim().slice(0, 300) || 'diff-tree' };
+    }
+    // A path absent from the baseline because of an omission is not evidence
+    // that undo may delete it. Replacing a parent would also touch the omission.
+    const omittedParents = new Set<string>();
+    for (const path of omitted) {
+      for (
+        let parent = posix.dirname(path);
+        parent !== '.' && parent !== '/';
+        parent = posix.dirname(parent)
+      ) {
+        omittedParents.add(parent);
+      }
+    }
+    const entries = diff.stdout.split('\0');
+    const changes: string[] = [];
+    for (let i = 0; i + 1 < entries.length; i += 2) {
+      const status = entries[i];
+      const path = entries[i + 1] as string;
+      if (baseline.omitted === undefined && status === 'D') {
+        return {
+          ok: false,
+          detail: 'il checkpoint non documenta la copertura di un percorso da rimuovere',
+        };
+      }
+      const label = /\p{Cc}/u.test(path) ? JSON.stringify(path) : path;
+      const conflict = {
+        ok: false as const,
+        detail: `il ripristino toccherebbe il percorso escluso ${label}`,
+      };
+      if (omitted.has('') || omittedParents.has(path)) return conflict;
+      for (let entry = path; entry !== '.' && entry !== '/'; entry = posix.dirname(entry)) {
+        if (omitted.has(entry)) return conflict;
+      }
+      changes.push(
+        `${status === 'A' ? 'rimesso' : status === 'D' ? 'tolto' : 'ripristinato'}: ${label}`,
+      );
+    }
+    return { ok: true, changes };
+  }
+
   /** Cosa cambierebbe un undo: stato attuale contro lo stato prima del turno. */
   preview(
     turnId: string,
@@ -535,25 +593,13 @@ export class CheckpointStore {
       if (!staged.ok) return { ok: false as const, detail: staged.detail };
       const journal = this.journalPathsFor(paths, rec, staged.omitted);
       if (!journal.ok) return journal;
-      const diff = await this.git([
-        'diff-tree',
-        '-r',
-        '--name-status',
-        '--no-renames',
-        staged.tree,
-        rec.first,
-      ]);
-      if (diff.code !== 0) return { ok: false as const, detail: diff.stderr.trim().slice(0, 200) };
-      return {
-        ok: true as const,
-        changes: describeChanges(diff.stdout),
-        journalPaths: journal.paths,
-      };
+      const result = await this.changesForRestore(rec, staged);
+      return result.ok ? { ...result, journalPaths: journal.paths } : result;
     });
   }
 
   /**
-   * Rimette il workspace com'era prima del turno. **Prima** mette da parte lo
+   * Ripristina i percorsi coperti dal checkpoint. **Prima** mette da parte lo
    * stato di adesso come turno `safetyTurnId`, così che l'undo si possa
    * disfare (stessa regola del `muffin undo` per-file: mai sovrascrivere ciò
    * che si può ancora salvare).
@@ -574,6 +620,8 @@ export class CheckpointStore {
           ok: false as const,
           detail: `non posso mettere da parte lo stato attuale (${staged.detail}): niente è stato toccato`,
         };
+      const result = await this.changesForRestore(rec, staged);
+      if (!result.ok) return result;
       // The index represents the safety tree. A two-tree update preserves
       // untracked files, including those omitted from staging by the size cap.
       const readTree = ['read-tree', '-u', '-m'];
@@ -607,19 +655,10 @@ export class CheckpointStore {
         };
         this.writeManifest(manifest);
       }
-      const diff = await this.git([
-        'diff-tree',
-        '-r',
-        '--name-status',
-        '--no-renames',
-        staged.tree,
-        rec.first,
-      ]);
-      const changes = diff.code === 0 ? describeChanges(diff.stdout) : [];
       const rt = await this.git([...readTree, ...trees]);
       if (rt.code !== 0)
         return { ok: false as const, detail: rt.stderr.trim().slice(0, 300) || 'read-tree' };
-      return { ok: true as const, changes };
+      return result;
     });
   }
 
@@ -671,19 +710,6 @@ function failed(stderr: string, code: number): Extract<CheckpointOutcome, { ok: 
         reason: 'git_failed',
         detail: stderr.trim().slice(0, 200) || `git ha risposto ${code}`,
       };
-}
-
-function describeChanges(nameStatus: string): string[] {
-  // `diff-tree <attuale> <prima>`: A = esiste solo prima (verrà rimesso), D = esiste
-  // solo adesso (verrà tolto), M = cambia.
-  return nameStatus
-    .split('\n')
-    .filter((l) => l !== '')
-    .map((l) => {
-      const [s, ...rest] = l.split('\t');
-      const file = rest.join('\t');
-      return `${s === 'A' ? 'rimesso' : s === 'D' ? 'tolto' : 'ripristinato'}: ${file}`;
-    });
 }
 
 /** Tutti i workspace che hanno un git ombra sotto `baseDir`, con il loro `root`. */
