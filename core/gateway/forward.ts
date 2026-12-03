@@ -446,7 +446,8 @@ export class ForwardHost {
       this.deps.modelLane.release(LANE_TURNS);
       return this.finish(exec, {
         kind: 'error',
-        error: 'progetto sconosciuto, revocato o non disponibile. Controlla con `muffin progetto lista`.',
+        error:
+          'progetto sconosciuto, revocato o non disponibile. Controlla con `muffin progetto lista`.',
         outcome: 'failed',
       });
     }
@@ -646,9 +647,13 @@ export async function runViaGateway(
           event.ok === true &&
           event.data === null
         ) {
-          done(() => reject(new Error('il gateway non supporta --project. Aggiorna e riavvia il gateway.')));
+          done(() =>
+            reject(new Error('il gateway non supporta --project. Aggiorna e riavvia il gateway.')),
+          );
         } else if (
-          kind === 'project' && typeof event.id === 'string' && typeof event.path === 'string'
+          kind === 'project' &&
+          typeof event.id === 'string' &&
+          typeof event.path === 'string'
         ) {
           sink.onProject?.({ id: event.id, path: event.path });
         } else if (kind === 'started') {

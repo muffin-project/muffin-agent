@@ -51,12 +51,27 @@ const FileSchema = z
   .object({ schemaVersion: z.literal(1), projects: z.array(ProjectSchema) })
   .strict();
 
-export const ProjectSelectionSchema = z.object({
-  id: z.string(),
-  path: z.string(),
-  version: z.string(),
-}).strict();
+export const ProjectSelectionSchema = z
+  .object({
+    id: z.string(),
+    path: z.string(),
+    version: z.string(),
+  })
+  .strict();
 export type ProjectSelection = z.infer<typeof ProjectSelectionSchema>;
+
+export const PROJECT_UNAVAILABLE =
+  'Il progetto scelto non è più disponibile. Apri un nuovo lavoro con un grant attivo.';
+
+export class ProjectUnavailableError extends Error {
+  constructor() {
+    super(PROJECT_UNAVAILABLE);
+  }
+}
+
+export function projectSelectionNotice(selection: ProjectSelection): string {
+  return `Progetto associato: ${selection.id} (${JSON.stringify(selection.path)}) — turno senza strumenti.`;
+}
 
 export type Project = z.infer<typeof ProjectSchema>;
 export type ProjectInput = {
@@ -174,7 +189,11 @@ export class ProjectRegistry {
   /** The explicit CLI selector is a grant ID. The caller supplies no path or permissions. */
   select(id: string): ProjectSelection | undefined {
     const grant = this.active().find((project) => project.id === id);
-    if (grant === undefined || !this.scopeRoots().some((root) => root.id === id && root.path === grant.path)) return undefined;
+    if (
+      grant === undefined ||
+      !this.scopeRoots().some((root) => root.id === id && root.path === grant.path)
+    )
+      return undefined;
     try {
       const stat = statSync(grant.path, { bigint: true });
       if (!stat.isDirectory() || realishPath(grant.path) !== grant.path) return undefined;
@@ -243,8 +262,9 @@ export class ProjectRegistry {
     const vivo = existing.find((p) => p.revokedAt === undefined && p.path === path);
     const previous = vivo === undefined ? Number.NaN : Date.parse(vivo.grantedAt);
     // An explicit replacement gets a new revision even in the same millisecond.
-    const now = new Date(Number.isFinite(previous) ? Math.max(Date.now(), previous + 1) : Date.now())
-      .toISOString();
+    const now = new Date(
+      Number.isFinite(previous) ? Math.max(Date.now(), previous + 1) : Date.now(),
+    ).toISOString();
     const base = slug(input.name ?? (isHome ? 'home' : basename(path)));
     let id = base;
     for (let n = 2; existing.some((p) => p.id === id); n++) id = `${base}-${n}`;

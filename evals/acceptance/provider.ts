@@ -404,7 +404,11 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
           }
           send({
             choices: [
-              { index: 0, delta: {}, finish_reason: toolCalls.length > 0 ? 'tool_calls' : (reply.finishReason ?? 'stop') },
+              {
+                index: 0,
+                delta: {},
+                finish_reason: toolCalls.length > 0 ? 'tool_calls' : (reply.finishReason ?? 'stop'),
+              },
             ],
           });
           send({ choices: [], usage });

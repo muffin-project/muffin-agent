@@ -1,10 +1,14 @@
 import { randomBytes } from 'node:crypto';
-import { attachMcp, buildRuntime } from '../agent/runtime.js';
-import { runTurn, type TurnResult } from '../agent/loop.js';
 import { loadImage } from '../agent/images.js';
+import { runTurn, type TurnResult } from '../agent/loop.js';
+import { attachMcp, buildRuntime } from '../agent/runtime.js';
 import { paths } from '../core/config/config.js';
-import { localExecAllowed, NO_GATEWAY_REMEDY, resolveExecutionOwner } from '../core/gateway/ownership.js';
 import { mintExecutionId, runViaGateway, UnknownOutcomeError } from '../core/gateway/forward.js';
+import {
+  localExecAllowed,
+  NO_GATEWAY_REMEDY,
+  resolveExecutionOwner,
+} from '../core/gateway/ownership.js';
 import { describeAbort } from './abort.js';
 
 /**
@@ -66,7 +70,8 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
   // A headless turn gets its own thread unless asked to continue one: a script
   // run in a loop should not silently accumulate a conversation.
   const sessionId =
-    options.sessionId ?? `run-${new Date().toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`;
+    options.sessionId ??
+    `run-${new Date().toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`;
 
   const session = runtime?.deps.sessions.open(sessionId);
 
@@ -132,7 +137,9 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
         },
         {
           onProject: ({ id, path }) =>
-            process.stderr.write(`progetto selezionato: ${id} (${JSON.stringify(path)}) — turno senza strumenti\n`),
+            process.stderr.write(
+              `progetto selezionato: ${id} (${JSON.stringify(path)}) — turno senza strumenti\n`,
+            ),
           onFile: (file) => process.stderr.write(`[allegato pronto: ${file.absolutePath}]\n`),
           // Headless non ha un canale per chiedere: come in locale (dove
           // `deps.approve` è assente), un `ask` ferma il turno con exit 3

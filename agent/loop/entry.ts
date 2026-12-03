@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { APPROVAL_WINDOW_MS } from '../../core/approvals/store.js';
+import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
@@ -70,7 +71,7 @@ import {
  * step, and `counters.contextBuilt` is how it knows it has not yet.
  */
 export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
-  requireCurrentTerminalProject(deps, input);
+  requireCurrentOwnerProject(deps, input);
   deps.prepareTurn?.();
   const id = input.id ?? randomBytes(16).toString('hex');
   deps.turns.enqueue({
@@ -132,21 +133,23 @@ function projectSelectionIsCurrent(
   return current?.path === selection.path && current.version === selection.version;
 }
 
-function requireCurrentTerminalProject(deps: LoopDeps, input: TurnInput): void {
+function requireCurrentOwnerProject(deps: LoopDeps, input: TurnInput): void {
   if (input.projectSelection === undefined) return;
-  if (
-    input.principal.kind !== 'owner' ||
-    input.principal.connector !== 'cli' ||
-    input.tenant !== 'host' ||
-    input.surface !== 'cli' ||
-    !projectSelectionIsCurrent(deps, input.projectSelection)
-  ) {
-    throw new Error(PROJECT_UNAVAILABLE);
+  const { principal, replyTo } = input;
+  if (principal.kind !== 'owner' || input.tenant !== 'host') throw new ProjectUnavailableError();
+  const fromTerminal = input.surface === 'cli' && principal.connector === 'cli';
+  const fromOwnerDm =
+    input.surface === 'telegram' &&
+    principal.connector === 'telegram' &&
+    replyTo !== undefined &&
+    typeof replyTo.chatId === 'number' &&
+    String(replyTo.chatId) === principal.externalId &&
+    replyTo.channel === `telegram:${principal.externalId}` &&
+    replyTo.threadId === undefined;
+  if (!(fromTerminal || fromOwnerDm) || !projectSelectionIsCurrent(deps, input.projectSelection)) {
+    throw new ProjectUnavailableError();
   }
 }
-
-const PROJECT_UNAVAILABLE =
-  'Il progetto scelto non è più disponibile. Apri un nuovo lavoro con un grant attivo.';
 
 /** Freeze model-facing runtime facts with the provider/model/profile snapshot. */
 function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
@@ -159,7 +162,7 @@ function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
 }
 
 export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult> {
-  requireCurrentTerminalProject(deps, input);
+  requireCurrentOwnerProject(deps, input);
   deps.prepareTurn?.();
   // Provider/model/profile are one per-turn snapshot. Runtime refreshes may
   // replace them for the next turn, but never move a retry or later round.
@@ -673,7 +676,14 @@ export async function resumeTurn(
  */
 export type ContinuationRefusal = {
   turnId: string;
-  why: 'not_found' | 'not_continuable' | 'claimed' | 'model_changed' | 'unstarted' | 'dead_route' | 'project_unavailable';
+  why:
+    | 'not_found'
+    | 'not_continuable'
+    | 'claimed'
+    | 'model_changed'
+    | 'unstarted'
+    | 'dead_route'
+    | 'project_unavailable';
   detail: string;
 };
 
@@ -827,7 +837,8 @@ export async function continueTurn(
       ...(opts.automatic === true
         ? { automatic: true }
         : existing.projectSelection === undefined &&
-          existing.principal.kind === 'owner' && deps.profile.activity !== undefined
+            existing.principal.kind === 'owner' &&
+            deps.profile.activity !== undefined
           ? { activityExtension: deps.profile.activity }
           : {}),
     },

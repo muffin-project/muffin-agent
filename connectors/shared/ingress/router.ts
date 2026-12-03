@@ -1,5 +1,6 @@
 import type { TurnDelta, TurnEvent, TurnResult } from '../../../agent/loop.js';
 import { CONTINUATION_TTL_MS, ContinuationGone } from '../../../agent/loop.js';
+import { PROJECT_UNAVAILABLE, type ProjectSelection, ProjectUnavailableError } from '../../../core/projects/registry.js';
 import type { TurnRecord } from '../../../core/turns/store.js';
 import { identify, type SurfaceIdentity } from '../../../core/surface/types.js';
 import { composeTurnText } from './compose.js';
@@ -186,6 +187,7 @@ export type Ingressing = {
   text: string | undefined;
   arrival: Arrival | null;
   workId: string | undefined;
+  projectSelection?: ProjectSelection;
   result: TurnResult | undefined;
 };
 
@@ -378,6 +380,8 @@ async function runStage(
       return step({ kind: 'ignored', stage: 'gate', remembered: true });
     }
     case 'command': {
+      // A project request opens a Work, so it uses the normal pause and lane.
+      if (authoredProjectRequest(ctx) !== undefined) return step(CONTINUE);
       // A command never creates a turn: it does not call the model, and
       // binding it to one would drag it through the whole resume-and-deliver
       // machine built for an answer that is not coming.
@@ -436,6 +440,20 @@ async function runStage(
       return step(CONTINUE);
     }
     case 'work': {
+      const project = authoredProjectRequest(ctx);
+      if (project !== undefined) {
+        if (project === null) {
+          await hooks.say(ctx, 'Scrivi: /progetto <ID> <obiettivo>');
+          return step({ kind: 'commanded' });
+        }
+        const selection = hooks.work.loop.resolveProjectSelection?.(project.id);
+        if (selection === undefined) {
+          await hooks.say(ctx, PROJECT_UNAVAILABLE);
+          return step({ kind: 'commanded' });
+        }
+        ctx.projectSelection = selection;
+        ctx.text = project.goal;
+      }
       const claim = await hooks.claim(ctx);
       ctx.workId = claim.workId;
       // Lost the race: some other bind landed first (two overlapping drains,
@@ -456,6 +474,7 @@ async function runStage(
           workId: claim.workId,
           identity: ctx.identity,
           text: ctx.text,
+          ...(ctx.projectSelection === undefined ? {} : { projectSelection: ctx.projectSelection }),
           contentTaint: contentTierOf(ctx.parts),
           replyTo: replyRecordOf(ctx),
           signal: lane.signal,
@@ -476,8 +495,20 @@ async function runStage(
           hooks.finish(ctx);
           return step({ kind: 'suspended', workId: result.workId });
         }
+        if (result.reason === 'project_unavailable') {
+          // No lease started. The frozen delivery on the older lease is its
+          // own answer; a refusal belongs to this incoming message instead.
+          await hooks.say(ctx, result.text);
+          hooks.finish(ctx);
+          return step({ kind: 'commanded' });
+        }
         ctx.result = result;
       } catch (error) {
+        if (error instanceof ProjectUnavailableError) {
+          await hooks.say(ctx, error.message);
+          hooks.finish(ctx);
+          return step({ kind: 'commanded' });
+        }
         // The continuation target vanished between bind and execution. Never
         // recompute under this event's identity: the event stays pending and
         // `recover` resolves it against the durable row — already delivered,
@@ -544,6 +575,28 @@ async function runStage(
   }
 }
 
+// Read the original authored part, never the text composed for the model.
+function authoredProjectRequest(ctx: Ingressing): { id: string; goal: string } | null | undefined {
+  const { principal, tenant } = ctx.identity;
+  const [part] = ctx.event.parts;
+  if (
+    ctx.port.surface.id !== 'telegram' ||
+    principal.kind !== 'owner' ||
+    principal.connector !== 'telegram' ||
+    tenant !== 'host' ||
+    !ctx.event.identity.direct ||
+    ctx.event.address.channel !== `telegram:${principal.externalId}` ||
+    ctx.event.parts.length !== 1 ||
+    part?.source !== 'author' ||
+    part.tier !== 0 ||
+    part.attachment !== undefined
+  ) return undefined;
+  const text = part.text.trim();
+  if (!/^\/progetto(?:\s|$)/.test(text)) return undefined;
+  const parsed = /^\/progetto\s+([a-z0-9][a-z0-9-]{0,40})\s+([\s\S]+)$/.exec(text);
+  return parsed?.[1] && parsed[2] ? { id: parsed[1], goal: parsed[2] } : null;
+}
+
 /** What a port already wrote as this event's durable reply address. */
 function replyRecordOf(ctx: Ingressing): Record<string, unknown> {
   return ctx.event.address.record;
@@ -601,6 +654,11 @@ export async function recover(
   };
   const existing = hooks.turn(workId);
   if (existing === null) {
+    if (authoredProjectRequest(ctx) !== undefined) {
+      await hooks.say(ctx, 'La scelta del progetto non è stata salvata. Invia di nuovo la richiesta.');
+      hooks.finish(ctx);
+      return { kind: 'commanded' };
+    }
     // Fault point 2: the bind landed, the turn row did not — a crash between
     // the two. Nothing has run yet, so this is not a duplicate: finish exactly
     // what was interrupted, with the identity already committed, never a

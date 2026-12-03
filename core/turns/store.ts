@@ -1399,7 +1399,8 @@ export class TurnStore {
         surface: spec.surface,
         sessionId: spec.sessionId,
         inputText: spec.inputText == null ? null : redactText(spec.inputText),
-        projectSelection: spec.projectSelection === undefined ? null : JSON.stringify(spec.projectSelection),
+        projectSelection:
+          spec.projectSelection === undefined ? null : JSON.stringify(spec.projectSelection),
         model: providerLease.model,
         messages: serializzaCheckpoint(providerLease.checkpoint),
         taint: spec.taint,

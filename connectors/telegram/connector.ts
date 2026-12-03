@@ -20,6 +20,7 @@ import type {
   TurnEvent,
 } from '../../agent/loop.js';
 import { routeContinuationTarget } from '../../agent/loop.js';
+import { projectSelectionNotice } from '../../core/projects/registry.js';
 import { recoveredText } from '../../agent/recovered-text.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import type { Voce } from '../../core/audio/voce.js';
@@ -1869,12 +1870,15 @@ export class TelegramConnector {
       const receipt = this.deps.delivery.recordedOutcome(turnId, record.leaseIndex);
       if (receipt !== undefined) return receipt;
     }
-    const checkAuthority = record?.ownerQuestionFinal
+    const checkAuthority = record?.ownerQuestionFinal || record?.projectSelection !== undefined
       ? (destination: number): true => {
           const current = this.deps.loop.turns.get(turnId);
           if (
             destination !== chatId ||
-            !current?.ownerQuestionFinal ||
+            current === null ||
+            (record.ownerQuestionFinal === true && current.ownerQuestionFinal !== true) ||
+            (record.projectSelection !== undefined &&
+              current.projectSelection?.version !== record.projectSelection.version) ||
             current.leaseIndex !== record.leaseIndex ||
             !this.canSendWork(current, chatId)
           ) {
@@ -1917,9 +1921,13 @@ export class TelegramConnector {
     // i blocchi, e il finale la ripete — mai il vecchio cambio forma.
     const isPrivate = isDirectChat(chatId);
 
+    const answerText =
+      record?.projectSelection === undefined
+        ? text
+        : `${projectSelectionNotice(record.projectSelection)}\n\n${text}`;
     // The unsplit HTML both lanes start from: `splitHtml` is the legacy plan
     // (and the rich fallback); the rich lane carries `combined` whole.
-    const answer = toTelegramHtml(text);
+    const answer = toTelegramHtml(answerText);
     const combined = handoff ? `${answer}\n\n<b>Approvazioni</b>\n${handoff.approvalHtml}` : answer;
     const parts = splitHtml(combined);
 
@@ -1953,13 +1961,13 @@ export class TelegramConnector {
     // In DMs, the answer uses the same blocks as the draft. A hosted approval
     // adds its receipt beneath the answer and reuses the message ID.
     if (isPrivate) {
-      const turn = turnRichMessage(text, handoff?.approvals);
+      const turn = turnRichMessage(answerText, handoff?.approvals);
       const first = legacy[0];
       if (turn !== null && first !== undefined && richFitsHard(turn) === null) {
         plan = [{ ...first, kind: 'rich', rich: turn, fallback: legacy }];
       }
     } else {
-      plan = this.maybeRich(text, combined, legacy);
+      plan = this.maybeRich(answerText, combined, legacy);
     }
     try {
       return await send(plan);
@@ -2986,14 +2994,14 @@ export class TelegramConnector {
         // instead of minting a competing identity. The resolver is shared
         // (`agent/loop/continuation.ts`) — this only invokes it, and `runWork`
         // re-verifies before executing anything.
-        const target = routeContinuationTarget({
+        const target = ctx.projectSelection === undefined ? routeContinuationTarget({
           turns: this.deps.loop.turns,
           principal: ctx.identity.principal,
           sessionId: ctx.identity.sessionKey,
           text: ctx.text ?? '',
           hasAttachment: ctx.arrival !== null,
           nowMs: Date.parse(this.now()),
-        });
+        }) : null;
         const minted = target ?? randomBytes(16).toString('hex');
         const winner = this.deps.inbox.bind(stored.updateId, minted);
         // Fault point 2, made observable: a real crash here lands after `bind`

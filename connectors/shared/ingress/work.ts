@@ -14,6 +14,7 @@ import {
   runTurn,
   type TurnDelta,
   type TurnEvent,
+  type TurnInput,
   type TurnResult,
 } from '../../../agent/loop.js';
 import type { AudioBlock, ImageBlock } from '../../../agent/providers/types.js';
@@ -81,6 +82,7 @@ export type WorkDeps = {
 };
 
 export type WorkRequest = {
+  readonly projectSelection?: TurnInput['projectSelection'];
   /**
    * The identity the port already committed for this event (Telegram's
    * `bind`, `updates.ts`) — threaded in so the row this call writes is the row
@@ -176,16 +178,19 @@ async function runAgentWork(
    * a non accodare un messaggio che appartiene a un turno già aperto.
    */
   if (req.enqueueNow === true) {
-    const match = resolveContinuation({
-      turns: deps.loop.turns,
-      principal: req.identity.principal,
-      sessionId: req.identity.sessionKey,
-      text: req.text,
-      hasAttachment: req.images !== undefined || req.audios !== undefined,
-      nowMs: Date.now(),
-    });
+    const match =
+      req.projectSelection !== undefined
+        ? { kind: 'none' as const }
+        : resolveContinuation({
+            turns: deps.loop.turns,
+            principal: req.identity.principal,
+            sessionId: req.identity.sessionKey,
+            text: req.text,
+            hasAttachment: req.images !== undefined || req.audios !== undefined,
+            nowMs: Date.now(),
+          });
     const follow =
-      match.kind === 'none'
+      req.projectSelection === undefined && match.kind === 'none'
         ? resolveFollowup(deps.loop.turns, req.identity.sessionKey, req.text, Date.now())
         : null;
     if (match.kind === 'none' && follow === null && deps.loop.turns.get(req.workId) === null) {
@@ -196,6 +201,7 @@ async function runAgentWork(
         surface: port.surface.id,
         session,
         text: req.text,
+        ...(req.projectSelection === undefined ? {} : { projectSelection: req.projectSelection }),
         authoredText,
         contentTaint: req.contentTaint,
         ...(req.images === undefined ? {} : { images: [...req.images] }),
@@ -228,14 +234,17 @@ async function runAgentWork(
     // the bind is an identity, never an execution order.
     const session = deps.sessions.open(req.identity.sessionKey);
     const hasAttachment = req.images !== undefined || req.audios !== undefined;
-    const match = resolveContinuation({
-      turns: deps.loop.turns,
-      principal: req.identity.principal,
-      sessionId: req.identity.sessionKey,
-      text: req.text,
-      hasAttachment,
-      nowMs: Date.now(),
-    });
+    const match =
+      req.projectSelection !== undefined
+        ? { kind: 'none' as const }
+        : resolveContinuation({
+            turns: deps.loop.turns,
+            principal: req.identity.principal,
+            sessionId: req.identity.sessionKey,
+            text: req.text,
+            hasAttachment,
+            nowMs: Date.now(),
+          });
     if (match.kind === 'ambiguous') {
       return askWhichContinuation(
         { turns: deps.loop.turns, sessions: deps.sessions, model: deps.loop.model },
@@ -256,7 +265,7 @@ async function runAgentWork(
       );
     }
     const follow =
-      match.kind === 'none'
+      req.projectSelection === undefined && match.kind === 'none'
         ? resolveFollowup(deps.loop.turns, req.identity.sessionKey, req.text, Date.now())
         : null;
     const target = match.kind === 'single' ? match.turnId : follow?.turnId;
@@ -278,9 +287,11 @@ async function runAgentWork(
       // Lost the grant race after the re-check (narrow, but real under two
       // overlapping drains): same road as above — defer, never recompute.
       if (
-        'why' in continued && continued.why !== 'dead_route' &&
+        'why' in continued &&
+        continued.why !== 'dead_route' &&
         continued.why !== 'project_unavailable'
-      ) throw new ContinuationGone(req.workId);
+      )
+        throw new ContinuationGone(req.workId);
       if ('why' in continued) {
         // The loop refused a fourth doomed lease on a route that has not
         // answered three times with no new work. That refusal IS the answer
@@ -324,6 +335,7 @@ async function runAgentWork(
       // gruppo è un `member` di quel tenant.
       session,
       text: req.text,
+      ...(req.projectSelection === undefined ? {} : { projectSelection: req.projectSelection }),
       authoredText,
       // I byte dell'immagine viaggiano nello stesso messaggio della domanda. Non
       // serve alzare niente a mano: il turno parte già a `max(tierOf(principal),
