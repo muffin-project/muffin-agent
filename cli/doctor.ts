@@ -54,6 +54,7 @@ import {
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
+import { gmailMetadataStatus } from '../core/gmail/metadata.js';
 import {
   futureLockCheckName,
   futureLockClaims,
@@ -353,6 +354,9 @@ export async function runDoctor(
     return report(checks);
   }
   ok('home', p.home);
+  const gmail = gmailMetadataStatus(home);
+  if (gmail.blocked) warn('Gmail metadata', gmail.detail, 'run muffin gmail --help');
+  else ok('Gmail metadata', gmail.detail);
 
   let config: Config;
   const configNotes: string[] = [];

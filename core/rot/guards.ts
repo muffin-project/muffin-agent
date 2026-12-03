@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { paths, secretDir } from '../config/config.js';
 import { controlSocketGuardPaths } from '../gateway/control-socket.js';
+import { gmailGrantPath } from '../gmail/grant.js';
 import { INCARNATIONS_DIRNAME } from '../lock/incarnation.js';
 
 /**
@@ -107,6 +108,7 @@ export function mandatoryGuards(home: string, cwd: string, userHome: string = ho
       join(userHome, '.config', 'fish', 'config.fish'),
     ],
     denyRead: [
+      gmailGrantPath(home),
       secretDir('home', home),
       secretDir('persistent', home),
       // The working-directory `.env` ADR-0030 tells the owner to create.
