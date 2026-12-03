@@ -17,8 +17,8 @@ Three layers, from cheapest to widest:
 2. **Required checks** (PR and merge queue): `dco`, `verifica`, `accettazione`,
    `install`, `collegamenti`, `strumenti`. They are the only integration gate,
    they run on every PR and again on the merge-queue group, and they require the
-   environment capabilities (bubblewrap, shell boundary, systemd) instead of
-   skipping them.
+   environment capabilities (bubblewrap, shell boundary, systemd, and a
+   trusted temporary directory for the Unix socket fallback).
 3. **Extended** (not required): the slow and wide lanes, nightly, after every
    push to `dev`, and on demand. They find what the gate does not pay for, and
    the release gate demands them green.
@@ -126,6 +126,13 @@ acceptance journeys on macOS (where Seatbelt and launchd code actually run),
 and the compiled CLI in an isolated home with no secrets
 (`evals/e2e/real-agent.mjs` preflight; live-provider runs stay a local
 maintainer action). It reads no credential.
+
+**Unix socket fallback.** `verifica` and both extended unit lanes fail
+at setup when the temporary path fails the same ancestry check as the
+gateway. The `verifica` report also requires one executed
+`socket-temp-root` test. On a local host that lacks the capability, the
+positive bind and pointer test skips with the probe's reason. The tests for
+rejection of unsafe paths run independently on their supported platforms.
 
 **Flake ledger** (`scripts/ci/run-with-ledger.sh`, `flake-ledger.mjs`). A lane
 runs once. Only if it fails are the failing files re-run once, alone. A test

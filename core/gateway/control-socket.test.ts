@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { capability, withReason } from '../../test-support/requires.js';
 import {
   askGateway,
   CONTROL_PROTOCOL,
@@ -24,6 +25,7 @@ import {
   socketPathFor,
 } from './control-socket.js';
 
+const socketTempRoot = capability('socket-temp-root');
 const aperti: ControlServer[] = [];
 afterEach(async () => {
   while (aperti.length > 0) await aperti.pop()!.close();
@@ -131,62 +133,76 @@ describe('sun_path e il file puntatore', () => {
     expect(a).not.toBe(b);
   });
 
-  it('e il client segue il puntatore senza sapere che esiste un caso speciale', async () => {
-    const base = mkdtempSync(join(tmpdir(), 'muffin-lungo-'));
-    const lunga = join(base, 'x'.repeat(60), 'y'.repeat(60));
-    mkdirSync(lunga, { recursive: true });
-    const s = await servi(lunga, () => identify());
-    expect(existsSync(join(lunga, 'gateway.sock.path'))).toBe(true);
-    expect(readFileSync(join(lunga, 'gateway.sock.path'), 'utf8').trim()).toBe(s.path);
-    expect(statSync(s.path).isSocket()).toBe(true);
-    expect(statSync(s.path).mode & 0o777).toBe(0o600);
-    expect(statSync(dirname(s.path)).mode & 0o777).toBe(0o700);
-    expect(resolveSocketPath(lunga)).toBe(s.path);
-    expect(controlSocketGuardPaths(lunga)).toContain(s.path);
-    expect(controlSocketGuardPaths(lunga)).toContain(dirname(s.path));
-    expect(controlSocketGuardPaths(lunga)).toContain(join(lunga, 'gateway.sock.path'));
-    expect(await askGateway(lunga, 'identify')).not.toBeNull();
-  });
+  it.runIf(socketTempRoot.ok)(
+    withReason(
+      'e il client segue il puntatore senza sapere che esiste un caso speciale',
+      socketTempRoot,
+    ),
+    async () => {
+      const base = mkdtempSync(join(tmpdir(), 'muffin-lungo-'));
+      const lunga = join(base, 'x'.repeat(60), 'y'.repeat(60));
+      mkdirSync(lunga, { recursive: true });
+      const s = await servi(lunga, () => identify());
+      expect(existsSync(join(lunga, 'gateway.sock.path'))).toBe(true);
+      expect(readFileSync(join(lunga, 'gateway.sock.path'), 'utf8').trim()).toBe(s.path);
+      expect(statSync(s.path).isSocket()).toBe(true);
+      expect(statSync(s.path).mode & 0o777).toBe(0o600);
+      expect(statSync(dirname(s.path)).mode & 0o777).toBe(0o700);
+      expect(resolveSocketPath(lunga)).toBe(s.path);
+      expect(controlSocketGuardPaths(lunga)).toContain(s.path);
+      expect(controlSocketGuardPaths(lunga)).toContain(dirname(s.path));
+      expect(controlSocketGuardPaths(lunga)).toContain(join(lunga, 'gateway.sock.path'));
+      expect(await askGateway(lunga, 'identify')).not.toBeNull();
+    },
+  );
 
-  it.skipIf(process.getuid === undefined)('rifiuta un TMPDIR scrivibile senza sticky prima del bind', async () => {
-    const base = mkdtempSync(join('/tmp', 'm-'));
-    const tmpUnsafe = join(base, 'unsafe-tmp');
-    const homeLunga = `/tmp/${'h'.repeat(60)}/${'x'.repeat(60)}`;
-    mkdirSync(tmpUnsafe);
-    chmodSync(tmpUnsafe, 0o777);
-    const precedente = process.env.TMPDIR;
-    process.env.TMPDIR = tmpUnsafe;
+  it.skipIf(process.getuid === undefined)(
+    'rifiuta un TMPDIR scrivibile senza sticky prima del bind',
+    async () => {
+      const base = mkdtempSync(join('/tmp', 'm-'));
+      const tmpUnsafe = join(base, 'unsafe-tmp');
+      const homeLunga = `/tmp/${'h'.repeat(60)}/${'x'.repeat(60)}`;
+      mkdirSync(tmpUnsafe);
+      chmodSync(tmpUnsafe, 0o777);
+      const precedente = process.env.TMPDIR;
+      process.env.TMPDIR = tmpUnsafe;
 
-    try {
-      const socket = socketPathFor(homeLunga).path;
-      await expect(serveControlSocket(homeLunga, () => identify())).rejects.toThrow(/directory temporanea/);
-      expect(existsSync(dirname(socket))).toBe(false);
-    } finally {
-      if (precedente === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = precedente;
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
+      try {
+        const socket = socketPathFor(homeLunga).path;
+        await expect(serveControlSocket(homeLunga, () => identify())).rejects.toThrow(
+          /directory temporanea/,
+        );
+        expect(existsSync(dirname(socket))).toBe(false);
+      } finally {
+        if (precedente === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = precedente;
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
 
-  it.skipIf(process.platform !== 'darwin')('rifiuta un TMPDIR con ACL che concede scrittura ad altri UID prima del bind', async () => {
-    const base = mkdtempSync(join('/tmp', 'm-'));
-    const tmpAcl = join(base, 'acl-tmp');
-    const homeLunga = `/tmp/${'h'.repeat(60)}/${'x'.repeat(60)}`;
-    mkdirSync(tmpAcl);
-    execFileSync('/bin/chmod', ['+a', 'everyone allow add_file,delete_child', tmpAcl]);
-    const precedente = process.env.TMPDIR;
-    process.env.TMPDIR = tmpAcl;
+  it.skipIf(process.platform !== 'darwin')(
+    'rifiuta un TMPDIR con ACL che concede scrittura ad altri UID prima del bind',
+    async () => {
+      const base = mkdtempSync(join('/tmp', 'm-'));
+      const tmpAcl = join(base, 'acl-tmp');
+      const homeLunga = `/tmp/${'h'.repeat(60)}/${'x'.repeat(60)}`;
+      mkdirSync(tmpAcl);
+      execFileSync('/bin/chmod', ['+a', 'everyone allow add_file,delete_child', tmpAcl]);
+      const precedente = process.env.TMPDIR;
+      process.env.TMPDIR = tmpAcl;
 
-    try {
-      const socket = socketPathFor(homeLunga).path;
-      await expect(serveControlSocket(homeLunga, () => identify())).rejects.toThrow(/ACL/);
-      expect(existsSync(dirname(socket))).toBe(false);
-    } finally {
-      if (precedente === undefined) delete process.env.TMPDIR;
-      else process.env.TMPDIR = precedente;
-      rmSync(base, { recursive: true, force: true });
-    }
-  });
+      try {
+        const socket = socketPathFor(homeLunga).path;
+        await expect(serveControlSocket(homeLunga, () => identify())).rejects.toThrow(/ACL/);
+        expect(existsSync(dirname(socket))).toBe(false);
+      } finally {
+        if (precedente === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = precedente;
+        rmSync(base, { recursive: true, force: true });
+      }
+    },
+  );
 });
 
 /**

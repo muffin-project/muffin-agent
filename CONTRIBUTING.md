@@ -198,14 +198,16 @@ the narrow required checks (see `.github/workflows/ci.yml`).
 
 **Environment-dependent tests.** Some tests need something not every machine
 has: the production sandbox with its Git-hook protection, a working
-`systemd-analyze`, or `plutil`. These tests ask `test-support/requires.ts`
+`systemd-analyze`, `plutil`, or a trusted temporary directory for the Unix
+socket fallback. These tests ask `test-support/requires.ts`
 instead of probing on their own, and wrap their name with `withReason`.
 - The capabilities are measured once per run in `vitest.capabilities.ts`.
 - Every such test carries a label: `[richiede sandbox]` when it runs,
   `[richiede sandbox — saltato: <reason>]` when it skips. It never passes
   silently, and an early `return` is not allowed.
 - The pre-push hook ends with a summary of these skips and their reasons.
-- CI sets `MUFFIN_REQUIRE_CAPABILITIES=sandbox,shell-boundary,systemd-analyze`,
+- The required Linux `verifica` job sets
+  `MUFFIN_REQUIRE_CAPABILITIES=sandbox,shell-boundary,systemd-analyze,socket-temp-root`,
   which has two effects:
   - a missing required capability stops the run before the first test;
   - `scripts/test-capability-report.ts --ci` then fails on any skipped test
@@ -213,8 +215,11 @@ instead of probing on their own, and wrap their name with `withReason`.
     a required capability than `test-support/capability-minimums.json`
     records. Raise the minimum when you add tests. Lower it only in a reviewed
     change that says which test went and why.
-- `plutil` is labelled but not required in CI and has no minimum: the runners
-  are Linux, so its test skips there with its reason and CI stays green.
+- Both Linux and macOS extended unit suites also require `socket-temp-root`.
+  The capability covers the positive fallback test. The rejection tests still
+  run on their supported platforms independently of that capability.
+- `plutil` skips with a reason in the required Linux suite. The extended macOS
+  suite requires it.
 - `MUFFIN_FORCE_CAPABILITIES` runs labelled tests anyway, so they fail for the
   real reason (the AppArmor mutation step uses it).
 

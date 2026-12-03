@@ -183,7 +183,7 @@ function assertNoMacOsDirectoryAcls(directories: readonly string[]): void {
  * grant directory writes beyond BSD mode bits. Otherwise another UID could
  * replace the private leaf after validation and race the bind-to-chmod window.
  */
-function assertTrustedSocketTempRoot(directory: string, uid: number): void {
+export function assertTrustedSocketTempRoot(directory: string, uid: number): void {
   const root = parse(directory).root;
   const checkedDirectories: string[] = [];
   let current = directory;

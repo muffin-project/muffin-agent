@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../cli/init.js';
 import { cmdUndoAll } from '../cli/undo.js';
 import { type Checkpointer, makeCheckpointer } from '../core/checkpoint/checkpointer.js';
@@ -19,12 +19,18 @@ import { buildRuntime } from './runtime.js';
  * Il git ombra attraversa il loop: un comando che cancella file, `/annulla` che
  * li riporta, e un checkpoint che non si riesce a prendere.
  *
+ * Il probe è una fixture di registrazione: indica un confine disponibile.
  * Il **comando** è finto — l'handler di `shell_run_write` è sostituito da uno che
  * cancella con `fs` — perché la cucitura da provare è quella fra il verdetto del
  * kernel, il loop e il checkpoint, non il sandbox (che ha i suoi test, e su
  * certe macchine non esiste). Il resto è reale: `buildRuntime`, `runTurn`, il
  * git ombra vero, `eseguiComando('/annulla')`.
  */
+vi.mock('../core/sandbox/probe.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../core/sandbox/probe.js')>();
+  return { ...mod, probeSandbox: () => ({ available: true, mechanism: 'seatbelt' }) };
+});
+
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
   readonly calls: ChatCall[] = [];
