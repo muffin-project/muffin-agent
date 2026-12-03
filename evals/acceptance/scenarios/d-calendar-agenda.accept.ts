@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { install, type Run, until } from '../harness.js';
 
-const calendar = 'fixture-agenda@group.calendar.google.com';
+const calendar = 'fixture-agenda@fixture.example';
 const route = `/calendar/v3/calendars/${encodeURIComponent(calendar)}/events`;
 const token = 'synthetic-calendar-credential';
 const zone = 'Europe/Rome';
@@ -88,7 +88,7 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
           args: JSON.stringify(
             request.messages.findLast((message) => message.role === 'user')?.content,
           ).includes('OTHER-CALENDAR')
-            ? { calendarId: 'other@group.calendar.google.com' }
+            ? { calendarId: 'other@fixture.example' }
             : {},
         },
       };
