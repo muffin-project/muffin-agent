@@ -12,7 +12,8 @@ export const GITHUB_USAGE = `usage:
   muffin github status [--verify]   inspect the local setup or verify repository access
   muffin github disconnect          remove the local repository grant
 
-Provision a dedicated read credential through muffin secret set github_read_token.
+In GitHub, select and verify a fine-grained credential for OWNER/REPO only, with read-only permissions.
+Store it with muffin secret set github_read_token, then grant repository access locally with connect.
 The GitHub API must be allowed by the Home's egress policy.
 `;
 

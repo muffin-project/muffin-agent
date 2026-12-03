@@ -20,6 +20,7 @@ it('discovers and uses only the granted GitHub repository through the compiled o
   let repoId = 42;
   let holdMetadata = false;
   let releaseMetadata: (() => void) | undefined;
+  let releaseIssueRead: (() => void) | undefined;
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     requests.push(`${req.method} ${url.pathname}`);
@@ -65,6 +66,16 @@ it('discovers and uses only the granted GitHub repository through the compiled o
       case `${repoPath}/issues/15`:
         res.statusCode = 401;
         return reply({ message: credential });
+      case `${repoPath}/issues/16`:
+        releaseIssueRead = () =>
+          reply({
+            number: 16,
+            title: 'Fixture issue read during disconnect',
+            body: 'Fixture pending read body.',
+            state: 'open',
+            repository_url: `https://api.github.com${repoPath}`,
+          });
+        return;
       case `${repoPath}/pulls/21`:
       case `${repoPath}/pulls/22`:
       case `${repoPath}/pulls/23`: {
@@ -300,10 +311,23 @@ it('discovers and uses only the granted GitHub repository through the compiled o
       writeFileSync(egressFile, JSON.stringify({ schemaVersion: 1, allow: [] }));
       await turn('Read GitHub ISSUE-11', 'disabled by the Muffin egress policy', 1);
       expect(requests).toHaveLength(count);
-      expect((await run(['github', 'disconnect'])).out).toContain('disconnected');
       writeFileSync(egressFile, JSON.stringify({ schemaVersion: 1, allow: ['api.github.com'] }));
+      const reading = run(['run', '--timeout', '30', 'Read GitHub ISSUE-16']);
+      try {
+        await until(() => releaseIssueRead !== undefined);
+        expect((await run(['github', 'disconnect'])).out).toContain('disconnected');
+      } finally {
+        releaseIssueRead?.();
+      }
+      const readAfterDisconnect = await reading;
+      expect(readAfterDisconnect.code, readAfterDisconnect.err).toBe(0);
+      expect(toolResult()).toMatchObject({
+        content: expect.stringContaining('GitHub is not connected'),
+        is_error: 1,
+      });
+      expect(JSON.stringify(inst.provider.requests)).not.toContain('Fixture pending read body.');
       await turn('Read GitHub ISSUE-11', 'GitHub is not connected', 1);
-      expect(requests).toHaveLength(count);
+      expect(requests.slice(count)).toEqual([`GET ${repoPath}`, `GET ${repoPath}/issues/16`]);
       const verify = await run(['github', 'status', '--verify']);
       expect(verify.code).toBe(1);
       expect(verify.err).toContain('not connected');
