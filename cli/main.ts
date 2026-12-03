@@ -49,6 +49,7 @@ import {
   cmdGatewayUnlock,
   GATEWAY_USAGE,
 } from './gateway.js';
+import { cmdGmail, GMAIL_USAGE } from './gmail.js';
 import {
   defaultModels,
   type InitStep,
@@ -237,6 +238,7 @@ Per un riassunto di poche righe: muffin status`,
   memory: MEMORY_USAGE,
   vault: VAULT_USAGE,
   mcp: MCP_USAGE,
+  gmail: GMAIL_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
   observe: OBSERVE_USAGE,
@@ -388,6 +390,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdVault(rest);
     case 'surface':
       return cmdSurface(rest);
+    case 'gmail':
+      return cmdGmail(paths().home, rest);
     case 'mcp':
       return cmdMcp(rest);
     case 'jobs':

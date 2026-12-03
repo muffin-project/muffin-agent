@@ -5,6 +5,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest';
 import { type FsScope, fsRead, fsWrite, PathDenied } from '../../agent/tools/fs.js';
 import { secretDir } from '../config/config.js';
 import { controlSocketGuardPaths } from '../gateway/control-socket.js';
+import { gmailGrantPath, selectGmailAccount } from '../gmail/grant.js';
 import { mandatoryGuards } from './guards.js';
 
 // `secretDir('persistent', …)` reads `XDG_CONFIG_HOME` (ADR-0030/0039's
@@ -212,4 +213,14 @@ describe('the gateway control channel is denied to contained reads (#638)', () =
       expect(covered, `control channel path ${p} is not in denyRead`).toBe(true);
     }
   });
+});
+
+it('keeps the Gmail account selection out of contained reads and writes', () => {
+  const s = scratch();
+  const home = join(s.cwd, 'muffin-home');
+  const scope: FsScope = { root: s.cwd, ...mandatoryGuards(home, s.cwd, s.userHome) };
+  selectGmailAccount(home, 'mailbox@fixture.example');
+  const grant = gmailGrantPath(home);
+  expect(() => fsRead(scope, grant)).toThrow(PathDenied);
+  expect(() => fsWrite(scope, grant, '{}')).toThrow(PathDenied);
 });

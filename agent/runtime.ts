@@ -96,6 +96,7 @@ import { type CapabilityGap, formatCapabilityGap } from './tools/capability-stat
 import { documentCapability, makeDocumentTool } from './tools/document.js';
 import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
+import { gmailMetadataCapability, makeGmailMetadataTool } from './tools/gmail-metadata.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
 import { buildMcpTools } from './tools/mcp.js';
@@ -395,6 +396,7 @@ export function baseToolOrder(input: {
     'schedule_recurring',
     'schedule_once',
     'sys_inspect',
+    'gmail_metadata',
   ];
 }
 
@@ -1064,7 +1066,7 @@ export function buildRuntime(
   } catch {
     egress = { allow: [] };
   }
-  tools.push(makeHttpTool());
+  tools.push(makeHttpTool(), makeGmailMetadataTool(home));
 
   // Search is registered only when it is configured, so an unconfigured install
   // has no `web_search` in its tool list rather than one that fails at the first
@@ -1129,6 +1131,7 @@ export function buildRuntime(
       shellCapability,
       shellWriteCapability,
       httpCapability,
+      gmailMetadataCapability,
       ...processCapabilities,
       skillCapability,
       inspectCapability,
