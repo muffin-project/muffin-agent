@@ -68,8 +68,11 @@ muffin github status --verify
 Enter the credential at the masked prompt or supply it via stdin. Ask Muffin
 to read a numbered issue or the state and checks of a numbered pull request
 in that repository. The PR response includes its head commit, up to 20 recent
-check runs and commit statuses, and a separate diagnostic for an unavailable
-check or status read. `muffin github status` and `muffin doctor` inspect local
+check runs and commit statuses for that SHA, and a separate diagnostic for an
+unavailable check or status read. A head with zero status contexts has no
+combined status to report. These reads only establish evidence for that SHA.
+Overall PR CI, including workflows on the test-merge commit, is outside their
+scope. `muffin github status` and `muffin doctor` inspect local
 setup offline. `status --verify` checks repository metadata. The provider
 checks each operation's read permission at use. GitHub's REST reads address
 the repository by owner and name. Muffin checks its saved repository ID

@@ -10,6 +10,10 @@ const repository = 'fixture-owner/fixture-repo';
 const repoPath = `/repos/${repository}`;
 const credential = 'muffin-fixture-credential-1234';
 const head = 'a'.repeat(40);
+const partialHead = 'b'.repeat(40);
+const emptyHead = 'c'.repeat(40);
+const testMerge = 'd'.repeat(40);
+const emptyHeadScope = `Check runs and commit statuses are for PR head ${emptyHead} only. Overall PR CI is undetermined by these reads.`;
 
 it('discovers and uses only the granted GitHub repository through the compiled owner gateway', async () => {
   const requests: string[] = [];
@@ -63,30 +67,49 @@ it('discovers and uses only the granted GitHub repository through the compiled o
         return reply({ message: credential });
       case `${repoPath}/pulls/21`:
       case `${repoPath}/pulls/22`:
+      case `${repoPath}/pulls/23`: {
+        const number = Number(url.pathname.split('/').at(-1));
         return reply({
-          number: Number(url.pathname.split('/').at(-1)),
+          number,
           title: 'Fixture PR read-back',
           state: 'open',
           draft: false,
           merged: false,
           base: { repo: { id: 42 } },
-          head: { sha: url.pathname.endsWith('/21') ? head : 'b'.repeat(40) },
+          head: { sha: [head, partialHead, emptyHead][number - 21] },
+          merge_commit_sha: testMerge,
         });
+      }
       case `${repoPath}/commits/${head}/check-runs`:
         return reply({
           total_count: 1,
           check_runs: [{ name: 'Fixture CI', status: 'completed', conclusion: 'success' }],
         });
       case `${repoPath}/commits/${head}/status`:
-      case `${repoPath}/commits/${'b'.repeat(40)}/status`:
         return reply({
           total_count: 1,
           state: 'success',
           statuses: [{ context: 'Fixture legacy', state: 'success' }],
         });
-      case `${repoPath}/commits/${'b'.repeat(40)}/check-runs`:
+      case `${repoPath}/commits/${partialHead}/status`:
+        return reply({
+          total_count: 1,
+          state: 'pending',
+          statuses: [{ context: 'Fixture legacy', state: 'pending' }],
+        });
+      case `${repoPath}/commits/${partialHead}/check-runs`:
         res.statusCode = 403;
         return reply({ message: credential });
+      case `${repoPath}/commits/${emptyHead}/check-runs`:
+        return reply({ total_count: 0, check_runs: [] });
+      case `${repoPath}/commits/${emptyHead}/status`:
+      case `${repoPath}/commits/${testMerge}/status`:
+        return reply({ total_count: 0, state: 'pending', statuses: [] });
+      case `${repoPath}/commits/${testMerge}/check-runs`:
+        return reply({
+          total_count: 1,
+          check_runs: [{ name: 'Fixture test-merge CI', status: 'in_progress', conclusion: null }],
+        });
       default:
         res.statusCode = 404;
         return reply({ message: 'Unknown fixture route' });
@@ -104,6 +127,16 @@ it('discovers and uses only the granted GitHub repository through the compiled o
       NODE_OPTIONS: `--import=${fixture.href}`,
     },
     main: (request) => {
+      const userText = JSON.stringify(
+        request.messages.findLast((message) => message.role === 'user')?.content,
+      );
+      if (userText.includes('PULL-23')) {
+        const evidence = request.transcript
+          .split('\n')
+          .find((line) => line.startsWith('{"source":'));
+        // Relay the actual adapter evidence through the scripted model and owner CLI.
+        if (evidence) return { text: JSON.parse(evidence).ci_scope ?? 'Missing CI scope.' };
+      }
       if (
         request.messages.some(
           (message) =>
@@ -130,9 +163,6 @@ it('discovers and uses only the granted GitHub repository through the compiled o
       ) {
         return { text: 'Fixture turn complete.' };
       }
-      const userText = JSON.stringify(
-        request.messages.findLast((message) => message.role === 'user')?.content,
-      );
       const params = /\b(PULL|ISSUE|OTHER|TICKET)-(\d+)\b/.exec(userText);
       if (!params) return { text: 'Missing test input.' };
       return {
@@ -161,11 +191,16 @@ it('discovers and uses only the granted GitHub repository through the compiled o
         )
         .get(),
     );
-  const turn = async (ask: string, fragment: string, isError = 0) => {
+  const turn = async (
+    ask: string,
+    fragment: string,
+    isError = 0,
+    answer = 'Fixture turn complete',
+  ) => {
     const before = inst.provider.main().length;
     const result = await run(['run', '--timeout', '30', ask]);
     expect(result.code, result.out + result.err).toBe(0);
-    expect(result.out).toContain('Fixture turn complete');
+    expect(result.out).toContain(answer);
     const wire = inst.provider.main().slice(before);
     expect(wire.some((request) => request.tools.includes('github_read'))).toBe(true);
     expect(wire.at(-1)?.transcript).toContain(fragment);
@@ -233,8 +268,24 @@ it('discovers and uses only the granted GitHub repository through the compiled o
       expect(toolResult()).toMatchObject({ content: expect.stringContaining('Fixture legacy') });
       await turn('Read GitHub PULL-22', 'GitHub denied this read');
       expect(toolResult()).toMatchObject({
-        content: expect.stringContaining('Fixture PR read-back'),
+        content: expect.stringContaining('"commit_status":{"state":"pending","total":1'),
       });
+      const beforeEmptyHead = requests.length;
+      await turn('What is the CI status of PULL-23?', emptyHeadScope, 0, emptyHeadScope);
+      expect(toolResult()).toMatchObject({
+        content: expect.stringContaining(
+          '"checks":{"total":0,"shown":[]},"commit_status":{"state":null,"total":0,"shown":[]}',
+        ),
+      });
+      expect(
+        requests
+          .slice(beforeEmptyHead)
+          .filter((path) => path.includes('/commits/'))
+          .sort(),
+      ).toEqual([
+        `GET ${repoPath}/commits/${emptyHead}/check-runs`,
+        `GET ${repoPath}/commits/${emptyHead}/status`,
+      ]);
       await turn('Read GitHub ISSUE-12', 'GitHub denied this read', 1);
       await turn('Read GitHub ISSUE-13', 'GitHub is unavailable', 1);
       await turn('Read GitHub ISSUE-14', 'outside the GitHub read grant', 1);

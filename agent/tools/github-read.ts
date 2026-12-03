@@ -28,6 +28,8 @@ export function makeGithubReadTool(home: string): RegisteredTool {
       name: 'github_read',
       description:
         'Use it when you need a numbered GitHub issue or a pull request with its head checks and commit status. ' +
+        'When reporting checks or statuses, name the queried head SHA and limit the claim to that commit. Treat empty results as no evidence for that SHA. ' +
+        'Overall PR CI, test-merge checks, approvals and queue status are outside these reads. ' +
         'Requires a GitHub repository granted by the owner. Not for changing GitHub resources.',
       inputSchema: {
         type: 'object',

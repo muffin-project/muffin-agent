@@ -316,7 +316,8 @@ function projectStatuses(result: PromiseSettledResult<{ data: unknown }>, clean:
   if (!parsed.success) return { error: githubReadMessages.response };
   const statuses = parsed.data;
   return {
-    state: clean(statuses.state, 50),
+    // GitHub returns pending for an empty set of commit statuses.
+    state: statuses.total_count === 0 ? null : clean(statuses.state, 50),
     total: statuses.total_count,
     shown: statuses.statuses.slice(0, PAGE_SIZE).map((status) => ({
       context: clean(status.context, 200),
@@ -378,6 +379,7 @@ export async function readGithub(
         state: pull.merged ? 'merged' : pull.state,
         draft: pull.draft,
         head: pull.head.sha,
+        ci_scope: `Check runs and commit statuses are for PR head ${pull.head.sha} only. Overall PR CI is undetermined by these reads.`,
         checks: projectChecks(checkResult, clean),
         commit_status: projectStatuses(statusResult, clean),
       };
