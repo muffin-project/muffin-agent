@@ -298,6 +298,13 @@ export const ConfigSchema = z.object({
   auxiliary: z
     .object({
       rerank: AuxiliaryTaskSchema.optional(),
+      /** Pause after a rerank budget timeout, capped at one day like provider backoff. */
+      rerankCooldownMs: z
+        .number()
+        .int()
+        .min(1)
+        .max(24 * 60 * 60_000)
+        .optional(),
       compaction: AuxiliaryTaskSchema.optional(),
       extraction: AuxiliaryTaskSchema.optional(),
       judge: AuxiliaryTaskSchema.optional(),

@@ -8,3 +8,12 @@ Response.prototype.json = async function () {
   }
   return data;
 };
+
+const readText = Response.prototype.text;
+Response.prototype.text = async function () {
+  const data = await readText.call(this);
+  if (data.includes('stall-cli-rerank')) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1_350);
+  }
+  return data;
+};

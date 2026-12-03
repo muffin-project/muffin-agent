@@ -362,6 +362,8 @@ export type ChatCall = {
   providerIgnore?: readonly string[];
   stream: boolean;
   signal?: AbortSignal;
+  /** Refresh a caller's monotonic deadline before the light lane starts or retries a request. */
+  deadlineExpired?: () => boolean;
 };
 
 export type StopReason = 'end' | 'tool_use' | 'max_tokens' | 'refusal' | 'error';
