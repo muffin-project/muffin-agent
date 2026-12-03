@@ -2,7 +2,6 @@ import type { TurnDelta, TurnEvent, TurnResult } from '../../../agent/loop.js';
 import { CONTINUATION_TTL_MS, ContinuationGone } from '../../../agent/loop.js';
 import {
   PROJECT_UNAVAILABLE,
-  ProjectIdSchema,
   type ProjectSelection,
   ProjectUnavailableError,
 } from '../../../core/projects/registry.js';
@@ -163,8 +162,16 @@ export type IngressHooks = {
   readonly notices: QueueNotices;
   /** How this port says one sentence back, unprompted. Rendering and splitting stay in the port: they are dialect. */
   readonly say: (ctx: Ingressing, text: string) => Promise<void>;
-  /** Reply to a project request under its incoming event's delivery identity. */
-  readonly replyToProjectRequest?: ((text: string) => Promise<void>) | undefined;
+  /** A port may attest explicit project selection and own its per-event replies. */
+  readonly project?:
+    | {
+        readonly authoredRequest: (
+          ctx: Ingressing,
+        ) => { id: string; goal: string } | null | undefined;
+        readonly reply: (text: string) => Promise<void>;
+        readonly isOriginalReply: (replyTo: TurnRecord['replyTo']) => boolean;
+      }
+    | undefined;
   /** Downloads and indexes this event's attachment, when it has one. `null` for an event with nothing attached. */
   readonly ingest?: ((ctx: Ingressing) => Promise<Arrival | null>) | undefined;
   /** Mints and commits the durable work identity — the port's own `bind`. */
@@ -418,7 +425,7 @@ async function runStage(
     }
     case 'command': {
       // A project request opens a Work, so it uses the normal pause and lane.
-      if (authoredProjectRequest(ctx) !== undefined) return step(CONTINUE);
+      if (hooks.project?.authoredRequest(ctx) !== undefined) return step(CONTINUE);
       // A command never creates a turn: it does not call the model, and
       // binding it to one would drag it through the whole resume-and-deliver
       // machine built for an answer that is not coming.
@@ -475,15 +482,15 @@ async function runStage(
       return step(CONTINUE);
     }
     case 'work': {
-      const project = authoredProjectRequest(ctx);
+      const project = hooks.project?.authoredRequest(ctx);
       if (project !== undefined) {
         if (project === null) {
-          await hooks.replyToProjectRequest?.('Scrivi: /progetto <ID> <obiettivo>');
+          await hooks.project?.reply('Scrivi: /progetto <ID> <obiettivo>');
           return step({ kind: 'commanded' });
         }
         const selection = hooks.work.loop.resolveProjectSelection?.(project.id);
         if (selection === undefined) {
-          await hooks.replyToProjectRequest?.(PROJECT_UNAVAILABLE);
+          await hooks.project?.reply(PROJECT_UNAVAILABLE);
           return step({ kind: 'commanded' });
         }
         ctx.projectSelection = selection;
@@ -535,14 +542,14 @@ async function runStage(
         if (result.reason === 'project_unavailable') {
           // No lease started. The frozen delivery on the older lease is its
           // own answer; a refusal belongs to this incoming message instead.
-          await hooks.replyToProjectRequest?.(result.text);
+          await hooks.project?.reply(result.text);
           hooks.finish(ctx);
           return step({ kind: 'commanded' });
         }
         ctx.result = result;
       } catch (error) {
         if (error instanceof ProjectUnavailableError) {
-          await hooks.replyToProjectRequest?.(error.message);
+          await hooks.project?.reply(error.message);
           hooks.finish(ctx);
           return step({ kind: 'commanded' });
         }
@@ -622,31 +629,6 @@ async function runStage(
   }
 }
 
-// Read the original authored part, never the text composed for the model.
-function authoredProjectRequest(ctx: Ingressing): { id: string; goal: string } | null | undefined {
-  const { principal, tenant } = ctx.identity;
-  const [part] = ctx.event.parts;
-  if (
-    ctx.port.surface.id !== 'telegram' ||
-    principal.kind !== 'owner' ||
-    principal.connector !== 'telegram' ||
-    tenant !== 'host' ||
-    !ctx.event.identity.direct ||
-    ctx.event.address.channel !== `telegram:${principal.externalId}` ||
-    ctx.event.parts.length !== 1 ||
-    part?.source !== 'author' ||
-    part.tier !== 0 ||
-    part.attachment !== undefined
-  )
-    return undefined;
-  const text = part.text.trim();
-  if (!/^\/progetto(?:\s|$)/.test(text)) return undefined;
-  const parsed = /^\/progetto\s+(\S+)\s+([\s\S]+)$/.exec(text);
-  if (parsed?.[1] === undefined || parsed[2] === undefined) return null;
-  const id = ProjectIdSchema.safeParse(parsed[1]);
-  return id.success ? { id: id.data, goal: parsed[2] } : null;
-}
-
 /** What a port already wrote as this event's durable reply address. */
 function replyRecordOf(ctx: Ingressing): Record<string, unknown> {
   return ctx.event.address.record;
@@ -708,8 +690,8 @@ export async function recover(
   };
   const existing = hooks.turn(workId);
   if (existing === null) {
-    if (authoredProjectRequest(ctx) !== undefined) {
-      await hooks.replyToProjectRequest?.(
+    if (hooks.project?.authoredRequest(ctx) !== undefined) {
+      await hooks.project?.reply(
         'La scelta del progetto non è stata salvata. Invia di nuovo la richiesta.',
       );
       hooks.finish(ctx);
@@ -724,16 +706,16 @@ export async function recover(
   }
   const project = existing.projectSelection;
   if (
-    hooks.replyToProjectRequest !== undefined &&
+    hooks.project !== undefined &&
     project !== undefined &&
     stored.settledAt === null &&
-    event.address.record.messageId !== existing.replyTo?.messageId
+    !hooks.project.isOriginalReply(existing.replyTo)
   ) {
     // The inbox bound this new request to the old Work before any refusal
     // could be planned. Its reply is separate from the prior lease's receipt.
     const current = hooks.work.loop.resolveProjectSelection?.(project.id);
     if (current?.version !== project.version || current.path !== project.path) {
-      await hooks.replyToProjectRequest(PROJECT_UNAVAILABLE);
+      await hooks.project.reply(PROJECT_UNAVAILABLE);
       hooks.finish(ctx);
       return { kind: 'commanded' };
     }

@@ -29,7 +29,7 @@ import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import type { TrustTier } from '../../core/policy/types.js';
-import { projectSelectionNotice } from '../../core/projects/registry.js';
+import { ProjectIdSchema, projectSelectionNotice } from '../../core/projects/registry.js';
 import { levaDelega } from '../../core/runtime/delega.js';
 import type { SessionStore } from '../../core/session/store.js';
 import {
@@ -56,6 +56,7 @@ import { tryPair as sharedTryPair } from '../shared/ingress/pair.js';
 import { rememberWithoutReplying } from '../shared/ingress/remember.js';
 import {
   type IngressHooks,
+  type Ingressing,
   type LiveWork,
   type RecoverHooks,
   receive,
@@ -949,6 +950,30 @@ function partsFromIncoming(incoming: Incoming, arrival: string | null = null): I
   }
   if (incoming.text !== '') parts.push({ source: 'author', tier: 0, text: incoming.text });
   return parts;
+}
+
+// Read the original authored part, never the text composed for the model.
+function authoredProjectRequest(ctx: Ingressing): { id: string; goal: string } | null | undefined {
+  const { principal, tenant } = ctx.identity;
+  const [part] = ctx.event.parts;
+  if (
+    principal.kind !== 'owner' ||
+    principal.connector !== 'telegram' ||
+    tenant !== 'host' ||
+    !ctx.event.identity.direct ||
+    ctx.event.address.channel !== `telegram:${principal.externalId}` ||
+    ctx.event.parts.length !== 1 ||
+    part?.source !== 'author' ||
+    part.tier !== 0 ||
+    part.attachment !== undefined
+  )
+    return undefined;
+  const text = part.text.trim();
+  if (!/^\/progetto(?:\s|$)/.test(text)) return undefined;
+  const parsed = /^\/progetto\s+(\S+)\s+([\s\S]+)$/.exec(text);
+  if (parsed?.[1] === undefined || parsed[2] === undefined) return null;
+  const id = ProjectIdSchema.safeParse(parsed[1]);
+  return id.success ? { id: id.data, goal: parsed[2] } : null;
 }
 
 /**
@@ -2981,7 +3006,11 @@ export class TelegramConnector {
       }),
       notices: this.avvisi,
       say: (_ctx, testo) => this.dilloA(incoming, testo),
-      replyToProjectRequest: (text) => this.deliverProjectReply(stored, incoming, text),
+      project: {
+        authoredRequest: authoredProjectRequest,
+        reply: (text) => this.deliverProjectReply(stored, incoming, text),
+        isOriginalReply: (address) => address?.messageId === incoming.messageId,
+      },
       ...(spec === undefined
         ? {}
         : {
