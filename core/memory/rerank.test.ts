@@ -265,7 +265,7 @@ describe('GuardedReranker — the latency guard over the resolved routes', () =>
     expect(only.calls).toBe(1);
     expect(next.reordered).toBe(false);
     expect(next.items.map((i) => i.id)).toEqual([0, 1, 2]);
-    expect(next.why).toContain('saltato');
+    expect(next.why).toBe('saltato: tutti i modelli del rerank sono in pausa');
   });
 
   it('pauses the route on abort even before its request settles', async () => {
@@ -340,7 +340,9 @@ describe("GuardedReranker — a fault of the route pauses it for the chain's own
     expect(result.fault).toBe('rate_limit');
     expect(calls).toBe(1);
     now += 201;
-    expect((await guard.rerank('paused', items(20), 3)).why).toContain('saltato');
+    expect((await guard.rerank('paused', items(20), 3)).why).toBe(
+      'saltato: tutti i modelli del rerank sono in pausa',
+    );
     expect(calls).toBe(1);
     now = 750 + DEFAULT_COOLDOWN_MS.rate_limit;
     expect((await guard.rerank('probe', items(20), 3)).reordered).toBe(true);
@@ -390,7 +392,7 @@ describe("GuardedReranker — a fault of the route pauses it for the chain's own
     expect(calls).toBe(3);
   });
 
-  it('a 429 pauses the route, and a 500 pauses it for less than a quota', async () => {
+  it('reports an active pause after a 429 without attributing it to the recall budget', async () => {
     let now = 0;
     const health = new AuxiliaryHealth(300_000, () => now);
     const limited = new Scripted(new ProviderError('429 Rate limit exceeded', true, 429));
@@ -401,9 +403,12 @@ describe("GuardedReranker — a fault of the route pauses it for the chain's own
       (reason) => DEFAULT_COOLDOWN_MS[reason],
       200,
     );
-    await reranker.rerank('q', items(20), 3);
+    const limitedResult = await reranker.rerank('q', items(20), 3);
+    expect(limitedResult.fault).toBe('rate_limit');
+    expect(limitedResult.why).toContain('429');
     now += 200; // the budget-overrun setting does not shorten rate-limit pauses
-    await reranker.rerank('q', items(20), 3);
+    const paused = await reranker.rerank('q', items(20), 3);
+    expect(paused.why).toBe('saltato: tutti i modelli del rerank sono in pausa');
     expect(limited.calls).toBe(1); // second search did not pay a failed round trip
     now += 61_000; // rate limits are short by nature
     await reranker.rerank('q', items(20), 3);

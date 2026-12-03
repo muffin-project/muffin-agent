@@ -117,7 +117,9 @@ it.each([
       expect(first).toContain('fts');
       const reordered = `rerank(llm:${MODEL})):`;
       expect(first).toContain(timedOut ? `budget di ${budgetMs}ms superato` : reordered);
-      expect(second).toContain(secondRerank ? reordered : 'saltato: ogni modello del rerank');
+      expect(second).toContain(
+        secondRerank ? reordered : 'saltato: tutti i modelli del rerank sono in pausa',
+      );
       expect(inst.provider.requests.filter(isRerank)).toHaveLength(secondRerank ? 2 : 1);
     } finally {
       await inst.cleanup();

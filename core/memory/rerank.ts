@@ -303,7 +303,7 @@ export class GuardedReranker implements Reranker {
         why:
           this.routes.length === 0
             ? 'nessun modello ausiliario configurato per il rerank'
-            : 'saltato: ogni modello del rerank ha superato il budget da poco, riprovo allo scadere della pausa',
+            : 'saltato: tutti i modelli del rerank sono in pausa',
       };
     }
     if (deadlineExpired?.()) {
