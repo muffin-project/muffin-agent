@@ -175,7 +175,14 @@ export async function defaultPinnedFetch(
       }
     };
     const req = isHttps
-      ? httpsRequest({ ...baseOptions, servername }, onResponse)
+      ? httpsRequest(
+          {
+            ...baseOptions,
+            servername,
+            ...(authorization !== null ? { rejectUnauthorized: true } : {}),
+          },
+          onResponse,
+        )
       : httpRequest(baseOptions, onResponse);
     req.on('error', (error) => reject(error instanceof Error ? error : new Error(String(error))));
     if (authorization !== null) req.setHeader('authorization', authorization);

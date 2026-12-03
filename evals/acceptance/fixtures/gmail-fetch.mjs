@@ -25,6 +25,7 @@ https.request = (options, callback) => {
     options.servername !== host ||
     options.port !== 443 ||
     options.agent !== false ||
+    options.rejectUnauthorized !== true ||
     Object.keys(options.headers).some((key) => key.toLowerCase() === 'authorization') ||
     options.headers.host !== host ||
     options.headers['accept-encoding'] !== 'identity'
