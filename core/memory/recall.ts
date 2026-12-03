@@ -1,5 +1,5 @@
 import type { TrustTier } from '../policy/types.js';
-import { EmbedderUnavailable } from './embed.js';
+import { EmbedderUnavailable, type EmbeddingBudget } from './embed.js';
 import type { Reranker } from './rerank.js';
 import { type FactOrigin, isRequestPredicate } from './schema.js';
 import { fence } from './spotlight.js';
@@ -345,26 +345,41 @@ export type RecallOptions = {
  */
 export const RECALL_BUDGET_MS = 3_000;
 
-/** `ok: false` means the budget ran out first; the work may still be running and its outcome is ignored. */
+/** Abort waiting I/O and check the clock before starting or accepting further work. */
 async function withinBudget<T>(
-  budgetMs: number,
-  work: (signal: AbortSignal) => Promise<T>,
+  deadline: number,
+  work: (budget: EmbeddingBudget) => Promise<T>,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
-  if (budgetMs <= 0) return { ok: false };
-  const abort = new AbortController();
-  let timer: NodeJS.Timeout | undefined;
-  const expired = new Promise<{ ok: false }>((resolve) => {
-    timer = setTimeout(() => {
-      abort.abort('recall_budget');
-      resolve({ ok: false });
-    }, budgetMs);
-    timer.unref?.();
+  const remainingMs = deadline - performance.now();
+  const exhausted = { ok: false } as const;
+  if (remainingMs <= 0) return exhausted;
+  const controller = new AbortController();
+  const { signal } = controller;
+  const expire = () => controller.abort('recall_budget');
+  const isExpired = () => {
+    if (performance.now() >= deadline) expire();
+    return signal.aborted;
+  };
+  const expired = new Promise<typeof exhausted>((resolve) => {
+    signal.addEventListener('abort', () => resolve(exhausted), { once: true });
   });
-  const running = work(abort.signal);
-  // The loser of the race must not surface as an unhandled rejection later.
-  running.catch(() => {});
+  const timer = setTimeout(expire, Math.ceil(remainingMs));
+  timer.unref?.();
   try {
-    return await Promise.race([running.then((value) => ({ ok: true as const, value })), expired]);
+    const running = work({
+      signal,
+      checkDeadline: () => {
+        isExpired();
+        signal.throwIfAborted();
+      },
+    }).then(
+      (value) => (isExpired() ? exhausted : { ok: true as const, value }),
+      (error: unknown) => {
+        if (isExpired()) return exhausted;
+        throw error;
+      },
+    );
+    return await Promise.race([running, expired]);
   } finally {
     clearTimeout(timer);
   }
@@ -672,8 +687,8 @@ export async function recall(
         vectorHits = await deps.vectors.search(tenantId, query, limit * 2);
       } else {
         const index = deps.vectors;
-        const bounded = await withinBudget(budgetLeft(), () =>
-          index.search(tenantId, query, limit * 2),
+        const bounded = await withinBudget(deadline, (budget) =>
+          index.search(tenantId, query, limit * 2, budget),
         );
         if (!bounded.ok) {
           // Not a failure of the embedder and not a store fault: the half did not
@@ -952,7 +967,7 @@ export async function recall(
         why: `budget di ${budgetMs}ms già esaurito`,
       };
     } else {
-      const bounded = await withinBudget(budgetLeft(), (signal) =>
+      const bounded = await withinBudget(deadline, ({ signal }) =>
         reranker.rerank(query, candidates, limit, options.jobId, signal),
       );
       outcome = bounded.ok
