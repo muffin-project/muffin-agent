@@ -476,12 +476,15 @@ describe('acceptance · A · doctor, backup', () => {
     'A8',
     async () => {
       const inst = await install({
+        env: { MUFFIN_EXEC_LOCAL: '0' },
         main: [
           { text: 'segnato: il tuo numero fortunato è 42' },
           { text: 'segnato: la tua squadra del cuore è il Milan' },
         ],
       });
       try {
+        const gateway = await inst.gateway();
+        await gateway.waitFor(/muffin gateway/);
         const said = await inst.muffin([
           'run',
           '--timeout',
@@ -533,6 +536,22 @@ describe('acceptance · A · doctor, backup', () => {
             `prima del restore la ricerca non trova il contenuto scritto dopo il backup — la fixture è rotta:\n${midway.out}`,
           );
         }
+
+        // Restore must refuse while the same gateway still owns this Home.
+        const refused = await inst.muffin(['restore', backupFile, '--yes']);
+        if (refused.code !== 1 || !refused.err.includes('il gateway è vivo')) {
+          throw new Error(
+            `restore should refuse the running gateway: ${refused.code}\n${refused.out}${refused.err}`,
+          );
+        }
+        const afterRefusal = await inst.muffin(['memory', 'search', 'Milan']);
+        if (afterRefusal.code !== 0 || !afterRefusal.out.includes('Milan')) {
+          throw new Error(
+            `refused restore changed the active Home:\n${afterRefusal.out}${afterRefusal.err}`,
+          );
+        }
+        const stopped = await gateway.stop();
+        if (stopped !== EXIT_STOPPED) throw new Error(`gateway did not drain: exit ${stopped}`);
 
         // `muffin restore <file> --yes` — the real verb.
         const restore = await inst.muffin(['restore', backupFile, '--yes']);
