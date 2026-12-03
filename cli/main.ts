@@ -23,6 +23,7 @@ import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { cmdAdopt } from './adopt.js';
 import { AUTH_USAGE, cmdAuth } from './auth.js';
 import { BACKUP_USAGE, cmdBackup, cmdRestore } from './backup.js';
+import { CALENDAR_USAGE, cmdCalendar } from './calendar.js';
 import { CHATGPT_USAGE, cmdChatGPT } from './chatgpt.js';
 import {
   allHelp,
@@ -236,6 +237,7 @@ Per un riassunto di poche righe: muffin status`,
   memory: MEMORY_USAGE,
   vault: VAULT_USAGE,
   mcp: MCP_USAGE,
+  calendar: CALENDAR_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
   observe: OBSERVE_USAGE,
@@ -387,6 +389,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdVault(rest);
     case 'surface':
       return cmdSurface(rest);
+    case 'calendar':
+      return cmdCalendar(paths().home, rest);
     case 'mcp':
       return cmdMcp(rest);
     case 'jobs':
@@ -1447,6 +1451,10 @@ async function cmdSecret(argv: string[]): Promise<number> {
     process.stderr.write(
       `usage: muffin secret set NAME  (value on stdin, or interactive prompt on a TTY)\n`,
     );
+    return 78;
+  }
+  if (name === 'google_calendar_oauth_session') {
+    process.stderr.write('Use muffin calendar connect to save Google Calendar authorization.\n');
     return 78;
   }
   if (name === 'xai_oauth') {

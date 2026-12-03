@@ -1003,6 +1003,12 @@ export function readSecret(ref: string, home = muffinHome()): string {
       'use it only as an xAI provider connection (`muffin fallback add xai <model>`)',
     );
   }
+  if (name === 'google_calendar_oauth_session') {
+    throw new ConfigError(
+      'The Google Calendar authorization is reserved for the agenda adapter.',
+      'Manage it with `muffin calendar status` or `muffin calendar connect`.',
+    );
+  }
   const found = locateSecret(ref, home);
   if (!found) {
     throw new ConfigError(

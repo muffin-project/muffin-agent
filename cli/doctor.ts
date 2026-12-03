@@ -27,6 +27,7 @@ import { type VerificationResult, verifyInferenceRoute } from '../agent/provider
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
 import { type Prerequisito, prerequisitiTrascrizione } from '../core/audio/trascrivi.js';
+import { calendarAgendaStatus } from '../core/calendar/agenda.js';
 import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
@@ -353,6 +354,9 @@ export async function runDoctor(
     return report(checks);
   }
   ok('home', p.home);
+  const calendar = calendarAgendaStatus(home);
+  if (calendar.blocked) warn('Calendar agenda', calendar.detail, 'run muffin calendar --help');
+  else ok('Calendar agenda', calendar.detail);
 
   let config: Config;
   const configNotes: string[] = [];
