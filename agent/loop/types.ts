@@ -314,8 +314,8 @@ export type ApprovalRequest = {
   prompt: string;
   /** Runtime-derived information for the owner; display only, outside the approval binding. */
   details?: string | undefined;
-  /** An exact human-readable object supplied by the tool for presentation. */
-  displayObject?: string | undefined;
+  /** The parsed shell command for presentation only. */
+  command?: string | undefined;
   /**
    * The concrete subject of the call: the kernel's resource when it has one
    * (path, URL, query bytes), otherwise a render of the call's own arguments —
@@ -494,7 +494,7 @@ export type ToolOutcome = {
 export type PreparedApprovalScope = {
   binding: string;
   context?: string;
-  displayObject?: string;
+  command?: string;
 };
 
 export type RegisteredTool = {

@@ -103,16 +103,28 @@ describe('formatApprovalCard', () => {
       ...shellAsk,
       resource,
       details,
-      displayObject: "Comando:\nprintf 'nota' · cwd: .",
+      command: "printf 'nota' · cwd: .",
     });
     const second = renderApprovalCardPlain({
       ...shellAsk,
       resource,
       details,
-      displayObject: "Comando:\nprintf 'nota'",
+      command: "printf 'nota'",
     });
-    expect(first.endsWith("Comando:\nprintf 'nota' · cwd: .")).toBe(true);
-    expect(second.endsWith("Comando:\nprintf 'nota'")).toBe(true);
+    expect(first.endsWith(`Comando (JSON):\n"printf 'nota' · cwd: ."`)).toBe(true);
+    expect(second.endsWith(`Comando (JSON):\n"printf 'nota'"`)).toBe(true);
+  });
+
+  it('spells out invisible shell whitespace and quotes without changing the parsed command', () => {
+    const marker = 'Comando (JSON):\n';
+    const command = ['  printf "nota" \\ ', '    ancora\u00a0', ''].join('\n');
+    const { object } = formatApprovalCard({ ...shellAsk, command });
+    if (object === null) throw new Error('missing shell command');
+    expect(object.startsWith(marker)).toBe(true);
+    const json = object.slice(marker.length);
+    expect(json).toContain('\\u0020');
+    expect(json).toContain('\\u00a0');
+    expect(JSON.parse(json)).toBe(command);
   });
   it('labels a send, and falls back to a generic allow for other capabilities', () => {
     expect(allowLabelFor('outward.send')).toBe("Consenti l'invio");

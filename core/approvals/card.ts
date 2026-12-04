@@ -14,7 +14,7 @@ export type ApprovalCardInput = {
   capability: string;
   prompt: string;
   details?: string | undefined;
-  displayObject?: string | undefined;
+  command?: string | undefined;
   resource?: string | undefined;
   description?: string | undefined;
   taint: TrustTier;
@@ -40,6 +40,8 @@ export type ApprovalCard = {
 const DENY_LABEL = 'Rifiuta' as const;
 
 const NONPRINTING = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\u030a|\u0333|\u033f/gu;
+const UNUSUAL_COMMAND_CHAR =
+  /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Z}]|\u030a|\u0333|\u033f/gu;
 
 function visibleCodeUnit(character: string): string {
   return character
@@ -55,6 +57,22 @@ export function visibleApprovalText(text: string, multiline = true): string {
     return `Testo con caratteri speciali (JSON): ${JSON.stringify(text).replace(NONPRINTING, visibleCodeUnit)}`;
   }
   return text;
+}
+
+/** Render one reversible JSON string, with invisible shell whitespace made explicit. */
+function renderCommand(command: string): string {
+  const json = command
+    .split('\n')
+    .map((line) =>
+      JSON.stringify(line)
+        .slice(1, -1)
+        .replace(UNUSUAL_COMMAND_CHAR, (character) =>
+          character === ' ' ? character : visibleCodeUnit(character),
+        )
+        .replace(/^ +| +$/g, (spaces) => '\\u0020'.repeat(spaces.length)),
+    )
+    .join('\\n');
+  return `Comando (JSON):\n"${json}"`;
 }
 
 export function actionKindOf(capability: string): ApprovalActionKind {
@@ -122,12 +140,15 @@ function isIrreversible(prompt: string, kind: ApprovalActionKind): boolean {
  */
 export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
   const kind = actionKindOf(input.capability);
-  const subject = input.displayObject ?? input.resource;
   const object =
-    subject !== undefined && subject.trim() !== '' ? visibleApprovalText(subject) : null;
+    input.command !== undefined
+      ? renderCommand(input.command)
+      : input.resource !== undefined && input.resource.trim() !== ''
+        ? visibleApprovalText(input.resource)
+        : null;
   const description =
     input.description !== undefined && input.description.trim() !== ''
-      ? input.displayObject === undefined
+      ? input.command === undefined
         ? visibleApprovalText(input.description.trim())
         : `Descrizione del modello: ${visibleApprovalText(input.description.trim(), false)}`
       : null;

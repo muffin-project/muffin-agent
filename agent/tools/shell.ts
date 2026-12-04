@@ -344,7 +344,7 @@ function makeLane(
       return {
         binding: invocation.scope,
         context: context.join('\n'),
-        displayObject: `Comando:\n${invocation.command}`,
+        command: invocation.command,
       };
     },
     handler: async (args, ctx) => {
