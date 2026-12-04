@@ -10,10 +10,21 @@ permissions:
 
 jobs:
   native-proof:
-    if: github.repository_id == '1328296446' && github.event.created == true && github.run_attempt == 1
+    if: >-
+      github.event_name == 'push' &&
+      github.repository_id == '1328296446' &&
+      github.ref == 'refs/heads/verify/1195-native-systemd-once' &&
+      github.event.before == '0839a684045a6a6cf1c75fda1f3f350b915064ff' &&
+      github.event.after == github.sha &&
+      github.event.created == false &&
+      github.event.deleted == false &&
+      github.event.forced == false &&
+      github.run_attempt == 1
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
+      REVIEWED_SHA: '0839a684045a6a6cf1c75fda1f3f350b915064ff'
+      REVIEWED_TREE: 'e2b9be605587950be70879a683397e68b9f890be'
       CANDIDATE_SHA: 'db4081f0011359ec6ed0aa1b14f6c6e8255f674d'
       CANDIDATE_TREE: '738a61a65dbbe344d707dd5c8010e1d1e808b41f'
       CANDIDATE_PARENTS: '9765d126380712fb57fff8348de604c6dfd6fe91'
@@ -48,7 +59,11 @@ jobs:
           [[ "$CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]] || blocked 'candidate tree has not been attested'
           [[ "$CANDIDATE_PARENTS" =~ ^[0-9a-f]{40}(\ [0-9a-f]{40})*$ ]] || blocked 'candidate parents have not been attested'
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || blocked 'wrong experiment revision'
-          [[ "$(parents HEAD)" == "$CANDIDATE_SHA" ]] || blocked 'experiment does not directly descend from the exact candidate'
+          [[ "$(parents HEAD)" == "$REVIEWED_SHA" ]] || blocked 'trigger must be one commit above the reviewed experiment'
+          [[ "$(git rev-parse "$REVIEWED_SHA^{tree}")" == "$REVIEWED_TREE" ]] || blocked 'reviewed experiment tree mismatch'
+          [[ "$(parents "$REVIEWED_SHA")" == "$CANDIDATE_SHA" ]] || blocked 'reviewed experiment does not descend from the exact candidate'
+          [[ "$(git diff --name-status "$REVIEWED_SHA" HEAD --)" == $'M\t.github/workflows/1195-native-systemd-once.yml' ]] ||
+            blocked 'trigger commit may modify only this workflow'
           [[ "$(git rev-parse "$CANDIDATE_SHA^{commit}")" == "$CANDIDATE_SHA" ]] || blocked 'candidate missing'
           [[ "$(git rev-parse "$CANDIDATE_SHA^{tree}")" == "$CANDIDATE_TREE" ]] || blocked 'candidate tree mismatch'
           [[ "$(parents "$CANDIDATE_SHA")" == "$CANDIDATE_PARENTS" ]] || blocked 'candidate parents mismatch'
