@@ -149,7 +149,8 @@ it('shows complete authored /stato text on the compiled CLI and Telegram without
     expect(reply.slice(start, reply.indexOf('», da ', start))).toBe(redactText(telegramText));
     expect(reply).not.toContain(syntheticToken);
     expect(reply).toContain('aspetto te');
-    expect(reply).toContain(`in sfondo (continuable) — «${resumableText}»`);
+    expect(reply).toContain('ripresa su richiesta (1):');
+    expect(reply).toContain(`lavoro salvato (turno status-resumable) — «${resumableText}»`);
     expect(reply).not.toMatch(/CLI-START|INTERNAL-|OLD-CHAT-TEXT/);
     expect(telegram.documents()).toEqual([]);
 
