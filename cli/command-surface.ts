@@ -291,7 +291,9 @@ export function primaryHelp(): string {
     [
       'muffin — il tuo agente personale',
       '',
-      '  muffin          apri la conversazione. Da qui puoi chiedere il lavoro normale.',
+      '  muffin          apri la conversazione e scrivi la richiesta in parole tue.',
+      '                  Nel tuo progetto, prova «riassumi questo file» o «correggi questo refuso».',
+      '',
       ...rows,
       '',
       'Per diagnosi, recovery e automazioni: muffin help --all',
