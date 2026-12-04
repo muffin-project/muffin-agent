@@ -15,7 +15,8 @@ or started for you.
 2. **Finish setup on the same Muffin home.** The model list shows what the
    server advertises. Setup verifies the route with a tool call. If the
    inference check fails after saving the route, fix the model or server and
-   run `muffin doctor --online` on the same Muffin home to check it again.
+   run `muffin doctor --online` on the same Muffin home. Look for
+   `probe tool call pass` in the inference result.
    If you skipped provider setup or need to change the saved endpoint, use
    `muffin model`.
    For a server without authentication, use the explicit form below and
