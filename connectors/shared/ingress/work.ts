@@ -166,10 +166,13 @@ async function runAgentWork(
   req: WorkRequest,
 ): Promise<TurnResult | EnqueuedWork> {
   // Preserve the transport's attribution before composing or redacting text.
-  const authoredText = event.parts
-    .filter((part) => part.source === 'author' || part.source === 'caption')
-    .map((part) => part.text)
-    .join('\n');
+  const authoredParts = event.parts.filter(
+    (part) => part.source === 'author' || part.source === 'caption',
+  );
+  const authoredText = authoredParts.map((part) => part.text).join('\n');
+  const hasVerifiedInputText = authoredParts.some(
+    (part) => part.verifiedSenderText === true && part.text.trim() !== '',
+  );
   /**
    * L'accodamento va deciso **prima** di aspettare la corsia, o non è un
    * accodamento: la corsia occupata è proprio la condizione che qui non deve
@@ -203,6 +206,7 @@ async function runAgentWork(
         text: req.text,
         ...(req.projectSelection === undefined ? {} : { projectSelection: req.projectSelection }),
         authoredText,
+        hasVerifiedInputText,
         contentTaint: req.contentTaint,
         ...(req.images === undefined ? {} : { images: [...req.images] }),
         ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
@@ -337,6 +341,7 @@ async function runAgentWork(
       text: req.text,
       ...(req.projectSelection === undefined ? {} : { projectSelection: req.projectSelection }),
       authoredText,
+      hasVerifiedInputText,
       // I byte dell'immagine viaggiano nello stesso messaggio della domanda. Non
       // serve alzare niente a mano: il turno parte già a `max(tierOf(principal),
       // contentTaint)` per la riga qui sotto, e l'immagine è contenuto dello

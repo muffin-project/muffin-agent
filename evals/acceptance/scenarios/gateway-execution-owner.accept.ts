@@ -165,19 +165,13 @@ describe('acceptance · #533 · il gateway è l unico execution owner', () => {
   );
 
   it(
-    'discovers a deferred editor on the gateway and commits the requested edit',
+    'executes the private owner editor through the gateway on the first round',
     async () => {
       const filename = 'bersaglio.txt';
       const original = 'alfa\nBETA\nomega\n';
       const inst = await install({
         env: { MUFFIN_EXEC_LOCAL: '' },
         main: [
-          {
-            tool: {
-              name: 'capability_search',
-              args: { query: 'edit one exact block of text inside a file', max_results: 1 },
-            },
-          },
           {
             tool: {
               name: 'fs_edit',
@@ -201,9 +195,10 @@ describe('acceptance · #533 · il gateway è l unico execution owner', () => {
           expect(run.code, run.err).toBe(0);
           expect(run.err).toContain('esecuzione sul gateway');
           const requests = inst.provider.main();
-          expect(requests[0]?.tools).toContain('capability_search');
-          expect(requests[0]?.tools).not.toContain('fs_edit');
-          expect(requests[1]?.tools).toContain('fs_edit');
+          expect(requests[0]?.tools).toEqual(
+            expect.arrayContaining(['capability_search', 'fs_edit']),
+          );
+          expect(requests).toHaveLength(2);
           expect(readFileSync(join(inst.workspace, filename), 'utf8')).toBe('alfa\nbeta\nomega\n');
           const effect = inst.db((db) =>
             db

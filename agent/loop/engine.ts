@@ -269,6 +269,7 @@ async function runClaimedTurn(
     // Older checkpoints did not separate the sender's words from context.
     authoredText:
       typeof persistedInput?.authoredText === 'string' ? persistedInput.authoredText : '',
+    hasVerifiedInputText: persistedInput?.hasVerifiedInputText === true,
     // Event wakes run as `system:automation`, but their input contains matched
     // external data. Preserve the marker; legacy automation rows fail closed
     // as external rather than acquiring owner provenance on recovery.
@@ -483,12 +484,23 @@ async function runClaimedTurn(
       )
     : [];
   const toolMenu = toolMenusFor(deps).for(input.session.id);
+  const initialTools: string[] = [...DEFAULT_CORE_TOOL_NAMES];
+  // Keep verified short follow-ups independent of discovery keywords.
+  // Older checkpoints without an attestation use the ordinary catalogue.
+  if (
+    input.principal.kind === 'owner' &&
+    turnClass === 'owner' &&
+    inputOrigin === 'owner' &&
+    input.hasVerifiedInputText === true
+  ) {
+    initialTools.push('fs_edit');
+  }
   const capabilityExposure = createCapabilityExposure({
     eligible: eligibleTools,
     sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
-      ...DEFAULT_CORE_TOOL_NAMES,
+      ...initialTools,
       ...resumedToolNames,
     ],
     ...(discoveryTool === undefined
