@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises';
+import { debuglog } from 'node:util';
 import { z } from 'zod';
 import { locateSecret, readSecret } from '../config/config.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
@@ -21,6 +22,7 @@ const messages = {
   changed: 'The Gmail account selection changed during the read. Request a new sample.',
   invalid: 'The Gmail account selection is unreadable. Review it with muffin gmail.',
   egress: 'Gmail API access is disabled by the Muffin egress policy.',
+  diagnostics: 'Disable Node HTTP and HTTPS debugging before reading Gmail metadata.',
   credential: 'The Gmail metadata credential is missing, expired or rejected.',
   permission: 'Gmail refused metadata access. Check the Google grant and provider limits.',
   identity: 'The Gmail credential belongs to a different account than the local selection.',
@@ -128,6 +130,8 @@ export async function readGmailMetadata(
   const grant = grantForRead(home);
   if (typeof grant === 'string') return failed(grant);
   if (!allowsApi(home)) return failed('egress');
+  // Native HTTP diagnostics can log the wire response before it is projected.
+  if (debuglog('http').enabled || debuglog('https').enabled) return failed('diagnostics');
 
   let token: string;
   try {

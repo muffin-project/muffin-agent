@@ -36,14 +36,14 @@ const sample = (ids: string[], hasNext = false) => ({
   ...(hasNext ? { nextPageToken: excluded[3] } : {}),
 });
 
-it('projects metadata from exactly one Gmail mailbox through the compiled owner gateway', async () => {
+async function checkGmailMetadata(debug: string) {
   const requests: { method: string | undefined; url: URL; bearerMatches: boolean }[] = [];
   const normal = (url: URL, reply: Reply) => {
     if (url.pathname === profile) reply({ emailAddress: account.toUpperCase() });
     else if (url.pathname === mailbox) reply(sample(['message-1']));
     else reply(row(url.pathname.split('/').at(-1) ?? ''));
   };
-  let respond = normal;
+  let respond: typeof normal = debug ? (_url, reply) => reply({}, 503) : normal;
   const server = createServer((request, response) => {
     const url = new URL(request.url ?? '/', 'http://127.0.0.1');
     const bearerMatches = request.headers.authorization === `Bearer ${token}`;
@@ -72,6 +72,7 @@ it('projects metadata from exactly one Gmail mailbox through the compiled owner 
       env: {
         MUFFIN_EXEC_LOCAL: '0',
         MUFFIN_GMAIL_FIXTURE: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        NODE_DEBUG: debug,
         NODE_OPTIONS: `--import=${fixture.href}`,
       },
       main: (request) => {
@@ -159,7 +160,7 @@ it('projects metadata from exactly one Gmail mailbox through the compiled owner 
           egress,
           JSON.stringify({ schemaVersion: 1, allow: ['gmail.googleapis.com'] }),
         );
-        await turn('credential is missing', 1);
+        if (!debug) await turn('credential is missing', 1);
         await turn('takes no arguments', 1, 'Show Gmail metadata for OTHER-MAILBOX');
         expect(requests).toHaveLength(0);
         expect((await run(['secret', 'set', 'gmail_metadata_token'], token)).code).toBe(0);
@@ -169,6 +170,13 @@ it('projects metadata from exactly one Gmail mailbox through the compiled owner 
         const doctor = (await run(['doctor'])).out;
         expect(doctor).toContain('Gmail metadata configured locally');
         expect(doctor).not.toContain(account);
+
+        if (debug) {
+          const warning = 'Disable Node HTTP and HTTPS debugging before reading Gmail metadata.';
+          expect(await turn(warning, 1)).toBe(warning);
+          expect(requests).toHaveLength(0);
+          return;
+        }
 
         const success = await turn('"messageId":"message-1"');
         expect(success).toContain('"declaredDate":"Tue, 14 Nov 2023 22:13:20 +0000"');
@@ -308,4 +316,10 @@ it('projects metadata from exactly one Gmail mailbox through the compiled owner 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
-}, 90_000);
+}
+
+it.each(['', 'http', 'https'])(
+  'Gmail metadata on the compiled gateway (%j)',
+  checkGmailMetadata,
+  90_000,
+);
