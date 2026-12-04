@@ -1,8 +1,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import type { Message } from '@grammyjs/types';
-import type { TelegramApiLike } from './api.js';
 import { causaDiRete } from '../../core/net/causa.js';
+import type { TelegramApiLike } from './api.js';
 
 /**
  * Files in and files out.
@@ -48,7 +48,12 @@ export function attachmentOf(message: Message): MediaSpec | null {
   }
   if (message.photo && message.photo.length > 0) {
     const largest = message.photo[message.photo.length - 1]!;
-    return { fileId: largest.file_id, originalName: 'foto.jpg', bytes: largest.file_size ?? 0, kind: 'photo' };
+    return {
+      fileId: largest.file_id,
+      originalName: 'foto.jpg',
+      bytes: largest.file_size ?? 0,
+      kind: 'photo',
+    };
   }
   if (message.audio) {
     return {
@@ -59,7 +64,12 @@ export function attachmentOf(message: Message): MediaSpec | null {
     };
   }
   if (message.voice) {
-    return { fileId: message.voice.file_id, originalName: 'vocale.ogg', bytes: message.voice.file_size ?? 0, kind: 'voice' };
+    return {
+      fileId: message.voice.file_id,
+      originalName: 'vocale.ogg',
+      bytes: message.voice.file_size ?? 0,
+      kind: 'voice',
+    };
   }
   if (message.video) {
     return {
@@ -113,7 +123,17 @@ export function formatoSticker(byte: Uint8Array): 'webp' | 'webm' | 'tgs' | 'sco
   const b = (i: number): number => byte[i] ?? -1;
   if (b(0) === 0x1f && b(1) === 0x8b) return 'tgs';
   if (b(0) === 0x1a && b(1) === 0x45 && b(2) === 0xdf && b(3) === 0xa3) return 'webm';
-  if (b(0) === 0x52 && b(1) === 0x49 && b(2) === 0x46 && b(3) === 0x46 && b(8) === 0x57 && b(9) === 0x45 && b(10) === 0x42 && b(11) === 0x50) return 'webp';
+  if (
+    b(0) === 0x52 &&
+    b(1) === 0x49 &&
+    b(2) === 0x46 &&
+    b(3) === 0x46 &&
+    b(8) === 0x57 &&
+    b(9) === 0x45 &&
+    b(10) === 0x42 &&
+    b(11) === 0x50
+  )
+    return 'webp';
   return 'sconosciuto';
 }
 
@@ -129,7 +149,9 @@ export function formatoSticker(byte: Uint8Array): 'webp' | 'webm' | 'tgs' | 'sco
  * who names their attachment `.env` should not get to decide that.
  */
 export function safeVaultName(originalName: string, updateId: number, date: string): string {
-  const ext = extname(basename(originalName)).toLowerCase().replace(/[^a-z0-9.]/g, '');
+  const ext = extname(basename(originalName))
+    .toLowerCase()
+    .replace(/[^a-z0-9.]/g, '');
   const stem = basename(originalName, extname(originalName))
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
@@ -185,30 +207,19 @@ export async function downloadToVault(
 
 class MediaTooLarge extends Error {
   constructor(readonly bytes: number) {
-    super(`${(bytes / 1e6).toFixed(1)}MB, oltre il limite di ${MAX_DOWNLOAD_BYTES / 1e6}MB del Bot API pubblico`);
+    super(
+      `${(bytes / 1e6).toFixed(1)}MB, oltre il limite di ${MAX_DOWNLOAD_BYTES / 1e6}MB del Bot API pubblico`,
+    );
     this.name = 'MediaTooLarge';
   }
 }
 
-/**
- * Sends a file, as multipart.
- *
- * Node has `FormData` and `Blob` natively since 18, so this is the whole reason
- * the transport does not need a library: the one thing a wrapper is usually kept
- * around for is four lines.
- *
- * **Its production caller does not exist yet, on purpose.** Sending a file is an
- * outward action, and outward actions arrive with the outward module and its
- * approval path — not as a CLI verb bolted on to give this function something to
- * call it (that verb existed for a day and taught the lesson). Until then the
- * test exercises the composition. This is a deferred wiring recorded as a
- * decision, which is different from a forgotten one.
- */
+/** Sends a disk file or an in-memory Blob as multipart. */
 export async function sendDocument(
   api: TelegramApiLike,
   chatId: number,
-  absolutePath: string,
-  options: { caption?: string; filename?: string; threadId?: number } = {},
+  source: string | Blob,
+  options: { caption?: string; filename?: string; threadId?: number; replyTo?: number } = {},
 ): Promise<void> {
   const body = new FormData();
   body.append('chat_id', String(chatId));
@@ -216,7 +227,14 @@ export async function sendDocument(
   // `message_thread_id` è ciò che tiene il documento dentro la
   // sotto-conversazione invece che in *General*.
   if (options.threadId !== undefined) body.append('message_thread_id', String(options.threadId));
-  body.append('document', new Blob([readFileSync(absolutePath)]), options.filename ?? basename(absolutePath));
+  if (options.replyTo !== undefined)
+    body.append('reply_parameters', JSON.stringify({ message_id: options.replyTo }));
+  const file = typeof source === 'string' ? new Blob([readFileSync(source)]) : source;
+  body.append(
+    'document',
+    file,
+    options.filename ?? (typeof source === 'string' ? basename(source) : 'document'),
+  );
   if (options.caption) {
     // Captions cap at 1024, and a truncated caption is better than a rejected
     // upload of a file that took a minute to read.

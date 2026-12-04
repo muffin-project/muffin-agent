@@ -36,6 +36,8 @@ import type { AddressInfo } from 'node:net';
 
 export type FakeUpdate = Record<string, unknown>;
 
+type SentFile = { filename: string; size: number; body: Buffer };
+
 /** One outbound call the binary made, in order. */
 type SentCall = {
   method: string;
@@ -45,7 +47,7 @@ type SentCall = {
    * parts, keyed by their form field name (`document`). `size` is the real
    * byte length of the part body, not a string length — see `parseMultipart`.
    */
-  files?: Record<string, { filename: string; size: number }>;
+  files?: Record<string, SentFile>;
   /**
    * Only set for `sendMessage`/`sendMessageDraft` (D12, B13): the fresh id
    * this server invented for the message it just created. `editMessageText`/
@@ -148,9 +150,9 @@ export type FakeTelegram = {
 function parseMultipart(
   raw: Buffer,
   contentType: string,
-): { fields: Record<string, string>; files: Record<string, { filename: string; size: number }> } {
+): { fields: Record<string, string>; files: Record<string, SentFile> } {
   const fields: Record<string, string> = {};
-  const files: Record<string, { filename: string; size: number }> = {};
+  const files: Record<string, SentFile> = {};
   const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
   const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
   if (!boundary) return { fields, files };
@@ -173,7 +175,7 @@ function parseMultipart(
         const name = /name="([^"]*)"/.exec(headerText)?.[1];
         const filename = /filename="([^"]*)"/.exec(headerText)?.[1];
         if (name !== undefined) {
-          if (filename !== undefined) files[name] = { filename, size: body.length };
+          if (filename !== undefined) files[name] = { filename, size: body.length, body };
           else fields[name] = body.toString('utf8');
         }
       }
@@ -277,7 +279,7 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
       const raw = Buffer.concat(chunks);
       const contentType = String(req.headers['content-type'] ?? '');
       let payload: Record<string, unknown> = {};
-      let files: Record<string, { filename: string; size: number }> | undefined;
+      let files: Record<string, SentFile> | undefined;
       if (contentType.toLowerCase().startsWith('multipart/form-data')) {
         const parsed = parseMultipart(raw, contentType);
         payload = parsed.fields;

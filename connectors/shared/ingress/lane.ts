@@ -1,6 +1,6 @@
-import { sembraComando, type Controlli, type EsitoComando } from '../../../agent/comandi.js';
-import type { LevaDelega } from '../../../core/runtime/delega.js';
+import { type Controlli, type EsitoComando, sembraComando } from '../../../agent/comandi.js';
 import type { Principal } from '../../../core/policy/types.js';
+import type { LevaDelega } from '../../../core/runtime/delega.js';
 
 /**
  * Slice 13 of the ingress decomposition
@@ -228,13 +228,22 @@ export function controlliPerCorsia(
     vivo: () => lanes.isLive(key),
     stop: () => lanes.stop(key),
     steer: (testo) => lanes.steer(key, testo),
-    pausa: pausa === undefined ? PAUSA_ASSENTE : { attiva: () => pausa.attiva(), metti: () => pausa.metti(), togli: () => pausa.togli() },
+    pausa:
+      pausa === undefined
+        ? PAUSA_ASSENTE
+        : { attiva: () => pausa.attiva(), metti: () => pausa.metti(), togli: () => pausa.togli() },
     ...(delega === undefined ? {} : { delega }),
   };
 }
 
 /** `agent/comandi.ts`'s `eseguiComando`, as a port injects it — never imported by a connector directly. */
-export type EseguiComando = (riga: string, sessionId: string, controlli: Controlli) => Promise<Pick<EsitoComando, 'testo'> | null>;
+export type EseguiComando = (
+  riga: string,
+  sessionId: string,
+  controlli: Controlli,
+  owner: Extract<Principal, { kind: 'owner' }>,
+  threadId?: number,
+) => Promise<Pick<EsitoComando, 'testo'> | null>;
 
 export type ControlCommandRequest = {
   /** `identify()`'s own answer. Only the owner has these commands. */
@@ -242,6 +251,7 @@ export type ControlCommandRequest = {
   readonly text: string;
   /** The conversation `/new` must archive — the same `sessionKey` the turn would use, resolved by the port. */
   readonly sessionId: string;
+  readonly threadId?: number;
   readonly controlli: Controlli;
   /** Absent where the installation wired no commands: the text goes on to the model, unchanged. */
   readonly esegui: EseguiComando | undefined;
@@ -263,7 +273,13 @@ export type ControlCommandRequest = {
 export async function tryControlCommand(req: ControlCommandRequest): Promise<boolean> {
   if (req.esegui === undefined || !sembraComando(req.text)) return false;
   if (req.principal.kind !== 'owner') return false;
-  const esito = await req.esegui(req.text, req.sessionId, req.controlli);
+  const esito = await req.esegui(
+    req.text,
+    req.sessionId,
+    req.controlli,
+    req.principal,
+    req.threadId,
+  );
   if (esito === null) return false;
   await req.rispondi(esito.testo);
   return true;

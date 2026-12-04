@@ -328,7 +328,7 @@ export async function serveControlSocket(
         return;
       }
       const verb = typeof richiesta.verb === 'string' ? richiesta.verb : '';
-      if (verb === 'run' && opts.onStream) {
+      if ((verb === 'run' || verb === 'run-project') && opts.onStream) {
         handedOver = true;
         // Il resto della connessione non passa più di qui.
         sock.removeAllListeners('data');

@@ -409,6 +409,14 @@ const MIGRATIONS: Migration[] = [
       );
     },
   },
+  {
+    version: 13,
+    description: 'turns.project_selection — explicit terminal project selection',
+    up: (db) => {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'").get())
+        ensureColumn(db, 'turns', 'project_selection', 'project_selection TEXT');
+    },
+  },
 ];
 
 const BASELINE_VERSION = 1;

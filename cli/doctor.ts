@@ -54,6 +54,7 @@ import {
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
+import { githubReadStatus } from '../core/github/read.js';
 import { gmailMetadataStatus } from '../core/gmail/metadata.js';
 import {
   futureLockCheckName,
@@ -354,6 +355,9 @@ export async function runDoctor(
     return report(checks);
   }
   ok('home', p.home);
+  const github = githubReadStatus(home);
+  if (github.blocked) warn('GitHub read', github.detail, 'run muffin github --help');
+  else ok('GitHub read', github.detail);
   const gmail = gmailMetadataStatus(home);
   if (gmail.blocked) warn('Gmail metadata', gmail.detail, 'run muffin gmail --help');
   else ok('Gmail metadata', gmail.detail);

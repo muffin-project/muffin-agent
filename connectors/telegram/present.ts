@@ -1,5 +1,5 @@
 import { type InlineButton, type TelegramApiLike, TelegramError } from './api.js';
-import { splitHtml, toTelegramHtml } from './render.js';
+import { escapeHtml, splitHtml, TELEGRAM_MAX, toTelegramHtml } from './render.js';
 import {
   countRich,
   type OutboundRich,
@@ -67,6 +67,28 @@ export function presentationOfHtml(html: string): Presentation {
 /** Testo/markdown: la conversione è quella di sempre (`renderForTelegram`). */
 export function presentationOf(markdown: string): Presentation {
   return presentationOfHtml(toTelegramHtml(markdown));
+}
+
+const TDLIB_NORMALIZED_CHARACTERS =
+  '\u030a\u0333\u033f\u200e\u200f\u2028\u2029\u202a\u202b\u202c\u202d\u202e';
+
+/** Literal chat text, or null when Telegram's normalization could change it. */
+export function presentationOfPlainText(text: string): Presentation | null {
+  // TDLib cleans control characters even inside a message, then trims its edges.
+  const fallback: string[] = [];
+  let piece = '';
+  for (const character of text) {
+    if ((character < ' ' && character !== '\n') || TDLIB_NORMALIZED_CHARACTERS.includes(character))
+      return null;
+    const escaped = escapeHtml(character);
+    if (piece.length + escaped.length > TELEGRAM_MAX) {
+      fallback.push(piece);
+      piece = '';
+    }
+    piece += escaped;
+  }
+  if (piece !== '') fallback.push(piece);
+  return fallback.some((chunk) => chunk.trim() !== chunk) ? null : { rich: null, fallback };
 }
 
 export type PresentTarget = {

@@ -166,6 +166,12 @@ export const COMMANDS: readonly CommandSpec[] = [
     subcommands: ['list', 'add', 'remove'],
   },
   {
+    name: 'github',
+    summary: 'repository GitHub in sola lettura',
+    audience: 'operator',
+    subcommands: ['connect', 'status', 'disconnect'],
+  },
+  {
     name: 'jobs',
     summary: 'gestione operator dei job',
     audience: 'operator',

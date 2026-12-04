@@ -1,4 +1,9 @@
-import { type Project, ProjectError, ProjectRegistry } from '../core/projects/registry.js';
+import {
+  isStandaloneGitDirectory,
+  type Project,
+  ProjectError,
+  ProjectRegistry,
+} from '../core/projects/registry.js';
 
 /**
  * `muffin progetto` — le cartelle che Muffin può leggere o modificare
@@ -19,6 +24,11 @@ export type ProgettoDeps = { out: (line: string) => void; err: (line: string) =>
 /** Cosa del grant oggi si applica davvero. Una riga onesta, non una promessa. */
 export function applicazione(p: Project): string[] {
   const note: string[] = [];
+  if (isStandaloneGitDirectory(p.path)) {
+    note.push(
+      'metadati Git. Usa `git worktree list` nel repository per trovare il checkout. Indica la cartella di un checkout con `muffin progetto aggiungi` per usarla in un Work.',
+    );
+  }
   if (p.exec !== 'none') note.push('comandi: registrati, non ancora applicati (F3)');
   if (p.net.length > 0) note.push('rete: registrata, non ancora applicata (F4)');
   if (p.git !== 'none') note.push('git: registrato, non ancora applicato (F7/F10)');
