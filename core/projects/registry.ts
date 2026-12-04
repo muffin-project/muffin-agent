@@ -143,11 +143,11 @@ export function looksLikeGitAdministrationDirectory(path: string): boolean {
   const entry = (name: string) => lstatSync(join(path, name), { throwIfNoEntry: false });
   try {
     const head = entry('HEAD');
+    // Git can store objects elsewhere via GIT_OBJECT_DIRECTORY.
     if (
       entry('.git') !== undefined ||
       !head?.isFile() ||
       entry('config')?.isFile() !== true ||
-      entry('objects')?.isDirectory() !== true ||
       (entry('refs')?.isDirectory() !== true && entry('reftable')?.isDirectory() !== true)
     )
       return false;

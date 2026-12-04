@@ -1,9 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { serveControlSocket } from '../../../core/gateway/control-socket.js';
+import { STERILE_GIT_CONFIG_ENV } from '../../../core/sandbox/executor.js';
 import { install } from '../harness.js';
 import { linkedWorktrees } from '../linked-worktrees.js';
 import type { ScriptedReply } from '../provider.js';
@@ -18,6 +20,22 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
     alias,
     assertSharedUnchanged,
   } = linkedWorktrees(onTestFinished);
+  const fixtureRoot = dirname(bare);
+  const splitStore = join(fixtureRoot, 'split.git');
+  const splitGit = (...args: string[]) =>
+    execFileSync('git', args, {
+      cwd: fixtureRoot,
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        ...STERILE_GIT_CONFIG_ENV,
+        GIT_OBJECT_DIRECTORY: join(fixtureRoot, 'external-objects'),
+      },
+    }).trim();
+  splitGit('init', '--bare', '--quiet', '--template=', splitStore);
+  expect(splitGit('--git-dir', splitStore, 'rev-parse', '--is-bare-repository')).toBe('true');
+  expect(existsSync(join(splitStore, 'objects'))).toBe(false);
+  const splitConfig = readFileSync(join(splitStore, 'config'));
   const selectedFile = join(project, 'note.txt');
   const extraFile = join(project, 'created.txt');
   const dotGit = join(project, '.git');
@@ -38,6 +56,14 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(grant.code, grant.err).toBe(0);
   const metadataGrant = await inst.muffin(['progetto', 'aggiungi', bare, '--nome', 'git-store']);
   expect(metadataGrant.code, metadataGrant.err).toBe(0);
+  const splitGrant = await inst.muffin([
+    'progetto',
+    'aggiungi',
+    splitStore,
+    '--nome',
+    'split-store',
+  ]);
+  expect(splitGrant.code, splitGrant.err).toBe(0);
   const grantsPath = join(inst.home, 'projects.json');
   const originalGrants = readFileSync(grantsPath);
   expect((await inst.muffin(['workspace', 'set', inst.workspace])).code).toBe(0);
@@ -60,13 +86,19 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(work()).toEqual([]);
   expect(inst.provider.main()).toHaveLength(0);
 
-  const metadata = await inst.muffin(['run', '--project', 'git-store', 'Descrivi la fixture.']);
-  expect(metadata.code, metadata.err).toBe(1);
-  expect(metadata.err).toContain('muffin progetto lista');
-  expect(work()).toEqual([]);
-  expect(inst.provider.main()).toHaveLength(0);
+  for (const metadataId of ['git-store', 'split-store']) {
+    const metadata = await inst.muffin(['run', '--project', metadataId, 'Descrivi la fixture.']);
+    expect(metadata.code, metadata.err).toBe(1);
+    expect(metadata.err).toContain('muffin progetto lista');
+    expect(work()).toEqual([]);
+    expect(inst.provider.requests).toEqual([]);
+  }
   const listed = await inst.muffin(['progetto', 'lista']);
-  expect(listed.out).toContain('Indica la cartella di un checkout con `muffin progetto aggiungi`');
+  expect(
+    listed.out.match(/Indica la cartella di un checkout con `muffin progetto aggiungi`/g),
+  ).toHaveLength(2);
+  expect(readFileSync(join(splitStore, 'config'))).toEqual(splitConfig);
+  expect(existsSync(join(splitStore, 'objects'))).toBe(false);
 
   replies.push(
     { tool: { name: 'fs_read', args: { path: selectedFile } } },
