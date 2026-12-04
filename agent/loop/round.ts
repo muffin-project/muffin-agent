@@ -617,6 +617,17 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     );
     const call: ChatCall = {
       model: deps.model,
+      ...(input.onProgress === undefined
+        ? {}
+        : {
+            onChatGPTCatalog: (checking) => {
+              try {
+                input.onProgress?.({ type: 'chatgpt_catalog', checking });
+              } catch {
+                // Rendering progress cannot change the provider outcome.
+              }
+            },
+          }),
       system: placed.system,
       messages: placed.messages,
       // Quale conversazione è questa, per chi smista fra più provider a
