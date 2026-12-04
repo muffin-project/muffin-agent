@@ -1,6 +1,10 @@
 import type Database from 'better-sqlite3';
+import { APPROVAL_WINDOW_MS } from '../approvals/store.js';
 import type { Principal } from '../policy/types.js';
 import { redactText } from '../tracing/redact.js';
+import { isOwnerActivityAutonomous } from '../turns/activity-allowance.js';
+import { isSchedulerAutonomous, MAX_AUTONOMOUS_LEASES, type TurnCounters } from '../turns/store.js';
+import { decodeWaitFor } from '../turns/wait.js';
 
 /**
  * Cosa sta facendo Muffin adesso, letto da righe durevoli (ADR-0118, U1).
@@ -35,6 +39,7 @@ export type ActivityState =
   | 'tool'
   | 'waiting_approval'
   | 'background'
+  | 'manual_continuation'
   | 'done'
   | 'failed';
 
@@ -49,6 +54,7 @@ type ActivityItem = {
   since: string;
   /** Serve una risposta dell'owner. */
   needsOwner: boolean;
+  telegramQuestionRecorded: boolean;
   /** Il resto che serve a dire lo stato (lo strumento in volo, fino a quando aspetta, perché è fallito). */
   detail?: string;
 };
@@ -79,19 +85,32 @@ type TurnRow = {
   input_text: string | null;
   authored_text: string | null;
   job_id: string | null;
+  principal: string;
+  counters: string;
+  continuable_reason: string | null;
+  lease_index: number;
+  chat_id: number | null;
+  wait_for: string | null;
   wake_at: string | null;
   claimed_at: string | null;
   updated_at: string;
   created_at: string;
 };
 
-type OpenQuestion = { turn_id: string; prompt: string; asked_at: string };
+type OpenQuestion = {
+  id: string;
+  turn_id: string;
+  prompt: string;
+  asked_at: string;
+  bound: 0 | 1;
+  telegram_recorded: 0 | 1;
+};
 type OpenCall = { turn_id: string; tool: string; started_at: string };
 
 /** La mappa fatti → stato. Pura, e l'unica. */
 export function stateOfTurn(
   row: Pick<TurnRow, 'status' | 'turn_outcome' | 'delivery'>,
-  facts: { openQuestion: boolean; openCall: boolean },
+  facts: { openQuestion: boolean; openCall: boolean; automaticContinuation?: boolean },
 ): ActivityState {
   if (row.status === 'done') {
     const ko =
@@ -103,18 +122,62 @@ export function stateOfTurn(
       row.delivery === 'undeliverable';
     return ko ? 'failed' : 'done';
   }
-  // Una domanda aperta batte tutto il resto: nomina cosa deve fare l'owner.
+  if (row.status === 'continuable') {
+    return facts.automaticContinuation ? 'background' : 'manual_continuation';
+  }
   if (facts.openQuestion) return 'waiting_approval';
   switch (row.status) {
     case 'runnable':
       return 'received';
     case 'running':
       return facts.openCall ? 'tool' : 'thinking';
-    // `waiting` (barriera `wait`), `continuable` e `interrupted` sono lavoro
-    // dovuto che non sta girando in questo istante: è il «sfondo».
+    // Waiting and interrupted work can still be picked up by the gateway.
     default:
       return 'background';
   }
+}
+
+/** Read the runtime's eligibility predicates without granting or claiming a lease. */
+function automaticContinuation(row: TurnRow): boolean {
+  if (row.status !== 'continuable') return false;
+  try {
+    const principal: Principal = JSON.parse(row.principal);
+    const counters: TurnCounters = JSON.parse(row.counters);
+    if (counters.contextBuilt !== true) return false;
+    return (
+      (isSchedulerAutonomous({ principal, jobId: row.job_id }) &&
+        row.lease_index < MAX_AUTONOMOUS_LEASES) ||
+      isOwnerActivityAutonomous({
+        principal,
+        counters,
+        continuableReason: JSON.parse(row.continuable_reason ?? 'null'),
+      })
+    );
+  } catch {
+    return false;
+  }
+}
+
+function currentQuestion(
+  row: TurnRow,
+  questions: OpenQuestion[],
+  now: number,
+): OpenQuestion | undefined {
+  const barrier = decodeWaitFor(row.wait_for);
+  const isWaitingForApproval =
+    row.status === 'waiting' &&
+    barrier?.kind === 'approval' &&
+    row.wake_at !== null &&
+    Date.parse(row.wake_at) > now;
+  return questions.find((question) => {
+    const awaited =
+      row.status === 'running' || (isWaitingForApproval && barrier.id === question.id);
+    // Bound calls enforce the approval window at use. A legacy ask has no such
+    // check: for a suspended turn, only the stored barrier deadline applies.
+    return (
+      awaited && (question.bound === 0 || now <= Date.parse(question.asked_at) + APPROVAL_WINDOW_MS)
+    );
+  });
 }
 
 function shorten(text: string | null, fallback: string): string {
@@ -146,6 +209,8 @@ export function collectActivity(
   const turns = all<TurnRow>(
     db,
     `SELECT id, surface, status, turn_outcome, delivery, input_text, job_id, wake_at,
+            wait_for, principal, counters, continuable_reason, lease_index,
+            CASE WHEN json_valid(reply_to) THEN json_extract(reply_to, '$.chatId') END AS chat_id,
             claimed_at, updated_at, created_at,
             CASE WHEN @session IS NOT NULL THEN (
               SELECT CASE
@@ -178,13 +243,24 @@ export function collectActivity(
       thread: audience?.threadId ?? null,
     },
   );
-  const questions = new Map<string, OpenQuestion>();
+  const questions = new Map<string, OpenQuestion[]>();
   for (const q of all<OpenQuestion>(
     db,
-    `SELECT turn_id, prompt, asked_at FROM approvals
-      WHERE decision IS NULL AND withdrawn_at IS NULL ORDER BY asked_at ASC`,
+    `SELECT id, turn_id, prompt, asked_at,
+            (tool_call_id IS NOT NULL AND invocation_digest IS NOT NULL) AS bound,
+            EXISTS (
+              SELECT 1 FROM json_each(CASE WHEN json_valid(question_message_ids)
+                THEN CASE WHEN json_type(question_message_ids) = 'array' THEN question_message_ids END
+              END)
+              WHERE type = 'integer' AND value > 0
+            ) AS telegram_recorded
+       FROM approvals
+      WHERE decision IS NULL AND withdrawn_at IS NULL AND consumed_at IS NULL
+      ORDER BY asked_at ASC`,
   )) {
-    if (!questions.has(q.turn_id)) questions.set(q.turn_id, q);
+    const turnQuestions = questions.get(q.turn_id);
+    if (turnQuestions === undefined) questions.set(q.turn_id, [q]);
+    else turnQuestions.push(q);
   }
   const calls = new Map<string, OpenCall>();
   for (const c of all<OpenCall>(
@@ -199,12 +275,19 @@ export function collectActivity(
   }
 
   const items: ActivityItem[] = turns.map((row) => {
-    const question = questions.get(row.id);
+    const question = currentQuestion(row, questions.get(row.id) ?? [], now.getTime());
     const call = calls.get(row.id);
     const state = stateOfTurn(row, {
       openQuestion: question !== undefined,
       openCall: call !== undefined,
+      automaticContinuation: automaticContinuation(row),
     });
+    const telegramAudience = audience?.owner.connector === 'telegram';
+    const telegramQuestionRecorded =
+      telegramAudience &&
+      row.chat_id !== null &&
+      String(row.chat_id) === audience.owner.externalId &&
+      question?.telegram_recorded === 1;
     // The composed input can include quoted text and harness context.
     const label =
       audience !== undefined
@@ -217,23 +300,30 @@ export function collectActivity(
               row.input_text,
               row.job_id !== null ? (jobGoals.get(row.job_id) ?? row.job_id) : 'senza testo',
             );
-    const detail =
-      state === 'tool' && call !== undefined
-        ? call.tool
-        : state === 'background'
-          ? row.status === 'waiting' && row.wake_at !== null
-            ? `riparte ${row.wake_at}`
-            : row.status
-          : state === 'failed'
-            ? (row.turn_outcome ?? row.delivery ?? 'errore')
-            : undefined;
+    let detail: string | undefined;
+    if (state === 'tool') detail = call?.tool;
+    else if (state === 'manual_continuation') detail = `turno ${row.id}`;
+    else if (state === 'waiting_approval' && telegramAudience && !telegramQuestionRecorded) {
+      detail = 'invio della conferma non verificato';
+    } else if (state === 'background') {
+      if (row.status === 'continuable') detail = 'idoneo alla ripresa automatica';
+      else if (row.status === 'waiting' && row.wake_at !== null) {
+        detail =
+          Date.parse(row.wake_at) <= now.getTime() ? 'attesa terminata' : `riparte ${row.wake_at}`;
+      } else detail = row.status;
+    } else if (state === 'failed') detail = row.turn_outcome ?? row.delivery ?? 'errore';
     return {
       state,
       turnId: row.id,
       origin: row.job_id !== null ? `job ${jobGoals.get(row.job_id) ?? row.job_id}` : row.surface,
       label,
-      since: question?.asked_at ?? call?.started_at ?? row.claimed_at ?? row.updated_at,
-      needsOwner: question !== undefined,
+      since:
+        question?.asked_at ??
+        (state === 'tool' ? call?.started_at : undefined) ??
+        (state === 'thinking' ? row.claimed_at : null) ??
+        row.updated_at,
+      needsOwner: state === 'waiting_approval',
+      telegramQuestionRecorded,
       ...(detail === undefined ? {} : { detail }),
     };
   });
@@ -279,32 +369,33 @@ const VERB: Record<ActivityState, string> = {
   tool: 'sto usando uno strumento',
   waiting_approval: 'aspetto te',
   background: 'in sfondo',
+  manual_continuation: 'lavoro salvato',
   done: 'fatto',
   failed: 'non è andato a buon fine',
 };
 
+function inProgress(item: ActivityItem): boolean {
+  return item.state !== 'manual_continuation' && item.state !== 'failed' && item.state !== 'done';
+}
+
 /** Un testo solo, per Telegram e per il terminale: nessuna superficie lo riscrive. */
 export function formatActivity(snapshot: ActivitySnapshot, now: Date): string {
   const lines: string[] = [];
-  if (snapshot.items.length === 0) lines.push('niente in corso.');
-  else {
-    const open = snapshot.items.filter((i) => i.state !== 'failed');
-    const failed = snapshot.items.filter((i) => i.state === 'failed');
-    if (open.length > 0) lines.push(`in corso (${String(open.length)}):`);
-    for (const i of open) {
-      lines.push(
-        `• ${VERB[i.state]}${i.detail === undefined ? '' : ` (${i.detail})`} — «${i.label}», ${ago(i.since, now)} · ${i.origin}`,
-      );
-    }
-    if (failed.length > 0) lines.push(`andati male nell'ultima ora (${String(failed.length)}):`);
-    for (const i of failed) {
-      lines.push(
-        `• ${VERB.failed}${i.detail === undefined ? '' : ` (${i.detail})`} — «${i.label}», ${ago(i.since, now)} · ${i.origin}`,
-      );
-    }
-    if (open.some((i) => i.needsOwner))
-      lines.push('Per sbloccare: rispondi alla conferma qui sopra.');
-  }
+  const open = snapshot.items.filter(inProgress);
+  const manual = snapshot.items.filter((i) => i.state === 'manual_continuation');
+  const failed = snapshot.items.filter((i) => i.state === 'failed');
+  const listing = (item: ActivityItem) =>
+    `• ${VERB[item.state]}${item.detail === undefined ? '' : ` (${item.detail})`} — «${item.label}», ${ago(item.since, now)} · ${item.origin}`;
+
+  if (open.length === 0 && (manual.length > 0 || failed.length === 0))
+    lines.push('niente in corso.');
+  if (open.length > 0) lines.push(`in corso (${String(open.length)}):`, ...open.map(listing));
+  if (open.some((i) => i.telegramQuestionRecorded))
+    lines.push('Per rispondere, usa i pulsanti nel messaggio di conferma.');
+  if (manual.length > 0)
+    lines.push(`ripresa su richiesta (${String(manual.length)}):`, ...manual.map(listing));
+  if (failed.length > 0)
+    lines.push(`andati male nell'ultima ora (${String(failed.length)}):`, ...failed.map(listing));
   if (snapshot.nextJob !== null) {
     lines.push(`prossimo job: «${snapshot.nextJob.label}» ${inTime(snapshot.nextJob.at, now)}.`);
   }
@@ -313,7 +404,7 @@ export function formatActivity(snapshot: ActivitySnapshot, now: Date): string {
 
 /** Una riga per `muffin status`: il conteggio e la strada per il dettaglio. */
 export function activityLine(snapshot: ActivitySnapshot): string {
-  const open = snapshot.items.filter((i) => i.state !== 'failed').length;
+  const open = snapshot.items.filter(inProgress).length;
   const owner = snapshot.items.filter((i) => i.needsOwner).length;
   if (open === 0) return 'niente in corso';
   return `${String(open)} in corso${owner > 0 ? ` · ${String(owner)} aspetta te` : ''} → /stato`;
@@ -326,7 +417,7 @@ export function activityLine(snapshot: ActivitySnapshot): string {
  * e il suggerimento `/stato` sta già nella riga sotto.
  */
 export function footerCounter(snapshot: ActivitySnapshot): string {
-  const open = snapshot.items.filter((i) => i.state !== 'failed').length;
+  const open = snapshot.items.filter(inProgress).length;
   if (open === 0) return '';
   const owner = snapshot.items.filter((i) => i.needsOwner).length;
   return `${String(open)} in corso${owner > 0 ? ` · ${String(owner)} aspetta te` : ''}`;
