@@ -2,7 +2,7 @@ name: "#1195 isolated Linux user-systemd proof"
 
 'on':
   push:
-    branches: [verify/1195-native-systemd-once]
+    branches: [verify/1195-native-systemd-ci-once]
     paths: [.github/workflows/1195-native-systemd-once.yml]
 
 permissions:
@@ -13,8 +13,8 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       github.repository_id == '1328296446' &&
-      github.ref == 'refs/heads/verify/1195-native-systemd-once' &&
-      github.event.before == '0839a684045a6a6cf1c75fda1f3f350b915064ff' &&
+      github.ref == 'refs/heads/verify/1195-native-systemd-ci-once' &&
+      github.event.before == '1e7fc82ee269b0604965cd17c142ea4c77bf9441' &&
       github.event.after == github.sha &&
       github.event.created == false &&
       github.event.deleted == false &&
@@ -23,8 +23,10 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 20
     env:
-      REVIEWED_SHA: '0839a684045a6a6cf1c75fda1f3f350b915064ff'
-      REVIEWED_TREE: 'e2b9be605587950be70879a683397e68b9f890be'
+      REVIEWED_SHA: '1e7fc82ee269b0604965cd17c142ea4c77bf9441'
+      REVIEWED_TREE: '5f1015c4574df658bacd11581715fec8c3212f48'
+      FIXTURE_SHA: '0839a684045a6a6cf1c75fda1f3f350b915064ff'
+      FIXTURE_TREE: 'e2b9be605587950be70879a683397e68b9f890be'
       CANDIDATE_SHA: 'db4081f0011359ec6ed0aa1b14f6c6e8255f674d'
       CANDIDATE_TREE: '738a61a65dbbe344d707dd5c8010e1d1e808b41f'
       CANDIDATE_PARENTS: '9765d126380712fb57fff8348de604c6dfd6fe91'
@@ -34,21 +36,6 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Require the fixture account's existing systemd user bus
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
-            printf 'BLOCKED: runner is not GitHub-hosted\n' >&2
-            exit 2
-          fi
-          bash evals/isolated/1195/run-native-fixture.sh --preflight
-          runtime="/run/user/$(id -u)"
-          {
-            printf 'XDG_RUNTIME_DIR=%s\n' "$runtime"
-            printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus\n' "$runtime"
-          } >> "$GITHUB_ENV"
 
       - name: Attest the exact candidate and stage a detached checkout
         shell: bash
@@ -61,7 +48,9 @@ jobs:
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || blocked 'wrong experiment revision'
           [[ "$(parents HEAD)" == "$REVIEWED_SHA" ]] || blocked 'trigger must be one commit above the reviewed experiment'
           [[ "$(git rev-parse "$REVIEWED_SHA^{tree}")" == "$REVIEWED_TREE" ]] || blocked 'reviewed experiment tree mismatch'
-          [[ "$(parents "$REVIEWED_SHA")" == "$CANDIDATE_SHA" ]] || blocked 'reviewed experiment does not descend from the exact candidate'
+          [[ "$(parents "$REVIEWED_SHA")" == "$FIXTURE_SHA" ]] || blocked 'reviewed experiment does not descend from the fixture revision'
+          [[ "$(git rev-parse "$FIXTURE_SHA^{tree}")" == "$FIXTURE_TREE" ]] || blocked 'fixture revision tree mismatch'
+          [[ "$(parents "$FIXTURE_SHA")" == "$CANDIDATE_SHA" ]] || blocked 'fixture revision does not descend from the exact candidate'
           [[ "$(git diff --name-status "$REVIEWED_SHA" HEAD --)" == $'M\t.github/workflows/1195-native-systemd-once.yml' ]] ||
             blocked 'trigger commit may modify only this workflow'
           [[ "$(git rev-parse "$CANDIDATE_SHA^{commit}")" == "$CANDIDATE_SHA" ]] || blocked 'candidate missing'
@@ -76,6 +65,61 @@ jobs:
           [[ -f evals/isolated/1195/verify-receipt.py ]] || blocked 'reviewed receipt validator is missing'
           printf 'NATIVE_FIXTURE_ROOT=%s\n' "$native" >> "$GITHUB_ENV"
           printf 'Candidate %s tree %s parents %s\n' "$CANDIDATE_SHA" "$CANDIDATE_TREE" "$CANDIDATE_PARENTS"
+
+      - name: Require a native systemd user manager for the fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          blocked() { printf 'BLOCKED: %s\n' "$1" >&2; exit 2; }
+          [[ "${RUNNER_ENVIRONMENT:-}" == github-hosted ]] || blocked 'runner is not GitHub-hosted'
+          uid=$(id -u)
+          (( uid > 0 && uid == $(id -ru) )) || blocked 'fixture must use one unprivileged UID'
+          [[ "$(cat /proc/1/comm)" == systemd ]] || blocked 'systemd is not PID 1'
+          manager="user@$uid.service"
+          runtime_unit="user-runtime-dir@$uid.service"
+          runtime="/run/user/$uid"
+          manager_state=$(systemctl --system show --property=ActiveState --value "$manager") ||
+            blocked 'cannot query the system manager'
+          case "$manager_state" in
+            active) ;;
+            inactive|failed)
+              runtime_state=$(systemctl --system show --property=ActiveState --value "$runtime_unit") ||
+                blocked 'cannot query the runtime directory service'
+              case "$runtime_state" in
+                active) ;;
+                inactive|failed) printf 'NATIVE_STOP_RUNTIME=1\n' >> "$GITHUB_ENV" ;;
+                *) blocked "unexpected runtime directory service state: $runtime_state" ;;
+              esac
+              printf 'NATIVE_STOP_MANAGER=1\n' >> "$GITHUB_ENV"
+              # The distro unit starts the same-UID manager through PAM and pulls in its runtime directory.
+              sudo -n /usr/bin/systemctl --system start "$manager" ||
+                blocked 'cannot start the native systemd user manager'
+              ;;
+            *) blocked "unexpected user manager state: $manager_state" ;;
+          esac
+
+          export XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+          # Use the reviewed checks for the bus owner, systemd process and empty gateway slot.
+          bash evals/isolated/1195/run-native-fixture.sh --preflight
+
+          unit_parent="$runtime/systemd"
+          unit_dir="$unit_parent/user"
+          [[ -d "$unit_parent" && ! -L "$unit_parent" && -O "$unit_parent" ]] ||
+            blocked 'unexpected user unit parent directory'
+          if [[ ! -e "$unit_dir" && ! -L "$unit_dir" ]]; then
+            mkdir -m 700 -- "$unit_dir" || blocked 'cannot create the fixture unit directory'
+            printf 'NATIVE_REMOVE_UNIT_DIR=1\n' >> "$GITHUB_ENV"
+          fi
+          [[ -d "$unit_dir" && ! -L "$unit_dir" && -O "$unit_dir" && -w "$unit_dir" && -x "$unit_dir" ]] ||
+            blocked 'fixture unit directory is not writable by its owner'
+          for path in "$unit_dir/muffin-gateway.service" "$unit_dir/muffin-update-.service.d"; do
+            [[ ! -e "$path" && ! -L "$path" ]] || blocked "fixture unit path already exists: $path"
+          done
+          {
+            printf 'XDG_RUNTIME_DIR=%s\n' "$XDG_RUNTIME_DIR"
+            printf 'DBUS_SESSION_BUS_ADDRESS=%s\n' "$DBUS_SESSION_BUS_ADDRESS"
+          } >> "$GITHUB_ENV"
+          printf 'fixture_uid=%s unit_dir=%s\n' "$uid" "$unit_dir"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
@@ -103,3 +147,21 @@ jobs:
           fi
           python3 evals/isolated/1195/verify-receipt.py "$NATIVE_FIXTURE_ROOT/receipt.json" \
             "$CANDIDATE_SHA" "$CANDIDATE_TREE"
+
+      - name: Clean up the preflight resources
+        if: always() && runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          uid=$(id -u)
+          status=0
+          if [[ "${NATIVE_REMOVE_UNIT_DIR:-}" == 1 ]]; then
+            rmdir -- "/run/user/$uid/systemd/user" || status=1
+          fi
+          if [[ "${NATIVE_STOP_MANAGER:-}" == 1 ]]; then
+            sudo -n /usr/bin/systemctl --system stop "user@$uid.service" || status=1
+          fi
+          if [[ "${NATIVE_STOP_RUNTIME:-}" == 1 ]]; then
+            sudo -n /usr/bin/systemctl --system stop "user-runtime-dir@$uid.service" || status=1
+          fi
+          exit "$status"
