@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
@@ -11,7 +11,12 @@ it('excludes the retired CLI abort module from incremental packages', () => {
   const retired = 'dist/cli/abort.js';
   try {
     mkdirSync(staging);
-    copyFileSync(new URL('../../package.json', import.meta.url), join(staging, 'package.json'));
+    const manifest = JSON.parse(
+      readFileSync(new URL('../../package.json', import.meta.url), 'utf8'),
+    );
+    // This fixture represents compiled output. npm 10 can run prepare even with --ignore-scripts.
+    delete manifest.scripts;
+    writeFileSync(join(staging, 'package.json'), JSON.stringify(manifest));
     for (const path of [...retained, retired]) {
       const file = join(staging, path);
       mkdirSync(dirname(file), { recursive: true });
