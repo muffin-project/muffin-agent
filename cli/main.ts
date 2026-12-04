@@ -50,6 +50,7 @@ import {
   GATEWAY_USAGE,
 } from './gateway.js';
 import { cmdGithub, GITHUB_USAGE } from './github.js';
+import { cmdGmail, GMAIL_USAGE } from './gmail.js';
 import {
   defaultModels,
   type InitStep,
@@ -240,6 +241,7 @@ Per un riassunto di poche righe: muffin status`,
   vault: VAULT_USAGE,
   mcp: MCP_USAGE,
   github: GITHUB_USAGE,
+  gmail: GMAIL_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
   observe: OBSERVE_USAGE,
@@ -395,6 +397,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdMcp(rest);
     case 'github':
       return cmdGithub(paths().home, rest);
+    case 'gmail':
+      return cmdGmail(paths().home, rest);
     case 'jobs':
       return cmdJobs(rest);
     case 'gateway':

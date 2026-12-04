@@ -232,6 +232,14 @@ Le scelte di deployment, integrazione e autorizzazione della voce sono in
    distinti. I test su Muffin Test verificano una sola notifica per passaggio
    di versione e le regole del canale di destinazione.
 
+## Lettura della posta
+
+Per [#871](https://github.com/muffin-project/muffin-agent/issues/871), la
+prima fetta locale legge un campione dei metadati Gmail da una sola casella
+selezionata. Il consenso è manuale. La [guida Gmail](../user/GMAIL.md)
+descrive il contratto. Ricerca e lettura dei thread restano aperte; il
+trasporto MCP remoto segue [#673](https://github.com/muffin-project/muffin-agent/issues/673).
+
 ## Il resto del lavoro
 
 Il piano non elenca tutto. I filoni con un ADR proprio (per esempio il gateway

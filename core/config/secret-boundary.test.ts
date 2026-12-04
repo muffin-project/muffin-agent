@@ -66,6 +66,8 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
     "probes the configured embedder to MEASURE its dimension instead of asking the owner to guess it — the key goes straight into makeEmbedder's constructor and onto the wire; the model catalogue path resolves nothing on OpenRouter (catalogueNeedsKey: false)",
   'core/github/read.ts':
     'resolves the dedicated credential inside the GitHub adapter and sends it only to the fixed API origin, with redirects disabled',
+  'core/gmail/metadata.ts':
+    'passes the Gmail metadata credential only to fixed-origin, non-redirecting Google API GETs after local grant and egress validation',
   'core/mcp/connect.ts':
     "resolves a server's `secret://` env refs at spawn time — the value goes into the child's environment (never argv, never the registry on disk) and no intermediate structure holds it",
   /**
