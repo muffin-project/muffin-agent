@@ -79,6 +79,8 @@ export const LAUNCHD_LABEL = 'ai.muffin.gateway';
 
 export type UnitPlan = {
   kind: 'systemd' | 'launchd';
+  /** Full systemd unit name or bare launchd label, without the launchd domain. */
+  serviceName: string;
   /** Where the file belongs on this platform. */
   path: string;
   text: string;
@@ -263,7 +265,8 @@ function systemdPlan({
   identity,
 }: UnitOptions): UnitPlan {
   const dir = join(configHome ?? join(homeDir ?? homedir(), '.config'), 'systemd', 'user');
-  const path = join(dir, `${SERVICE_NAME}.service`);
+  const serviceName = `${SERVICE_NAME}.service`;
+  const path = join(dir, serviceName);
   const supervision = systemdNotify
     ? `# notify e non simple: READY=1 distingue "il processo è partito" da "sta
 # servendo", e WATCHDOG=1 è l'unica cosa che vede un processo su ma piantato.
@@ -344,14 +347,15 @@ WantedBy=default.target
 
   return {
     kind: 'systemd',
+    serviceName,
     path,
     text,
     commands: [
       `mkdir -p ${dir}`,
       `muffin gateway install --write`,
       `systemctl --user daemon-reload`,
-      `systemctl --user enable --now ${SERVICE_NAME}.service`,
-      `systemctl --user status ${SERVICE_NAME}.service`,
+      `systemctl --user enable --now ${serviceName}`,
+      `systemctl --user status ${serviceName}`,
       // Named because a user unit without it dies at logout, which presents as
       // "il gateway si ferma da solo ogni tanto" (ADR-0035).
       `loginctl enable-linger "$USER"   # senza questo la unit utente muore al logout`,
@@ -368,7 +372,7 @@ WantedBy=default.target
               why: 'perché systemd rilegga la unit appena scritta',
             },
             {
-              argv: ['systemctl', '--user', 'enable', '--now', `${SERVICE_NAME}.service`],
+              argv: ['systemctl', '--user', 'enable', '--now', serviceName],
               why: "abilita all'avvio e la fa partire adesso",
             },
             {
@@ -397,14 +401,15 @@ function launchdPlan({
   toolBinDir,
   identity,
 }: UnitOptions): UnitPlan {
-  const path = join(homeDir ?? homedir(), 'Library', 'LaunchAgents', `${LAUNCHD_LABEL}.plist`);
+  const serviceName = LAUNCHD_LABEL;
+  const path = join(homeDir ?? homedir(), 'Library', 'LaunchAgents', `${serviceName}.plist`);
   const args = exec.map((a) => `      <string>${xml(a)}</string>`).join('\n');
   const text = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${xml(LAUNCHD_LABEL)}</string>
+  <string>${xml(serviceName)}</string>
   <key>ProgramArguments</key>
   <array>
 ${args}
@@ -465,13 +470,14 @@ ${args}
 
   return {
     kind: 'launchd',
+    serviceName,
     path,
     text,
     commands: [
       `muffin gateway install --write`,
       `launchctl bootstrap gui/$(id -u) ${path}`,
-      `launchctl print gui/$(id -u)/${LAUNCHD_LABEL}`,
-      `# per fermarlo: launchctl bootout gui/$(id -u)/${LAUNCHD_LABEL}`,
+      `launchctl print gui/$(id -u)/${serviceName}`,
+      `# per fermarlo: launchctl bootout gui/$(id -u)/${serviceName}`,
     ],
     // `print` non c'è: è una verifica per gli occhi, non un passo. E il
     // `bootout` è un commento nella lista stampata proprio perché non va

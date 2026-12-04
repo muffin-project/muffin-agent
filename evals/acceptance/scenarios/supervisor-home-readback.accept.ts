@@ -47,9 +47,18 @@ esac
       const unit = await inst.muffin(['gateway', 'install', '--write']);
       // A source checkout can warn about its direct launcher after writing the unit.
       expect([0, 1], unit.err).toContain(unit.code);
-      const installed = readFileSync(join(inst.xdg, 'systemd/user/muffin-gateway.service'), 'utf8');
+      const unitPath = join(inst.xdg, 'systemd/user/muffin-gateway.service');
+      const installed = readFileSync(unitPath, 'utf8');
       const configuredDirectory = /^WorkingDirectory=(.+)$/m.exec(installed)?.[1];
       expect(configuredDirectory).toBe(inst.home);
+
+      const secondPlan = await inst.muffinAt(secondHome, ['gateway', 'install']);
+      expect([0, 1], secondPlan.err).toContain(secondPlan.code);
+      expect(secondPlan.err).toContain(unitPath);
+      expect(secondPlan.out).toContain(`WorkingDirectory=${secondHome}\n`);
+      const secondWrite = await inst.muffinAt(secondHome, ['gateway', 'install', '--write']);
+      expect(secondWrite.code, secondWrite.err).toBe(2);
+      expect(readFileSync(unitPath, 'utf8')).toBe(installed);
 
       const doctor = ['doctor', '--json'];
       const supervisor = (out: string) =>
