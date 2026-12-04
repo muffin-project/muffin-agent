@@ -154,6 +154,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F0 | ADR «Muffin vive nel computer» con threat model | — | su dev | #1064 |
 | F1 | Progetti e grant, diagnosi delle concessioni indisponibili (#1188) | F0 | su dev | #1065 |
 | F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
+| F2 follow-up | [Costo dei checkpoint su workspace sintetici](../evidence/checkpoint-cost-1122.md) | F2 | misurato su Cloud, L3 aperto | [#1122](https://github.com/muffin-project/muffin-agent/issues/1122) |
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
