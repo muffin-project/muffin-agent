@@ -310,8 +310,10 @@ export const MAX_TRUNCATION_CONTINUATIONS = 10;
  */
 export type ApprovalRequest = {
   capability: string;
-  /** The kernel's wording with any trusted tool context for the owner. */
+  /** Kernel wording used for the policy reason. */
   prompt: string;
+  /** Runtime-derived information for the owner; display only, outside the approval binding. */
+  details?: string | undefined;
   /**
    * The concrete subject of the call: the kernel's resource when it has one
    * (path, URL, query bytes), otherwise a render of the call's own arguments —

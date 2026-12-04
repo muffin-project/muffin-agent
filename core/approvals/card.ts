@@ -13,6 +13,7 @@ import type { TrustTier } from '../policy/types.js';
 export type ApprovalCardInput = {
   capability: string;
   prompt: string;
+  details?: string | undefined;
   resource?: string | undefined;
   description?: string | undefined;
   taint: TrustTier;
@@ -28,6 +29,7 @@ export type ApprovalCard = {
   why: string | null;
   /** Model-written account of the action, when the tool supplied one. */
   description: string | null;
+  details: string | null;
   /** The exact object (URL, command, recipient), never truncated. */
   object: string | null;
   allowLabel: string;
@@ -144,6 +146,7 @@ export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
     what,
     why,
     description,
+    details: input.details ?? null,
     object,
     allowLabel: allowLabelFor(input.capability),
     denyLabel: DENY_LABEL,
@@ -156,6 +159,7 @@ export function renderApprovalCardPlain(input: ApprovalCardInput): string {
   const lines = [`⚠ ${card.what}`];
   if (card.why !== null) lines.push(card.why);
   if (card.description !== null) lines.push(card.description);
+  if (card.details !== null) lines.push(card.details);
   if (card.object !== null) lines.push(card.object);
   return lines.join('\n\n');
 }

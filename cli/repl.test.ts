@@ -1,4 +1,11 @@
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -602,6 +609,50 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
         expect(dopo).toContain('✓ eseguo un comando: echo ciao');
       } finally {
         process.stderr.isTTY = originalIsTTY;
+        await provider.close();
+      }
+    },
+  );
+
+  itWithShell(
+    'approva una nota nel workspace della fixture e la ripristina con /annulla',
+    async () => {
+      const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'muffin-repl-scope-')));
+      const workspace = join(fixture, 'workspace');
+      const cwd = join(workspace, 'sub');
+      mkdirSync(cwd, { recursive: true });
+      const note = join(cwd, 'nota.txt');
+      const command = "printf 'nota di prova' > nota.txt";
+      const provider = await startFakeProvider({
+        main: [
+          { tool: { name: 'shell_run_write', args: { command, cwd: 'sub' } } },
+          { text: 'Fatto.' },
+        ],
+      });
+      vi.stubEnv('MUFFIN_WORKSPACE', workspace);
+      try {
+        const home = homeAgainst(provider.baseUrl);
+        const { err } = capture();
+        expect(await runRepl(home, { stdin: stdinConSN('scrivi la nota di prova', 's') })).toBe(0);
+        expect(readFileSync(note, 'utf8')).toBe('nota di prova');
+        const terminalWrites = err.join('');
+        const question = terminalWrites.indexOf('Consenti il comando? [s/N]');
+        expect(question).toBeGreaterThan(-1);
+        for (const line of [
+          `Cartella di lavoro: ${JSON.stringify(workspace)}`,
+          `Comando eseguito da: ${JSON.stringify(cwd)}`,
+          'Tempo massimo: 120 s',
+          'node_modules',
+          command,
+        ]) {
+          expect(terminalWrites.slice(0, question)).toContain(line);
+        }
+        const undoInput = new PassThrough();
+        undoInput.end('/annulla conferma\n');
+        expect(await runRepl(home, { stdin: undoInput })).toBe(0);
+        expect(existsSync(note)).toBe(false);
+      } finally {
+        vi.unstubAllEnvs();
         await provider.close();
       }
     },

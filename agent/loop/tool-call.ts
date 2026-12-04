@@ -258,6 +258,19 @@ export async function runTool(
   }
 
   let args = (call.args ?? {}) as Record<string, unknown>;
+  if (tool.approvalScope !== undefined) {
+    const subject = summarizeCallArgs(args) ?? '';
+    const serialized = JSON.stringify(args);
+    if (redactText(subject) !== subject || redactText(serialized) !== serialized) {
+      span.end({ status: 'error', error: 'approval_contains_secret' });
+      return {
+        type: 'tool_result',
+        toolCallId: call.id,
+        content: 'Il comando contiene un possibile segreto. Non è stato mostrato né eseguito.',
+        isError: true,
+      };
+    }
+  }
   const isWorkMessage = call.name === WORK_MESSAGE_TOOL_NAME;
   const capability = tool.capability;
   const applyTaint = (tier: TrustTier, origin: string): void => {
@@ -477,12 +490,15 @@ export async function runTool(
       let preparedInvocation: ApprovalInvocation | undefined;
       try {
         preparedScope = tool.approvalScope?.(call.args);
-        // A checkpoint deliberately redacts secrets. Leave a consent for a
-        // command that cannot be recovered exactly on the existing retry path.
         if (preparedScope !== undefined) {
+          const details = preparedScope.context ?? '';
+          if (redactText(details) !== details) {
+            throw new Error(
+              'L’ambito dell’operazione contiene un possibile segreto. Non eseguita.',
+            );
+          }
           preparedInvocation = approvalInvocation(call, preparedScope.binding);
-          const checkpointArgs = JSON.stringify(call.args ?? null);
-          if (redactText(checkpointArgs) === checkpointArgs) invocation = preparedInvocation;
+          invocation = preparedInvocation;
         }
       } catch (error) {
         span.end({ status: 'error', error: 'approval_resource_unavailable' });
@@ -490,7 +506,7 @@ export async function runTool(
         return {
           type: 'tool_result',
           toolCallId: call.id,
-          content: error instanceof Error ? error.message : String(error),
+          content: redactText(error instanceof Error ? error.message : String(error)),
           isError: true,
         };
       }
@@ -501,10 +517,8 @@ export async function runTool(
       );
       const request: ApprovalRequest = {
         capability,
-        prompt:
-          preparedScope?.context === undefined
-            ? policyPrompt
-            : `${policyPrompt}\n\n${preparedScope.context}`,
+        prompt: policyPrompt,
+        ...(preparedScope?.context === undefined ? {} : { details: preparedScope.context }),
         // `path` carried this alone; `url` and `query` joined it (mandato inv.
         // 7, egress-params) so approving a params-gated fetch or search shows
         // the exact bytes, not just the kernel's prose — the gap ADR-0044

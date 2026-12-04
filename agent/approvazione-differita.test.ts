@@ -503,10 +503,10 @@ describe('interactive workspace shell consent', () => {
       });
       h.deps.approve = async (request) => {
         expect(request.resource).toContain(command);
-        expect(request.prompt).toContain(JSON.stringify(workspace));
-        expect(request.prompt).toContain(JSON.stringify(cwd));
-        expect(request.prompt).toContain('Tempo massimo: 5 s');
-        expect(request.prompt).toContain('node_modules');
+        expect(request.details).toContain(JSON.stringify(workspace));
+        expect(request.details).toContain(JSON.stringify(cwd));
+        expect(request.details).toContain('Tempo massimo: 5 s');
+        expect(request.details).toContain('node_modules');
         if (scenario === 'directory changed') {
           renameSync(cwd, join(workspace, 'previous-notes'));
           mkdirSync(cwd);
@@ -530,4 +530,36 @@ describe('interactive workspace shell consent', () => {
         expect(h.provider.letti.join('\n')).toContain('Non ho eseguito il comando.');
     },
   );
+});
+
+it('rejects a credential-shaped shell argument before approval or progress', async () => {
+  const secret = 'sk-fixture-abcdefghijklmnopqrstuvwxyz';
+  const h = harness(
+    [
+      {
+        ...chiamata(),
+        toolCalls: [
+          { id: 'fixture', name: 'probe_act', args: { command: `printf '%s' ${secret}` } },
+        ],
+      },
+      risposta('done'),
+    ],
+    { approvalScope: () => 'fixture' },
+  );
+  const progress: unknown[] = [];
+  await runTurn(h.deps, {
+    principal: owner,
+    tenant: 'host',
+    surface: 'cli',
+    session: h.deps.sessions.open('secret-free-approval-fixture'),
+    text: 'Check a fixture.',
+    onProgress: (event) => {
+      progress.push(event);
+    },
+  });
+  expect(h.chieste).toHaveLength(0);
+  expect(h.eseguito.volte).toBe(0);
+  expect(JSON.stringify(progress)).not.toContain(secret);
+  expect(h.provider.letti.join('\n')).toContain('possibile segreto');
+  expect(h.provider.letti.join('\n')).not.toContain(secret);
 });

@@ -63,6 +63,7 @@ export function askHtml(request: ApprovalRequest): string {
   const righe = [`⚠ <b>${escapeHtml(card.what)}</b>`];
   if (card.why !== null) righe.push(escapeHtml(card.why));
   if (card.description !== null) righe.push(`<i>${escapeHtml(card.description)}</i>`);
+  if (card.details !== null) righe.push(`<pre><code>${escapeHtml(card.details)}</code></pre>`);
   if (card.object !== null) righe.push(`<pre><code>${escapeHtml(card.object)}</code></pre>`);
   return righe.join('\n\n');
 }

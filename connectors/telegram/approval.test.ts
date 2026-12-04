@@ -251,3 +251,22 @@ describe('approvatoreTelegram · onAsked registra dove la domanda si è mostrata
     expect(calls).toHaveLength(1);
   });
 });
+
+it('sends escaped runtime details and the whole object before the fallback buttons', async () => {
+  const { api, calls } = recordingApi(true);
+  const details =
+    'Cartella di lavoro: /fixture/<workspace>&safe\nTempo massimo: 120 s\nIl checkpoint non copre node_modules.';
+  const resource = `command: printf '${'x'.repeat(6500)}' # END-FIXTURE-COMMAND`;
+  await expect(approvatoreTelegram(api)({ ...request, details, resource }, where)).resolves.toBe(
+    'asked',
+  );
+  const pieces = calls.filter((call) => call.method === 'sendMessage');
+  expect(pieces.length).toBeGreaterThan(1);
+  const html = pieces.map((call) => call.text).join('');
+  expect(html).toContain('/fixture/&lt;workspace&gt;&amp;safe');
+  expect(html).toContain('Tempo massimo: 120 s');
+  expect(html).toContain('Il checkpoint non copre node_modules.');
+  expect(html.split('x').length - 1).toBeGreaterThanOrEqual(6500);
+  expect(html).toContain('END-FIXTURE-COMMAND');
+  expect(pieces.filter((call) => call.keyboard !== undefined)).toEqual([pieces.at(-1)]);
+});
