@@ -27,6 +27,7 @@ import { type VerificationResult, verifyInferenceRoute } from '../agent/provider
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
 import { type Prerequisito, prerequisitiTrascrizione } from '../core/audio/trascrivi.js';
+import { calendarAgendaStatus } from '../core/calendar/agenda.js';
 import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
@@ -358,6 +359,9 @@ export async function runDoctor(
   const github = githubReadStatus(home);
   if (github.blocked) warn('GitHub read', github.detail, 'run muffin github --help');
   else ok('GitHub read', github.detail);
+  const calendar = calendarAgendaStatus(home);
+  if (calendar.blocked) warn('Calendar agenda', calendar.detail, 'run muffin calendar --help');
+  else ok('Calendar agenda', calendar.detail);
   const gmail = gmailMetadataStatus(home);
   if (gmail.blocked) warn('Gmail metadata', gmail.detail, 'run muffin gmail --help');
   else ok('Gmail metadata', gmail.detail);

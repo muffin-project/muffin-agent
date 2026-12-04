@@ -63,6 +63,7 @@ The current code maps these major classes under the home:
 ├── persona.md                  shared Muffin persona copied into the install
 ├── voice.md                    owner-specific learned voice, mutable by ratchet
 ├── models/                     replaceable local model assets (for example Whisper)
+├── calendar-agenda.json        selected Google Calendar ID and IANA time zone
 ├── projects.json               folders the owner granted Muffin; written only by `muffin progetto`
 ├── github-read.json            single GitHub repository grant; credentials stay in the secret store
 ├── vault/                      private owner data/files managed by Muffin

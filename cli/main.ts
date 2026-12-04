@@ -13,6 +13,7 @@ import {
   locateSecretAll,
   type ProviderKind,
   paths,
+  requireOrdinarySecretName,
   writeAuthoritativeSecret,
 } from '../core/config/config.js';
 import { endpointLocality } from '../core/config/local-endpoint.js';
@@ -24,6 +25,7 @@ import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { cmdAdopt } from './adopt.js';
 import { AUTH_USAGE, cmdAuth } from './auth.js';
 import { BACKUP_USAGE, cmdBackup, cmdRestore } from './backup.js';
+import { CALENDAR_USAGE, cmdCalendar } from './calendar.js';
 import { CHATGPT_USAGE, cmdChatGPT } from './chatgpt.js';
 import {
   allHelp,
@@ -241,6 +243,7 @@ Per un riassunto di poche righe: muffin status`,
   vault: VAULT_USAGE,
   mcp: MCP_USAGE,
   github: GITHUB_USAGE,
+  calendar: CALENDAR_USAGE,
   gmail: GMAIL_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
@@ -393,12 +396,14 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdVault(rest);
     case 'surface':
       return cmdSurface(rest);
+    case 'calendar':
+      return cmdCalendar(paths().home, rest);
+    case 'gmail':
+      return cmdGmail(paths().home, rest);
     case 'mcp':
       return cmdMcp(rest);
     case 'github':
       return cmdGithub(paths().home, rest);
-    case 'gmail':
-      return cmdGmail(paths().home, rest);
     case 'jobs':
       return cmdJobs(rest);
     case 'gateway':
@@ -1493,12 +1498,11 @@ async function cmdSecret(argv: string[]): Promise<number> {
     );
     return 78;
   }
-  if (name === 'xai_oauth') {
-    // Login sessions have their own writer and refresh lock; a pasted value
-    // here would corrupt them. The API key for xAI is `xai_api_key`.
-    process.stderr.write(
-      'xai_oauth is the xAI login session: use `muffin auth login xai`, or `muffin secret set xai_api_key` for a key\n',
-    );
+  try {
+    requireOrdinarySecretName(name);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    process.stderr.write(`${error.message}\n${error.remedy}\n`);
     return 78;
   }
   // Value from the masked TTY prompt or from piped stdin — never from argv

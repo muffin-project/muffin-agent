@@ -54,6 +54,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   document_read: 'leggo un documento',
   http_get: 'apro una pagina',
   github_read: 'leggo su GitHub',
+  calendar_agenda: 'leggo l’agenda di oggi',
   web_search: 'cerco sul web',
   shell_run: 'guardo con un comando',
   shell_run_write: 'eseguo un comando',

@@ -242,6 +242,13 @@ trasporto MCP remoto segue [#673](https://github.com/muffin-project/muffin-agent
 
 ## Il resto del lavoro
 
+[#872](https://github.com/muffin-project/muffin-agent/issues/872) parte dalla
+lettura dell’agenda di oggi su un calendario scelto dall’owner. Il percorso
+Desktop aggiunge consenso Google con il client dell’owner e rinnovo della
+sessione. La [guida](../user/CALENDAR.md) descrive la prova sintetica e il
+prerequisito di un browser sullo stesso host. La creazione resta una slice
+separata, con consenso legato al singolo evento e rilettura.
+
 Il piano non elenca tutto. I filoni con un ADR proprio (per esempio il gateway
 come ruolo, ADR-0106) si seguono dal loro ADR e da GitHub; ogni issue o PR
 fuori da questi workstream segue le regole di `AGENTS.md` e

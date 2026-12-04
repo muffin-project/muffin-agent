@@ -152,7 +152,10 @@ export type Install = {
    * killed mid-turn leaves a row that is enough on its own. There is no way to
    * assert that against a process this harness insists on waiting for.
    */
-  spawnRaw(args: string[]): { kill: () => void; exited: Promise<number | null> };
+  spawnRaw(args: string[]): {
+    kill: (signal?: NodeJS.Signals) => void;
+    exited: Promise<number | null>;
+  };
   /**
    * Same as `muffin()`, against a *different* `MUFFIN_HOME` — every other
    * isolation (`XDG_CONFIG_HOME`, the scratch workspace) stays this install's
@@ -263,7 +266,7 @@ export async function install(options: InstallOptions): Promise<Install> {
       });
       children.push({ kill: () => child.kill('SIGKILL') });
       return {
-        kill: () => child.kill('SIGKILL'),
+        kill: (signal = 'SIGKILL') => child.kill(signal),
         // Attached now, not on demand: a child that dies before the caller
         // awaits would otherwise resolve nothing and hang the scenario.
         exited: new Promise<number | null>((resolveExit) =>

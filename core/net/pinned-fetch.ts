@@ -2,6 +2,7 @@ import { request as httpRequest } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
 import { Readable } from 'node:stream';
+import { debuglog } from 'node:util';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import { isForbiddenAddress } from './egress.js';
 
@@ -81,6 +82,11 @@ export function serverNameFor(originalAuthority: string): string | undefined {
   return bare.length > 0 ? bare : undefined;
 }
 
+/** Node's parser diagnostics may print raw wire bytes on malformed responses. */
+export function pinnedCredentialDebugEnabled(): boolean {
+  return debuglog('http').enabled || debuglog('https').enabled;
+}
+
 /**
  * Default transport: connect to the pinned IP literal — which performs no
  * DNS lookup of its own — while presenting the original hostname via `Host`
@@ -110,6 +116,16 @@ export async function defaultPinnedFetch(
   // authorization to the request itself before sending any headers instead.
   const authorization = headers.get('authorization');
   headers.delete('authorization');
+  const body = init?.body;
+  if (body != null && typeof body !== 'string' && !(body instanceof URLSearchParams)) {
+    throw new Error('Pinned fetch requires a non-streaming text body.');
+  }
+  const payload = body?.toString();
+  const credentialBearing = authorization !== null || payload !== undefined;
+  if (credentialBearing && pinnedCredentialDebugEnabled()) {
+    throw new Error('Disable native HTTP debugging before sending credentials.');
+  }
+  if (payload !== undefined) headers.set('content-length', String(Buffer.byteLength(payload)));
   if (!headers.has('user-agent')) headers.set('user-agent', 'muffin/0.2 (+personal-agent)');
   const hostHeader = headers.get('host') ?? url.host;
   headers.set('host', hostHeader);
@@ -128,9 +144,9 @@ export async function defaultPinnedFetch(
     method: init?.method ?? 'GET',
     headers: plainHeaders,
     signal: init?.signal as AbortSignal | undefined,
-    // Authenticated requests use a direct agent even if Node is configured
-    // to route its default HTTPS agent through an environment proxy.
-    ...(authorization !== null ? { agent: false as const } : {}),
+    // Use a direct agent for requests carrying authorization or a body,
+    // including Node processes with an environment proxy on the default agent.
+    ...(credentialBearing ? { agent: false as const } : {}),
     auth:
       url.username !== ''
         ? `${decodeURIComponent(url.username)}:${decodeURIComponent(url.password)}`
@@ -179,14 +195,14 @@ export async function defaultPinnedFetch(
           {
             ...baseOptions,
             servername,
-            ...(authorization !== null ? { rejectUnauthorized: true } : {}),
+            ...(credentialBearing ? { rejectUnauthorized: true } : {}),
           },
           onResponse,
         )
       : httpRequest(baseOptions, onResponse);
     req.on('error', (error) => reject(error instanceof Error ? error : new Error(String(error))));
     if (authorization !== null) req.setHeader('authorization', authorization);
-    req.end();
+    req.end(payload);
   });
 }
 
