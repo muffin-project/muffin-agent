@@ -136,6 +136,7 @@ describe('acceptance · configured ChatGPT search on Telegram (#1030)', () => {
       let round = 0;
       let searchIssued = false;
       const inst = await install({
+        compiled: true,
         main(request) {
           if (++round === 1) return { tool: { name: 'work_message', args: { text: NOTE } } };
           if (round > 1 && !searchIssued && request.tools.includes('web_search')) {
@@ -161,6 +162,8 @@ describe('acceptance · configured ChatGPT search on Telegram (#1030)', () => {
       });
       const telegram = await startFakeTelegram();
       try {
+        const embed = await inst.muffin(['model', 'embed', 'off']);
+        expect(embed.code, embed.err).toBe(0);
         mkdirSync(join(inst.home, 'models'), { recursive: true });
         writeFileSync(join(inst.home, 'models', 'ggml-base.bin'), 'unused fixture');
         expect(
@@ -183,8 +186,10 @@ describe('acceptance · configured ChatGPT search on Telegram (#1030)', () => {
         seal(inst.home, '1', new Date());
 
         const calls = join(inst.workspace, 'search-calls.jsonl');
+        const attempts = join(inst.workspace, 'other-network-attempts.jsonl');
         const preload = join(inst.workspace, 'search-fixture.mjs');
         writeFileSync(calls, '');
+        writeFileSync(attempts, '');
         writeFileSync(
           preload,
           String.raw`
@@ -194,9 +199,12 @@ const local = [${JSON.stringify(telegram.url)}, ${JSON.stringify(new URL(inst.pr
 globalThis.fetch = async (input, init) => {
   const url = new URL(input instanceof Request ? input.url : String(input));
   if (local.includes(url.origin)) return fetchReal(input, init);
-  if (url.href !== 'https://api.openai.com/v1/responses') throw new Error('Unexpected network request');
+  if (url.href !== 'https://api.openai.com/v1/responses') {
+    appendFileSync(${JSON.stringify(attempts)}, JSON.stringify(url.origin + url.pathname) + '\n');
+    throw new Error('Unexpected network request');
+  }
   const body = JSON.parse(init.body);
-  appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ model: body.model, input: body.input, tools: body.tools }) + '\n');
+  appendFileSync(${JSON.stringify(calls)}, JSON.stringify({ model: body.model, input: body.input, store: body.store, tools: body.tools }) + '\n');
   if (!body.tools?.some(tool => tool.type === 'web_search')) throw new Error('Unstubbed inference');
   const annotations = [
     { type: 'url_citation', title: 'WoW: Forever — Blizzard fixture', url: ${JSON.stringify(WOW)} },
@@ -215,9 +223,13 @@ globalThis.fetch = async (input, init) => {
 `,
         );
         const doctor = await inst.muffin(['doctor']);
-        const check = (doctor.out + doctor.err)
-          .split('\n')
-          .find((line) => line.includes('capacità: web_search'));
+        const doctorLines = (doctor.out + doctor.err).split('\n');
+        const searchLine = doctorLines.findIndex((line) => line.includes('capacità: web_search'));
+        expect(searchLine).toBeGreaterThanOrEqual(0);
+        const check = doctorLines[searchLine];
+        const remedy = doctorLines[searchLine + 1];
+        const searchStatus = await inst.muffin(['search']);
+        expect(searchStatus.code, searchStatus.err).toBe(0);
         const readTurn = (text: string) =>
           inst.db(
             (db) =>
@@ -273,6 +285,15 @@ globalThis.fetch = async (input, init) => {
         expect(
           states.map((state) => state.texts.filter((text) => text.includes(NOTE)).length),
         ).toEqual([1, 1]);
+        console.log(
+          JSON.stringify({
+            scenario,
+            doctor: check,
+            hostedModels: requests.map((request) => request.model),
+            otherNetworkAttempts: readFileSync(attempts, 'utf8').trim().split('\n').filter(Boolean),
+            deliveries: states.map((state) => state.delivery),
+          }),
+        );
         if (scenario === 'paused') {
           expect({ check, requests, states }).toMatchObject({
             check: expect.stringMatching(/pausa.*quota.*riprovo dalle/),
@@ -290,6 +311,9 @@ globalThis.fetch = async (input, init) => {
               },
             ],
           });
+          expect(remedy).toContain('muffin fallback reset');
+          expect(searchStatus.out).toMatch(/pausa.*quota.*riprovo dalle.*muffin fallback reset/);
+          expect(readFileSync(attempts, 'utf8')).toBe('');
         } else {
           expect({ check, requests }).toMatchObject({
             check: expect.stringContaining(
@@ -297,6 +321,7 @@ globalThis.fetch = async (input, init) => {
             ),
             requests: [1, 2].map(() => ({
               model: 'gpt-search-link-fixture',
+              store: false,
               input: [{ role: 'user', content: [{ type: 'input_text', text: QUERY }] }],
               tools: [{ type: 'web_search', external_web_access: true }],
             })),
