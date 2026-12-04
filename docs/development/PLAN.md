@@ -154,6 +154,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F0 | ADR «Muffin vive nel computer» con threat model | — | su dev | #1064 |
 | F1 | Progetti e grant, diagnosi delle concessioni indisponibili (#1188) | F0 | su dev | #1065 |
 | F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
+| F2, seguito | Copertura dei repository Git annidati. La verifica con fixture sintetica controlla il gitlink, l'omissione e il ripristino dei soli percorsi dichiarati. L3 resta da verificare | F2 | aperto | #1121 |
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
