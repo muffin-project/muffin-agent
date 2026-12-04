@@ -1312,9 +1312,11 @@ export class TurnStore {
       started: db.prepare(
         `SELECT started_at AS startedAt FROM turn_leases WHERE turn_id = ? AND lease_index = ?`,
       ),
-      /** Eligible continuable rows for one conversation, newest first. Principal matched in JS. */
+      /** Eligible rows for a shared chooser. Project goals stay in their own Work. */
       continuable: db.prepare(
-        `SELECT id, principal, updated_at, continuable_reason, input_text FROM turns
+        `SELECT id, principal, updated_at, continuable_reason,
+                CASE WHEN project_selection IS NULL THEN input_text END AS input_text
+         FROM turns
          WHERE status = 'continuable' AND session_id = @session AND updated_at >= @since
          ORDER BY updated_at DESC`,
       ),

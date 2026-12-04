@@ -176,8 +176,6 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
 export type RoundScope = TurnScope & {
   readonly execution: ExecutionBudget;
   readonly projectIsCurrent?: (() => boolean) | undefined;
-  /** Fenced reference text is request-local and never joins run.messages. */
-  readonly projectReference?: string | undefined;
   /**
    * The pre-loop's own bindings that the round reads. Not state — `run` is the
    * state (`agent/loop/run-state.ts`) — but values resolved once, before
@@ -457,6 +455,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
   } = scope;
 
   const projectWork = record.projectSelection !== undefined;
+  const finishAnswer = (text: string) => {
+    if (projectWork)
+      run.messages.push(provenanceMessage('assistant', 'work', [{ type: 'text', text }]));
+    return finish(scope, 'answered', text);
+  };
   let projectDispatchDenied = false;
   const beforeDispatch =
     scope.projectIsCurrent === undefined
@@ -544,7 +547,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     const replyRefusal = doorRefusal(door(replyCapability.id, { kind: 'none' }));
     if (replyRefusal !== undefined) {
       turn.setAttributes({ 'muffin.reply.refused': refusalLabel(replyRefusal) });
-      return finish(scope, 'answered', replyRefusedText(replyRefusal));
+      return finishAnswer(replyRefusedText(replyRefusal));
     }
     if (updateConfirmationOnly) {
       deps.sessions.append(input.session, {
@@ -633,12 +636,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // never more than four. Copies: the session transcript is not a cache map.
     const placed = placeCacheBreakpoints(
       [{ type: 'text', text: systemText + jobContext }],
-      scope.projectReference === undefined
-        ? messages
-        : [
-            provenanceMessage('user', 'work', [{ type: 'text', text: scope.projectReference }]),
-            ...messages,
-          ],
+      messages,
     );
     const call: ChatCall = {
       model: deps.model,
@@ -1469,9 +1467,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
             return releaseContinuable(scope, 'plan_open', 0, { openRows: owned });
         }
       }
-      if (projectWork)
-        run.messages.push(provenanceMessage('assistant', 'work', [{ type: 'text', text }]));
-      return finish(scope, 'answered', text);
+      return finishAnswer(text);
     }
 
     // Whatever this round said, it said it on the way to a tool call. The

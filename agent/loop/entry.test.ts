@@ -22,6 +22,7 @@ import {
   ProviderError,
 } from '../providers/types.js';
 import { recoveredText } from '../recovered-text.js';
+import { INVITATION_WINDOW_MS } from './continuation.js';
 import { providerMessages } from './provider-checkpoint.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -1140,6 +1141,62 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   const settled = w.turns.get(first.turnId);
   if (settled === null || 'why' in continued) throw new Error('fixture Work did not settle');
   expect(recoveredText(w.sessions, settled)).toBe(continued.text);
+});
+
+it('shows project IDs in the shared continuation chooser without copying project goals', async () => {
+  const w = world([answer('ordinary fixture reply')]);
+  const projectSelection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  w.deps.resolveProjectSelection = () => projectSelection;
+  const session = w.sessions.open('private-conversation');
+  const input = { principal: owner, tenant: 'host', surface: 'cli', session };
+  const projectGoal = 'project-only goal fixture marker';
+  const ordinaryGoal = 'ordinary goal fixture marker';
+  const projectId = barrel.enqueueTurn(w.deps, { ...input, text: projectGoal, projectSelection });
+  const ordinaryId = barrel.enqueueTurn(w.deps, { ...input, text: ordinaryGoal });
+  const times = [projectId, ordinaryId].map((id) => {
+    const row = w.turns.claim(id, process.pid, NOW());
+    if (row === null) throw new Error('fixture row was not claimed');
+    expect(
+      w.turns.releaseContinuable(
+        id,
+        {
+          messages: providerMessages(row),
+          taint: row.taint,
+          counters: row.counters,
+          reason: { class: 'provider_empty', lease: 0, at: NOW().toISOString() },
+        },
+        row.claimToken,
+      ),
+    ).toBe(true);
+    return Date.parse(w.turns.get(id)?.updatedAt ?? '');
+  });
+  const match = barrel.resolveContinuation({
+    turns: w.turns,
+    principal: owner,
+    sessionId: session.id,
+    text: 'riprendi',
+    hasAttachment: false,
+    nowMs: Math.max(...times) + INVITATION_WINDOW_MS + 1,
+  });
+  if (match.kind !== 'ambiguous') throw new Error('expected the fixture continuation chooser');
+  expect(match.candidates.find((candidate) => candidate.id === projectId)?.inputText).toBeNull();
+  const choice = await barrel.askWhichContinuation(
+    { turns: w.turns, sessions: w.sessions, model: w.deps.model },
+    {
+      ...input,
+      sessionId: session.id,
+      text: 'riprendi',
+      workId: 'choose-fixture',
+      candidates: match.candidates,
+    },
+  );
+  expect(choice.text).toContain(projectId.slice(0, 12));
+  expect(choice.text).toContain(ordinaryGoal);
+  expect(choice.text).not.toContain(projectGoal);
+  await barrel.runTurn(w.deps, { ...input, text: 'ordinary fixture question' });
+  expect(JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages)).not.toContain(
+    projectGoal,
+  );
 });
 
 it.each(['resume', 'continue'] as const)(

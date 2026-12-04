@@ -125,8 +125,9 @@ Telegram: ${JSON.stringify(sent)}`,
   );
   await observed('Resumed Work receipt', () => count('Progetto associato: fixture') === 2);
   const calls = inst.provider.main().length;
-  expect(inst.provider.main()[0]?.transcript).toContain(fallback);
-  expect(inst.provider.main().at(-1)?.transcript).toContain(fallback);
+  expect(inst.provider.main()[0]?.transcript).toContain('AGENTS.md or CLAUDE.md');
+  expect(inst.provider.main()[0]?.transcript).not.toContain(fallback);
+  expect(inst.provider.main().at(-1)?.transcript).not.toContain(fallback);
   expect(work()).toHaveLength(1);
   const [resumed] = work();
   if (resumed === undefined) throw new Error('Missing resumed Work');

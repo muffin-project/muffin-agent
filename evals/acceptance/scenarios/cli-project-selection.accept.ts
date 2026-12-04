@@ -55,8 +55,7 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   );
   const plain = join(fixtureRoot, 'plain');
   mkdirSync(plain);
-  const omittedReference =
-    'This optional project reference contains a fixture token=placeholder-value';
+  const omittedReference = 'This optional project reference contains a fixture marker';
   writeFileSync(join(plain, 'AGENTS.md'), `${omittedReference}\n`);
   const selectedFile = join(project, 'note.txt');
   const extraFile = join(project, 'created.txt');
@@ -157,13 +156,8 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   ]);
   expect(opened.code, opened.err).toBe(7);
   const firstRequest = inst.provider.main()[0];
-  expect(firstRequest?.messages).toContainEqual({
-    role: 'user',
-    content: expect.stringMatching(
-      new RegExp(`<<<file_[a-f0-9]+[^\\n]*AGENTS\\.md[^\\n]*\\n${reference}`),
-    ),
-  });
-  expect(firstRequest?.system).not.toContain(reference);
+  expect(firstRequest?.transcript).toContain('AGENTS.md or CLAUDE.md');
+  expect(firstRequest?.transcript).not.toContain(reference);
   expect(firstRequest?.transcript).not.toContain('different project fixture marker');
   expect(firstRequest?.transcript).not.toContain(ownerOverlay);
   expect(firstRequest?.transcript).not.toContain(inst.workspace);
@@ -172,7 +166,6 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(opened.err).toContain(`progetto selezionato: ${id} (${JSON.stringify(project)})`);
   const [first] = work();
   if (!first) throw new Error('project selection was not persisted');
-  expect(first.taint).toBe(2);
   const stored = inst.db((db) =>
     db.prepare('SELECT messages FROM turns WHERE id = ?').get(first.id),
   );

@@ -11,7 +11,8 @@ export function clientForDispatch<
   return client.withOptions({
     fetch: (input, init) => {
       beforeDispatch();
-      return transport(input, init);
+      // A native redirect would dispatch again inside fetch, outside this check.
+      return transport(input, { ...init, redirect: 'error' });
     },
   });
 }

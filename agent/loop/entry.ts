@@ -12,7 +12,6 @@ import type { TurnCounters, TurnRecord } from '../../core/turns/store.js';
 import { CAPPED_MODEL, SCRIPT_MODEL } from '../../core/turns/store.js';
 import { decodeWaitFor, encodeWaitFor, type WaitSpec } from '../../core/turns/wait.js';
 import type { Message } from '../providers/types.js';
-import { projectReferenceReader } from '../tools/fs.js';
 import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
 import { closeRow } from './durability.js';
@@ -1042,12 +1041,7 @@ async function drive(
   const residue = (): string[] => [...recupero.splice(0), ...(options.steer?.() ?? [])];
 
   if (selection !== undefined) {
-    const readReference = projectReferenceReader(deps.tools);
-    const isCurrent = () => projectSelectionIsCurrent(deps, selection);
-    opzioni.project = {
-      isCurrent,
-      readReference: (allowed) => (isCurrent() ? readReference?.(selection, allowed) : undefined),
-    };
+    opzioni.projectIsCurrent = () => projectSelectionIsCurrent(deps, selection);
     // The minimal code-owned prompt has no owner pact, profile or skills.
     opzioni.promptMode = 'minimal';
     const { minimalPrompt: _personalizedMinimalPrompt, ...isolated } = deps;

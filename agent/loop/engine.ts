@@ -35,7 +35,6 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
-import { DISK_TIER } from '../tools/fs.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
 import {
@@ -69,7 +68,9 @@ import {
 } from './types.js';
 import { workMessagesAvailable } from './work-message.js';
 
-export const PROJECT_CONTEXT_NOTE = 'This project Work uses an isolated task checkpoint.';
+/** Stable checkpoint marker for the isolated Work format. */
+export const PROJECT_CONTEXT_NOTE =
+  'This project Work uses isolated task context. If project guidance is needed, ask the owner for a relevant excerpt from AGENTS.md or CLAUDE.md.';
 
 /**
  * The engine of a turn: the deterministic pre-loop, and the round loop it hands
@@ -99,10 +100,7 @@ export const PROJECT_CONTEXT_NOTE = 'This project Work uses an isolated task che
  */
 export type DriveOptions = {
   signal?: AbortSignal | undefined;
-  project?: {
-    isCurrent: () => boolean;
-    readReference: (allowed: (path: string) => boolean) => string | undefined;
-  };
+  projectIsCurrent?: () => boolean;
   resumed?: boolean;
   wokenFromWait?: boolean;
   /**
@@ -626,9 +624,6 @@ async function runClaimedTurn(
    * risposta che il giro chiede e la riga che `finish` scrive non possono
    * guardare due copie diverse dello stesso turno.
    */
-  const projectReference = options.project?.readReference(
-    (path) => door('fs.read', { kind: 'path', value: path }).effect === 'allow',
-  );
   const scope: RoundScope = {
     deps,
     record,
@@ -648,16 +643,13 @@ async function runClaimedTurn(
     memoryDoorOpen,
     execution,
     toolMenu,
-    projectIsCurrent: options.project?.isCurrent,
-    projectReference,
+    projectIsCurrent: options.projectIsCurrent,
   };
 
-  if (options.project?.isCurrent() === false)
+  if (options.projectIsCurrent?.() === false)
     return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
-  if (projectReference !== undefined)
-    snapshot.raiseTaint(DISK_TIER, 'un riferimento letto dal progetto');
 
-  if (!run.contextBuilt && options.project !== undefined) {
+  if (!run.contextBuilt && record.projectSelection !== undefined) {
     run.messages.length = 0;
     run.messages.push(
       provenanceMessage('user', 'work', [{ type: 'text', text: PROJECT_CONTEXT_NOTE }]),

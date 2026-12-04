@@ -9,7 +9,6 @@ import {
   openSync,
   readdirSync,
   readFileSync,
-  readSync,
   realpathSync,
   type Stats,
   statSync,
@@ -22,9 +21,8 @@ import { z } from 'zod';
 import { isIncarnationFile } from '../../core/lock/incarnation.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
-import type { ProjectSelection, ScopeRoot } from '../../core/projects/registry.js';
+import type { ScopeRoot } from '../../core/projects/registry.js';
 import { isSensitivePath } from '../../core/projects/sensitive.js';
-import { looksLikeSecretValue } from '../../core/tracing/redact.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
@@ -2533,104 +2531,6 @@ function diffOutcome(
   };
 }
 
-const PROJECT_REFERENCE_BYTES = 32 * 1024;
-const projectReferenceSource = Symbol('project reference source');
-
-type ReadProjectReference = (
-  selection: ProjectSelection,
-  allowed: (path: string) => boolean,
-) => string | undefined;
-
-type ProjectReferenceSource = RegisteredTool & {
-  [projectReferenceSource]: ReadProjectReference;
-};
-
-/** Reuse the live filesystem scope without exposing a project tool to the model. */
-export function projectReferenceReader(
-  tools: readonly RegisteredTool[],
-): ReadProjectReference | undefined {
-  return tools.find((tool): tool is ProjectReferenceSource => projectReferenceSource in tool)?.[
-    projectReferenceSource
-  ];
-}
-
-function readProjectReference(
-  scope: FsScope,
-  { id, path: root }: ProjectSelection,
-  allowed: (path: string) => boolean,
-): string | undefined {
-  try {
-    const userHome = realpathSync(scope.userHome ?? homedir());
-    if (containmentCheck(root, userHome) || realpathSync(root) !== root) return undefined;
-    if (!scope.roots?.some((grant) => grant.id === id && grant.path === root)) return undefined;
-    const directory = lstatSync(root, { bigint: true });
-    if (!directory.isDirectory()) return undefined;
-
-    for (const name of ['AGENTS.md', 'CLAUDE.md']) {
-      const path = join(root, name);
-      const entry = lstatSync(path, { bigint: true, throwIfNoEntry: false });
-      if (entry === undefined) continue;
-      if (
-        !entry.isFile() ||
-        entry.nlink !== 1n ||
-        entry.size > BigInt(PROJECT_REFERENCE_BYTES) ||
-        !allowed(path) ||
-        isSensitivePath(path, sensitiveOpts(scope)) ||
-        resolveInScope(scope, path, false) !== path
-      )
-        return undefined;
-
-      const fd = openSync(
-        path,
-        fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK,
-      );
-      try {
-        const file = fstatSync(fd, { bigint: true });
-        if (
-          !file.isFile() ||
-          file.nlink !== 1n ||
-          file.dev !== entry.dev ||
-          file.ino !== entry.ino ||
-          file.size > BigInt(PROJECT_REFERENCE_BYTES)
-        )
-          return undefined;
-        const bytes = Buffer.alloc(PROJECT_REFERENCE_BYTES);
-        let count = 0;
-        while (count < bytes.length) {
-          const read = readSync(fd, bytes, count, bytes.length - count, count);
-          if (read === 0) break;
-          count += read;
-        }
-        const currentDirectory = lstatSync(root, { bigint: true });
-        const currentFile = lstatSync(path, { bigint: true });
-        if (
-          realpathSync(root) !== root ||
-          currentDirectory.dev !== directory.dev ||
-          currentDirectory.ino !== directory.ino ||
-          currentFile.dev !== file.dev ||
-          currentFile.ino !== file.ino ||
-          currentFile.nlink !== 1n ||
-          currentFile.size !== BigInt(count) ||
-          currentFile.mtimeNs !== file.mtimeNs ||
-          currentFile.ctimeNs !== file.ctimeNs
-        )
-          return undefined;
-        const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, count));
-        // Omit the whole optional file if it contains a recognized shape. A
-        // match can mark the start of a multi-line value or one prefix of it.
-        if (body.trim() === '' || body.includes('\0') || looksLikeSecretValue(body))
-          return undefined;
-        return fenceDisk(body, `Project reference ${name}, for the current task only`);
-      } finally {
-        closeSync(fd);
-      }
-    }
-  } catch {
-    // Missing, changing, blocked and non-text files are optional context.
-  }
-  return undefined;
-}
-
 export function makeFsTools(
   scope: FsScope,
   opts: {
@@ -2639,12 +2539,10 @@ export function makeFsTools(
       | null;
   } = {},
 ): RegisteredTool[] {
-  const tools: (RegisteredTool | ProjectReferenceSource)[] = [
+  return [
     {
       capability: 'fs.read',
       spec: spec('fs_read'),
-      [projectReferenceSource]: (selection, allowed) =>
-        readProjectReference(scope, selection, allowed),
       // `throwTier: 0` — every throw in `fsRead` (`PathDenied`, or the missing/
       // directory/too-large checks) is built from this file's own template
       // strings plus the `path` the model itself typed, never a byte read off
@@ -2796,5 +2694,4 @@ export function makeFsTools(
       },
     },
   ];
-  return tools;
 }
