@@ -147,14 +147,21 @@ describe('acceptance · configured ChatGPT search on Telegram (#1030)', () => {
             return {
               tool: { name: 'capability_search', args: { query: 'web_search', max_results: 1 } },
             };
-          if (request.transcript.includes(WOW) && request.transcript.includes(AION))
+          const toolResult = request.messages.findLast(
+            (message) => message.role === 'tool',
+          )?.content;
+          // The search tool returns each citation URL on its own line. Match the entire URL.
+          const citations =
+            typeof toolResult === 'string'
+              ? new Set(toolResult.split('\n').map((line) => URL.parse(line.trim())?.href))
+              : new Set<string>();
+          if (citations.has(WOW) && citations.has(AION))
             return {
               text: `Nelle fonti della prova è WoW: Forever. Blizzard: ${WOW}. Steam: ${AION}.`,
             };
           if (/ricerca fallita|pausa/.test(request.transcript)) {
-            const failure = request.messages.findLast((m) => m.role === 'tool')?.content;
             return {
-              text: typeof failure === 'string' ? failure : 'La ricerca non è disponibile.',
+              text: typeof toolResult === 'string' ? toolResult : 'La ricerca non è disponibile.',
             };
           }
           return { text: 'La ricerca non è disponibile.' };
