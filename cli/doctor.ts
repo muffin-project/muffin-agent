@@ -1671,8 +1671,15 @@ export async function runDoctor(
     readSecret(ref, home),
   );
   if (config.search !== undefined) {
-    if (ricerca.on) {
-      ok('capacità: web_search', `${ricerca.backend.id} — attivo`);
+    if (ricerca.pause) {
+      warn('capacità: web_search', ricerca.pause.reason, ricerca.pause.remedy);
+    } else if (ricerca.on) {
+      ok(
+        'capacità: web_search',
+        ricerca.backend.id === 'chatgpt'
+          ? 'chatgpt — configurato localmente, raggiungibilità non verificata'
+          : `${ricerca.backend.id} — attivo`,
+      );
     } else if (ricerca.gap) {
       warn(
         'capacità: web_search',

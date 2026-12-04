@@ -6,7 +6,13 @@ import {
   locateSecret,
 } from './config.js';
 import { keyRefOf } from './key-ref.js';
-import { type FailoverReason, linkId, linkLabel, readChainState } from './provider-chain.js';
+import {
+  type FailoverReason,
+  type LinkCooldown,
+  linkId,
+  linkLabel,
+  readChainState,
+} from './provider-chain.js';
 import { PROVIDERS, providerFor } from './providers.js';
 import { XAI_OAUTH_REF, XaiOAuthConnection } from './xai-oauth.js';
 
@@ -34,6 +40,13 @@ function when(epochMs: number): string {
     timeZone: zone,
   });
   return `${text} (${zone})`;
+}
+
+export function formatChainCooldown(cooldown: LinkCooldown): string {
+  return (
+    `in pausa: ${REASON_TEXT[cooldown.reason] ?? 'motivo non disponibile'}, riprovo dalle ${when(cooldown.until)}` +
+    (cooldown.declared ? ' (orario dato dal provider)' : '')
+  );
 }
 
 /** How to give a link its credential, from the catalog — never a guess. */
@@ -97,10 +110,7 @@ export function describeChain(
     if (id === lastServed) notes.push('ha risposto per ultimo');
     else if (lastServed === undefined && index === 0) notes.push('principale');
     if (cooldown !== undefined && paused(id)) {
-      notes.push(
-        `in pausa: ${REASON_TEXT[cooldown.reason]}, riprovo dalle ${when(cooldown.until)}` +
-          (cooldown.declared ? ' (orario dato dal provider)' : ''),
-      );
+      notes.push(formatChainCooldown(cooldown));
     }
     const refused = state?.lastFallbackError;
     if (refused !== undefined && refused.link === id) {
