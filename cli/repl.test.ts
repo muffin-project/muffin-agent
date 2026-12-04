@@ -638,8 +638,10 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
         expect(await runRepl(home, { stdin: stdinConSN('scrivi la nota di prova', 's') })).toBe(0);
         expect(readFileSync(note, 'utf8')).toBe('nota di prova');
         const terminalWrites = err.join('');
-        const question = terminalWrites.indexOf('Consenti il comando? [s/N]');
-        expect(question).toBeGreaterThan(-1);
+        // Scripted stdin supplies the answer without drawing the interactive
+        // prompt. The verdict follows consent and precedes the sandbox call.
+        const consent = terminalWrites.indexOf('✓ comando: consentito');
+        expect(consent).toBeGreaterThan(-1);
         for (const line of [
           `Cartella di lavoro: ${JSON.stringify(workspace)}`,
           `Comando eseguito da: ${JSON.stringify(cwd)}`,
@@ -649,7 +651,7 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
           '100000 file rilevati o 1 GiB',
           command,
         ]) {
-          expect(terminalWrites.slice(0, question)).toContain(line);
+          expect(terminalWrites.slice(0, consent)).toContain(line);
         }
         const undoInput = new PassThrough();
         undoInput.end('/annulla conferma\n');
