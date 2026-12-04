@@ -1,9 +1,19 @@
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { serveControlSocket } from '../../../core/gateway/control-socket.js';
+import { STERILE_GIT_CONFIG_ENV } from '../../../core/sandbox/executor.js';
 import { install } from '../harness.js';
 import { linkedWorktrees } from '../linked-worktrees.js';
 import type { ScriptedReply } from '../provider.js';
@@ -12,11 +22,38 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   onTestFinished,
 }) => {
   const {
+    bare,
+    checkout,
     worktree: project,
     other,
     alias,
     assertSharedUnchanged,
   } = linkedWorktrees(onTestFinished);
+  const fixtureRoot = dirname(bare);
+  const splitStore = join(fixtureRoot, 'split.git');
+  const symbolicStore = join(fixtureRoot, 'symbolic.git');
+  const fixtureGit = (args: string[], env: Record<string, string> = {}) =>
+    execFileSync('git', args, {
+      cwd: fixtureRoot,
+      encoding: 'utf8',
+      env: { PATH: process.env.PATH, ...STERILE_GIT_CONFIG_ENV, ...env },
+    }).trim();
+  const splitEnv = { GIT_OBJECT_DIRECTORY: join(fixtureRoot, 'external-objects') };
+  fixtureGit(['init', '--bare', '--quiet', '--template=', splitStore], splitEnv);
+  expect(fixtureGit(['--git-dir', splitStore, 'rev-parse', '--is-bare-repository'], splitEnv)).toBe(
+    'true',
+  );
+  expect(existsSync(join(splitStore, 'objects'))).toBe(false);
+  const splitConfig = readFileSync(join(splitStore, 'config'));
+  fixtureGit(['init', '--bare', '--quiet', '--template=', symbolicStore]);
+  const symbolicConfig = join(fixtureRoot, 'fixture-gitconfig');
+  renameSync(join(symbolicStore, 'config'), symbolicConfig);
+  symlinkSync(symbolicConfig, join(symbolicStore, 'config'));
+  expect(fixtureGit(['--git-dir', symbolicStore, 'rev-parse', '--is-bare-repository'])).toBe(
+    'true',
+  );
+  const plain = join(fixtureRoot, 'plain');
+  mkdirSync(plain);
   const selectedFile = join(project, 'note.txt');
   const extraFile = join(project, 'created.txt');
   const dotGit = join(project, '.git');
@@ -35,23 +72,20 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(siblingGrant.code, siblingGrant.err).toBe(0);
   const grant = await inst.muffin(['progetto', 'aggiungi', alias, '--scrittura', '--nome', name]);
   expect(grant.code, grant.err).toBe(0);
+  for (const [name, path] of Object.entries({
+    'git-store': bare,
+    'split-store': splitStore,
+    'symbolic-store': symbolicStore,
+    'normal-checkout': checkout,
+    'plain-folder': plain,
+  })) {
+    const result = await inst.muffin(['progetto', 'aggiungi', path, '--nome', name]);
+    expect(result.code, result.err).toBe(0);
+  }
+  const grantsPath = join(inst.home, 'projects.json');
+  const originalGrants = readFileSync(grantsPath);
   expect((await inst.muffin(['workspace', 'set', inst.workspace])).code).toBe(0);
   const outsideFile = join(inst.workspace, 'witness.txt');
-  replies.push(
-    { tool: { name: 'fs_read', args: { path: selectedFile } } },
-    {
-      tool: {
-        name: 'fs_edit',
-        args: {
-          path: selectedFile,
-          oldText: 'fixture original',
-          newText: 'fixture edited',
-        },
-      },
-    },
-    { tool: { name: 'fs_write', args: { path: extraFile, content: 'fixture addition' } } },
-    { tool: { name: 'fs_write', args: { path: outsideFile, content: 'fixture' } } },
-  );
   const gateway = await inst.gateway();
   await gateway.waitFor(/muffin gateway/, 20_000);
 
@@ -69,6 +103,38 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(rejected.err).toContain('progetto sconosciuto');
   expect(work()).toEqual([]);
   expect(inst.provider.main()).toHaveLength(0);
+
+  for (const metadataId of ['git-store', 'split-store', 'symbolic-store']) {
+    const metadata = await inst.muffin(['run', '--project', metadataId, 'Descrivi la fixture.']);
+    expect(metadata.code, metadata.err).toBe(1);
+    expect(metadata.err).toContain('muffin progetto lista');
+    expect(inst.db((db) => db.prepare('SELECT count(*) AS count FROM turns').get())).toEqual({
+      count: 0,
+    });
+    expect(inst.provider.requests).toEqual([]);
+  }
+  const listed = await inst.muffin(['progetto', 'lista']);
+  expect(
+    listed.out.match(/Indica la cartella di un checkout con `muffin progetto aggiungi`/g),
+  ).toHaveLength(3);
+  expect(readFileSync(join(splitStore, 'config'))).toEqual(splitConfig);
+  expect(existsSync(join(splitStore, 'objects'))).toBe(false);
+
+  replies.push(
+    { tool: { name: 'fs_read', args: { path: selectedFile } } },
+    {
+      tool: {
+        name: 'fs_edit',
+        args: {
+          path: selectedFile,
+          oldText: 'fixture original',
+          newText: 'fixture edited',
+        },
+      },
+    },
+    { tool: { name: 'fs_write', args: { path: extraFile, content: 'fixture addition' } } },
+    { tool: { name: 'fs_write', args: { path: outsideFile, content: 'fixture' } } },
+  );
 
   // The original alias may move. The selected ID still names the pinned canonical grant.
   rmSync(alias);
@@ -112,6 +178,7 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   rmSync(project);
   renameSync(parked, project);
 
+  expect(readFileSync(grantsPath)).toEqual(originalGrants);
   expect((await inst.muffin(['progetto', 'revoca', id])).code).toBe(0);
   const revoked = await inst.muffin(['resume', first.id]);
   expect(revoked.code).toBe(1);
@@ -127,6 +194,16 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(readFileSync(selectedFile, 'utf8')).toBe('fixture original\n');
   expect(readFileSync(dotGit)).toEqual(originalGitPointer);
   assertSharedUnchanged();
+  for (const [name, path] of Object.entries({
+    'normal-checkout': checkout,
+    'plain-folder': plain,
+  })) {
+    const result = await inst.muffin(['run', '--project', name, 'Descrivi la fixture.']);
+    expect(result.code, result.err).toBe(7);
+    expect(work().map((entry) => JSON.parse(entry.project_selection))).toContainEqual(
+      expect.objectContaining({ id: name, path }),
+    );
+  }
 }, 90_000);
 
 it('declines an older gateway from the compiled CLI without opening or migrating its schema', async ({

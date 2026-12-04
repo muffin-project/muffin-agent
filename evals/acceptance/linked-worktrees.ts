@@ -57,6 +57,7 @@ export function linkedWorktrees(onTestFinished: (cleanup: () => void) => void) {
   expect(status()).toBe(' M note.txt');
   return {
     bare,
+    checkout: seed,
     worktree,
     other,
     alias,
