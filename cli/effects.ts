@@ -15,6 +15,7 @@ import { mandatoryGuards } from '../core/rot/guards.js';
 import { type EffectsFilter, formatEffects, localDay, readEffects } from '../core/turns/effects.js';
 import {
   ARTIFACTS_UNAVAILABLE,
+  compareTerminalWorkArtifact,
   privateArtifactWorkspace,
   readTerminalWorkArtifact,
   recordTerminalWorkArtifact,
@@ -52,6 +53,7 @@ export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM
   --db    un database diverso da quello dell'installazione, in sola lettura
   --artifacts  ricevute private del Work indicato, nella sua sessione da terminale
                usa la directory del REPL o il workspace configurato per il gateway
+               confronta la ricevuta con il file corrente, se disponibile
   --record     registra o sostituisce la ricevuta di un file del Work
 `;
 
@@ -104,11 +106,19 @@ function privateWorkArtifacts(
       return 0;
     }
     const receipt = readTerminalWorkArtifact(home, turnId, binding);
-    if (receipt === null || findFile(receipt.path)?.path !== receipt.path)
-      throw new Error(ARTIFACTS_UNAVAILABLE);
+    if (receipt === null) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const target = findFile(receipt.path);
+    if (target === null || target.path !== receipt.path) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const status = compareTerminalWorkArtifact(target.full, receipt);
+    const statusText = {
+      matches: 'Current workspace file matches the receipt.',
+      differs: 'Current workspace file differs from the receipt.',
+      unavailable: 'Current workspace file could not be checked.',
+    }[status];
     process.stdout.write(
       `Private Work receipt (digest at recording time)\n` +
-        `${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}\n`,
+        `${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}\n` +
+        `${statusText}\n`,
     );
     return 0;
   } catch {

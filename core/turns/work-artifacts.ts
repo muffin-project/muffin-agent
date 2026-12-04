@@ -73,8 +73,21 @@ function receiptFile(home: string, turnId: string): string {
   return join(secretDir('home', home), 'terminal-work-artifact-receipts', key);
 }
 
-/** Read only the file the owner selected, with bounded memory and a stable file snapshot. */
-function hashFile(full: string): { sha256: string; bytes: number } {
+function hashOpenFile(fd: number, bytes: number): string {
+  const hash = createHash('sha256');
+  const buffer = Buffer.alloc(64 * 1024);
+  let remaining = bytes;
+  while (remaining > 0) {
+    const read = readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+    if (read === 0) throw new Error(ARTIFACTS_UNAVAILABLE);
+    remaining -= read;
+    hash.update(buffer.subarray(0, read));
+  }
+  return hash.digest('hex');
+}
+
+/** Inspect the selected regular file. Hash only when its size can match, or on recording. */
+function hashFile(full: string, expectedBytes?: number): { sha256: string | null; bytes: number } {
   const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
@@ -85,19 +98,12 @@ function hashFile(full: string): { sha256: string; bytes: number } {
       realpathSync(full) !== full
     )
       throw new Error(ARTIFACTS_UNAVAILABLE);
-    const hash = createHash('sha256');
-    const buffer = Buffer.alloc(64 * 1024);
-    let bytes = 0;
-    while (BigInt(bytes) < before.size) {
-      const read = readSync(fd, buffer, 0, buffer.length, null);
-      if (read === 0) break;
-      bytes += read;
-      hash.update(buffer.subarray(0, read));
-    }
+    const bytes = Number(before.size);
+    const sha256 =
+      expectedBytes === undefined || bytes === expectedBytes ? hashOpenFile(fd, bytes) : null;
     const after = fstatSync(fd, { bigint: true });
     const current = lstatSync(full, { bigint: true });
     if (
-      BigInt(bytes) !== before.size ||
       after.size !== before.size ||
       after.mtimeNs !== before.mtimeNs ||
       after.ctimeNs !== before.ctimeNs ||
@@ -106,9 +112,21 @@ function hashFile(full: string): { sha256: string; bytes: number } {
       realpathSync(full) !== full
     )
       throw new Error(ARTIFACTS_UNAVAILABLE);
-    return { sha256: hash.digest('hex'), bytes };
+    return { sha256, bytes };
   } finally {
     closeSync(fd);
+  }
+}
+
+/** Called only with the receipt's path after terminal Work and workspace authorization. */
+export function compareTerminalWorkArtifact(
+  full: string,
+  saved: { sha256: string; bytes: number },
+): 'matches' | 'differs' | 'unavailable' {
+  try {
+    return hashFile(full, saved.bytes).sha256 === saved.sha256 ? 'matches' : 'differs';
+  } catch {
+    return 'unavailable';
   }
 }
 
