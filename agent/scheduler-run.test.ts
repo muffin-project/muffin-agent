@@ -493,7 +493,7 @@ describe('makeJobRunner — uno script non gira due volte', () => {
     if (!('stopped' in outcome) || outcome.turnId === null)
       throw new Error(`atteso un JobOutcome, ricevuto ${JSON.stringify(outcome)}`);
     expect(outcome.stopped).toBe('error');
-    expect(outcome.text).toContain('non eseguito: la sandbox non è disponibile');
+    expect(outcome.text).toBe('bloccato: isolamento non disponibile');
     expect(provider.calls).toBe(0);
     expect(existsSync(marker)).toBe(false);
     db.close();
@@ -530,6 +530,7 @@ describe('makeJobRunner — uno script non gira due volte', () => {
       )(storedJob, undefined);
       expect(recovered).toMatchObject({
         stopped: 'error',
+        text: outcome.text,
         turnId: outcome.turnId,
         recovered: true,
       });
@@ -540,6 +541,38 @@ describe('makeJobRunner — uno script non gira due volte', () => {
     } finally {
       reopenedDb.close();
     }
+  });
+
+  it('recovers only the allowlisted text from a pending legacy script refusal', async () => {
+    const { deps, db, jobs, fires, provider } = fixture([]);
+    const job = jobs.add(SCRIPT_SPEC);
+    const run = makeJobRunner(deps, fires, null, { cwd: '/tmp' });
+    const outcome = await run(job, undefined);
+    if (!('stopped' in outcome) || outcome.turnId === null) throw new Error('Missing refusal');
+
+    const legacy =
+      `Job "${job.id.slice(0, 8)}" non eseguito: la sandbox non è disponibile su questa macchina, ` +
+      `e uno script schedulato non gira senza contenimento. \`muffin doctor\` dice cosa manca.`;
+    const storeReply = (text: string) =>
+      db
+        .prepare('UPDATE turns SET messages = ? WHERE id = ?')
+        .run(
+          JSON.stringify([{ role: 'assistant', content: [{ type: 'text', text }] }]),
+          outcome.turnId,
+        );
+    storeReply(legacy);
+    expect(await run(job, undefined)).toMatchObject({ text: outcome.text, recovered: true });
+
+    const diagnostic = 'synthetic private detail';
+    storeReply(`${legacy} ${diagnostic}`);
+    const recovered = await run(job, undefined);
+    if (!('stopped' in recovered)) throw new Error('Missing recovered error');
+    expect(recovered).toMatchObject({
+      text: expect.stringContaining('testo originale non è stato recuperato'),
+      recovered: true,
+    });
+    expect(recovered.text).not.toContain(diagnostic);
+    expect(provider.calls).toBe(0);
   });
 
   it('un turno script interrotto non si riprende col modello, e lo script non viene rifatto', async () => {
