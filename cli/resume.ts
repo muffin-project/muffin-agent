@@ -36,6 +36,7 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
   try {
     result = await continueTurn(runtime.deps, options.turnId, {
       message: explicitResumeMessage(options.turnId),
+      projectCaller: 'terminal',
       viewer: {
         principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
         tenant: 'host',

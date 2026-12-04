@@ -370,6 +370,8 @@ export type ChatCall = {
   providerIgnore?: readonly string[];
   stream: boolean;
   signal?: AbortSignal;
+  /** Revalidate a Work's authority immediately before dispatch to any provider route. */
+  beforeDispatch?: () => void;
   /** Refresh a caller's monotonic deadline before the light lane starts or retries a request. */
   deadlineExpired?: () => boolean;
 };

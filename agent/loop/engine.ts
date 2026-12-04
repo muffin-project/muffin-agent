@@ -4,6 +4,7 @@ import { recall, renderForPrompt } from '../../core/memory/recall.js';
 import { recallTaintOrigin, recallUntrustedTaint } from '../../core/memory/recall-taint.js';
 import { memoryWriteCapability, replyCapability } from '../../core/policy/doors.js';
 import type { CapabilityId, Decision, DecisionRequest } from '../../core/policy/types.js';
+import { PROJECT_UNAVAILABLE } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
@@ -35,7 +36,7 @@ import {
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
-import { buildContext, userAudios, userImages } from './context.js';
+import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
 import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
 import {
   announceEnd,
@@ -46,7 +47,7 @@ import {
   releaseContinuable,
 } from './durability.js';
 import { ExecutionBudget } from './execution-budget.js';
-import { harnessMessage } from './message-origin.js';
+import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import {
   openingPrivateHistoryAdmission,
@@ -77,6 +78,10 @@ import {
 } from './types.js';
 import { workMessagesAvailable } from './work-message.js';
 
+/** Stable checkpoint marker for the isolated Work format. */
+export const PROJECT_CONTEXT_NOTE =
+  'This project Work uses isolated task context. If project guidance is needed, ask the owner for a relevant excerpt from AGENTS.md or CLAUDE.md.';
+
 /**
  * The engine of a turn: the deterministic pre-loop, and the round loop it hands
  * off to.
@@ -105,6 +110,7 @@ import { workMessagesAvailable } from './work-message.js';
  */
 export type DriveOptions = {
   signal?: AbortSignal | undefined;
+  projectIsCurrent?: () => boolean;
   resumed?: boolean;
   wokenFromWait?: boolean;
   /**
@@ -648,10 +654,29 @@ async function runClaimedTurn(
     memoryDoorOpen,
     execution,
     toolMenu,
+    projectIsCurrent: options.projectIsCurrent,
     sourceHistoryScope,
   };
 
-  if (!run.contextBuilt) {
+  if (options.projectIsCurrent?.() === false)
+    return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
+
+  if (!run.contextBuilt && record.projectSelection !== undefined) {
+    run.messages.length = 0;
+    run.messages.push(
+      provenanceMessage('user', 'work', [{ type: 'text', text: PROJECT_CONTEXT_NOTE }]),
+    );
+    run.messages.push(
+      inputMessage(
+        primoMessaggio(input),
+        inputOrigin,
+        input.authoredText,
+        input.hasVerifiedInputText,
+      ),
+    );
+    run.contextBuilt = true;
+    if (!checkpoint(scope)) return finish(scope, 'error', '');
+  } else if (!run.contextBuilt) {
     /**
      * La finestra di history, letta **prima** del recall e non dopo.
      *

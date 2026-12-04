@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { compileForAnthropic } from './compile.js';
+import { clientForDispatch } from './dispatch-guard.js';
 import {
   type ReasoningCapabilities,
   ReasoningConfigurationError,
@@ -36,8 +37,10 @@ import {
 export class AnthropicProvider implements Provider {
   readonly kind = 'anthropic' as const;
   private readonly client: Anthropic;
+  private readonly transport: typeof globalThis.fetch | undefined;
 
   constructor(apiKey: string, baseURL?: string, opts: { fetch?: typeof globalThis.fetch } = {}) {
+    this.transport = opts.fetch;
     // `fetch` is injectable for the same reason it is on the openai-compat
     // adapter: the thing worth testing here is the bytes on the wire, and the
     // only honest way to assert them without spending the owner's money is to
@@ -56,7 +59,7 @@ export class AnthropicProvider implements Provider {
 
   async chat(call: ChatCall): Promise<ChatResult> {
     try {
-      const response = await this.client.messages.create(
+      const response = await clientForDispatch(this.client, call, this.transport).messages.create(
         requestBody(call),
         call.signal ? { signal: call.signal } : {},
       );
@@ -92,7 +95,7 @@ export class AnthropicProvider implements Provider {
   async *chatStream(call: ChatCall): AsyncIterable<StreamEvent> {
     let stream: AsyncIterable<Anthropic.RawMessageStreamEvent>;
     try {
-      stream = await this.client.messages.create(
+      stream = await clientForDispatch(this.client, call, this.transport).messages.create(
         { ...requestBody(call), stream: true },
         call.signal ? { signal: call.signal } : {},
       );

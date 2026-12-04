@@ -349,6 +349,7 @@ export async function askWhichContinuation(
             const source = deps.turns.get(id);
             if (
               source?.status !== 'continuable' ||
+              source.projectSelection !== undefined ||
               !Array.isArray(source.providerLease.checkpoint) ||
               openingPrivateHistoryAdmission(providerMessages(source)) !== admission
             )
