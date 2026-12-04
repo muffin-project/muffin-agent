@@ -84,13 +84,7 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
     ...(input.projectSelection === undefined ? {} : { projectSelection: input.projectSelection }),
     providerLease: {
       model: deps.model,
-      checkpoint: [
-        inputMessage(
-          primoMessaggio(input),
-          input.inputOrigin ?? 'owner',
-          input.authoredText ?? input.text,
-        ),
-      ],
+      checkpoint: [openingInputMessage(input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -99,6 +93,21 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
     ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
   });
   return id;
+}
+
+function openingInputMessage(input: TurnInput) {
+  const authoredText = input.authoredText ?? input.text;
+  const localText =
+    input.surface === 'cli' &&
+    input.principal.kind === 'owner' &&
+    input.principal.connector === 'cli' &&
+    authoredText.trim() !== '';
+  return inputMessage(
+    primoMessaggio(input),
+    input.inputOrigin ?? 'owner',
+    authoredText,
+    input.hasVerifiedInputText === true || localText,
+  );
 }
 
 /** The counters of a turn that has not started. */
@@ -219,13 +228,7 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
     // fails silently rather than loudly.
     providerLease: {
       model: deps.model,
-      checkpoint: [
-        inputMessage(
-          primoMessaggio(input),
-          input.inputOrigin ?? 'owner',
-          input.authoredText ?? input.text,
-        ),
-      ],
+      checkpoint: [openingInputMessage(input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),

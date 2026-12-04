@@ -1,6 +1,6 @@
 import type { TrustTier } from '../../../core/policy/types.js';
-import { assertNegotiable } from '../../../core/surface/types.js';
 import type { IncomingIdentity, Surface } from '../../../core/surface/types.js';
+import { assertNegotiable } from '../../../core/surface/types.js';
 
 /**
  * Slice 10 of the ingress decomposition (`docs/evidence/ingresso-unico-e-nucleo-2026-09-05.md`
@@ -113,6 +113,8 @@ export type AttachmentRef = {
 export type IngressPart = {
   readonly source: IngressPartSource;
   readonly tier: TrustTier;
+  /** The connector verified that this part is fresh text written by the sender. */
+  readonly verifiedSenderText?: true;
   /** `''` for an attachment-only part (a bare forwarded photo, a location with no venue name). */
   readonly text: string;
   readonly attachment?: AttachmentRef;

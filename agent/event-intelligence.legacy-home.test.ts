@@ -10,12 +10,20 @@ import {
   inspectLegacyJsonlStore,
   stageLegacyWatchesPaused,
 } from 'mcp-event-intelligence/host/recovery';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { cmdGatewayRun } from '../cli/gateway.js';
 import { runInit } from '../cli/init.js';
+import { runRepl } from '../cli/repl.js';
+import * as surfaces from '../cli/surface.js';
+import * as controlSocket from '../core/gateway/control-socket.js';
+import { readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
+import { EXIT_PERMANENT } from '../core/gateway/unit.js';
 import { saveMcpRegistry } from '../core/mcp/registry.js';
 import { attachEventIntelligence, getAttachedEventIntelligence } from './event-intelligence.js';
 import { toolContext } from './fixtures/tool-context.js';
-import { buildRuntime, readMcpStartup } from './runtime.js';
+import * as runtimeModule from './runtime.js';
+
+const { buildRuntime, readMcpStartup } = runtimeModule;
 
 const OLD_MUFFIN_SHA = 'f31bb607ea918305aae3cb44a34999321359f619';
 const PUBLISHED_110_INTEGRITY =
@@ -112,7 +120,16 @@ function installOldMuffin(): void {
   const compiled = join(oldRoot, 'dist/agent/event-intelligence.js');
   if (existsSync(marker) && existsSync(compiled)) {
     const installed = JSON.parse(readFileSync(marker, 'utf8')) as { version?: string };
-    if (installed.version === '0.11.0') return;
+    try {
+      const cachedSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: oldRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }).trim();
+      if (installed.version === '0.11.0' && cachedSha === OLD_MUFFIN_SHA) return;
+    } catch {
+      // An incomplete cached worktree must be rebuilt from the pinned commit.
+    }
   }
   try {
     execFileSync('git', ['worktree', 'remove', '--force', oldRoot], {
@@ -124,6 +141,26 @@ function installOldMuffin(): void {
   }
   execFileSync('git', ['worktree', 'prune'], { cwd: repoRoot, stdio: 'pipe' });
   rmSync(oldRoot, { recursive: true, force: true });
+  // Extended CI uses depth-one checkouts. Fetch only the immutable historical
+  // object, from the canonical public repository, without relying on fork refs.
+  try {
+    execFileSync('git', ['cat-file', '-e', `${OLD_MUFFIN_SHA}^{commit}`], {
+      cwd: repoRoot,
+      stdio: 'pipe',
+    });
+  } catch {
+    execFileSync(
+      'git',
+      [
+        'fetch',
+        '--no-tags',
+        '--depth=1',
+        'https://github.com/muffin-project/muffin-agent.git',
+        OLD_MUFFIN_SHA,
+      ],
+      { cwd: repoRoot, stdio: 'pipe', timeout: 120_000 },
+    );
+  }
   execFileSync('git', ['worktree', 'add', '--detach', oldRoot, OLD_MUFFIN_SHA], {
     cwd: repoRoot,
     stdio: 'pipe',
@@ -289,6 +326,48 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
       } finally {
         modern.close();
       }
+      // Exercise the real gateway entry point with the same populated Home.
+      // Stub only the MCP transport; the compatibility check and store open
+      // still run. Either ingress function being reached falsifies the gate.
+      const startup = vi.spyOn(runtimeModule, 'readMcpStartup').mockImplementation((rt, dir) =>
+        readMcpStartup(rt, dir, {
+          connectFn: async () => ({
+            tools: [],
+            call: async () => ({ text: '', isError: false }),
+            request: connection.request,
+            getCapabilities: connection.getCapabilities,
+            close: async () => {},
+          }),
+        }),
+      );
+      const connect = vi.spyOn(surfaces, 'connectSurfaces').mockImplementation(() => {
+        throw new Error('Surface ingress reached before legacy refusal');
+      });
+      const socket = vi.spyOn(controlSocket, 'serveControlSocket').mockImplementation(async () => {
+        throw new Error('Control ingress reached before legacy refusal');
+      });
+      try {
+        expect(await cmdGatewayRun(cold)).toBe(EXIT_PERMANENT);
+        expect(startup).toHaveBeenCalledOnce();
+        expect(connect).not.toHaveBeenCalled();
+        expect(socket).not.toHaveBeenCalled();
+        const db = new Database(join(cold, 'muffin.db'), { readonly: true });
+        try {
+          expect(readGateway(db)).toBeNull();
+          expect(readGatewayDeparture(db)?.reason).toBe('event-intelligence-legacy-startup');
+        } finally {
+          db.close();
+        }
+        // The local REPL must refuse before its own surface connectors start.
+        expect(await runRepl(cold)).toBe(1);
+        expect(startup).toHaveBeenCalledTimes(2);
+        expect(connect).not.toHaveBeenCalled();
+      } finally {
+        socket.mockRestore();
+        connect.mockRestore();
+        startup.mockRestore();
+      }
+
       expect(await directoryHashes(join(cold, 'event-intelligence'))).toEqual(before);
       expect(
         existsSync(join(cold, 'event-intelligence', 'pattern-v2-signature-contract.json')),

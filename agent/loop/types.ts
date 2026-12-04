@@ -853,6 +853,8 @@ export type TurnInput = {
   inputOrigin?: 'owner' | 'external';
   /** The sender's own words when a surface supplies separately attributed context. An empty string means none. */
   authoredText?: string;
+  /** Connector attestation for initial menu selection, independent of rendered context. */
+  hasVerifiedInputText?: boolean;
   /**
    * Le immagini che questo turno porta con sé, già caricate (`agent/images.ts`).
    *

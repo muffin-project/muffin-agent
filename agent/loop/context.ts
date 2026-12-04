@@ -337,6 +337,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     [...media(input), { type: 'text', text: input.text }],
     input.inputOrigin ?? 'owner',
     input.authoredText,
+    input.hasVerifiedInputText,
   );
 
   return { announcement, history, memory, runtime, owner };

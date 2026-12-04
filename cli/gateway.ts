@@ -1303,6 +1303,25 @@ export async function cmdGatewayRun(
     );
   }
 
+  // No ingress (including the forwarding socket) may accept work before EI
+  // has opened its store. Keep the claim while checking, so a second gateway
+  // cannot race the same startup. An incompatible Home needs operator action.
+  const mcpStartup = await readMcpStartup(runtime, home);
+  if (!mcpStartup.ok) {
+    process.stderr.write(`${mcpStartup.refusal.message}\n`);
+    try {
+      lock.completeDrain(
+        process.pid,
+        new Date().toISOString(),
+        'event-intelligence-legacy-startup',
+      );
+    } finally {
+      runtime.close();
+    }
+    return EXIT_PERMANENT;
+  }
+  const mcpLines = mcpStartup.lines;
+
   /**
    * Il socket di controllo, aperto **dopo** il claim e prima delle surface.
    *
@@ -1440,29 +1459,8 @@ export async function cmdGatewayRun(
       ? forward.deliverFile(channel, file)
       : surfaces.registry.deliverFile(channel, file),
   );
-  const mcpStartup = await readMcpStartup(runtime, home);
-  if (!mcpStartup.ok) {
-    process.stderr.write(`${mcpStartup.refusal.message}\n`);
-    stopNotices?.();
-    void controlSocket?.close();
-    try {
-      await stopSurfaces?.(0);
-    } finally {
-      try {
-        lock.completeDrain(
-          process.pid,
-          new Date().toISOString(),
-          'event-intelligence-legacy-startup',
-        );
-      } finally {
-        runtime.close();
-      }
-    }
-    return 1;
-  }
-  const mcpLines = mcpStartup.lines;
   // `runtime.bootLines` below was rendered inside `buildRuntime`, before
-  // `attachSendFile`/`attachMcp` just above registered anything — the tool
+  // `readMcpStartup`/`attachSendFile` registered anything — the tool
   // most at risk of a silent cut (`send_file`, DAY-1 B14) is exactly the one
   // that could never appear in that frozen array. `recomputeExposure` redoes
   // `profile.maxToolsExposed`'s cut against what is registered *now* and

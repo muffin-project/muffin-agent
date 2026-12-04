@@ -16,7 +16,10 @@ import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import type { Span } from '../core/tracing/types.js';
 import { TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
-import { CAPABILITY_DISCOVERY_GUIDANCE } from './capability-exposure.js';
+import {
+  CAPABILITY_DISCOVERY_GUIDANCE,
+  CAPABILITY_SEARCH_TOOL_NAME,
+} from './capability-exposure.js';
 import { type LoopDeps, type RegisteredTool, resumeTurn, runTurn } from './loop.js';
 import { CONSERVATIVE } from './profiles/profile.js';
 import type { ChatCall, ChatResult, Provider } from './providers/types.js';
@@ -123,6 +126,61 @@ class SchemaDriven implements Provider {
 }
 
 describe('#469 production-path capability discovery', () => {
+  it.each([
+    { label: 'owner text', origin: 'owner', authoredText: 'Correggi quel refuso.', core: true },
+    {
+      label: 'external text',
+      origin: 'external',
+      authoredText: 'Correggi quel refuso.',
+      core: false,
+    },
+    { label: 'an uncaptioned forward', origin: 'owner', authoredText: '', core: false },
+    {
+      label: 'an ineligible editor',
+      origin: 'owner',
+      authoredText: 'Correggi quel refuso.',
+      core: false,
+      denyEdit: true,
+    },
+  ] as const)('projects the editor correctly for $label #1187', async (scene) => {
+    const scratch = mkdtempSync(join(tmpdir(), 'muffin-editor-menu-'));
+    const home = join(scratch, 'home');
+    runInit({ home, apiKey: 'fixture-unused-key' });
+    const runtime = buildRuntime(home, scratch);
+    const provider = new Scripted([answer('Ricevuto.')]);
+    try {
+      const outcome = await runTurn(
+        {
+          ...runtime.deps,
+          provider,
+          decide: (request) =>
+            'denyEdit' in scene && request.capability === 'fs.edit'
+              ? { effect: 'deny', code: 'safe_mode' }
+              : runtime.deps.decide(request),
+        },
+        {
+          principal: owner,
+          tenant: 'host',
+          surface: 'cli',
+          session: runtime.deps.sessions.open('editor-menu'),
+          text: 'Correggi quel refuso.',
+          authoredText: scene.authoredText,
+          inputOrigin: scene.origin,
+          contentTaint: 3,
+        },
+      );
+      const tools = provider.seen[0]?.tools?.map(({ name }) => name) ?? [];
+      const discovery = tools.indexOf(CAPABILITY_SEARCH_TOOL_NAME);
+      expect(discovery).toBeGreaterThan(0);
+      expect(tools.slice(0, discovery).includes('fs_edit')).toBe(scene.core);
+      if ('denyEdit' in scene) expect(tools).not.toContain('fs_edit');
+      expect(outcome.taint).toBe(3);
+    } finally {
+      runtime.close();
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
   it('discovers a hidden effect after a visible tool covers only part of the requested task', async () => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-capability-discovery-'));
     const db = new DatabaseCtor(':memory:');
