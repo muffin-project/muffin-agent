@@ -1147,7 +1147,7 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
 it('keeps a Telegram project continuation on its authenticated private channel', async () => {
   const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);
   const selection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
-  const speaker: Principal = { kind: 'owner', connector: 'telegram', externalId: '424242' };
+  const speaker: Principal = { kind: 'owner', connector: 'telegram', externalId: '42' };
   const session = w.sessions.open('private-conversation');
   w.deps.resolveProjectSelection = () => selection;
   const first = await barrel.runTurn(w.deps, {
@@ -1157,7 +1157,7 @@ it('keeps a Telegram project continuation on its authenticated private channel',
     session,
     text: 'project fixture goal',
     projectSelection: selection,
-    replyTo: { channel: 'telegram:424242', chatId: 424242 },
+    replyTo: { channel: 'telegram:42', chatId: 42 },
   });
   expect(first.stopped).toBe('continuable');
   const provider = new Scripted([answer('project fixture answer')]);
@@ -1174,7 +1174,7 @@ it('keeps a Telegram project continuation on its authenticated private channel',
   const allowed = await barrel.continueTurn(w.deps, first.turnId, {
     session,
     message,
-    replyChannel: 'telegram:424242',
+    replyChannel: 'telegram:42',
   });
   expect(allowed).toMatchObject({ stopped: 'answered' });
   expect(provider.seen).toHaveLength(1);
