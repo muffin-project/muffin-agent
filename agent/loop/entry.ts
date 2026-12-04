@@ -18,7 +18,7 @@ import { closeRow } from './durability.js';
 import { type DriveOptions, guidaIlTurno } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
-import { privateHistoryScope } from './private-history.js';
+import { privateHistoryAdmission } from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import {
   type LoopDeps,
@@ -109,8 +109,8 @@ function openingInputMessage(deps: LoopDeps, input: TurnInput) {
     authoredText,
     input.hasVerifiedInputText === true || localText,
   );
-  const scope = privateHistoryScope(deps, input);
-  if (scope !== undefined) message.privateHistoryScope = scope;
+  const admission = privateHistoryAdmission(deps, input);
+  if (admission !== undefined) message.privateHistoryAdmission = admission;
   return message;
 }
 

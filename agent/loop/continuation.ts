@@ -1,10 +1,16 @@
 import type { Principal } from '../../core/policy/types.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import { tierOf } from '../../core/surface/types.js';
-import type { StoredContinuationCandidate, TurnCounters, TurnRecord, TurnStore } from '../../core/turns/store.js';
+import type {
+  StoredContinuationCandidate,
+  TurnCounters,
+  TurnRecord,
+  TurnStore,
+} from '../../core/turns/store.js';
 import type { Message } from '../providers/types.js';
 import { harnessMessage, splitWorkEvidence } from './message-origin.js';
-import { MAX_TRANSPORT_RETRIES, type TurnResult } from './types.js';
+import { privateHistoryAdmission } from './private-history.js';
+import { type LoopDeps, MAX_TRANSPORT_RETRIES, type TurnResult } from './types.js';
 
 /**
  * Conversational continuation on an explicit owner grant (P0-B).
@@ -160,7 +166,10 @@ export function describeCandidate(
   const what = reason === null ? 'turno interrotto' : `turno ${reason.class}`;
   const request = requestSnippet(inputText);
   const asked = request === null ? '' : ` — «${request}»`;
-  const done = reason !== null && reason.completed !== undefined ? `, ${reason.completed.toolCalls} tool call completate` : '';
+  const done =
+    reason !== null && reason.completed !== undefined
+      ? `, ${reason.completed.toolCalls} tool call completate`
+      : '';
   return `${what}${asked} (${when}${done})`;
 }
 
@@ -314,7 +323,7 @@ export async function askWhichContinuation(
     sessions: SessionStore;
     model: string;
     now?: () => Date;
-  },
+  } & Pick<LoopDeps, 'workMessageOwner'>,
   opts: {
     /**
      * The identity the ingress already committed for this event. The question
@@ -345,6 +354,12 @@ export async function askWhichContinuation(
     `\nRispondi con il numero o con l'inizio dell'id. Oppure scrivi altro per cambiare argomento.`;
   const id = opts.workId;
   const taint = tierOf(opts.principal);
+  const admission = privateHistoryAdmission(deps, opts);
+  const opening: Message = {
+    role: 'user',
+    content: [{ type: 'text', text: opts.text }],
+    ...(admission === undefined ? {} : { privateHistoryAdmission: admission }),
+  };
   const record = deps.turns.create(
     {
       id,
@@ -355,7 +370,7 @@ export async function askWhichContinuation(
       inputText: opts.text,
       providerLease: {
         model: deps.model,
-        checkpoint: [{ role: 'user', content: [{ type: 'text', text: opts.text }] }],
+        checkpoint: [opening],
       },
       taint,
       counters: {
@@ -390,6 +405,7 @@ export async function askWhichContinuation(
       createdAt: at.toISOString(),
       traceId: id,
       tier: taint,
+      ...(admission === undefined ? {} : { privateHistoryScope: admission }),
     });
     deps.sessions.append(opts.session, {
       role: 'assistant',
@@ -407,10 +423,7 @@ export async function askWhichContinuation(
     id,
     {
       outcome: 'answered',
-      messages: [
-        { role: 'user', content: [{ type: 'text', text: opts.text }] },
-        { role: 'assistant', content: [{ type: 'text', text }] },
-      ],
+      messages: [opening, { role: 'assistant', content: [{ type: 'text', text }] }],
       taint,
       counters: record.counters,
     },

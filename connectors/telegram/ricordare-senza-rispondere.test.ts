@@ -1,20 +1,21 @@
-import DatabaseCtor from 'better-sqlite3';
-import type { Update } from '@grammyjs/types';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
+import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { runInit } from '../../cli/init.js';
-import { buildRuntime } from '../../agent/runtime.js';
 import type { LoopDeps } from '../../agent/loop.js';
-import type { Decision } from '../../core/policy/types.js';
-import { Consolidator, CONSOLIDATION_TENANT } from '../../core/memory/consolidator.js';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
-import { TelegramConnector, type TelegramConfig } from './connector.js';
+import { buildRuntime } from '../../agent/runtime.js';
+import { runInit } from '../../cli/init.js';
+import { CONSOLIDATION_TENANT, Consolidator } from '../../core/memory/consolidator.js';
+import type { Decision } from '../../core/policy/types.js';
+import { sealOwnerBinding } from '../../core/rot/owner.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
-import { UpdateInbox } from './updates.js';
+import { type TelegramConfig, TelegramConnector } from './connector.js';
 import { TelegramDeliveryStore } from './delivery.js';
+import { UpdateInbox } from './updates.js';
 
 /**
  * PRE-21 PILOT — PASSIVE GROUP OBSERVATION IS OFF (owner decision, 2026-09-18;
@@ -57,6 +58,20 @@ function harness(config: TelegramConfig, decide?: LoopDeps['decide']) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-ricorda-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-ricorda-ws-'));
   runInit({ home, apiKey: 'sk-ricorda-never-called' });
+  if (config.ownerUserId !== undefined) {
+    expect(
+      sealOwnerBinding(
+        home,
+        {
+          telegram: {
+            userId: config.ownerUserId,
+            chatId: config.ownerChatId ?? config.ownerUserId,
+          },
+        },
+        { out: () => {} },
+      ).ok,
+    ).toBe(true);
+  }
   const runtime = buildRuntime(home, workspace);
 
   const seen: ChatCall[] = [];
@@ -263,7 +278,9 @@ describe('osservatore passivo spento — un gruppo che non chiama Muffin non las
 
   it('il kernel puo rifiutare: senza `allow` su memory.write, niente viene scritto', async () => {
     const denyMemoryWrite: LoopDeps['decide'] = (req): Decision =>
-      req.capability === 'memory.write' ? { effect: 'deny', code: 'no_capability' } : { effect: 'allow' };
+      req.capability === 'memory.write'
+        ? { effect: 'deny', code: 'no_capability' }
+        : { effect: 'allow' };
     const h = harness({ token: 't', ownerUserId: OWNER, ownerChatId: OWNER }, denyMemoryWrite);
     try {
       // Con l'osservatore spento questo vale due volte: il ramo silenzioso non
@@ -332,7 +349,7 @@ describe('il costo modello resta zero per un tenant di gruppo', () => {
 });
 
 describe('un non-indirizzato non tocca mai lo store, nemmeno se lo store è rotto', () => {
-  it("il ramo silenzioso non chiama addEpisode: il drain archivia e passa oltre", async () => {
+  it('il ramo silenzioso non chiama addEpisode: il drain archivia e passa oltre', async () => {
     const h = harness({ token: 't', ownerUserId: OWNER, ownerChatId: OWNER });
     try {
       const store = h.runtime.deps.memory!.store;
@@ -354,7 +371,11 @@ describe('un non-indirizzato non tocca mai lo store, nemmeno se lo store è rott
       // Nessuna chiamata per la riga non indirizzata — con l'osservatore
       // spento il ramo che la scriveva non esiste proprio — e il turno
       // indirizzato è stato elaborato lo stesso.
-      expect(visti.every((a) => !String((a[0] as { content?: unknown })?.content ?? '').includes('prima riga'))).toBe(true);
+      expect(
+        visti.every(
+          (a) => !String((a[0] as { content?: unknown })?.content ?? '').includes('prima riga'),
+        ),
+      ).toBe(true);
       expect(h.seen).toHaveLength(1);
     } finally {
       h.runtime.close();

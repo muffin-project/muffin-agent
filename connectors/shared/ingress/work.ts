@@ -251,7 +251,12 @@ async function runAgentWork(
           });
     if (match.kind === 'ambiguous') {
       return askWhichContinuation(
-        { turns: deps.loop.turns, sessions: deps.sessions, model: deps.loop.model },
+        {
+          turns: deps.loop.turns,
+          sessions: deps.sessions,
+          model: deps.loop.model,
+          workMessageOwner: deps.loop.workMessageOwner,
+        },
         {
           // The row the ambiguity question writes is the id this event already
           // carries: composition, delivery and recovery point at it, so it

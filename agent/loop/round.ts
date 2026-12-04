@@ -173,7 +173,7 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
  * every string in here moved without an edit.
  */
 export type RoundScope = TurnScope & {
-  readonly sourceHistoryScope?: string | undefined;
+  readonly sourceHistoryScope?: string | null | undefined;
   readonly execution: ExecutionBudget;
   /**
    * The pre-loop's own bindings that the round reads. Not state — `run` is the

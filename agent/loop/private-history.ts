@@ -3,8 +3,21 @@ import { OWNER_SESSION_KEY } from '../../core/surface/types.js';
 import type { Message } from '../providers/types.js';
 import type { LoopDeps, TurnInput } from './types.js';
 
+type HistoryInput = Pick<
+  TurnInput,
+  | 'principal'
+  | 'tenant'
+  | 'surface'
+  | 'session'
+  | 'jobId'
+  | 'promptMode'
+  | 'inputOrigin'
+  | 'replyTo'
+>;
+type HistoryDependencies = Pick<LoopDeps, 'workMessageOwner'>;
+
 /** The canonical owner session name is shared, including across pairing changes. */
-export function privateHistoryScope(deps: LoopDeps, input: TurnInput): string | undefined {
+function privateHistoryScope(deps: HistoryDependencies, input: HistoryInput): string | undefined {
   const { principal, replyTo } = input;
   if (
     principal.kind !== 'owner' ||
@@ -50,31 +63,57 @@ export function privateHistoryScope(deps: LoopDeps, input: TurnInput): string | 
   return undefined;
 }
 
+/** Only owner-session ingress needs this stamp. Capture failure as an explicit null. */
+export function privateHistoryAdmission(
+  deps: HistoryDependencies,
+  input: HistoryInput,
+): string | null | undefined {
+  if (input.session.id !== OWNER_SESSION_KEY) return undefined;
+  return privateHistoryScope(deps, input) ?? null;
+}
+
+export function readPrivateHistoryAdmission(
+  message: Message | undefined,
+): string | null | undefined {
+  // Checkpoints from the first scope writer used the history field for the opening request.
+  return message?.privateHistoryAdmission === undefined
+    ? message?.privateHistoryScope
+    : message.privateHistoryAdmission;
+}
+
 export function visiblePrivateHistoryScope(
   deps: LoopDeps,
   input: TurnInput,
-  source?: string,
+  source?: string | null,
 ): string | undefined {
+  if (source === null) return undefined;
   const current = privateHistoryScope(deps, input);
   return source === undefined || source === current ? current : undefined;
 }
 
 export function sessionHistoryForOwner(history: SessionMessage[], current?: string) {
   const scopes = new Map<string, string>();
+  const excluded = new Set<string>();
+  let hasForeignBinding = false;
   for (const message of history) {
     if (
       message.role === 'user' &&
       message.traceId !== undefined &&
       message.privateHistoryScope !== undefined
     ) {
-      scopes.set(message.traceId, message.privateHistoryScope);
+      const scope = message.privateHistoryScope;
+      if (scope === null || scope !== current) {
+        excluded.add(message.traceId);
+        if (scope !== null) hasForeignBinding = true;
+      } else scopes.set(message.traceId, scope);
     }
   }
-  const excluded = new Set([...scopes].filter(([, scope]) => scope !== current).map(([id]) => id));
   const visible = history.filter(
-    (message) => message.traceId === undefined || !excluded.has(message.traceId),
+    (message) =>
+      message.privateHistoryScope !== null &&
+      (message.traceId === undefined || !excluded.has(message.traceId)),
   );
-  return { visible, scopes, excluded };
+  return { visible, scopes, hasForeignBinding };
 }
 
 /** Check the live identity before each model call, including after a checkpoint resumes. */
@@ -82,7 +121,7 @@ export function visibleCheckpointHistory(
   messages: Message[],
   deps: LoopDeps,
   input: TurnInput,
-  source?: string,
+  source?: string | null,
 ): Message[] {
   const scopedHistory = (message: Message) =>
     message.origin !== 'owner' && message.privateHistoryScope !== undefined;

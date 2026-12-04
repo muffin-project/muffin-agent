@@ -184,6 +184,8 @@ export type Message = {
   content: ContentBlock[];
   /** Checkpoint-only binding for the opening request or scoped historical evidence. */
   privateHistoryScope?: string;
+  /** The opening request's binding at admission. Null records an unattested owner-session ingress. */
+  privateHistoryAdmission?: string | null;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).

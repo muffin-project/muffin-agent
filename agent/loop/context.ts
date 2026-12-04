@@ -119,7 +119,7 @@ export type SemanticArgs = {
   privateHistory?: {
     stops: ReadonlyMap<string, HistoryTurnStop>;
     scopes: ReadonlyMap<string, string>;
-    sourceScope?: string | undefined;
+    sourceScope?: string | null | undefined;
   };
 };
 
@@ -311,7 +311,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     // The durable lifecycle supplies a fixed label. Provider diagnostics and
     // tool results have separate recovery records and stay out of this notice.
     const stop =
-      m.role === 'user' && m.traceId !== undefined && m.privateHistoryScope !== undefined
+      m.role === 'user' && m.traceId !== undefined && typeof m.privateHistoryScope === 'string'
         ? args.privateHistory?.stops.get(m.traceId)
         : undefined;
     if (stop !== undefined && privateHistoryScope !== undefined) {
@@ -351,7 +351,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   // fencing structural instead of prose the model must notice.
   const memory: Message | null =
     recalled.length > 0 ? provenanceMessage('user', 'memory', [...recalled]) : null;
-  if (memory !== null && args.privateHistory?.sourceScope !== undefined) {
+  if (memory !== null && typeof args.privateHistory?.sourceScope === 'string') {
     memory.privateHistoryScope = args.privateHistory.sourceScope;
   }
 
@@ -380,7 +380,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     input.hasVerifiedInputText,
   );
   if (args.privateHistory?.sourceScope !== undefined) {
-    owner.privateHistoryScope = args.privateHistory.sourceScope;
+    owner.privateHistoryAdmission = args.privateHistory.sourceScope;
   }
 
   return { announcement, history, memory, runtime, owner };

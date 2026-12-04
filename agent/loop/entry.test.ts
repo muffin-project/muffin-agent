@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { APPROVAL_WINDOW_MS, ApprovalStore } from '../../core/approvals/store.js';
+import { MemoryStore } from '../../core/memory/store.js';
 import { createDecide } from '../../core/policy/decide.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
 import type { Principal } from '../../core/policy/types.js';
@@ -112,6 +113,124 @@ function world(script: (ChatResult | Error)[], durante: (n: number) => void = ()
 /** Quante volte esattamente quel testo compare, come stringa JSON esatta. */
 const quante = (haystack: unknown, testo: string): number =>
   JSON.stringify(haystack).split(JSON.stringify(testo)).length - 1;
+
+describe('unattested owner history admission', () => {
+  it('withholds a deterministic continuation question from shared history', async () => {
+    const w = world([answer('owner follow-up reply')]);
+    const session = w.sessions.open('owner');
+    const text = 'continue synthetic work';
+    const earlierWork = 'amber bicycle itinerary';
+    const result = await barrel.askWhichContinuation(w.deps, {
+      workId: 'synthetic-continuation-question',
+      principal: { kind: 'owner', connector: 'telegram', externalId: '4242' },
+      tenant: 'host',
+      surface: 'telegram',
+      sessionId: session.id,
+      session,
+      text,
+      candidates: [
+        { id: 'synthetic-work-one', updatedAt: NOW().toISOString(), summary: earlierWork },
+        { id: 'synthetic-work-two', updatedAt: NOW().toISOString(), summary: 'stationarity notes' },
+      ],
+    });
+    expect(result.text).toContain(earlierWork);
+    expect(w.sessions.read(session)[0]).toMatchObject({ content: text, privateHistoryScope: null });
+    w.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+    await barrel.runTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session,
+      text: 'hello',
+    });
+    const context = JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages);
+    expect(context).not.toContain(text);
+    expect(context).not.toContain(earlierWork);
+  });
+
+  it.each([false, true])(
+    'keeps a new admission out of shared history (queued = %s)',
+    async (queued) => {
+      const oldText = 'legacy transcript excerpt';
+      const privateText = 'private synthetic request';
+      const privateReply = 'private synthetic reply';
+      const w = world([answer(privateReply), answer('owner follow-up reply')]);
+      const memory = new MemoryStore(new DatabaseCtor(':memory:'));
+      w.deps.memory = { store: memory, recall: { store: memory } };
+      const ownerMemory = 'the amber bicycle is at the station';
+      memory.addEpisode({
+        tenantId: 'host',
+        connector: 'cli',
+        threadKey: 'owner',
+        role: 'user',
+        kind: 'message',
+        content: ownerMemory,
+        trustTier: 0,
+        createdAt: NOW().toISOString(),
+      });
+      const session = w.sessions.open('owner');
+      w.sessions.append(session, {
+        role: 'user',
+        content: oldText,
+        surface: 'cli',
+        createdAt: NOW().toISOString(),
+        tier: 0,
+      });
+      const before = readFileSync(session.file, 'utf8');
+      const input = {
+        principal: { kind: 'owner', connector: 'telegram', externalId: '4242' } as const,
+        tenant: 'host',
+        surface: 'telegram',
+        session,
+        replyTo: { chatId: 4242, channel: 'telegram:4242', messageId: 7 },
+        text: privateText,
+      };
+      const binding = () => ({ userId: 4242, chatId: 4242 });
+      w.deps.workMessageOwner = () => {
+        if (queued) return {};
+        throw new Error('synthetic binding read unavailable');
+      };
+
+      const result = queued
+        ? await (async () => {
+            const id = barrel.enqueueTurn(w.deps, input);
+            // The binding returns before the queued Work starts. Its admission
+            // must still reflect what could be verified at the original ingress.
+            w.deps.workMessageOwner = binding;
+            return barrel.resumeTurn(w.deps, id);
+          })()
+        : await barrel.runTurn(w.deps, input);
+      expect(result).toMatchObject({ stopped: 'answered' });
+      const provider = w.deps.provider as Scripted;
+      const activeContext = JSON.stringify(provider.seen[0]?.messages);
+      expect(activeContext).toContain(privateText);
+      expect(activeContext).not.toContain(oldText);
+      expect(activeContext).not.toContain(ownerMemory);
+
+      w.deps.workMessageOwner = binding;
+      await barrel.runTurn(w.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: 'what did we discuss about the amber bicycle?',
+      });
+      const context = JSON.stringify(provider.seen.at(-1)?.messages);
+      expect(context).toContain(oldText);
+      expect(context).toContain(ownerMemory);
+      expect(context).not.toContain(privateText);
+      expect(context).not.toContain(privateReply);
+      expect(memory.searchEpisodes('host', 'synthetic')).toEqual([]);
+      expect(readFileSync(session.file, 'utf8').startsWith(before)).toBe(true);
+      expect(w.sessions.read(session)).toContainEqual(
+        expect.objectContaining({ role: 'user', content: privateText, privateHistoryScope: null }),
+      );
+      expect(w.sessions.read(session)).toContainEqual(
+        expect.objectContaining({ role: 'assistant', content: privateReply }),
+      );
+    },
+  );
+});
 
 describe('private history on a real continuation', () => {
   it.each([false, true])('reevaluates the owner binding (changed = %s)', async (changed) => {

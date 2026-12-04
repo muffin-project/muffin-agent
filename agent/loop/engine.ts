@@ -47,7 +47,11 @@ import {
 import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
-import { sessionHistoryForOwner, visiblePrivateHistoryScope } from './private-history.js';
+import {
+  readPrivateHistoryAdmission,
+  sessionHistoryForOwner,
+  visiblePrivateHistoryScope,
+} from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
@@ -253,7 +257,9 @@ async function runClaimedTurn(
     (message) =>
       message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
   );
-  const sourceHistoryScope = persistedInput?.privateHistoryScope;
+  const sourceHistoryScope = readPrivateHistoryAdmission(
+    persistedInput ?? messages.find((message) => message.privateHistoryAdmission !== undefined),
+  );
   const input: TurnInput = {
     principal: record.principal,
     tenant: record.tenant,
@@ -398,7 +404,7 @@ async function runClaimedTurn(
     const refusal = doorRefusal(
       door(memoryWriteCapability.id, { kind: 'tenant', value: input.tenant }),
     );
-    if (refusal === undefined) return true;
+    if (refusal === undefined) return sourceHistoryScope !== null;
     turn.setAttributes({ 'muffin.memory.write_refused': refusalLabel(refusal) });
     return false;
   };
@@ -665,12 +671,16 @@ async function runClaimedTurn(
       deps.sessions.read(input.session),
       currentHistoryScope,
     );
-    // Tenant-level recall can return an episode or derived fact from hidden
-    // history. Withhold it when the current binding disagrees with that history.
+    // Another binding's previously admitted history can also enter through
+    // tenant recall. Unattested turns never write those shared episodes.
     const mayRecallHistory =
-      privateHistory.excluded.size === 0 &&
+      !privateHistory.hasForeignBinding &&
       (sourceHistoryScope === undefined || sourceHistoryScope === currentHistoryScope);
-    const spoken = reinjectedHistory(privateHistory.visible, MAX_HISTORY_TURNS, HISTORY_CUT_STEP);
+    const spoken = reinjectedHistory(
+      sourceHistoryScope === null ? [] : privateHistory.visible,
+      MAX_HISTORY_TURNS,
+      HISTORY_CUT_STEP,
+    );
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.
      *
