@@ -249,6 +249,14 @@ selezionata. Il consenso è manuale. La [guida Gmail](../user/GMAIL.md)
 descrive il contratto. Ricerca e lettura dei thread restano aperte; il
 trasporto MCP remoto segue [#673](https://github.com/muffin-project/muffin-agent/issues/673).
 
+## Risultati MCP
+
+La prima slice di [#725](https://github.com/muffin-project/muffin-agent/issues/725)
+conserva i tipi restituiti dal server stdio e mostra al modello testo limitato
+e indicatori per i contenuti ricchi, nello stesso recinto di provenienza. La
+prova usa un server locale sintetico. Il collegamento ai Work Artifact segue
+la slice F9 ([#1104](https://github.com/muffin-project/muffin-agent/issues/1104)).
+
 ## Il resto del lavoro
 
 [#872](https://github.com/muffin-project/muffin-agent/issues/872) parte dalla

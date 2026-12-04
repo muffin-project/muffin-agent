@@ -1251,7 +1251,12 @@ describe('doctor asks whether a supervisor, not just a process, is behind the ga
     const engaged: Partial<SupervisorProbes> =
       process.platform === 'darwin'
         ? { unitFileExists: () => true, launchdLoaded: () => true }
-        : { unitFileExists: () => true, systemdEnabled: () => true, lingerEnabled: () => true };
+        : {
+            unitFileExists: () => true,
+            systemdHome: () => ({ directory: dir, matches: true }),
+            systemdEnabled: () => true,
+            lingerEnabled: () => true,
+          };
     const report = await runDoctor(dir, { supervisorProbes: engaged });
     const supervisor = report.checks.find((x) => x.name === 'supervisore');
     expect(supervisor?.level).toBe('ok');
