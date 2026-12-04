@@ -1628,6 +1628,7 @@ export function buildRuntime(
     memory: { store: memoryStore, recall: recallDeps },
     vault,
     deps: {
+      resolveProjectSelection: (id) => projects.select(id),
       prepareTurn: () => {
         refreshMainModel();
         refreshLightModel();

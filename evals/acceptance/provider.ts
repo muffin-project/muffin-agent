@@ -29,6 +29,7 @@ import type { AddressInfo } from 'node:net';
 
 /** One model reply. `tool` and `text` may arrive together; a tool call wins the stop reason. */
 export type ScriptedReply = {
+  finishReason?: 'length';
   text?: string;
   tool?: { name: string; args: Record<string, unknown> };
   /**
@@ -403,7 +404,11 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
           }
           send({
             choices: [
-              { index: 0, delta: {}, finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop' },
+              {
+                index: 0,
+                delta: {},
+                finish_reason: toolCalls.length > 0 ? 'tool_calls' : (reply.finishReason ?? 'stop'),
+              },
             ],
           });
           send({ choices: [], usage });
@@ -425,7 +430,7 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
                 content,
                 ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
               },
-              finish_reason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+              finish_reason: toolCalls.length > 0 ? 'tool_calls' : (reply.finishReason ?? 'stop'),
             },
           ],
           usage,

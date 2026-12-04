@@ -8,6 +8,7 @@ import type {
   TurnInput,
   TurnResult,
 } from '../../agent/loop/types.js';
+import { ProjectIdSchema, type ProjectSelection } from '../projects/registry.js';
 import type { SessionRef } from '../session/store.js';
 import type { DeliveryOutcome, FileSpec } from '../surface/types.js';
 import { LANE_TURNS, type ModelLane } from '../turns/model-lane.js';
@@ -53,7 +54,8 @@ export function forwardIdOf(channel: string): string | null {
 
 /** Prima riga C→S. `id` è l'execution id coniato dal client. */
 export type RunRequest = {
-  verb: 'run';
+  verb: 'run' | 'run-project';
+  project?: string;
   protocol: 2;
   id: string;
   text: string;
@@ -63,6 +65,7 @@ export type RunRequest = {
 };
 
 export type ServerEvent =
+  | { kind: 'project'; id: string; path: string }
   | { kind: 'started'; turnId: string; model: string; ownerPid: number; attached: boolean }
   | { kind: 'delta'; delta: TurnDelta }
   | { kind: 'progress'; event: TurnEvent }
@@ -87,6 +90,7 @@ export type ExecutionQuery =
 
 export type ForwardDeps = {
   modelLane: ModelLane;
+  resolveProjectSelection?: (id: string) => ProjectSelection | undefined;
   /** La claim di *questo* gateway, riletta — lo stesso controllo che scheduler e lane usano (P20). */
   stillOwner: () => boolean;
   turns: Pick<TurnStore, 'get'>;
@@ -106,6 +110,7 @@ type Observer = { send: (event: ServerEvent) => void; sock: Socket };
 
 type Execution = {
   id: string;
+  project?: string;
   abort: AbortController;
   observers: Set<Observer>;
   /** Presente solo a esecuzione finita: la fonte per dedup e query. */
@@ -247,6 +252,15 @@ export class ForwardHost {
       return;
     }
     const known = this.executions.get(req.id);
+    if (known && known.project !== req.project) {
+      sendLine(sock, {
+        kind: 'error',
+        error: 'la scelta del progetto non coincide con il turno già richiesto',
+        outcome: 'failed',
+      } satisfies ServerEvent);
+      sock.end();
+      return;
+    }
     if (known?.result) {
       sendLine(sock, { kind: 'result', result: known.result } satisfies ServerEvent);
       sock.end();
@@ -277,6 +291,7 @@ export class ForwardHost {
     }
     const exec: Execution = {
       id: req.id,
+      ...(req.project === undefined ? {} : { project: req.project }),
       abort: new AbortController(),
       observers: new Set(),
       approvalWaiter: null,
@@ -425,6 +440,20 @@ export class ForwardHost {
         outcome: 'failed',
       });
     }
+    const selection =
+      req.project === undefined ? undefined : this.deps.resolveProjectSelection?.(req.project);
+    if (req.project !== undefined && selection === undefined) {
+      this.deps.modelLane.release(LANE_TURNS);
+      return this.finish(exec, {
+        kind: 'error',
+        error:
+          'progetto sconosciuto, revocato o non disponibile. Controlla con `muffin progetto lista`.',
+        outcome: 'failed',
+      });
+    }
+    if (selection !== undefined)
+      this.emit(exec, { kind: 'project', id: selection.id, path: selection.path });
+
     let result: TurnResult;
     try {
       result = await this.deps.execute({
@@ -434,6 +463,7 @@ export class ForwardHost {
         session: this.deps.openSession(req.sessionId),
         text: req.text,
         id: req.id,
+        ...(selection === undefined ? {} : { projectSelection: selection }),
         signal: exec.abort.signal,
         replyChannel: forwardChannel(req.id),
         onDelta: (delta) => this.emit(exec, { kind: 'delta', delta }),
@@ -465,7 +495,14 @@ export class ForwardHost {
 }
 
 function readRunRequest(first: Record<string, unknown>): RunRequest | null {
-  if (first.verb !== 'run') return null;
+  const verb = first.verb;
+  if (verb !== 'run' && verb !== 'run-project') return null;
+  const project = first.project;
+  if (verb === 'run-project') {
+    if (!ProjectIdSchema.safeParse(project).success) return null;
+  } else if (project !== undefined) {
+    return null;
+  }
   const id = first.id;
   const text = first.text;
   const sessionId = first.sessionId;
@@ -477,10 +514,11 @@ function readRunRequest(first: Record<string, unknown>): RunRequest | null {
   if (typeof text !== 'string' || text.trim() === '') return null;
   if (!isSafeControlToken(sessionId)) return null;
   return {
-    verb: 'run',
+    verb,
     protocol: 2,
     id,
     text,
+    ...(typeof project === 'string' ? { project } : {}),
     sessionId,
     ...(first.images !== undefined ? { images: first.images as TurnInput['images'] } : {}),
     ...(first.audios !== undefined ? { audios: first.audios as TurnInput['audios'] } : {}),
@@ -510,6 +548,7 @@ export class UnknownOutcomeError extends Error {
 }
 
 export type ForwardSink = {
+  onProject?: (project: { id: string; path: string }) => void;
   onDelta?: ((delta: TurnDelta) => void) | undefined;
   onProgress?: ((event: TurnEvent) => void) | undefined;
   onFile?:
@@ -532,6 +571,7 @@ export async function runViaGateway(
   home: string,
   req: {
     id?: string;
+    project?: string;
     text: string;
     sessionId: string;
     images?: TurnInput['images'];
@@ -543,10 +583,12 @@ export async function runViaGateway(
   const path = resolveSocketPath(home);
   if (!existsSync(path)) throw new Error('il gateway non risponde sul socket di controllo');
   const first: Record<string, unknown> = {
-    verb: 'run',
+    // Old gateways safely reject this distinct verb before starting a turn.
+    verb: req.project === undefined ? 'run' : 'run-project',
     protocol: 2,
     id,
     text: req.text,
+    ...(req.project === undefined ? {} : { project: req.project }),
     sessionId: req.sessionId,
     ...(req.images !== undefined ? { images: req.images } : {}),
     ...(req.audios !== undefined ? { audios: req.audios } : {}),
@@ -599,7 +641,22 @@ export async function runViaGateway(
           continue;
         }
         const kind = event.kind;
-        if (kind === 'started') {
+        if (
+          req.project !== undefined &&
+          event.verb === 'run-project' &&
+          event.ok === true &&
+          event.data === null
+        ) {
+          done(() =>
+            reject(new Error('il gateway non supporta --project. Aggiorna e riavvia il gateway.')),
+          );
+        } else if (
+          kind === 'project' &&
+          typeof event.id === 'string' &&
+          typeof event.path === 'string'
+        ) {
+          sink.onProject?.({ id: event.id, path: event.path });
+        } else if (kind === 'started') {
           if (typeof event.turnId === 'string') turnId = event.turnId;
           sink.onStarted?.({
             turnId,

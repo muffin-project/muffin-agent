@@ -1027,6 +1027,9 @@ export async function cmdGatewayRun(
    */
   const forward = new ForwardHost({
     modelLane,
+    ...(runtime.deps.resolveProjectSelection === undefined
+      ? {}
+      : { resolveProjectSelection: runtime.deps.resolveProjectSelection }),
     stillOwner: () => lock.isCurrentClaim(),
     turns: runtime.deps.turns,
     openSession: (id) => runtime.deps.sessions.open(id),
