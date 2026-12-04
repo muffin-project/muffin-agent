@@ -346,7 +346,7 @@ describe('la capability è registrata, surface-agnostic e chiusa ai membri', () 
     }
   });
 
-  it('uses the live runtime wiring to recover verified creation text for a scheduled reminder', async () => {
+  it.each([true, false])('delivers a reminder with creation binding %s', async (bound) => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-schedule-creation-'));
     runInit({ home, apiKey: 'sk-never-called' });
     const runtime = buildRuntime(home, mkdtempSync(join(tmpdir(), 'muffin-schedule-creation-ws-')));
@@ -371,6 +371,7 @@ describe('la capability è registrata, surface-agnostic e chiusa ai membri', () 
         surface: 'cli',
         session: deps.sessions.open('synthetic-owner'),
         replyChannel: 'cli',
+        ...(bound ? { replyTo: { channel: 'cli' } } : {}),
         text,
       });
       const [job] = runtime.jobs.list();
@@ -397,7 +398,8 @@ describe('la capability è registrata, surface-agnostic e chiusa ai membri', () 
       );
       const fireMessages = provider.received[2]?.messages;
       const context = JSON.stringify(fireMessages?.find((message) => message.origin === 'memory'));
-      expect(context).toContain(text);
+      if (bound) expect(context).toContain(text);
+      else expect(context).not.toContain(text);
       expect(context).toContain(job.createdAt.toISOString());
       expect(fireMessages?.at(-1)?.content).toEqual([{ type: 'text', text: goal }]);
     } finally {

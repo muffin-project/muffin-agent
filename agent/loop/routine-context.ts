@@ -84,18 +84,27 @@ function positiveId(id: number | undefined): id is number {
   return id !== undefined && Number.isSafeInteger(id) && id > 0;
 }
 
-function isPrivateOrigin(source: TurnRecord, owner: ReturnType<typeof readOwner>): boolean {
+function matchesPrivateOrigin(
+  source: TurnRecord,
+  channel: string,
+  owner: ReturnType<typeof readOwner>,
+): boolean {
   const { principal, replyTo, surface } = source;
-  if (source.tenant !== 'host' || principal.kind !== 'owner') return false;
-  if (surface === 'cli') return principal.connector === 'cli' && principal.externalId === 'local';
+  // The stored reply address witnesses the audience at creation. A default
+  // surface resolved with today's pairing cannot witness that earlier audience.
+  if (source.tenant !== 'host' || principal.kind !== 'owner' || replyTo?.channel !== channel)
+    return false;
+  if (surface === 'cli') {
+    return channel === 'cli' && principal.connector === 'cli' && principal.externalId === 'local';
+  }
   const userId = owner?.userId;
   return (
     surface === 'telegram' &&
     principal.connector === 'telegram' &&
     positiveId(userId) &&
     principal.externalId === String(userId) &&
-    replyTo?.chatId === userId &&
-    replyTo.channel === `telegram:${userId}` &&
+    replyTo.chatId === userId &&
+    channel === `telegram:${userId}` &&
     replyTo.threadId === undefined
   );
 }
@@ -104,12 +113,17 @@ function creationExcerpt(
   deps: LoopDeps,
   turnId: string | null,
   createdAt: string,
+  channel: string,
   owner: ReturnType<typeof readOwner>,
 ): string | null {
   if (turnId === null) return null;
   try {
     const source = deps.turns.get(turnId);
-    if (source === null || !isPrivateOrigin(source, owner) || source.createdAt > createdAt)
+    if (
+      source === null ||
+      !matchesPrivateOrigin(source, channel, owner) ||
+      source.createdAt > createdAt
+    )
       return null;
     const ingress = providerMessages(source).find(
       (message) =>
@@ -146,7 +160,10 @@ function routineCreation(
     if (routineDestination(job.channel, owner) !== 'owner') return null;
 
     const createdAt = job.createdAt.toISOString();
-    return { createdAt, excerpt: creationExcerpt(deps, job.origin.turnId, createdAt, owner) };
+    return {
+      createdAt,
+      excerpt: creationExcerpt(deps, job.origin.turnId, createdAt, job.channel, owner),
+    };
   } catch {
     // Context is optional. An unavailable job row must never stop the fire.
     return null;

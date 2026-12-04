@@ -6,6 +6,7 @@ import { buildRoutine, Capture, type RoutineSpec } from './harness.js';
 const createdAt = new Date('2026-11-20T18:02:03.000Z');
 const origin = { tenant: 'host', surface: 'telegram', principal: 'owner', turnId: 'arming' };
 const owner = { kind: 'owner', connector: 'telegram', externalId: '111' } as const;
+const terminalOwner = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
 const text = 'Please remind me to check the greenhouse every morning.';
 const reminderGoal = 'Remind me to check the greenhouse.';
 const foreignText = 'Greenhouse context copied from a forwarded document';
@@ -83,6 +84,39 @@ describe('routine creation context at fire time', () => {
     expect(r.provider.calls[0]?.messages.at(-1)?.content).toEqual([
       { type: 'text', text: ROUTINE_GOAL },
     ]);
+  });
+
+  it.each(['telegram', 'telegram:111', 'cli'])(
+    'uses date and goal for terminal-originated routines without a persisted destination for %s',
+    async (channel) => {
+      const r = setup({
+        channel,
+        origin: { ...origin, surface: channel.split(':')[0] ?? channel },
+      });
+      arm(r, { surface: 'cli', principal: terminalOwner, replyTo: undefined });
+      expect(await r.go()).toMatchObject({ stopped: 'answered', text: 'ok' });
+      expect(block(r)).toContain(createdAt.toISOString());
+      expect(block(r)).not.toContain(text);
+      expect(r.provider.seen()).toContain(ROUTINE_GOAL);
+    },
+  );
+
+  it('requires the currently private chat to match the persisted creation chat', async () => {
+    const r = setup({ channel: 'telegram:222' });
+    r.deps.workMessageOwner = () => ({ userId: 111, chatId: 222 });
+    arm(r);
+    expect(await r.go()).toMatchObject({ stopped: 'answered', text: 'ok' });
+    expect(block(r)).toContain(createdAt.toISOString());
+    expect(block(r)).not.toContain(text);
+    expect(r.provider.seen()).toContain(ROUTINE_GOAL);
+  });
+
+  it('does not infer a creation binding from the paired owner of a symbolic destination', async () => {
+    const r = setup({ channel: 'telegram' });
+    arm(r);
+    expect(await r.go()).toMatchObject({ stopped: 'answered', text: 'ok' });
+    expect(block(r)).toContain(createdAt.toISOString());
+    expect(block(r)).not.toContain(text);
   });
 
   it.each([

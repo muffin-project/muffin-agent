@@ -22,11 +22,12 @@ It is on by default and needs no setup. Everything below is optional.
 - Interactive conversations are unchanged.
 
 When a recurring routine runs privately for you, Muffin can also include its
-creation date and a short excerpt of the verified text that opened the
-conversation turn where it was created. This helps the model distinguish an
-explicit reminder, which it should deliver, from an optional ritual, which can
-adapt to the day. If the original wording is unavailable, Muffin uses the
-scheduled task and its creation date.
+creation date. A short excerpt of the verified opening text from the creation
+turn is available when that turn's recorded private destination matches the
+routine's current destination. This helps the model distinguish an explicit
+reminder, which it should deliver, from an optional ritual, which can adapt to
+the day. When the wording or the original destination cannot be verified,
+Muffin uses the scheduled task and its creation date.
 
 ## Size: `recentEvents`
 
