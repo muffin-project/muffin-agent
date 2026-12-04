@@ -9,7 +9,7 @@ import {
   NO_GATEWAY_REMEDY,
   resolveExecutionOwner,
 } from '../core/gateway/ownership.js';
-import { describeAbort } from './abort.js';
+import { describeAbort } from './abort/receipt.js';
 
 /**
  * Headless single turn.

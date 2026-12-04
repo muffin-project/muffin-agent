@@ -36,6 +36,7 @@ import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, userAudios, userImages } from './context.js';
+import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
 import {
   announceEnd,
   checkpoint,
@@ -47,10 +48,19 @@ import {
 import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
+import {
+  openingPrivateHistoryAdmission,
+  sessionHistoryForOwner,
+  visiblePrivateHistoryScope,
+} from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
-import { recentEventsBlock, routineMayRecallOwnerMemory } from './routine-context.js';
+import {
+  recentEventsBlock,
+  routineCreationBlock,
+  routineMayRecallOwnerMemory,
+} from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
 import {
@@ -248,6 +258,7 @@ async function runClaimedTurn(
     (message) =>
       message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
   );
+  const sourceHistoryScope = openingPrivateHistoryAdmission(messages);
   const input: TurnInput = {
     principal: record.principal,
     tenant: record.tenant,
@@ -392,7 +403,7 @@ async function runClaimedTurn(
     const refusal = doorRefusal(
       door(memoryWriteCapability.id, { kind: 'tenant', value: input.tenant }),
     );
-    if (refusal === undefined) return true;
+    if (refusal === undefined) return sourceHistoryScope !== null;
     turn.setAttributes({ 'muffin.memory.write_refused': refusalLabel(refusal) });
     return false;
   };
@@ -637,6 +648,7 @@ async function runClaimedTurn(
     memoryDoorOpen,
     execution,
     toolMenu,
+    sourceHistoryScope,
   };
 
   if (!run.contextBuilt) {
@@ -653,10 +665,33 @@ async function runClaimedTurn(
      * esattamente i turni che il modello ha gia davanti, e sono cio che il
      * recall deve smettere di ripescare.
      */
-    const spoken = reinjectedHistory(
+    const currentHistoryScope = visiblePrivateHistoryScope(deps, input, sourceHistoryScope);
+    const privateHistory = sessionHistoryForOwner(
       deps.sessions.read(input.session),
+      currentHistoryScope,
+    );
+    // Another binding's previously admitted history can also enter through
+    // tenant recall. Unattested turns never write those shared episodes.
+    const mayRecallHistory =
+      !privateHistory.hasForeignBinding &&
+      (sourceHistoryScope === undefined || sourceHistoryScope === currentHistoryScope);
+    const spoken = reinjectedHistory(
+      sourceHistoryScope === null ? [] : privateHistory.visible,
       MAX_HISTORY_TURNS,
       HISTORY_CUT_STEP,
+    );
+    const legacyQuestions = deps.turns.legacyContinuationQuestionIds(
+      input.tenant,
+      input.session.id,
+      spoken.kept.flatMap((message) =>
+        message.role === 'assistant' && message.traceId !== undefined ? [message.traceId] : [],
+      ),
+    );
+    spoken.kept = spoken.kept.filter(
+      (message) =>
+        message.role !== 'assistant' ||
+        (!legacyQuestions.has(message.traceId ?? '') &&
+          !hasLegacyContinuationDescriptions(message.content)),
     );
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.
@@ -706,7 +741,9 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
-    if (deps.memory && routineMayRecallOwnerMemory(deps, input)) {
+    const creation = routineCreationBlock(deps, input);
+    if (creation !== null) recalled.push(creation);
+    if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
         { [ATTR.operationName]: 'memory.recall' },
@@ -798,6 +835,13 @@ async function runClaimedTurn(
      * §"Chiudere la compensazione, non solo il restore").
      */
     const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
+    const historyStops = deps.turns.historyStopsForIds(
+      input.tenant,
+      input.session.id,
+      currentHistoryScope === undefined
+        ? []
+        : traceIdsInWindow.filter((id) => privateHistory.scopes.get(id) === currentHistoryScope),
+    );
 
     run.messages.length = 0;
     const builtContext = buildContext(
@@ -814,6 +858,7 @@ async function runClaimedTurn(
         deps.memory !== undefined &&
         !deps.memory.store.hasActiveFacts(input.tenant) &&
         spoken.kept.length === 0,
+      { stops: historyStops, scopes: privateHistory.scopes, sourceScope: sourceHistoryScope },
     );
 
     if (initialProjection.pressured) {
@@ -847,6 +892,7 @@ async function runClaimedTurn(
       createdAt: now().toISOString(),
       traceId: turn.traceId,
       tier: record.taint,
+      ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
     });
     // Marked before the first model call, so a crash inside recall replays the
     // preamble (one duplicated episode, absorbed by consolidation) while a
@@ -952,22 +998,7 @@ async function runClaimedTurn(
       // restart can recover this exact notice without invoking the provider.
       const text = providerErrorReply(error);
       scope.run.messages.push(markProviderErrorReplyForRecovery(text));
-      const result = finish(scope, 'error', text, 'provider_error');
-      if (result.text !== '') {
-        try {
-          deps.sessions.append(input.session, {
-            role: 'assistant',
-            content: text,
-            surface: input.surface,
-            createdAt: (deps.now ?? (() => new Date()))().toISOString(),
-            traceId: record.id,
-            tier: snapshot.intrinsicTaint(),
-          });
-        } catch {
-          // The marked turn record is already durable and remains recoverable.
-        }
-      }
-      return result;
+      return finish(scope, 'error', text, 'provider_error');
     }
     // `drive` owns the last part of this failure path: it drains pending
     // `/steer` corrections and may add diagnostics to the turn span. End the

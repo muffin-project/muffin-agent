@@ -11,6 +11,7 @@ import type {
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
 import { COMANDI } from '../../agent/comandi.js';
+import { openingPrivateHistoryAdmission } from '../../agent/loop/private-history.js';
 import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
 import type {
   ApprovalRequest,
@@ -505,7 +506,7 @@ function mentionsTelegramBot(
   // Without entity metadata, require clear separators. In particular, an
   // email local part can end in '+' or '-', and a dot can continue a domain.
   const standalone =
-    /(?:^|[\s(\[<,;:])@([A-Za-z0-9_]+)(?=$|[\s)\]>,;:!?]|\.(?![\p{L}\p{N}\p{M}_-]))/gu;
+    /(?:^|[\s([<,;:])@([A-Za-z0-9_]+)(?=$|[\s)\]>,;:!?]|\.(?![\p{L}\p{N}\p{M}_-]))/gu;
   for (const match of text.matchAll(standalone)) {
     if (match[1]?.toLowerCase() === name) return true;
   }
@@ -1943,6 +1944,13 @@ export class TelegramConnector {
       throw new Error(`replyTo senza chatId numerico: ${JSON.stringify(replyTo)}`);
     }
     const record = this.deps.loop.turns.get(turnId);
+    const questionScope = this.continuationQuestionScope(record);
+    if (record?.continuationQuestion === 'legacy') {
+      const receipt = this.deps.delivery.recordedOutcome(turnId, record.leaseIndex);
+      if (receipt !== undefined) return receipt;
+      if (this.deps.delivery.parts(turnId, record.leaseIndex).length > 0) return 'deferred';
+      text = recoveredText(this.deps.loop.sessions, record);
+    }
     if (record?.ownerQuestionFinal) {
       const receipt = this.deps.delivery.recordedOutcome(turnId, record.leaseIndex);
       if (receipt !== undefined) return receipt;
@@ -2024,9 +2032,18 @@ export class TelegramConnector {
     });
 
     const canAttempt =
-      checkAuthority && ((part: { chatId: number }) => checkAuthority(part.chatId));
-    const send = (plan: TelegramDeliveryPlanPart[]) =>
-      deliverTelegram(
+      checkAuthority !== undefined || questionScope !== undefined
+        ? (part: { chatId: number }) =>
+            (checkAuthority?.(part.chatId) ?? true) &&
+            (questionScope === undefined ||
+              (part.chatId === chatId &&
+                questionScope === `telegram:${chatId}` &&
+                record !== null &&
+                this.canSendWork(record, chatId)))
+        : undefined;
+    const send = async (plan: TelegramDeliveryPlanPart[]) => {
+      if (questionScope !== undefined && canAttempt?.({ chatId }) === false) return 'deferred';
+      return deliverTelegram(
         this.deps.delivery,
         api,
         turnId,
@@ -2035,6 +2052,7 @@ export class TelegramConnector {
         leaseIndex,
         canAttempt,
       );
+    };
     let plan = legacy;
     // In DMs, the answer uses the same blocks as the draft. A hosted approval
     // adds its receipt beneath the answer and reuses the message ID.
@@ -2058,6 +2076,12 @@ export class TelegramConnector {
       if (this.stopping) return 'deferred';
       return send(plan);
     }
+  }
+
+  private continuationQuestionScope(record: TurnRecord | null): string | undefined {
+    if (record?.continuationQuestion !== 'ids') return undefined;
+    const scope = openingPrivateHistoryAdmission(providerMessages(record));
+    return typeof scope === 'string' ? scope : undefined;
   }
 
   /**
@@ -3089,6 +3113,7 @@ export class TelegramConnector {
             ? routeContinuationTarget({
                 turns: this.deps.loop.turns,
                 principal: ctx.identity.principal,
+                tenant: ctx.identity.tenant,
                 sessionId: ctx.identity.sessionKey,
                 text: ctx.text ?? '',
                 hasAttachment: ctx.arrival !== null,
@@ -3136,7 +3161,25 @@ export class TelegramConnector {
       recoveredText: (record) => recoveredText(this.deps.loop.sessions, record),
       wireWasUncertain: (id) =>
         this.deps.delivery.parts(id).some((part) => part.status === 'possibly_sent'),
-      redeliver: (id, replyTo, text) => this.deliverTo(id, replyTo, text),
+      redeliver: async (id, replyTo, text) => {
+        const record = this.deps.loop.turns.get(id);
+        if (record?.continuationQuestion !== undefined) {
+          const receipt = this.deps.delivery.recordedOutcome(id, record.leaseIndex);
+          if (receipt !== undefined) return receipt;
+          const scope = this.continuationQuestionScope(record);
+          const chatId = replyTo.chatId;
+          if (
+            (record.continuationQuestion === 'legacy' &&
+              this.deps.delivery.parts(id, record.leaseIndex).length > 0) ||
+            (scope !== undefined &&
+              (typeof chatId !== 'number' ||
+                scope !== `telegram:${chatId}` ||
+                !this.canSendWork(record, chatId)))
+          )
+            return 'undeliverable';
+        }
+        return this.deliverTo(id, replyTo, text);
+      },
     };
   }
 

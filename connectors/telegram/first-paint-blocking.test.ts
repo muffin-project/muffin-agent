@@ -7,6 +7,7 @@ import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatResult, Provider } from '../../agent/providers/types.js';
 import { buildRuntime } from '../../agent/runtime.js';
 import { runInit } from '../../cli/init.js';
+import { sealOwnerBinding } from '../../core/rot/owner.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
 import type { DraftOptions, TelegramApiLike } from './api.js';
 import { type TelegramConfig, TelegramConnector } from './connector.js';
@@ -144,6 +145,9 @@ describe('DM status before the first answer', () => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-firstpaint-'));
     const workspace = mkdtempSync(join(tmpdir(), 'muffin-firstpaint-ws-'));
     runInit({ home, apiKey: 'sk-firstpaint-never-called' });
+    expect(
+      sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+    ).toBe(true);
     const runtime = buildRuntime(home, workspace);
     let releaseRecall!: () => void;
     const recallGate = new Promise<void>((resolve) => {

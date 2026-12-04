@@ -97,7 +97,7 @@ function world(script: ChatResult[], conChiusa = false, boundApproval = false) {
         return { content: 'fatto', tier: 0 as const };
       },
       throwTier: 0,
-      ...(boundApproval ? { approvalScope: () => 'synthetic scope' } : {}),
+      ...(boundApproval ? { approvalScope: () => ({ binding: 'synthetic scope' }) } : {}),
     },
   ];
   if (conChiusa) {

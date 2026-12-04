@@ -450,6 +450,59 @@ describe('taintForIds — the batch read agent/context/history-taint.ts needs', 
   });
 });
 
+describe('historyStopsForIds', () => {
+  it('returns only retained failures and interruptions for the exact tenant and session', () => {
+    const time = new Date('2026-12-04T12:00:00.000Z');
+    const s = store(
+      () => false,
+      () => time,
+    );
+    s.create(spec({ id: 'interrupted' }));
+    s.reclaim(new Date(time.getTime() + TURN_STALE_AFTER_MS * HARD_STALE_MULTIPLIER + 1));
+    s.create(spec({ id: 'running' }));
+
+    const finishes = [
+      { id: 'failed', outcome: 'error' },
+      { id: 'aborted', outcome: 'aborted' },
+      { id: 'answered', outcome: 'answered' },
+      { id: 'different-tenant', tenant: 'group:telegram:-5', outcome: 'error' },
+      { id: 'different-topic', sessionId: 's1#2', outcome: 'error' },
+      { id: 'outside-window', outcome: 'error' },
+    ] as const;
+    for (const { outcome, ...fields } of finishes) {
+      const turn = s.create(spec(fields));
+      expect(
+        s.finish(
+          turn.id,
+          { outcome, messages: [], taint: 0, counters: turn.counters },
+          turn.claimToken,
+        ),
+      ).toBe(true);
+    }
+
+    expect(
+      s.historyStopsForIds('host', 's1', [
+        'failed',
+        'failed',
+        'aborted',
+        'interrupted',
+        'running',
+        'answered',
+        'different-tenant',
+        'different-topic',
+        'missing',
+      ]),
+    ).toEqual(
+      new Map([
+        ['failed', 'error'],
+        ['aborted', 'aborted'],
+        ['interrupted', 'interrupted'],
+      ]),
+    );
+    expect(s.historyStopsForIds('host', 's1', [])).toEqual(new Map());
+  });
+});
+
 describe("markUndone / undoneTraceIds — D11, muffin undo's other half", () => {
   const conUnaChiamataFinita = (s: TurnStore, turnId: string, callId = 'w1') => {
     s.create(spec({ id: turnId }));
@@ -1121,7 +1174,8 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
     s.create(spec({ id: 'a', sessionId: 'owner' }), 1);
     s.create(spec({ id: 'b', sessionId: 'owner' }), 1);
     s.create(spec({ id: 'other-session', sessionId: 'altra' }), 1);
-    for (const id of ['a', 'b', 'other-session']) {
+    s.create(spec({ id: 'other-tenant', sessionId: 'owner', tenant: 'different-tenant' }), 1);
+    for (const id of ['a', 'b', 'other-session', 'other-tenant']) {
       const rec = s.get(id);
       s.releaseContinuable(
         id,
@@ -1131,16 +1185,16 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
     }
     // Key order in stored JSON must never split one speaker in two.
     const shuffled: Principal = { externalId: 'local', connector: 'cli', kind: 'owner' };
-    const found = s.continuableFor('owner', shuffled, '2026-01-01T00:00:00.000Z');
+    const found = s.continuableFor('owner', shuffled, '2026-01-01T00:00:00.000Z', 'host');
     expect(found.map((r) => r.id).sort()).toEqual(['a', 'b']);
-    expect(s.continuableFor('owner', owner, '2999-01-01T00:00:00.000Z')).toEqual([]);
+    expect(s.continuableFor('owner', owner, '2999-01-01T00:00:00.000Z', 'host')).toEqual([]);
     const stranger: Principal = {
       kind: 'member',
       connector: 'cli',
       tenantId: 'x',
       externalId: 'local',
     };
-    expect(s.continuableFor('owner', stranger, '2026-01-01T00:00:00.000Z')).toEqual([]);
+    expect(s.continuableFor('owner', stranger, '2026-01-01T00:00:00.000Z', 'host')).toEqual([]);
   });
 
   it('a terminal finish closes the current lease audit in the same write', () => {
@@ -1385,9 +1439,9 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
       () => true,
     );
     expect(s2.get('turn-1')?.status).toBe('continuable');
-    expect(s2.continuableFor('s1', owner, '2026-01-01T00:00:00.000Z').map((r) => r.id)).toEqual([
-      'turn-1',
-    ]);
+    expect(
+      s2.continuableFor('s1', owner, '2026-01-01T00:00:00.000Z', 'host').map((r) => r.id),
+    ).toEqual(['turn-1']);
     const before = s2.get('turn-1');
     const granted = s2.grantContinuation(
       'turn-1',

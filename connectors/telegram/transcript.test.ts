@@ -344,6 +344,8 @@ describe('approval messages', () => {
     prompt: 'non si torna indietro: cambia questa macchina — sys.shell.write',
     resource: 'command: echo ciao\ncwd: .',
     description: 'stampa la parola ciao',
+    details:
+      'Cartella di lavoro: /fixture\nComando eseguito da: /fixture/sub\nTempo massimo: 120 s\nIl checkpoint non copre node_modules.',
     taint: 2,
   };
   const approvalId = 'aabb';
@@ -359,6 +361,7 @@ describe('approval messages', () => {
     expect(calls).toHaveLength(1);
     expect(calls.filter(isSend)).toHaveLength(1);
     expect(questionText(calls[0])).toBe(askPlain(request));
+    expect(questionText(calls[0])).toContain(request.details);
     expect(callbacks(calls[0])).toEqual(['ok:aabb', 'no:aabb']);
     await t.stop();
   });

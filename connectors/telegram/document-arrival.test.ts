@@ -1,22 +1,23 @@
-import DatabaseCtor from 'better-sqlite3';
-import type { Update } from '@grammyjs/types';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
+import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildRuntime } from '../../agent/runtime.js';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
+import { buildRuntime } from '../../agent/runtime.js';
 import { runInit } from '../../cli/init.js';
 import { telegramVault } from '../../cli/surface.js';
 import { paths } from '../../core/config/config.js';
 import { buildPdf, pagesWithoutText } from '../../core/documents/fixtures/pdf.js';
-import { TelegramConnector } from './connector.js';
+import { ingestPending } from '../../core/memory/ingest.js';
+import { sealOwnerBinding } from '../../core/rot/owner.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
-import { UpdateInbox } from './updates.js';
+import { TelegramConnector } from './connector.js';
 import { TelegramDeliveryStore } from './delivery.js';
-import { ingestPending } from '../../core/memory/ingest.js';
+import { UpdateInbox } from './updates.js';
 
 /**
  * The acceptance scenario, run the way the owner runs it: a PDF sent to the bot.
@@ -77,7 +78,11 @@ const withDocument = (
   }) as unknown as Update;
 
 const reply = (text: string): ChatResult => ({
-  text, toolCalls: [], stopReason: 'end', usage: USAGE, model: 'test-model',
+  text,
+  toolCalls: [],
+  stopReason: 'end',
+  usage: USAGE,
+  model: 'test-model',
 });
 const callDocumentRead = (args: Record<string, unknown>): ChatResult => ({
   text: null,
@@ -94,6 +99,9 @@ function harness(bytes: Buffer | Buffer[], script: ChatResult[] = []) {
   mkdirSync(home, { recursive: true });
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-docarr-ws-'));
   runInit({ home, apiKey: 'sk-docarr-never-called' });
+  expect(
+    sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+  ).toBe(true);
   const runtime = buildRuntime(home, workspace);
   const vaultRoot = paths(home).vault;
   mkdirSync(join(vaultRoot, 'inbox'), { recursive: true });
@@ -335,7 +343,8 @@ describe('a PDF sent to the bot', () => {
       ]);
 
       const store = h.runtime.memory.store;
-      const groupDocuments = store.searchEpisodes(tenant, 'Canone')
+      const groupDocuments = store
+        .searchEpisodes(tenant, 'Canone')
         .map((hit) => store.episodeById(tenant, hit.id))
         .filter((episode) => episode?.kind === 'document');
       expect(groupDocuments).toHaveLength(1);
@@ -351,7 +360,9 @@ describe('a PDF sent to the bot', () => {
   });
 
   it('indexes only the arriving file, never the shared vault or another group attachment', async () => {
-    const otherDocument = buildPdf({ pages: [['SECONDOSEGRETO appartiene soltanto all’altro gruppo']] });
+    const otherDocument = buildPdf({
+      pages: [['SECONDOSEGRETO appartiene soltanto all’altro gruppo']],
+    });
     const h = harness([otherDocument, CONTRATTO]);
     const hostPath = 'privato-owner.md';
     const otherPath = 'inbox/2026-08-15-6-altro.pdf';
@@ -367,7 +378,7 @@ describe('a PDF sent to the bot', () => {
           6,
           'altro.pdf',
           { chatId: OTHER_GROUP, fromId: STRANGER, type: 'supergroup' },
-            "@MuffinBot tieni questo per l'altro gruppo",
+          "@MuffinBot tieni questo per l'altro gruppo",
         ),
       ]);
       await deliver(h, [
@@ -416,7 +427,12 @@ describe('a PDF sent to the bot', () => {
       // …niente in memoria e niente nel vault…
       const store = h.runtime.memory.store;
       expect(store.searchEpisodes(`group:telegram:${GROUP}`, 'Canone')).toHaveLength(0);
-      expect(await h.runtime.vault.document(`group:telegram:${GROUP}`, 'inbox/2026-08-15-8-contratto.pdf')).toBeNull();
+      expect(
+        await h.runtime.vault.document(
+          `group:telegram:${GROUP}`,
+          'inbox/2026-08-15-8-contratto.pdf',
+        ),
+      ).toBeNull();
       // …e la riga nativa e' terminale col corpo ritirato: id e timestamp
       // restano, il contenuto umano no, niente resta pendente.
       const inbox = (h.connector as unknown as { deps: { inbox: UpdateInbox } }).deps.inbox;
@@ -431,7 +447,8 @@ describe('a PDF sent to the bot', () => {
     }
   });
 
-  it('una foto di gruppo non indirizzata non apre turni e non scarica — e sigilla la riga', async () => {    // Stessa regola del documento, altra forma sul filo (`photo` invece di
+  it('una foto di gruppo non indirizzata non apre turni e non scarica — e sigilla la riga', async () => {
+    // Stessa regola del documento, altra forma sul filo (`photo` invece di
     // `document`): senza indirizzo non si tocca niente.
     const h = harness([PNG_1x1]);
     try {
@@ -527,12 +544,18 @@ const withPhoto = (id: number, name: string): Update =>
       chat: { id: OWNER, type: 'private' },
       from: { id: OWNER, is_bot: false, first_name: 'o' },
       caption: 'che cos è questa?',
-      document: { file_id: `f${id}`, file_unique_id: `u${id}`, file_name: name, file_size: PNG_1x1.length },
+      document: {
+        file_id: `f${id}`,
+        file_unique_id: `u${id}`,
+        file_name: name,
+        file_size: PNG_1x1.length,
+      },
     },
   }) as unknown as Update;
 
 /** I blocchi immagine che il provider ha davvero ricevuto in questa chiamata. */
-const immagini = (call: ChatCall) => call.messages.flatMap((m) => m.content).filter((b) => b.type === 'image');
+const immagini = (call: ChatCall) =>
+  call.messages.flatMap((m) => m.content).filter((b) => b.type === 'image');
 
 describe('una foto mandata al bot', () => {
   it('arriva al modello come immagine, non come «non indicizzato»', async () => {
@@ -551,7 +574,7 @@ describe('una foto mandata al bot', () => {
     }
   });
 
-  it("e la riga di arrivo lo dice, invece di scusarsi per non averla indicizzata", async () => {
+  it('e la riga di arrivo lo dice, invece di scusarsi per non averla indicizzata', async () => {
     const h = harness(PNG_1x1);
     try {
       await deliver(h, [withPhoto(21, 'foto.png')]);

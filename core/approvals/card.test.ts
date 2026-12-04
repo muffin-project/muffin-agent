@@ -80,6 +80,52 @@ describe('formatApprovalCard', () => {
     expect(plain).toContain(`Vuoi che legga ${url}?`);
   });
 
+  it('keeps control and format characters visible and recoverable in an approval', () => {
+    const resource = `command: fixture \\r${String.fromCharCode(13, 0x202e)}  fine`;
+    const card = formatApprovalCard({
+      ...shellAsk,
+      resource,
+      details: `Cartella: "/fixture${String.fromCharCode(0x202e)}"\nTempo massimo: 120 s`,
+    });
+    const prefix = 'Testo con caratteri speciali (JSON): ';
+    if (card.object === null) throw new Error('missing approval object');
+    expect(card.object.startsWith(prefix)).toBe(true);
+    expect(JSON.parse(card.object.slice(prefix.length))).toBe(resource);
+    expect(card.object).not.toContain(String.fromCharCode(13));
+    expect(card.object).not.toContain(String.fromCharCode(0x202e));
+    expect(card.details).toBe('Cartella: "/fixture\\u202e"\nTempo massimo: 120 s');
+  });
+
+  it('renders the exact shell command separately from the legacy argument summary', () => {
+    const resource = "command: printf 'nota' · cwd: .";
+    const details = 'Comando eseguito da: "/fixture"';
+    const first = renderApprovalCardPlain({
+      ...shellAsk,
+      resource,
+      details,
+      command: "printf 'nota' · cwd: .",
+    });
+    const second = renderApprovalCardPlain({
+      ...shellAsk,
+      resource,
+      details,
+      command: "printf 'nota'",
+    });
+    expect(first.endsWith(`Comando (JSON):\n"printf 'nota' · cwd: ."`)).toBe(true);
+    expect(second.endsWith(`Comando (JSON):\n"printf 'nota'"`)).toBe(true);
+  });
+
+  it('spells out invisible shell whitespace and quotes without changing the parsed command', () => {
+    const marker = 'Comando (JSON):\n';
+    const command = ['  printf "nota" \\ ', '    ancora\u00a0', ''].join('\n');
+    const { object } = formatApprovalCard({ ...shellAsk, command });
+    if (object === null) throw new Error('missing shell command');
+    expect(object.startsWith(marker)).toBe(true);
+    const json = object.slice(marker.length);
+    expect(json).toContain('\\u0020\\n');
+    expect(json).toContain('\\u00a0');
+    expect(JSON.parse(json)).toBe(command);
+  });
   it('labels a send, and falls back to a generic allow for other capabilities', () => {
     expect(allowLabelFor('outward.send')).toBe("Consenti l'invio");
     expect(allowLabelFor('fs.write')).toBe('Consenti');

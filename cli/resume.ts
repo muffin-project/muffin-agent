@@ -1,5 +1,5 @@
-import { buildRuntime } from '../agent/runtime.js';
 import { continueTurn, explicitResumeMessage, type TurnResult } from '../agent/loop.js';
+import { buildRuntime } from '../agent/runtime.js';
 import { paths } from '../core/config/config.js';
 
 /**
@@ -24,7 +24,7 @@ export type ResumeOptions = {
 
 export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 | 5 | 6 | 7> {
   const home = options.home ?? paths().home;
-  let runtime;
+  let runtime: ReturnType<typeof buildRuntime>;
   try {
     runtime = buildRuntime(home);
   } catch (error) {
@@ -36,6 +36,11 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
   try {
     result = await continueTurn(runtime.deps, options.turnId, {
       message: explicitResumeMessage(options.turnId),
+      viewer: {
+        principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+        tenant: 'host',
+        surface: 'cli',
+      },
     });
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -68,7 +73,9 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
     case 'continuable':
       // The new lease exhausted itself too: same code as `muffin run`,
       // same remedy — the id below is the same row, still continuable.
-      process.stderr.write(`lease esaurita di nuovo — \`muffin resume ${result.turnId}\` per riprovare\n`);
+      process.stderr.write(
+        `lease esaurita di nuovo — \`muffin resume ${result.turnId}\` per riprovare\n`,
+      );
       return 7;
     case 'aborted':
     case 'error':
