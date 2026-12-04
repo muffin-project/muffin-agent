@@ -352,6 +352,8 @@ export type Incoming = {
   chatId: number;
   /** The sender's own words, typed in this chat. `''` when this message carries none of its own — a pure forward, or an attachment with no caption. */
   text: string;
+  /** Set only when `text` comes from the wire's own, non-forwarded text field. */
+  textFromSender?: true;
   /**
    * Set when `forward_origin` was on the wire (Bot API 9.x — the
    * `forward_from`/`forward_sender_name` pair it replaced no longer exists on
@@ -676,9 +678,16 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
     return { ...base, text: '', caption: rawCaption, entities: message.caption_entities };
   }
   if (testoRicco !== undefined) {
+    // The rendering keeps its context, but cannot attest which words the sender wrote.
     return { ...base, text: testoRicco };
   }
-  return { ...base, text: typeof rawText === 'string' ? rawText : '', entities: message.entities };
+  const text = typeof rawText === 'string' ? rawText : '';
+  return {
+    ...base,
+    text,
+    ...(text.trim() !== '' ? { textFromSender: true } : {}),
+    entities: message.entities,
+  };
 }
 
 /**
@@ -959,7 +968,7 @@ function partsFromIncoming(incoming: Incoming, arrival: string | null = null): I
     });
   }
   if (incoming.caption !== undefined && incoming.caption !== '') {
-    parts.push({ source: 'caption', tier: 0, text: incoming.caption });
+    parts.push({ source: 'caption', tier: 0, text: incoming.caption, verifiedSenderText: true });
   }
   if (incoming.posizione) {
     const { lat, lon, live, luogo } = incoming.posizione;
@@ -984,7 +993,14 @@ function partsFromIncoming(incoming: Incoming, arrival: string | null = null): I
   if (incoming.attachment) {
     parts.push({ source: 'filename', tier: 0, text: incoming.attachment.originalName });
   }
-  if (incoming.text !== '') parts.push({ source: 'author', tier: 0, text: incoming.text });
+  if (incoming.text !== '') {
+    parts.push({
+      source: 'author',
+      tier: 0,
+      text: incoming.text,
+      ...(incoming.textFromSender === true ? { verifiedSenderText: true } : {}),
+    });
+  }
   return parts;
 }
 

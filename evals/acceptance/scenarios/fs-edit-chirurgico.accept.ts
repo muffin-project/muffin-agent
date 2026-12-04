@@ -22,6 +22,7 @@ describe('acceptance · fs_edit chirurgico', () => {
       const filename = 'bersaglio.txt';
       const before = 'alfa\nBETA\nomega\n';
       const inst = await install({
+        compiled: true,
         main: (request) => {
           if (request.messages.some((message) => message.role === 'tool')) {
             return { text: 'sistemato' };

@@ -255,7 +255,7 @@ export function principalFor(incoming: Incoming, ownerUserId: string | undefined
  */
 function partiDi(incoming: Incoming): IngressPart[] {
   if (incoming.text === '') return [];
-  return [{ source: 'author', tier: 0, text: incoming.text }];
+  return [{ source: 'author', tier: 0, text: incoming.text, verifiedSenderText: true }];
 }
 
 /** Names the field, same idiom as `core/config/config.ts`'s own boundary parse. */
