@@ -1,0 +1,90 @@
+name: "#1195 isolated Linux user-systemd proof"
+
+'on':
+  push:
+    branches: [verify/1195-native-systemd-once]
+    paths: [.github/workflows/1195-native-systemd-once.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  native-proof:
+    if: github.repository_id == '1328296446' && github.event.created == true && github.run_attempt == 1
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    env:
+      CANDIDATE_SHA: 'db4081f0011359ec6ed0aa1b14f6c6e8255f674d'
+      CANDIDATE_TREE: '738a61a65dbbe344d707dd5c8010e1d1e808b41f'
+      CANDIDATE_PARENTS: '9765d126380712fb57fff8348de604c6dfd6fe91'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require the fixture account's existing systemd user bus
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_ENVIRONMENT:-}" != github-hosted ]]; then
+            printf 'BLOCKED: runner is not GitHub-hosted\n' >&2
+            exit 2
+          fi
+          bash evals/isolated/1195/run-native-fixture.sh --preflight
+          runtime="/run/user/$(id -u)"
+          {
+            printf 'XDG_RUNTIME_DIR=%s\n' "$runtime"
+            printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=%s/bus\n' "$runtime"
+          } >> "$GITHUB_ENV"
+
+      - name: Attest the exact candidate and stage a detached checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          blocked() { printf 'BLOCKED: %s\n' "$1" >&2; exit 2; }
+          parents() { git cat-file commit "$1" | sed -n '/^$/q; s/^parent //p' | paste -sd' ' -; }
+          [[ "$CANDIDATE_TREE" =~ ^[0-9a-f]{40}$ ]] || blocked 'candidate tree has not been attested'
+          [[ "$CANDIDATE_PARENTS" =~ ^[0-9a-f]{40}(\ [0-9a-f]{40})*$ ]] || blocked 'candidate parents have not been attested'
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || blocked 'wrong experiment revision'
+          [[ "$(parents HEAD)" == "$CANDIDATE_SHA" ]] || blocked 'experiment does not directly descend from the exact candidate'
+          [[ "$(git rev-parse "$CANDIDATE_SHA^{commit}")" == "$CANDIDATE_SHA" ]] || blocked 'candidate missing'
+          [[ "$(git rev-parse "$CANDIDATE_SHA^{tree}")" == "$CANDIDATE_TREE" ]] || blocked 'candidate tree mismatch'
+          [[ "$(parents "$CANDIDATE_SHA")" == "$CANDIDATE_PARENTS" ]] || blocked 'candidate parents mismatch'
+          native="${RUNNER_TEMP:?}/muffin-1195-native"
+          [[ ! -e "$native" ]] || blocked 'fixture directory already exists'
+          mkdir -m 700 "$native"
+          git worktree add --detach "$native/source" "$CANDIDATE_SHA"
+          [[ -z "$(git -C "$native/source" status --porcelain)" ]] || blocked 'dirty candidate checkout'
+          [[ -f evals/isolated/1195/run-native-fixture.sh ]] || blocked 'reviewed native fixture driver is missing'
+          [[ -f evals/isolated/1195/verify-receipt.py ]] || blocked 'reviewed receipt validator is missing'
+          printf 'NATIVE_FIXTURE_ROOT=%s\n' "$native" >> "$GITHUB_ENV"
+          printf 'Candidate %s tree %s parents %s\n' "$CANDIDATE_SHA" "$CANDIDATE_TREE" "$CANDIDATE_PARENTS"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+
+      - name: Run only the disposable gateway and worker fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture_home="$NATIVE_FIXTURE_ROOT/account-home"
+          mkdir -m 700 "$fixture_home" "$NATIVE_FIXTURE_ROOT/local-tmp"
+          # The driver receives no workflow credentials or connector tokens.
+          set +e
+          env -i PATH="$PATH" HOME="$fixture_home" XDG_CONFIG_HOME="$fixture_home/.config" \
+            XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" \
+            TMPDIR="$NATIVE_FIXTURE_ROOT/local-tmp" CI=1 \
+            ImageOS="${ImageOS:-}" ImageVersion="${ImageVersion:-}" \
+            bash evals/isolated/1195/run-native-fixture.sh "$NATIVE_FIXTURE_ROOT/source" \
+            "$NATIVE_FIXTURE_ROOT/receipt.json"
+          driver_status=$?
+          set -e
+          if (( driver_status != 0 )); then
+            printf 'Native fixture exited %s (2 means BLOCKED)\n' "$driver_status"
+            exit "$driver_status"
+          fi
+          python3 evals/isolated/1195/verify-receipt.py "$NATIVE_FIXTURE_ROOT/receipt.json" \
+            "$CANDIDATE_SHA" "$CANDIDATE_TREE"
