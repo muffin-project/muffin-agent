@@ -122,7 +122,7 @@ describe('formatApprovalCard', () => {
     if (object === null) throw new Error('missing shell command');
     expect(object.startsWith(marker)).toBe(true);
     const json = object.slice(marker.length);
-    expect(json).toContain('\\u0020');
+    expect(json).toContain('\\u0020\\n');
     expect(json).toContain('\\u00a0');
     expect(JSON.parse(json)).toBe(command);
   });
