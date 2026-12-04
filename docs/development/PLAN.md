@@ -158,7 +158,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
-| F7 | Git host e worktree. Primo passo: scelta esplicita del progetto sul Work da CLI e chat privata dell’owner, in sola conversazione | F1 | deciso | #1102 |
+| F7 | Git host e worktree. La scelta esplicita del progetto sul Work da CLI e chat privata dell’owner richiede una cartella di lavoro. Per i metadati Git la CLI indica come scegliere un checkout | F1 | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |

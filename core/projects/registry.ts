@@ -1,9 +1,15 @@
 import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -132,6 +138,44 @@ function slug(name: string): string {
   return s === '' ? 'progetto' : s;
 }
 
+/** Recognize a standalone Git metadata directory without invoking Git or following .git. */
+export function looksLikeGitAdministrationDirectory(path: string): boolean {
+  const entry = (name: string) => lstatSync(join(path, name), { throwIfNoEntry: false });
+  try {
+    const head = entry('HEAD');
+    if (
+      entry('.git') !== undefined ||
+      !head?.isFile() ||
+      entry('config')?.isFile() !== true ||
+      entry('objects')?.isDirectory() !== true ||
+      (entry('refs')?.isDirectory() !== true && entry('reftable')?.isDirectory() !== true)
+    )
+      return false;
+
+    const fd = openSync(
+      join(path, 'HEAD'),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile() || file.dev !== head.dev || file.ino !== head.ino || file.size > 1024)
+        return false;
+      const bytes = Buffer.alloc(1025);
+      const count = readSync(fd, bytes, 0, bytes.length, 0);
+      return (
+        count === file.size &&
+        /^(?:ref: refs\/[^\0\r\n]+|[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\r?\n?$/.test(
+          bytes.toString('utf8', 0, count),
+        )
+      );
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 export class ProjectRegistry {
   private cache: { key: string; projects: Project[] } | undefined;
 
@@ -201,7 +245,12 @@ export class ProjectRegistry {
       return undefined;
     try {
       const stat = statSync(grant.path, { bigint: true });
-      if (!stat.isDirectory() || realishPath(grant.path) !== grant.path) return undefined;
+      if (
+        !stat.isDirectory() ||
+        realishPath(grant.path) !== grant.path ||
+        looksLikeGitAdministrationDirectory(grant.path)
+      )
+        return undefined;
       const version = createHash('sha256')
         .update(JSON.stringify([grant, stat.dev.toString(), stat.ino.toString()]))
         .digest('hex');

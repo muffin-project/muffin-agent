@@ -12,6 +12,7 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   onTestFinished,
 }) => {
   const {
+    bare,
     worktree: project,
     other,
     alias,
@@ -35,23 +36,12 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(siblingGrant.code, siblingGrant.err).toBe(0);
   const grant = await inst.muffin(['progetto', 'aggiungi', alias, '--scrittura', '--nome', name]);
   expect(grant.code, grant.err).toBe(0);
+  const metadataGrant = await inst.muffin(['progetto', 'aggiungi', bare, '--nome', 'git-store']);
+  expect(metadataGrant.code, metadataGrant.err).toBe(0);
+  const grantsPath = join(inst.home, 'projects.json');
+  const originalGrants = readFileSync(grantsPath);
   expect((await inst.muffin(['workspace', 'set', inst.workspace])).code).toBe(0);
   const outsideFile = join(inst.workspace, 'witness.txt');
-  replies.push(
-    { tool: { name: 'fs_read', args: { path: selectedFile } } },
-    {
-      tool: {
-        name: 'fs_edit',
-        args: {
-          path: selectedFile,
-          oldText: 'fixture original',
-          newText: 'fixture edited',
-        },
-      },
-    },
-    { tool: { name: 'fs_write', args: { path: extraFile, content: 'fixture addition' } } },
-    { tool: { name: 'fs_write', args: { path: outsideFile, content: 'fixture' } } },
-  );
   const gateway = await inst.gateway();
   await gateway.waitFor(/muffin gateway/, 20_000);
 
@@ -69,6 +59,30 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(rejected.err).toContain('progetto sconosciuto');
   expect(work()).toEqual([]);
   expect(inst.provider.main()).toHaveLength(0);
+
+  const metadata = await inst.muffin(['run', '--project', 'git-store', 'Descrivi la fixture.']);
+  expect(metadata.code, metadata.err).toBe(1);
+  expect(metadata.err).toContain('muffin progetto lista');
+  expect(work()).toEqual([]);
+  expect(inst.provider.main()).toHaveLength(0);
+  const listed = await inst.muffin(['progetto', 'lista']);
+  expect(listed.out).toContain('Indica la cartella di un checkout con `muffin progetto aggiungi`');
+
+  replies.push(
+    { tool: { name: 'fs_read', args: { path: selectedFile } } },
+    {
+      tool: {
+        name: 'fs_edit',
+        args: {
+          path: selectedFile,
+          oldText: 'fixture original',
+          newText: 'fixture edited',
+        },
+      },
+    },
+    { tool: { name: 'fs_write', args: { path: extraFile, content: 'fixture addition' } } },
+    { tool: { name: 'fs_write', args: { path: outsideFile, content: 'fixture' } } },
+  );
 
   // The original alias may move. The selected ID still names the pinned canonical grant.
   rmSync(alias);
@@ -112,6 +126,7 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   rmSync(project);
   renameSync(parked, project);
 
+  expect(readFileSync(grantsPath)).toEqual(originalGrants);
   expect((await inst.muffin(['progetto', 'revoca', id])).code).toBe(0);
   const revoked = await inst.muffin(['resume', first.id]);
   expect(revoked.code).toBe(1);
