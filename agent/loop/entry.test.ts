@@ -113,6 +113,50 @@ function world(script: (ChatResult | Error)[], durante: (n: number) => void = ()
 const quante = (haystack: unknown, testo: string): number =>
   JSON.stringify(haystack).split(JSON.stringify(testo)).length - 1;
 
+describe('private history on a real continuation', () => {
+  it.each([false, true])('reevaluates the owner binding (changed = %s)', async (changed) => {
+    const malformed = new ProviderError('fixture parse detail', true, undefined, 'output');
+    const w = world([
+      new ProviderError('fixture upstream detail', false, 402, 'transport'),
+      malformed,
+      malformed,
+      answer('finished'),
+    ]);
+    let ownerId = 4242;
+    w.deps.workMessageOwner = () => ({ userId: ownerId, chatId: ownerId });
+    w.deps.profile = { ...CONSERVATIVE, recovery: ['nudge'] };
+    const session = w.sessions.open('owner');
+    const input = { principal: owner, tenant: 'host', surface: 'cli', session };
+    const failed = await barrel.runTurn(w.deps, { ...input, text: 'purple compass request' });
+    expect(failed).toMatchObject({ stopped: 'error' });
+    const work = await barrel.runTurn(w.deps, { ...input, text: 'review the pending work' });
+    expect(work).toMatchObject({ stopped: 'continuable' });
+    const before = providerMessages(w.turns.get(work.turnId));
+    expect(before).toContainEqual(
+      expect.objectContaining({ role: 'user', origin: 'history-outcome' }),
+    );
+    expect(JSON.stringify(before)).toContain('argomenti non erano JSON valido');
+
+    if (changed) ownerId += 1;
+    const result = await barrel.continueTurn(w.deps, work.turnId, {
+      message: { role: 'user', origin: 'owner', content: [{ type: 'text', text: 'continue' }] },
+    });
+    expect(result).toMatchObject({ stopped: 'answered' });
+    const request = (w.deps.provider as Scripted).seen.at(-1);
+    expect(request?.messages.some((m) => m.origin === 'history-outcome')).toBe(!changed);
+    const text = JSON.stringify(request?.messages);
+    expect(text.includes('purple compass request')).toBe(!changed);
+    expect(text).toContain('review the pending work');
+    for (const absent of [
+      'argomenti non erano JSON valido',
+      'fixture upstream detail',
+      'HTTP 402',
+    ]) {
+      expect(text).not.toContain(absent);
+    }
+  });
+});
+
 describe('enqueueTurn durable identity', () => {
   it('honours a caller-supplied durable identity instead of minting a competing row', () => {
     const w = world([]);

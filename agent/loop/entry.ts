@@ -18,6 +18,7 @@ import { closeRow } from './durability.js';
 import { type DriveOptions, guidaIlTurno } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
+import { privateHistoryScope } from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import {
   type LoopDeps,
@@ -84,7 +85,7 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
     ...(input.projectSelection === undefined ? {} : { projectSelection: input.projectSelection }),
     providerLease: {
       model: deps.model,
-      checkpoint: [openingInputMessage(input)],
+      checkpoint: [openingInputMessage(deps, input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -95,19 +96,22 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   return id;
 }
 
-function openingInputMessage(input: TurnInput) {
+function openingInputMessage(deps: LoopDeps, input: TurnInput) {
   const authoredText = input.authoredText ?? input.text;
   const localText =
     input.surface === 'cli' &&
     input.principal.kind === 'owner' &&
     input.principal.connector === 'cli' &&
     authoredText.trim() !== '';
-  return inputMessage(
+  const message = inputMessage(
     primoMessaggio(input),
     input.inputOrigin ?? 'owner',
     authoredText,
     input.hasVerifiedInputText === true || localText,
   );
+  const scope = privateHistoryScope(deps, input);
+  if (scope !== undefined) message.privateHistoryScope = scope;
+  return message;
 }
 
 /** The counters of a turn that has not started. */
@@ -228,7 +232,7 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
     // fails silently rather than loudly.
     providerLease: {
       model: deps.model,
-      checkpoint: [openingInputMessage(input)],
+      checkpoint: [openingInputMessage(deps, input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -295,6 +299,7 @@ function messaggiMaiVisti(messages: Message[]): string[] {
   const fuori: string[] = [];
   for (const m of messages.slice(ultimoAssistente + 1)) {
     if (m.role !== 'user') continue;
+    if (m.privateHistoryScope !== undefined && m.origin !== 'owner') continue;
     // Un messaggio di risultati di tool è la risposta del turno a sé stesso,
     // non parole di nessuno: il loop li spinge come **un** messaggio a parte.
     if (m.content.some((b) => b.type === 'tool_result')) continue;

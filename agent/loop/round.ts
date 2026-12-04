@@ -62,6 +62,7 @@ import {
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
 import { resourceFor } from './permissions.js';
+import { visibleCheckpointHistory } from './private-history.js';
 import type { TurnRun } from './run-state.js';
 import {
   continuationDedup,
@@ -172,6 +173,7 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
  * every string in here moved without an edit.
  */
 export type RoundScope = TurnScope & {
+  readonly sourceHistoryScope?: string | undefined;
   readonly execution: ExecutionBudget;
   /**
    * The pre-loop's own bindings that the round reads. Not state — `run` is the
@@ -564,7 +566,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // (measured 30/09/2026: two `model_deadline` deaths at 32k input tokens
     // with zero compaction). Absent on pre-field profiles, which keep the
     // behaviour they had.
-    const compacted = compactToolResults(run.messages, {
+    const scopedMessages = visibleCheckpointHistory(
+      run.messages,
+      deps,
+      input,
+      scope.sourceHistoryScope,
+    );
+    const compacted = compactToolResults(scopedMessages, {
       budgetChars: deps.profile.toolResultBudgetChars ?? TOOL_RESULT_BUDGET_CHARS,
       keep: (name) => deps.tools.find((t) => t.spec.name === name)?.keepResult === true,
     });

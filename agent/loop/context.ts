@@ -116,7 +116,11 @@ export type SemanticArgs = {
   timeZone: string | undefined;
   undoneTraceIds: ReadonlySet<string>;
   firstEncounter?: boolean;
-  historyStops?: ReadonlyMap<string, HistoryTurnStop>;
+  privateHistory?: {
+    stops: ReadonlyMap<string, HistoryTurnStop>;
+    scopes: ReadonlyMap<string, string>;
+    sourceScope?: string | undefined;
+  };
 };
 
 const HISTORY_STOP_LABELS: Record<HistoryTurnStop, string> = {
@@ -175,7 +179,7 @@ export function buildContext(
    */
   undoneTraceIds: ReadonlySet<string>,
   firstEncounter = false,
-  historyStops?: ReadonlyMap<string, HistoryTurnStop>,
+  privateHistory?: SemanticArgs['privateHistory'],
 ): Message[] {
   return flattenSemantic(
     assembleSemantic({
@@ -189,7 +193,7 @@ export function buildContext(
       timeZone,
       undoneTraceIds,
       firstEncounter,
-      ...(historyStops === undefined ? {} : { historyStops }),
+      ...(privateHistory === undefined ? {} : { privateHistory }),
     }),
   );
 }
@@ -276,6 +280,8 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
    */
   const history: Message[] = [];
   for (const m of kept) {
+    const privateHistoryScope =
+      m.traceId === undefined ? undefined : args.privateHistory?.scopes.get(m.traceId);
     const altrove = m.surface !== undefined && m.surface !== '' && m.surface !== input.surface;
     const testo = altrove ? `[${m.surface}] ${m.content}` : m.content;
     /**
@@ -289,6 +295,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
       m.role === 'assistant' && m.traceId !== undefined && undoneTraceIds.has(m.traceId);
     history.push({
       role: m.role as 'user' | 'assistant',
+      ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
       ...(m.role === 'assistant' && m.providerMetadata?.reasoning !== undefined
         ? { providerMetadata: m.providerMetadata }
         : {}),
@@ -304,18 +311,21 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     // The durable lifecycle supplies a fixed label. Provider diagnostics and
     // tool results have separate recovery records and stay out of this notice.
     const stop =
-      m.role === 'user' && m.traceId !== undefined ? args.historyStops?.get(m.traceId) : undefined;
-    if (stop !== undefined) {
+      m.role === 'user' && m.traceId !== undefined && m.privateHistoryScope !== undefined
+        ? args.privateHistory?.stops.get(m.traceId)
+        : undefined;
+    if (stop !== undefined && privateHistoryScope !== undefined) {
       const timestamp = new Date(m.createdAt);
       const when = Number.isFinite(timestamp.getTime()) ? ` (${timestamp.toISOString()})` : '';
-      history.push(
-        harnessMessage('user', [
+      history.push({
+        ...provenanceMessage('user', 'history-outcome', [
           {
             type: 'text',
             text: `[Esito del turno${when}: ${HISTORY_STOP_LABELS[stop]}.]`,
           },
         ]),
-      );
+        privateHistoryScope,
+      });
     }
   }
   /**
@@ -341,6 +351,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   // fencing structural instead of prose the model must notice.
   const memory: Message | null =
     recalled.length > 0 ? provenanceMessage('user', 'memory', [...recalled]) : null;
+  if (memory !== null && args.privateHistory?.sourceScope !== undefined) {
+    memory.privateHistoryScope = args.privateHistory.sourceScope;
+  }
 
   const runtime = provenanceMessage('user', 'runtime', [{ type: 'text' as const, text: ambiente }]);
 
@@ -366,6 +379,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     input.authoredText,
     input.hasVerifiedInputText,
   );
+  if (args.privateHistory?.sourceScope !== undefined) {
+    owner.privateHistoryScope = args.privateHistory.sourceScope;
+  }
 
   return { announcement, history, memory, runtime, owner };
 }

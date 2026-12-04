@@ -160,6 +160,8 @@ export type MessageOrigin =
   | 'tool'
   /** Retrieved memory rendered for the prompt. */
   | 'memory'
+  /** A dated outcome from the durable lifecycle in a private history projection. */
+  | 'history-outcome'
   /** Per-turn runtime facts (clock, surface, model, instance). */
   | 'runtime'
   /** Open work/plan state reinjected for the turn. */
@@ -180,6 +182,8 @@ export type MessageOrigin =
 export type Message = {
   role: Role;
   content: ContentBlock[];
+  /** Checkpoint-only binding for the opening request or scoped historical evidence. */
+  privateHistoryScope?: string;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).

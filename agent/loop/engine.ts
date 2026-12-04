@@ -47,6 +47,7 @@ import {
 import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
+import { sessionHistoryForOwner, visiblePrivateHistoryScope } from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
@@ -248,6 +249,7 @@ async function runClaimedTurn(
     (message) =>
       message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
   );
+  const sourceHistoryScope = persistedInput?.privateHistoryScope;
   const input: TurnInput = {
     principal: record.principal,
     tenant: record.tenant,
@@ -637,6 +639,7 @@ async function runClaimedTurn(
     memoryDoorOpen,
     execution,
     toolMenu,
+    sourceHistoryScope,
   };
 
   if (!run.contextBuilt) {
@@ -653,11 +656,17 @@ async function runClaimedTurn(
      * esattamente i turni che il modello ha gia davanti, e sono cio che il
      * recall deve smettere di ripescare.
      */
-    const spoken = reinjectedHistory(
+    const currentHistoryScope = visiblePrivateHistoryScope(deps, input, sourceHistoryScope);
+    const privateHistory = sessionHistoryForOwner(
       deps.sessions.read(input.session),
-      MAX_HISTORY_TURNS,
-      HISTORY_CUT_STEP,
+      currentHistoryScope,
     );
+    // Tenant-level recall can return an episode or derived fact from hidden
+    // history. Withhold it when the current binding disagrees with that history.
+    const mayRecallHistory =
+      privateHistory.excluded.size === 0 &&
+      (sourceHistoryScope === undefined || sourceHistoryScope === currentHistoryScope);
+    const spoken = reinjectedHistory(privateHistory.visible, MAX_HISTORY_TURNS, HISTORY_CUT_STEP);
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.
      *
@@ -706,7 +715,7 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
-    if (deps.memory && routineMayRecallOwnerMemory(deps, input)) {
+    if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
         { [ATTR.operationName]: 'memory.recall' },
@@ -801,7 +810,9 @@ async function runClaimedTurn(
     const historyStops = deps.turns.historyStopsForIds(
       input.tenant,
       input.session.id,
-      traceIdsInWindow,
+      currentHistoryScope === undefined
+        ? []
+        : traceIdsInWindow.filter((id) => privateHistory.scopes.get(id) === currentHistoryScope),
     );
 
     run.messages.length = 0;
@@ -819,7 +830,7 @@ async function runClaimedTurn(
         deps.memory !== undefined &&
         !deps.memory.store.hasActiveFacts(input.tenant) &&
         spoken.kept.length === 0,
-      historyStops,
+      { stops: historyStops, scopes: privateHistory.scopes, sourceScope: sourceHistoryScope },
     );
 
     if (initialProjection.pressured) {
@@ -853,6 +864,7 @@ async function runClaimedTurn(
       createdAt: now().toISOString(),
       traceId: turn.traceId,
       tier: record.taint,
+      ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
     });
     // Marked before the first model call, so a crash inside recall replays the
     // preamble (one duplicated episode, absorbed by consolidation) while a
