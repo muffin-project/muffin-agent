@@ -9,6 +9,7 @@ import {
   type ProviderKind,
   readSecret,
 } from '../../core/config/config.js';
+import { keyRefOf } from '../../core/config/key-ref.js';
 import type { Thinking } from '../../core/config/thinking.js';
 import {
   CONSERVATIVE,
@@ -16,7 +17,7 @@ import {
   selectSourcedProfile,
   withThinking,
 } from '../profiles/profile.js';
-import { configuredProvider } from './configured.js';
+import { connectionProvider, isXaiLogin } from './configured.js';
 import { ReasoningConfigurationError, reasoningFromLegacyThinking } from './reasoning.js';
 import { type Provider, ProviderError } from './types.js';
 
@@ -191,13 +192,16 @@ export async function verifyInferenceRoute(
     try {
       if (selectedConfig === undefined)
         throw new Error('selected inference provider is unavailable');
-      if (selectedConfig.kind !== 'openai-chatgpt') {
-        const key = readSecret(selectedConfig.apiKeyRef, opts.home);
+      const keyRef = keyRefOf(selectedConfig);
+      if (selectedConfig.kind !== 'openai-chatgpt' && !isXaiLogin(selectedConfig) && keyRef) {
+        const key = readSecret(keyRef, opts.home);
         if (!key)
           throw new ConfigError('secret file is empty', 'write it with `muffin secret set`');
         knownSecrets.push(key);
       }
-      provider = configuredProvider(config, opts.home ?? muffinHome(), opts.fetch, lane);
+      // The lane's own connection only: a probe that a fallback answered
+      // would report a signed-out or exhausted primary as working (ADR-0110).
+      provider = connectionProvider(selectedConfig, opts.home ?? muffinHome(), opts.fetch);
     } catch (error) {
       return finish({
         status: 'misconfigured',
@@ -208,7 +212,9 @@ export async function verifyInferenceRoute(
         remedy:
           selectedConfig?.kind === 'openai-chatgpt'
             ? 'run `muffin chatgpt login`'
-            : 'check the stored key',
+            : selectedConfig !== undefined && isXaiLogin(selectedConfig)
+              ? 'run `muffin auth login xai`'
+              : 'check the stored key',
       });
     }
   }

@@ -12,10 +12,16 @@
 
 import { causaDiRete } from '../net/causa.js';
 
+export interface EmbeddingBudget {
+  readonly signal: AbortSignal;
+  /** Check the monotonic deadline before starting more work. */
+  checkDeadline(): void;
+}
+
 export interface Embedder {
   readonly id: string;
   readonly dimensions: number;
-  embed(texts: string[]): Promise<Float32Array[]>;
+  embed(texts: string[], budget?: EmbeddingBudget): Promise<Float32Array[]>;
   /** Return the endpoint's actual vector length without imposing configured dimensions. */
   probeDimensions?(): Promise<number>;
 }
@@ -31,6 +37,11 @@ export interface Embedder {
  * failure this guards against is unbounded, not slow.
  */
 const EMBED_TIMEOUT_MS = 30_000;
+
+function requestSignal(callerSignal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(EMBED_TIMEOUT_MS);
+  return callerSignal === undefined ? timeout : AbortSignal.any([callerSignal, timeout]);
+}
 
 export class EmbedderUnavailable extends Error {
   constructor(
@@ -72,14 +83,17 @@ export class OllamaEmbedder implements Embedder {
   readonly dimensions: number;
   private readonly baseUrl: string;
 
-  async embed(texts: string[]): Promise<Float32Array[]> {
-    const out = await this.requestEmbeddings(texts);
+  async embed(texts: string[], budget?: EmbeddingBudget): Promise<Float32Array[]> {
+    const out = await this.requestEmbeddings(texts, budget);
     for (const vector of out) {
       // Dimension mismatch is worth failing on: a table built for 1024 floats
       // silently accepting 768 is the kind of wrong that shows up as bad recall
       // months later, never as an error.
       if (vector.length !== this.dimensions) {
-        throw new EmbedderUnavailable(this.id, `dimensione ${vector.length}, attesa ${this.dimensions}`);
+        throw new EmbedderUnavailable(
+          this.id,
+          `dimensione ${vector.length}, attesa ${this.dimensions}`,
+        );
       }
     }
     return out;
@@ -93,18 +107,23 @@ export class OllamaEmbedder implements Embedder {
     return vector.length;
   }
 
-  private async requestEmbeddings(texts: string[]): Promise<Float32Array[]> {
+  private async requestEmbeddings(
+    texts: string[],
+    budget?: EmbeddingBudget,
+  ): Promise<Float32Array[]> {
     const out: Float32Array[] = [];
     for (const text of texts) {
+      budget?.checkDeadline();
       let response: Response;
       try {
         response = await fetch(`${this.baseUrl}/api/embeddings`, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ model: this.model, prompt: text }),
-          signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
+          signal: requestSignal(budget?.signal),
         });
       } catch (error) {
+        budget?.checkDeadline();
         // `causaDiRete` e non `.message`, e la ragione e' misurata: quando
         // ollama non gira, `fetch` alza `TypeError` con `message = "fetch
         // failed"` e mette la causa vera solo in `cause.code`
@@ -146,12 +165,15 @@ export class OpenAICompatEmbedder implements Embedder {
     this.id = `openai-compat:${model}`;
   }
 
-  async embed(texts: string[]): Promise<Float32Array[]> {
-    const vectors = await this.requestEmbeddings(texts, true);
+  async embed(texts: string[], budget?: EmbeddingBudget): Promise<Float32Array[]> {
+    const vectors = await this.requestEmbeddings(texts, true, budget);
     for (const vector of vectors) {
       // Runtime vectors pin the configured dimension so they agree with vec0.
       if (vector.length !== this.dimensions) {
-        throw new EmbedderUnavailable(this.id, `dimensione ${vector.length}, attesa ${this.dimensions}`);
+        throw new EmbedderUnavailable(
+          this.id,
+          `dimensione ${vector.length}, attesa ${this.dimensions}`,
+        );
       }
     }
     return vectors;
@@ -165,10 +187,18 @@ export class OpenAICompatEmbedder implements Embedder {
     return vector.length;
   }
 
-  private async requestEmbeddings(texts: string[], includeDimensions: boolean): Promise<Float32Array[]> {
+  private async requestEmbeddings(
+    texts: string[],
+    includeDimensions: boolean,
+    budget?: EmbeddingBudget,
+  ): Promise<Float32Array[]> {
+    budget?.checkDeadline();
     let response: Response;
     try {
-      const body: { model: string; input: string[]; dimensions?: number } = { model: this.model, input: texts };
+      const body: { model: string; input: string[]; dimensions?: number } = {
+        model: this.model,
+        input: texts,
+      };
       if (includeDimensions) body.dimensions = this.dimensions;
       response = await fetch(`${this.baseUrl}/embeddings`, {
         method: 'POST',
@@ -177,9 +207,10 @@ export class OpenAICompatEmbedder implements Embedder {
         // length the endpoint returns by default. Normal embedding calls still
         // send the configured dimension explicitly.
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(EMBED_TIMEOUT_MS),
+        signal: requestSignal(budget?.signal),
       });
     } catch (error) {
+      budget?.checkDeadline();
       // Stessa scelta e stesse ragioni di `OllamaEmbedder`, e qui la seconda
       // meta' pesa di piu': questo e' il caso in cui `baseUrl` punta davvero
       // fuori dalla macchina.
@@ -268,16 +299,19 @@ export class FallbackEmbedder implements Embedder {
     return this.scambiato;
   }
 
-  async embed(texts: string[]): Promise<Float32Array[]> {
-    if (this.scambiato) return this.secondario.embed(texts);
+  async embed(texts: string[], budget?: EmbeddingBudget): Promise<Float32Array[]> {
+    budget?.checkDeadline();
+    if (this.scambiato) return this.secondario.embed(texts, budget);
     try {
-      return await this.primario.embed(texts);
+      return await this.primario.embed(texts, budget);
     } catch (error) {
+      // A search's deadline says nothing about the primary endpoint's health.
+      budget?.checkDeadline();
       if (!(error instanceof EmbedderUnavailable)) throw error;
       this.scambiato = true;
       this.attivo = this.secondario;
       this.onFallback?.(error);
-      return this.secondario.embed(texts);
+      return this.secondario.embed(texts, budget);
     }
   }
 
@@ -340,7 +374,9 @@ function unEmbedder(
       scelta?.baseUrl ?? undefined,
     );
   }
-  const mancanti = (['model', 'dimensions', 'apiKeyRef'] as const).filter((k) => scelta[k] === undefined);
+  const mancanti = (['model', 'dimensions', 'apiKeyRef'] as const).filter(
+    (k) => scelta[k] === undefined,
+  );
   if (mancanti.length > 0) {
     throw new Error(
       `embedder openai-compat: mancano ${mancanti.join(', ')} in config.json. ` +

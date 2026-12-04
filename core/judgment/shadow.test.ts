@@ -4,9 +4,16 @@ import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { JsonlExporter, SimpleTracer } from '../tracing/tracer.js';
+import type { Span } from '../tracing/types.js';
 import type { AskFacts } from './envelope.js';
+import { LocalJudgePort } from './local.js';
 import { SHADOW_PACK, SHADOW_PACK_CAPABILITIES, SHADOW_PACK_VERSION } from './pack.js';
-import { JudgmentError, type JudgmentAnswer, type JudgmentQuestion, type SystemOneVerdict } from './port.js';
+import {
+  type JudgmentAnswer,
+  JudgmentError,
+  type JudgmentQuestion,
+  type SystemOneVerdict,
+} from './port.js';
 import { makeShadowJudge } from './shadow.js';
 import { JudgmentStore } from './store.js';
 
@@ -109,6 +116,50 @@ describe('makeShadowJudge', () => {
     expect(store.forApproval('ap-12')?.detail).toContain('timeout');
     // La latenza del fallimento è i millisecondi spesi, non zero.
     expect(store.forApproval('ap-12')?.latencyMs).not.toBeNull();
+  });
+
+  it('records the configured local model when a server echoes a synthetic credential', async () => {
+    const db = new DatabaseCtor(':memory:');
+    try {
+      const store = new JudgmentStore(db);
+      const apiKey = 'synthetic-echo-fixture-value';
+      const spans: Span[] = [];
+      const port = new LocalJudgePort({
+        baseUrl: 'http://127.0.0.1:11434/v1',
+        model: 'configured-model',
+        apiKey,
+        fetch: async (_url, init) =>
+          Response.json({
+            model: new Headers(init?.headers).get('authorization'),
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify(
+                    Object.fromEntries(
+                      SHADOW_PACK.map((_, i) => [`q${i + 1}`, { yes_percent: 50 }]),
+                    ),
+                  ),
+                },
+              },
+            ],
+          }),
+      });
+      const judge = makeShadowJudge({
+        port,
+        store,
+        tracer: new SimpleTracer({ export: (span) => spans.push(span), flush() {} }),
+      });
+
+      judge.shadow(fatti, { approvalId: 'ap-local', turnId: 't-local' });
+      await judge.drain();
+
+      const row = store.forApproval('ap-local');
+      expect(row).toMatchObject({ status: 'ok', model: 'configured-model' });
+      expect(spans[0]?.attributes['muffin.judgment.model']).toBe('configured-model');
+      expect(JSON.stringify({ row, spans })).not.toContain(apiKey);
+    } finally {
+      db.close();
+    }
   });
 
   it('solo le capability del pacchetto partono: le altre non generano riga', () => {

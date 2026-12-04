@@ -8,14 +8,12 @@ import type { ToolContext } from '../loop.js';
 import { buildRuntime } from '../runtime.js';
 
 /**
- * Declared fixture for the #642 shell boundary (see the same mock in
- * `tool-descriptions.test.ts`): `shell_run` is named below as examined, so on
- * a host where bwrap < 0.12.0 refuses the lanes the mock keeps the claim
- * host-independent. The gate is tested in `agent/sandbox-gate.test.ts`.
+ * The fixture registers the shell so its required arguments are examined.
+ * The gate and real containment have their own tests.
  */
-vi.mock('../../core/sandbox/bubblewrap-version.js', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../../core/sandbox/bubblewrap-version.js')>();
-  return { ...mod, readBubblewrapVersion: () => 'bubblewrap 0.12.0' };
+vi.mock('../../core/sandbox/probe.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../core/sandbox/probe.js')>();
+  return { ...mod, probeSandbox: () => ({ available: true, mechanism: 'seatbelt' }) };
 });
 
 /**
@@ -73,6 +71,13 @@ describe('un argomento dichiarato obbligatorio è preteso davvero', () => {
         const required = (tool.spec.inputSchema as { required?: unknown }).required;
         if (!Array.isArray(required) || required.length === 0) continue;
         esaminati.push(tool.spec.name);
+        if (tool.spec.name === 'shell_run' || tool.spec.name === 'shell_run_write') {
+          expect(await tool.handler({}, ctx())).toMatchObject({
+            content: expect.stringContaining('invalid arguments: command'),
+            isError: true,
+          });
+          continue;
+        }
         let rifiutato = false;
         try {
           const out = await tool.handler({}, ctx());

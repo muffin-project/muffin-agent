@@ -176,8 +176,17 @@ export class DiscordApi {
     return this.call('GET', '/gateway/bot');
   }
 
-  sendMessage(channelId: string, content: string): Promise<DiscordMessage> {
-    return this.call('POST', `/channels/${channelId}/messages`, { content });
+  sendMessage(
+    channelId: string,
+    content: string,
+    options?: { singleAttempt: true },
+  ): Promise<DiscordMessage> {
+    return this.call(
+      'POST',
+      `/channels/${channelId}/messages`,
+      { content },
+      options?.singleAttempt ? 1 : 0,
+    );
   }
 
   /**
@@ -203,7 +212,10 @@ export class DiscordApi {
     const body = new FormData();
     body.append(
       'payload_json',
-      JSON.stringify({ ...(options.content ? { content: options.content } : {}), attachments: [{ id: 0, filename }] }),
+      JSON.stringify({
+        ...(options.content ? { content: options.content } : {}),
+        attachments: [{ id: 0, filename }],
+      }),
     );
     body.append('files[0]', new Blob([bytes]), filename);
 
@@ -219,8 +231,15 @@ export class DiscordApi {
       throw new DiscordError(0, error instanceof Error ? error.message : String(error));
     }
     if (!response.ok) {
-      const errBody = (await response.json().catch(() => ({}))) as { message?: string; retry_after?: number };
-      throw new DiscordError(response.status, errBody.message ?? response.statusText, errBody.retry_after);
+      const errBody = (await response.json().catch(() => ({}))) as {
+        message?: string;
+        retry_after?: number;
+      };
+      throw new DiscordError(
+        response.status,
+        errBody.message ?? response.statusText,
+        errBody.retry_after,
+      );
     }
     return (await response.json()) as DiscordMessage;
   }
@@ -265,7 +284,9 @@ export class DiscordApi {
     // Checked against what actually arrived, not only against what the payload
     // declared: the declared size is a number in a message a stranger sent.
     if (buffer.byteLength > maxBytes) {
-      throw new Error(`${(buffer.byteLength / 1e6).toFixed(1)}MB, oltre il limite di ${maxBytes / 1e6}MB`);
+      throw new Error(
+        `${(buffer.byteLength / 1e6).toFixed(1)}MB, oltre il limite di ${maxBytes / 1e6}MB`,
+      );
     }
     return buffer;
   }

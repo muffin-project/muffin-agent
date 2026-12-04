@@ -14,7 +14,7 @@ function requiredTurnId(input: TurnInput): string {
 }
 
 describe('Muffin Event Intelligence host conformance', () => {
-  it('passes the public EI v1.0 management host contract through Muffin tools', async () => {
+  it('passes the public EI 1.1.0 management host contract through Muffin tools', async () => {
     const adapter = {
       name: 'muffin-agent',
 

@@ -128,6 +128,7 @@ describe('una casa nata prima di un default lo riceve lo stesso', () => {
     );
     expect(riga?.level).toBe('warn');
     expect(riga?.remedy ?? '').toContain('muffin adopt');
+    expect(riga?.remedy).toContain('`muffin migrate --apply`');
   });
 });
 
@@ -150,6 +151,9 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
     sh('git', ['init', '-q', '-b', 'main'], seed);
     sh('git', ['config', 'user.email', 't@t'], seed);
     sh('git', ['config', 'user.name', 't'], seed);
+    mkdirSync(join(seed, 'cli'));
+    writeFileSync(join(seed, 'cli', 'main.ts'), '// fixture\n');
+    writeFileSync(join(seed, 'package.json'), '{"name":"muffin-agent"}\n');
     writeFileSync(join(seed, 'version.txt'), 'v1\n');
     sh('git', ['add', '.'], seed);
     sh('git', ['commit', '-qm', 'v1'], seed);
@@ -176,10 +180,15 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
     mkdirSync(home, { recursive: true });
 
     const result = runUpdate({
-      moduleDir: installed,
+      moduleDir: join(installed, 'cli'),
       home,
       bindirs: [bindir],
-      npmCi: () => ({ status: 0, stdout: '', stderr: '' }),
+      npmCi: (releaseDir) => {
+        const entry = join(releaseDir, 'dist', 'cli', 'main.js');
+        mkdirSync(dirname(entry), { recursive: true });
+        writeFileSync(entry, '// v2 fixture\n');
+        return { status: 0, stdout: '', stderr: '' };
+      },
       smokeTest: () => ({ status: 0, stdout: '', stderr: '' }),
       readNewSchemaVersion: () => 1,
     });

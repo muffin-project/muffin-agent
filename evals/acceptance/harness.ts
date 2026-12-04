@@ -1,10 +1,10 @@
-import DatabaseCtor from 'better-sqlite3';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { startFakeProvider, type FakeProvider, type FakeProviderOptions } from './provider.js';
+import DatabaseCtor from 'better-sqlite3';
+import { type FakeProvider, type FakeProviderOptions, startFakeProvider } from './provider.js';
 
 /**
  * The installation an owner would have, driven the way an owner drives it.
@@ -30,6 +30,7 @@ import { startFakeProvider, type FakeProvider, type FakeProviderOptions } from '
 
 const REPO = resolve(fileURLToPath(import.meta.url), '..', '..', '..');
 const CLI = join(REPO, 'cli', 'main.ts');
+const COMPILED_CLI = join(REPO, 'dist', 'cli', 'main.js');
 /**
  * Resolved, not spelled `tsx`.
  *
@@ -85,7 +86,7 @@ function spawnAsync(
   stdin: string,
 ): Promise<Run> {
   return new Promise((resolvePromise) => {
-    const child = spawn('node', ['--import', TSX, CLI, ...args], {
+    const child = spawn('node', args, {
       env: { ...process.env, ...env },
       cwd,
       timeout: 120_000,
@@ -98,7 +99,11 @@ function spawnAsync(
     // nothing", the least debuggable failure a scenario can produce. Say what
     // actually happened instead. Guarded against a double resolve: Node does
     // not guarantee 'error' and 'close' are mutually exclusive.
-    const finish = (code: number | null, signal: NodeJS.Signals | null, spawnError?: Error): void => {
+    const finish = (
+      code: number | null,
+      signal: NodeJS.Signals | null,
+      spawnError?: Error,
+    ): void => {
       if (settled) return;
       settled = true;
       const suffix =
@@ -147,7 +152,10 @@ export type Install = {
    * killed mid-turn leaves a row that is enough on its own. There is no way to
    * assert that against a process this harness insists on waiting for.
    */
-  spawnRaw(args: string[]): { kill: () => void; exited: Promise<number | null> };
+  spawnRaw(args: string[]): {
+    kill: (signal?: NodeJS.Signals) => void;
+    exited: Promise<number | null>;
+  };
   /**
    * Same as `muffin()`, against a *different* `MUFFIN_HOME` — every other
    * isolation (`XDG_CONFIG_HOME`, the scratch workspace) stays this install's
@@ -174,6 +182,8 @@ type Gateway = {
 };
 
 export type InstallOptions = FakeProviderOptions & {
+  /** Use the output of npm run build for every CLI and gateway process. */
+  compiled?: boolean;
   /** Extra environment for every child — used by scenarios that need a clock or a flag. */
   env?: Record<string, string>;
 };
@@ -186,6 +196,10 @@ export type InstallOptions = FakeProviderOptions & {
  * whole suite red instead of one line of it.
  */
 export async function install(options: InstallOptions): Promise<Install> {
+  if (options.compiled && !existsSync(COMPILED_CLI)) {
+    throw new Error('compiled CLI missing: run npm run build before acceptance');
+  }
+  const cli = options.compiled ? [COMPILED_CLI] : ['--import', TSX, CLI];
   const root = mkdtempSync(join(tmpdir(), 'muffin-accept-'));
   // `.muffin`, not `home`: la home reale di un owner è `~/.muffin`, quindi ogni
   // percorso assoluto sotto di essa contiene un segmento che inizia con un
@@ -200,6 +214,7 @@ export async function install(options: InstallOptions): Promise<Install> {
   const provider = await startFakeProvider(options);
 
   const env: Record<string, string> = {
+    ...(options.compiled ? { HOME: root } : {}),
     MUFFIN_HOME: home,
     XDG_CONFIG_HOME: xdg,
     NO_COLOR: '1',
@@ -211,15 +226,13 @@ export async function install(options: InstallOptions): Promise<Install> {
     ...(options.env ?? {}),
   };
 
-  const run = (args: string[], stdin = ''): Promise<Run> => spawnAsync(args, env, workspace, stdin);
+  const run = (args: string[], stdin = ''): Promise<Run> =>
+    spawnAsync([...cli, ...args], env, workspace, stdin);
 
-  const init = await run([
-    'init',
-    '--provider',
-    'openai-compat',
-    '--base-url',
-    provider.baseUrl,
-  ], 'sk-acceptance-fake-key');
+  const init = await run(
+    ['init', '--provider', 'openai-compat', '--base-url', provider.baseUrl],
+    'sk-acceptance-fake-key',
+  );
   if (init.code !== 0) {
     await provider.close();
     throw new Error(`muffin init è uscito con ${init.code}:\n${init.err}`);
@@ -234,7 +247,7 @@ export async function install(options: InstallOptions): Promise<Install> {
     provider,
     muffin: run,
     muffinAt: (homeOverride, args, stdin = '') =>
-      spawnAsync(args, { ...env, MUFFIN_HOME: homeOverride }, workspace, stdin),
+      spawnAsync([...cli, ...args], { ...env, MUFFIN_HOME: homeOverride }, workspace, stdin),
     db: (read) => {
       const db = new DatabaseCtor(join(home, 'muffin.db'), { readonly: true });
       try {
@@ -244,7 +257,7 @@ export async function install(options: InstallOptions): Promise<Install> {
       }
     },
     spawnRaw: (args) => {
-      const child = spawn('node', ['--import', TSX, CLI, ...args], {
+      const child = spawn('node', [...cli, ...args], {
         env: { ...process.env, ...env },
         cwd: workspace,
         // Inherited output would interleave with vitest's own; a scenario that
@@ -253,14 +266,16 @@ export async function install(options: InstallOptions): Promise<Install> {
       });
       children.push({ kill: () => child.kill('SIGKILL') });
       return {
-        kill: () => child.kill('SIGKILL'),
+        kill: (signal = 'SIGKILL') => child.kill(signal),
         // Attached now, not on demand: a child that dies before the caller
         // awaits would otherwise resolve nothing and hang the scenario.
-        exited: new Promise<number | null>((resolveExit) => child.on('exit', (code) => resolveExit(code))),
+        exited: new Promise<number | null>((resolveExit) =>
+          child.on('exit', (code) => resolveExit(code)),
+        ),
       };
     },
     gateway: async () => {
-      const child = spawn('node', ['--import', TSX, CLI, 'gateway', 'run'], {
+      const child = spawn('node', [...cli, 'gateway', 'run'], {
         env: { ...process.env, ...env },
         cwd: workspace,
       });
@@ -285,7 +300,11 @@ export async function install(options: InstallOptions): Promise<Install> {
               resolvePromise(match[0]);
             } else if (Date.now() - started > timeoutMs) {
               clearInterval(poll);
-              reject(new Error(`il gateway non ha mai scritto ${pattern}\n--- stderr ---\n${err}\n--- stdout ---\n${out}`));
+              reject(
+                new Error(
+                  `il gateway non ha mai scritto ${pattern}\n--- stderr ---\n${err}\n--- stdout ---\n${out}`,
+                ),
+              );
             }
           }, 100);
         });
@@ -317,7 +336,11 @@ export async function install(options: InstallOptions): Promise<Install> {
  * A fixed sleep is either flaky or slow, and both cost the same in a suite that
  * runs on every PR.
  */
-export async function until(check: () => boolean, timeoutMs = 15_000, everyMs = 200): Promise<void> {
+export async function until(
+  check: () => boolean,
+  timeoutMs = 15_000,
+  everyMs = 200,
+): Promise<void> {
   const started = Date.now();
   for (;;) {
     if (check()) return;

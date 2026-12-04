@@ -2,6 +2,7 @@ import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
 import { describeSettableKnobs, formatSetOutcome, setConfigKnob } from '../core/config/settings.js';
 import { isThinkingEffort, THINKING_EFFORTS, type Thinking } from '../core/config/thinking.js';
 import type { DelegationMode, LevaDelega } from '../core/runtime/delega.js';
+import { annulla, ultimoDisfacibile } from '../core/undo/annulla.js';
 import { CONSERVATIVE, loadEffectiveProfiles, selectSourcedProfile } from './profiles/profile.js';
 
 /**
@@ -76,6 +77,12 @@ export type ContestoComandi = {
   onConfig?: (next: Config) => void;
   profilo: { name: string; thinking: Thinking };
   onThinking?: (t: Thinking) => void;
+  /**
+   * `/stato`: cosa sta facendo Muffin adesso (ADR-0118). Iniettato, come `model`:
+   * chi ha il database in mano lo costruisce (`core/activity`), qui arriva solo
+   * il testo. Assente dove non c'è un database da leggere.
+   */
+  attivita?: (() => string) | undefined;
   budget: {
     status: () => { monthUsd: number; monthlyCapUsd: number; exhausted: boolean };
     tenantTodayUsd: (t: string) => number;
@@ -116,6 +123,12 @@ export const COMANDI: readonly { nome: string; aiuto: string; soloTerminale?: bo
   },
   { nome: 'config', aiuto: 'set <chiave> <valore> — solo le poche manopole scrivibili da qui' },
   { nome: 'debug', aiuto: 'giri, token e millisecondi: on | off (da solo, inverte)' },
+  {
+    nome: 'annulla',
+    aiuto:
+      "disfa l'ultimo turno che ha cambiato file: da solo mostra cosa tornerebbe, `/annulla conferma` lo fa",
+  },
+  { nome: 'stato', aiuto: 'cosa sta facendo Muffin adesso: turni, attese, job e conferme aperte' },
   { nome: 'stop', aiuto: 'interrompe il turno in corso; quelli in coda restano' },
   { nome: 'steer', aiuto: '<testo> — corregge il turno in corso, al prossimo passo' },
   { nome: 'pause', aiuto: 'ferma job e turni in coda finché non riprendi' },
@@ -161,6 +174,30 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
 
     case 'session':
       return { testo: ctx.sessionId };
+
+    // Disfare l'ultimo turno che ha cambiato file (S2): dal journal per-file e
+    // dal git ombra del workspace, comandi di shell compresi. Senza `conferma`
+    // mostra cosa tornerebbe e non tocca niente; con `conferma <turno>` agisce
+    // su quel turno (l'anteprima lo nomina), così un turno nuovo arrivato fra
+    // l'anteprima e la conferma non viene disfatto al posto dell'altro.
+    case 'annulla': {
+      const [verbo, quale] = arg.split(/\s+/).filter((p) => p !== '');
+      const turnId = quale ?? ultimoDisfacibile(ctx.home)?.turnId;
+      if (turnId === undefined) return { testo: 'niente da disfare.' };
+      if (verbo !== undefined && verbo !== 'conferma')
+        return { testo: '/annulla — mostra cosa tornerebbe; /annulla conferma — lo fa.' };
+      const esito = await annulla(ctx.home, { turnId, yes: verbo === 'conferma' });
+      const testo = esito.lines
+        .map((l) => l.text)
+        .join('')
+        .trim();
+      return {
+        testo:
+          verbo === 'conferma'
+            ? testo
+            : `${testo.replace('aggiungi --yes per procedere.', `per farlo: /annulla conferma ${turnId}`)}`,
+      };
+    }
 
     // Le quattro leve di ADR-0054. Ognuna dice cosa ha fatto davvero: un
     // «fermato» su niente sarebbe la stessa bugia di un «inviato» non arrivato.
@@ -270,6 +307,9 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
             : ''),
       };
     }
+
+    case 'stato':
+      return { testo: ctx.attivita?.() ?? 'qui non so leggere cosa sta succedendo.' };
 
     case 'spend': {
       const s = ctx.budget.status();

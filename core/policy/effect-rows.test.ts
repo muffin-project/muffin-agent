@@ -2,11 +2,14 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { calendarAgendaCapability } from '../../agent/tools/calendar-agenda.js';
 import { capabilityDiscoveryCapability } from '../../agent/tools/capability-search.js';
 import { sendFileCapability } from '../../agent/tools/deliver.js';
 import { documentCapability } from '../../agent/tools/document.js';
 import { effectsCapability } from '../../agent/tools/effects.js';
 import { fsCapabilities } from '../../agent/tools/fs.js';
+import { githubReadCapability } from '../../agent/tools/github-read.js';
+import { gmailMetadataCapability } from '../../agent/tools/gmail-metadata.js';
 import { httpCapability } from '../../agent/tools/http.js';
 import { inspectCapability } from '../../agent/tools/inspect.js';
 import { mcpCapabilityFor } from '../../agent/tools/mcp.js';
@@ -66,6 +69,9 @@ const ALL: readonly CapabilityDecl[] = [
   sendFileCapability,
   capabilityDiscoveryCapability,
   httpCapability,
+  githubReadCapability,
+  calendarAgendaCapability,
+  gmailMetadataCapability,
   searchCapability,
   memoryCapability,
   memoryForgetCapability,
@@ -80,7 +86,11 @@ const ALL: readonly CapabilityDecl[] = [
   waitCapability,
   scheduleCapability,
   vaultWriteCapability,
-  mcpCapabilityFor('esempio', { name: 'scrivi', description: 'd', inputSchema: { type: 'object' } }),
+  mcpCapabilityFor('esempio', {
+    name: 'scrivi',
+    description: 'd',
+    inputSchema: { type: 'object' },
+  }),
   // Il gemello read-only (ADR-0074 punto 5): stessa riga `external`, altro
   // `reversible` — l'oracolo sopra lo vuole `allow` sotto il soffitto, e così
   // la cella della riga resta provata in entrambe le direzioni.
@@ -313,11 +323,14 @@ describe('la matrice normativa è eseguibile', () => {
     // aggiunta a `ALL` sopra, e allora questo elenco torna a coincidere.
     expect(esportate.sort()).toEqual(
       [
+        'calendar-agenda.ts:calendarAgendaCapability',
         'capability-search.ts:capabilityDiscoveryCapability',
         'deliver.ts:sendFileCapability',
         'document.ts:documentCapability',
         'effects.ts:effectsCapability',
         'fs.ts:fsCapabilities',
+        'github-read.ts:githubReadCapability',
+        'gmail-metadata.ts:gmailMetadataCapability',
         'http.ts:httpCapability',
         'inspect.ts:inspectCapability',
         'mcp.ts:mcpCapabilityFor',

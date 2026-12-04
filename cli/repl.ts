@@ -10,9 +10,11 @@ import {
 import { makeCommitmentLane } from '../agent/commitment-run.js';
 import type { ApprovalRequest } from '../agent/loop.js';
 import { runTurn, type TurnDelta, type TurnEvent, type TurnResult } from '../agent/loop.js';
-import { attachMcp, buildRuntime, type Runtime } from '../agent/runtime.js';
+import { buildRuntime, type Runtime, readMcpStartup } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import { toolLine, toolPhrase } from '../agent/tool-phrase.js';
+import { collectActivity, footerCounter, formatActivity } from '../core/activity/snapshot.js';
+import { allowLabelFor, renderApprovalCardPlain, resolutionLine } from '../core/approvals/card.js';
 import { costUsd } from '../core/budget/pricing.js';
 import { paths } from '../core/config/config.js';
 import { mintExecutionId, runViaGateway, UnknownOutcomeError } from '../core/gateway/forward.js';
@@ -241,6 +243,10 @@ export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): stri
         return `· ${event.name} ${event.isError ? 'fallito' : 'fatto'} (${event.ms}ms)`;
       case 'ask':
         return `· ${event.name} in attesa di approvazione`;
+      case 'interim':
+        // Already on stdout via onDelta (preamble) or a prior write
+        // (work_message is Telegram-only). Never print a technical log line.
+        return null;
       default:
         return assertNever(event);
     }
@@ -281,6 +287,8 @@ export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): stri
     // riga dice soltanto perché il lavoro si è fermato lì.
     case 'ask':
       return `  ⏸ ${toolPhrase(event.name)}: aspetto la tua approvazione`;
+    case 'interim':
+      return null;
     default:
       return assertNever(event);
   }
@@ -608,16 +616,19 @@ export async function runRepl(
   let mcpAttached = false;
   let mcpLines: string[] = [];
   let exposureLines: string[] = [];
+  let startupRefused = false;
   const ensureMcp = async (): Promise<void> => {
     if (mcpAttached) return;
     mcpAttached = true;
-    try {
-      mcpLines = await attachMcp(runtime, home);
-    } catch (error) {
-      mcpLines = [`mcp: ${error instanceof Error ? error.message : String(error)}`];
+    const mcpStartup = await readMcpStartup(runtime, home);
+    if (!mcpStartup.ok) {
+      startupRefused = true;
+      process.stderr.write(`${mcpStartup.refusal.message}\n`);
+      return;
     }
+    mcpLines = mcpStartup.lines;
     // Same reason as `cli/gateway.ts`: `runtime.bootLines` was rendered inside
-    // `buildRuntime`, before `attachSendFile`/`attachMcp` above registered
+    // `buildRuntime`, before `attachSendFile`/`readMcpStartup` above registered
     // anything — `send_file` (DAY-1 B14) could never appear in a cut announced
     // from that frozen array. Redo the cut against what actually exists now.
     exposureLines = runtime.recomputeExposure();
@@ -625,6 +636,11 @@ export async function runRepl(
   };
   if (gateway === null) await ensureMcp();
   else exposureLines = runtime.recomputeExposure();
+  if (startupRefused) {
+    await surfaces.stop(0);
+    runtime.close();
+    return 1;
+  }
 
   // Only when there is something to decide — see `reviewBootLine`.
   const review = reviewBootLine(runtime.db, CONSOLIDATION_TENANT);
@@ -763,39 +779,26 @@ export async function runRepl(
    * due domande diverse.
    */
   const chiediApprovazione = async (request: ApprovalRequest): Promise<'allow' | 'deny'> => {
-    // Il testo del kernel, non una parafrasi, ed è la riga che ADR-0074 punto 2
-    // chiede: *«l'ASK dice cosa non si può annullare»*, non «serve la tua
-    // approvazione per sys.shell». Fino a qui il terminale stampava solo il
-    // nome della capability e buttava via `request.prompt` — cioè proprio la
-    // metà che dice perché la domanda esiste. Telegram lo mostrava già
-    // (`cli/surface.ts`, `approvatoreTelegram`): era il terminale l'unica
-    // superficie che chiedeva senza dire di cosa.
-    status.line(`  ⏸ ${request.prompt}`);
-    // The model's own account first, the exact bytes after: one reads the
-    // sentence to know whether to look, and the command to decide. Never
-    // the sentence alone — a paraphrase is where a request sounds smaller.
-    if (request.description) status.line(`     cosa fa: ${request.description}`);
-    if (request.resource) status.line(`     su: ${request.resource}`);
-    // Taint 0 is the quiet default; anything above it means untrusted content
-    // already steered this turn, and that changes the answer more often than
-    // the capability name does.
-    if (request.taint > 0) {
-      const label = ['', 'contatto noto', 'gruppo/sconosciuto', 'contenuto esterno (web o tool)'][
-        request.taint
-      ];
-      status.line(`     contesto: turno a taint ${request.taint}${label ? ` — ${label}` : ''}`);
+    // Stessa card di Telegram, dal formatore condiviso: cosa, perché (quando
+    // c'è una ragione vera) e l'oggetto intero. Il gergo del kernel non finisce
+    // sul terminale. ADR-0074 punto 2 resta: l'ASK dice se il comando non si
+    // può annullare, non «approvi sys.shell?».
+    const card = renderApprovalCardPlain(request);
+    for (const [i, line] of card
+      .split('\n')
+      .filter((riga) => riga !== '')
+      .entries()) {
+      status.line(i === 0 ? `  ⏸ ${line.replace(/^⚠\s*/, '')}` : `     ${line}`);
     }
     // B11: la stessa riga di prompt, ma su stderr (`TextzoneDeps.promptOutput`)
     // — mai su stdout, che qui porterebbe solo i byte della risposta del turno.
-    const risposta = await textzone.readLine(`approvi "${request.capability}"? [s/N] `);
+    const risposta = await textzone.readLine(`${allowLabelFor(request.capability)}? [s/N] `);
     // Ctrl+C qui è un no, non un'attesa. Prima non lo era: il gestore SIGINT
     // annullava il turno e questa domanda restava appesa, quindi il terminale
     // continuava a chiedere l'approvazione di una cosa già annullata.
     const answer = risposta.tipo === 'testo' ? risposta.testo.trim().toLowerCase() : '';
     const allowed = answer === 's' || answer === 'si' || answer === 'sì' || answer === 'y';
-    status.line(
-      `  ${allowed ? '✓' : '✗'} ${request.capability}: ${allowed ? 'consentito' : 'rifiutato'}`,
-    );
+    status.line(`  ${allowed ? '✓' : '✗'} ${resolutionLine(request.capability, allowed)}`);
     return allowed ? 'allow' : 'deny';
   };
   runtime.approvers.set('cli', chiediApprovazione);
@@ -889,7 +892,7 @@ export async function runRepl(
   // brought up is a destination; anything else comes back `{ delivered: false }`
   // with the list of what is connected, which is the sentence that tells the
   // owner whether the fix is `muffin surface enable` or a network problem.
-  const deliver: Deliver = surfaces.registry.deliver;
+  const deliver: Deliver = surfaces.deliverToChannel;
   /**
    * Two schedulers must never run (ADR-0035).
    *
@@ -1022,7 +1025,18 @@ export async function runRepl(
         prompt: promptText,
         // Sul bordo: modello e sessione, cioè le due cose che l'intestazione
         // dice all'avvio e che dopo venti messaggi non sono più sullo schermo.
-        etichetta: style.dim(`${runtime.config.models.main} · ${session.id}`),
+        // ADR-0118 U4: più, se c'è altro in corso (un turno del gateway, un job,
+        // una conferma che aspetta) — è il «sta lavorando in background?» che
+        // l'owner non deve andare a chiedere con /stato.
+        etichetta: style.dim(
+          [
+            runtime.config.models.main,
+            session.id,
+            footerCounter(collectActivity(runtime.db, new Date())),
+          ]
+            .filter((parte) => parte !== '')
+            .join(' · '),
+        ),
         suggerimenti: 'invio spedisce · shift+invio va a capo · tab completa · /help',
         smorza: style.dim,
       });
@@ -1056,6 +1070,16 @@ export async function runRepl(
             runtime.deps.profile.thinking = t;
           },
           budget: runtime.budget,
+          attivita: () => {
+            const adesso = new Date();
+            return formatActivity(
+              collectActivity(runtime.db, adesso, 'host', {
+                sessionId: session.id,
+                owner: { kind: 'owner', connector: 'cli', externalId: 'local' },
+              }),
+              adesso,
+            );
+          },
           sessionId: session.id,
           verbosity,
           puoiUscire: true,
@@ -1199,6 +1223,10 @@ export async function runRepl(
             `\nesecuzione: owner locale esplicito (hatch MUFFIN_EXEC_LOCAL=1, solo test) — in produzione i turni girano sul gateway\n`,
           );
           await ensureMcp();
+          if (startupRefused) {
+            status.clear();
+            continue;
+          }
           if (!(await waitForForegroundModelLane(modelLane, controller.signal, status))) {
             status.line('attesa della corsia del modello annullata');
             continue;

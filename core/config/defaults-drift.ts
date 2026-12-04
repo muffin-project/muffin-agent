@@ -1,13 +1,15 @@
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, readdirSync, readFileSync, renameSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { acquireSqliteMutexSync } from '../lock/sqlite-mutex.js';
+import { publishStagedOwnerFile } from '../rot/staged-write.js';
 import { sha256 } from '../rot/verify.js';
 import { paths } from './config.js';
-import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
+import { ensurePrivateDir, isSelfOwned } from './private-fs.js';
 
 /**
- * Drift between what `muffin init` copied into `~/.muffin` and what HEAD
- * ships in `defaults/` — the gap `muffin update` never closes on purpose
+ * Drift between what `muffin init` copied into `~/.muffin` and what the current
+ * build ships in `defaults/` — the gap `muffin update` never closes on purpose
  * (`agent/context/assemble.ts`: `defaults/` exists to be edited by the
  * owner). See docs/evidence/deriva-defaults-2026-08-26.md, the
  * reperto that measured this on the owner's own machine: `persona.md`,
@@ -46,7 +48,21 @@ import { ensurePrivateDir, tightenPrivateFile } from './private-fs.js';
  *     declared, never in silence).
  */
 
-type RegistryEntry = { path: string; sha256: string };
+type RegistryEntry = {
+  path: string;
+  /** The shipped bytes, as copied. */
+  sha256: string;
+  /**
+   * The bytes right after `init` itself personalised the copy (today: the
+   * owner's timezone in `rot/budgets.json`). Set only by `recordSeeded`.
+   * `sha256` stays the shipped hash on purpose — so the file is never
+   * offered as an adoptable `cp`, which would reset the timezone to UTC —
+   * while this one lets `doctor` say *who* changed it: `init`, not the owner.
+   */
+  seededSha256?: string;
+  /** What `init` wrote, in a few words, for that sentence. */
+  seededBy?: string;
+};
 
 export type DefaultsRegistry = {
   schemaVersion: 1;
@@ -56,6 +72,84 @@ export type DefaultsRegistry = {
 };
 
 const REGISTRY_SCHEMA_VERSION = 1;
+
+export type DefaultCopyIntent = { path: string; previous: string | null; proposed: string };
+
+type CopiedDefault = { path: string; content: Buffer };
+type DefaultsRegistryWriter = {
+  recordCopied(entries: CopiedDefault[]): void;
+  recordSeeded(path: string, content: Buffer, by: string): void;
+  beginCopy(intent: DefaultCopyIntent): void;
+  completeCopy(intent: DefaultCopyIntent): void;
+};
+
+/** Hold the same Home lock while publishing default files and their provenance. */
+export function withDefaultsRegistryWrite<T>(
+  home: string,
+  write: (writer: DefaultsRegistryWriter) => T,
+): T {
+  const release = acquireSqliteMutexSync(
+    join(home, '.defaults-registry-lock.sqlite'),
+    'Un altro processo sta aggiornando i default di questa home. Riprova tra poco.',
+    3_000,
+  );
+  try {
+    return write({
+      recordCopied: (entries) => recordCopiedUnlocked(home, entries),
+      recordSeeded: (path, content, by) => recordSeededUnlocked(home, path, content, by),
+      beginCopy: (intent) => recordDefaultCopyIntentUnlocked(home, intent),
+      completeCopy: (intent) => completeDefaultCopyUnlocked(home, intent),
+    });
+  } finally {
+    release();
+  }
+}
+
+type PartitionedRegistry = { registry: DefaultsRegistry; unparsed: unknown[] };
+
+function parseCopyIntent(row: unknown): DefaultCopyIntent | undefined {
+  if (typeof row !== 'object' || row === null || Object.keys(row).length !== 1) return;
+  const intent = (row as { pendingCopy?: Partial<DefaultCopyIntent> }).pendingCopy;
+  if (typeof intent !== 'object' || intent === null || Object.keys(intent).length !== 3) return;
+  const hash = /^[a-f0-9]{64}$/;
+  if (
+    typeof intent.path === 'string' &&
+    !intent.path.includes('\\') &&
+    !intent.path.includes('\0') &&
+    !intent.path.startsWith('rot/') &&
+    intent.path.split('/').every((part) => part !== '' && part !== '.' && part !== '..') &&
+    (intent.previous === null ||
+      (typeof intent.previous === 'string' && hash.test(intent.previous))) &&
+    typeof intent.proposed === 'string' &&
+    hash.test(intent.proposed) &&
+    intent.previous !== intent.proposed
+  ) {
+    return { path: intent.path, previous: intent.previous, proposed: intent.proposed };
+  }
+}
+
+function findPendingCopy(
+  read: PartitionedRegistry | null,
+  path: string,
+): DefaultCopyIntent | undefined {
+  return read?.unparsed.map(parseCopyIntent).find((intent) => intent?.path === path);
+}
+
+function sameCopy(a: DefaultCopyIntent | undefined, b: DefaultCopyIntent): boolean {
+  return a?.path === b.path && a.previous === b.previous && a.proposed === b.proposed;
+}
+
+function canCreditPendingCopy(
+  intent: DefaultCopyIntent,
+  entry: RegistryEntry | undefined,
+): boolean {
+  return (
+    intent.previous === null ||
+    entry === undefined ||
+    entry.sha256 === intent.previous ||
+    entry.sha256 === intent.proposed
+  );
+}
 
 /**
  * Reads the registry `recordCopied` writes. `null` covers both "never
@@ -74,12 +168,13 @@ export function readDefaultsRegistry(home: string): DefaultsRegistry | null {
  * untouched: dropping an entry from a report is reversible the moment the
  * file becomes readable again, dropping it from the file on disk is not.
  */
-function readRegistryPartitioned(home: string): { registry: DefaultsRegistry; unparsed: unknown[] } | null {
+function readRegistryPartitioned(home: string): PartitionedRegistry | null {
   const file = paths(home).defaultsManifest;
   if (!existsSync(file)) return null;
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8')) as Partial<DefaultsRegistry>;
-    if (parsed.schemaVersion !== REGISTRY_SCHEMA_VERSION || !Array.isArray(parsed.files)) return null;
+    if (parsed.schemaVersion !== REGISTRY_SCHEMA_VERSION || !Array.isArray(parsed.files))
+      return null;
     // Each entry, not just the array around them — a `files` holding a `null`
     // (partial corruption, an interrupted write, a hand edit) used to pass
     // this check and throw three functions later on `null.path`.
@@ -132,11 +227,86 @@ function readRegistryPartitioned(home: string): { registry: DefaultsRegistry; un
  * present must not touch the registry's `installedAt` or rewrite a file that
  * needed no change.
  */
-export function recordCopied(home: string, entries: { path: string; content: Buffer }[]): void {
+export function recordCopied(home: string, entries: CopiedDefault[]): void {
+  if (entries.length === 0) return;
+  withDefaultsRegistryWrite(home, (writer) => writer.recordCopied(entries));
+}
+
+function recordCopiedUnlocked(home: string, entries: CopiedDefault[]): void {
   if (entries.length === 0) return;
   const read = readRegistryPartitioned(home);
+  recordCopiedHashes(
+    home,
+    read,
+    entries.map((entry) => ({ path: entry.path, sha256: sha256(entry.content) })),
+  );
+}
+
+/** Record the exact planned swap before touching its destination. */
+export function recordDefaultCopyIntent(home: string, intent: DefaultCopyIntent): void {
+  withDefaultsRegistryWrite(home, (writer) => writer.beginCopy(intent));
+}
+
+function recordDefaultCopyIntentUnlocked(home: string, intent: DefaultCopyIntent): void {
+  const pending = { pendingCopy: intent };
+  if (parseCopyIntent(pending) === undefined)
+    throw new Error(`copia non registrabile: ${intent.path}`);
+  const read = readRegistryPartitioned(home);
+  if (
+    read === null &&
+    lstatSync(paths(home).defaultsManifest, { throwIfNoEntry: false }) !== undefined
+  ) {
+    throw new Error('registro d’installazione non leggibile: nessuna copia autorizzata');
+  }
+  const entry = read?.registry.files.find((record) => record.path === intent.path);
+  if (intent.previous !== null && entry !== undefined && entry.sha256 !== intent.previous) {
+    throw new Error(`registro d’installazione cambiato dopo la diagnosi: ${intent.path}`);
+  }
+  const registry = read?.registry ?? {
+    schemaVersion: REGISTRY_SCHEMA_VERSION,
+    installedAt: new Date().toISOString(),
+    files: [],
+  };
+  const unparsed = read?.unparsed.filter((row) => parseCopyIntent(row)?.path !== intent.path) ?? [];
+  publishDefaultsRegistry(home, {
+    ...registry,
+    files: [...registry.files, ...unparsed, pending],
+  });
+}
+
+/** Credit published bytes and remove their intent in the same manifest replacement. */
+export function completeDefaultCopy(home: string, intent: DefaultCopyIntent): void {
+  withDefaultsRegistryWrite(home, (writer) => writer.completeCopy(intent));
+}
+
+function completeDefaultCopyUnlocked(home: string, intent: DefaultCopyIntent): void {
+  const read = readRegistryPartitioned(home);
+  if (read === null) throw new Error('registro d’installazione non leggibile');
+  const entry = read.registry.files.find((record) => record.path === intent.path);
+  const pending = findPendingCopy(read, intent.path);
+  const file = installedPathOf(home, intent.path);
+  if (
+    !sameCopy(pending, intent) ||
+    !canCreditPendingCopy(intent, entry) ||
+    !lstatSync(file, { throwIfNoEntry: false })?.isFile() ||
+    !isSelfOwned(file) ||
+    sha256(readFileSync(file)) !== intent.proposed
+  ) {
+    throw new Error(`la copia o il registro sono cambiati dopo la diagnosi: ${intent.path}`);
+  }
+  const unparsed = read.unparsed.filter((row) => !sameCopy(parseCopyIntent(row), intent));
+  const entries =
+    entry?.sha256 === intent.proposed ? [] : [{ path: intent.path, sha256: intent.proposed }];
+  recordCopiedHashes(home, { ...read, unparsed }, entries);
+}
+
+function recordCopiedHashes(
+  home: string,
+  read: PartitionedRegistry | null,
+  entries: RegistryEntry[],
+): void {
   const byPath = new Map(read?.registry.files.map((f) => [f.path, f] as const));
-  for (const e of entries) byPath.set(e.path, { path: e.path, sha256: sha256(e.content) });
+  for (const entry of entries) byPath.set(entry.path, entry);
   // Entries this module could not parse are written back exactly as they
   // were found, at the end so the sorted part stays deterministic.
   //
@@ -147,16 +317,58 @@ export function recordCopied(home: string, entries: { path: string; content: Buf
   // somebody would want to look at afterwards. A reader that ignores what it
   // does not understand is careful; a writer that erases it is not.
   const registry = {
+    ...read?.registry,
     schemaVersion: REGISTRY_SCHEMA_VERSION,
     installedAt: read?.registry.installedAt ?? new Date().toISOString(),
-    files: [...[...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)), ...(read?.unparsed ?? [])],
+    files: [
+      ...[...byPath.values()].sort((a, b) => a.path.localeCompare(b.path)),
+      ...(read?.unparsed ?? []),
+    ],
   };
+  publishDefaultsRegistry(home, registry);
+}
+
+/**
+ * Records that `init` itself just personalised a file it copied (see
+ * `RegistryEntry.seededSha256`). Leaves the shipped hash alone; a no-op for a
+ * path the registry does not know (only a file this run copied is stamped).
+ */
+export function recordSeeded(home: string, path: string, content: Buffer, by: string): void {
+  withDefaultsRegistryWrite(home, (writer) => writer.recordSeeded(path, content, by));
+}
+
+function recordSeededUnlocked(home: string, path: string, content: Buffer, by: string): void {
+  const read = readRegistryPartitioned(home);
+  if (read === null) return;
+  const entry = read.registry.files.find((f) => f.path === path);
+  if (entry === undefined) return;
+  const files = read.registry.files.map((f) =>
+    f.path === path ? { ...f, seededSha256: sha256(content), seededBy: by } : f,
+  );
+  const registry = { ...read.registry, files: [...files, ...read.unparsed] };
+  publishDefaultsRegistry(home, registry);
+}
+
+function publishDefaultsRegistry(home: string, registry: object): void {
   const file = paths(home).defaultsManifest;
   if (!ensurePrivateDir(home)) {
-    throw new Error(`non posso scrivere ${file}: la directory privata non è stata stabilita (symlink sulla catena)`);
+    throw new Error(
+      `non posso scrivere ${file}: la directory privata non è stata stabilita (symlink sulla catena)`,
+    );
   }
-  writeFileSync(file, `${JSON.stringify(registry, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
-  tightenPrivateFile(file);
+  const contents = Buffer.from(`${JSON.stringify(registry, null, 2)}\n`);
+  publishStagedOwnerFile(file, contents, (staged) => {
+    if (!readFileSync(staged).equals(contents)) {
+      throw new Error(`la copia temporanea non corrisponde al registro da scrivere: ${file}`);
+    }
+    const live = lstatSync(file, { throwIfNoEntry: false });
+    if (live !== undefined && (!live.isFile() || !isSelfOwned(file))) {
+      throw new Error(
+        `non posso sostituire un registro non regolare o di un altro utente: ${file}`,
+      );
+    }
+    renameSync(staged, file);
+  });
 }
 
 /**
@@ -236,7 +448,10 @@ function listDefaultsTree(defaultsDir: string): TreeEntry[] {
       // travelling. Every level below it stops here, because above it there
       // is nothing better — only the siblings this would otherwise erase.
       if (prefix === '') throw error;
-      out.push({ path: `${prefix}/`, failure: `non ho potuto elencarla: ${(error as Error).message}` });
+      out.push({
+        path: `${prefix}/`,
+        failure: `non ho potuto elencarla: ${(error as Error).message}`,
+      });
       return;
     }
     for (const entry of entries) {
@@ -290,8 +505,8 @@ export function installedPathOf(home: string, relPath: string): string {
   return join(home, ...relPath.split('/'));
 }
 
-export function shippedPathOf(checkoutRoot: string, relPath: string): string {
-  return join(checkoutRoot, 'defaults', ...relPath.split('/'));
+export function shippedPathOf(sourceRoot: string, relPath: string): string {
+  return join(sourceRoot, 'defaults', ...relPath.split('/'));
 }
 
 type DriftStatus = 'up-to-date' | 'adoptable' | 'owner-modified' | 'missing' | 'unknown';
@@ -306,9 +521,15 @@ export type DefaultDrift = {
   detail: string;
   /** Only ever set for `'adoptable'` — the literal command, never executed by this module. */
   adoptCommand?: string;
+  /** SHA-256 fingerprints observed for a copy decision. `null` means no regular file was read. */
+  copyFingerprint?: { installed: string | null; shipped: string | null };
+  /** An interrupted copy whose exact proposed bytes are already installed. */
+  pendingCopy?: DefaultCopyIntent;
 };
 
-type GitLogResult = { ok: true; commits: { sha: string; date: string }[] } | { ok: false; why: string };
+type GitLogResult =
+  | { ok: true; commits: { sha: string; date: string }[] }
+  | { ok: false; why: string };
 
 /** The two git operations this module needs — injectable so a test can break "git itself" without a broken repo. */
 export type Git = {
@@ -336,8 +557,12 @@ export const REAL_GIT: Git = {
     return r.status !== 0 || r.stdout.trim() !== 'false';
   },
   log(cwd, relPath) {
-    const r = spawnSync('git', ['log', '--format=%H^%ad', '--date=short', '--', relPath], { cwd, encoding: 'utf8' });
-    if (r.status !== 0) return { ok: false, why: r.stderr.trim() || `git log fallito (exit ${String(r.status)})` };
+    const r = spawnSync('git', ['log', '--format=%H^%ad', '--date=short', '--', relPath], {
+      cwd,
+      encoding: 'utf8',
+    });
+    if (r.status !== 0)
+      return { ok: false, why: r.stderr.trim() || `git log fallito (exit ${String(r.status)})` };
     const commits = r.stdout
       .split('\n')
       .filter((line) => line.length > 0)
@@ -360,7 +585,12 @@ export const REAL_GIT: Git = {
 };
 
 /** Every commit on this checkout's own HEAD ancestry that ever gave `defaults/<relPath>` this exact content — first match wins, `git log` is newest-first. */
-function findInHistory(checkoutRoot: string, relPath: string, wantHash: string, git: Git): { sha: string; date: string } | null | 'error' {
+function findInHistory(
+  checkoutRoot: string,
+  relPath: string,
+  wantHash: string,
+  git: Git,
+): { sha: string; date: string } | null | 'error' {
   const shippedRelPath = `defaults/${relPath}`;
   // Before searching: a shallow checkout cannot answer this question, and
   // answering it anyway from the sliver it has is the failure this guard exists
@@ -375,9 +605,21 @@ function findInHistory(checkoutRoot: string, relPath: string, wantHash: string, 
   return null;
 }
 
-function diagnoseOne(home: string, checkoutRoot: string | null, registry: DefaultsRegistry | null, relPath: string, git: Git): DefaultDrift {
+function diagnoseOne(
+  home: string,
+  checkoutRoot: string | null,
+  sourceRoot: string | null,
+  registry: PartitionedRegistry | null,
+  relPath: string,
+  git: Git,
+): DefaultDrift {
   const sealed = relPath.startsWith('rot/');
   const installedPath = installedPathOf(home, relPath);
+  const shippedPath = sourceRoot !== null ? shippedPathOf(sourceRoot, relPath) : null;
+  const shippedHash =
+    shippedPath !== null && lstatSync(shippedPath, { throwIfNoEntry: false })?.isFile()
+      ? sha256(readFileSync(shippedPath))
+      : null;
 
   if (!existsSync(installedPath)) {
     return {
@@ -385,58 +627,90 @@ function diagnoseOne(home: string, checkoutRoot: string | null, registry: Defaul
       sealed,
       status: 'missing',
       detail: `${installedPath} non esiste — assente o cancellata`,
+      copyFingerprint: { installed: null, shipped: shippedHash },
     };
   }
   const installedHash = sha256(readFileSync(installedPath));
-
-  const shippedPath = checkoutRoot !== null ? shippedPathOf(checkoutRoot, relPath) : null;
-  const shippedHash = shippedPath !== null && existsSync(shippedPath) ? sha256(readFileSync(shippedPath)) : null;
+  const registryEntry = registry?.registry.files.find((f) => f.path === relPath);
+  const intent = sealed ? undefined : findPendingCopy(registry, relPath);
+  const pendingCopy =
+    intent?.proposed === installedHash &&
+    canCreditPendingCopy(intent, registryEntry) &&
+    lstatSync(installedPath, { throwIfNoEntry: false })?.isFile() &&
+    isSelfOwned(installedPath)
+      ? intent
+      : undefined;
 
   if (shippedHash !== null && installedHash === shippedHash) {
-    return { path: relPath, sealed, status: 'up-to-date', detail: 'allineato a HEAD' };
+    return pendingCopy === undefined
+      ? { path: relPath, sealed, status: 'up-to-date', detail: 'allineato alla build corrente' }
+      : {
+          path: relPath,
+          sealed,
+          status: 'up-to-date',
+          detail: 'allineato alla build corrente, copia da registrare',
+          pendingCopy,
+        };
   }
 
-  const registryHash = registry?.files.find((f) => f.path === relPath)?.sha256 ?? null;
+  const registryHash = pendingCopy?.proposed ?? registryEntry?.sha256 ?? null;
   if (registryHash !== null) {
+    if (installedHash !== registryHash && registryEntry?.seededSha256 === installedHash) {
+      return {
+        path: relPath,
+        sealed,
+        status: 'owner-modified',
+        detail:
+          `personalizzato da \`muffin init\` (${registryEntry.seededBy ?? 'alla copia'}) e da allora non toccato — ` +
+          'non è un default da ricopiare: i campi nuovi li porta `muffin rot migrate`',
+      };
+    }
     if (installedHash !== registryHash) {
       return {
         path: relPath,
         sealed,
         status: 'owner-modified',
-        detail: "diverge dall'hash registrato da `muffin init` alla copia — modificato dall'owner, non toccato",
+        detail:
+          "diverge dall'hash registrato da `muffin init` alla copia — modificato dall'owner, non toccato",
       };
     }
     // Unchanged since the copy `init` made (rule 1). Whether that copy is
-    // now stale is a second, independent question — answerable only with a
-    // checkout to compare against.
-    if (shippedPath === null) {
+    // now stale is a second, independent question. It needs the shipped
+    // counterpart from the running package or checkout, without using Git.
+    if (shippedPath === null || shippedHash === null) {
       return {
         path: relPath,
         sealed,
         status: 'unknown',
-        detail: "invariato dalla copia di `muffin init`, ma nessun checkout Git leggibile per sapere se HEAD è andato avanti da allora",
+        detail:
+          'invariato dalla copia di `muffin init`, ma il default della build corrente non è disponibile per il confronto',
+        ...(pendingCopy === undefined ? {} : { pendingCopy }),
       };
     }
     return {
       path: relPath,
       sealed,
       status: 'adoptable',
-      detail: "invariato dalla copia di `muffin init` — HEAD è andato avanti da allora (hash registrato alla copia, rule 1)",
+      detail:
+        'invariato dalla copia di `muffin init` — la build corrente ne spedisce una versione diversa (hash registrato alla copia, rule 1)',
       adoptCommand: `cp ${shippedPath} ${installedPath}`,
+      copyFingerprint: { installed: installedHash, shipped: shippedHash },
+      ...(pendingCopy === undefined ? {} : { pendingCopy }),
     };
   }
 
   // Rule 2: no registered hash for this path (an installation older than
   // this registry, like the owner's own measured in the research doc). Only
   // reachable with a checkout — without one there is no history to search.
-  if (checkoutRoot !== null && shippedPath !== null) {
+  if (checkoutRoot !== null && shippedPath !== null && shippedHash !== null) {
     const found = findInHistory(checkoutRoot, relPath, installedHash, git);
     if (found === 'error') {
       return {
         path: relPath,
         sealed,
         status: 'unknown',
-        detail: "nessun registro d'installazione e la storia Git non è leggibile — non so dire se è stato modificato dall'owner",
+        detail:
+          "nessun registro d'installazione e la storia Git non è leggibile — non so dire se è stato modificato dall'owner",
       };
     }
     if (found !== null) {
@@ -444,15 +718,17 @@ function diagnoseOne(home: string, checkoutRoot: string | null, registry: Defaul
         path: relPath,
         sealed,
         status: 'adoptable',
-        detail: `corrisponde alla versione spedita in ${found.sha.slice(0, 7)} (${found.date}), non a HEAD — nessuna versione mai spedita coincide con un edit dell'owner (rule 2, storia Git)`,
+        detail: `corrisponde alla versione spedita in ${found.sha.slice(0, 7)} (${found.date}), diversa da quella della build corrente (rule 2, storia Git)`,
         adoptCommand: `cp ${shippedPath} ${installedPath}`,
+        copyFingerprint: { installed: installedHash, shipped: shippedHash },
       };
     }
     return {
       path: relPath,
       sealed,
       status: 'owner-modified',
-      detail: "non corrisponde a nessuna versione mai spedita in defaults/ — modificato dall'owner, non toccato",
+      detail:
+        "non corrisponde a nessuna versione mai spedita in defaults/ — modificato dall'owner, non toccato",
     };
   }
 
@@ -460,26 +736,29 @@ function diagnoseOne(home: string, checkoutRoot: string | null, registry: Defaul
     path: relPath,
     sealed,
     status: 'unknown',
-    detail: "nessun registro d'installazione e nessun checkout Git leggibile — non so dire se è stato modificato dall'owner",
+    detail:
+      "nessun registro d'installazione e nessun checkout Git leggibile — non so dire se è stato modificato dall'owner",
   };
 }
 
 /**
  * One entry per file `muffin init` copies from `defaults/`, discovered
  * generically (never a hand-maintained list — a new file under `defaults/`
- * is covered automatically). Discovery prefers the real checkout
- * (`checkoutRoot`, `cli/update.ts`'s `findCheckoutRoot`, passed in rather
- * than resolved here — this module stays a pure reader, no `cli/` import in
- * `core/`); when that is unavailable it falls back to whatever the registry
- * already names. Both absent → an empty list, and the caller (`cli/doctor.ts`)
- * is the one that turns that into a single declared "I cannot tell" line
- * rather than N silent ones.
+ * is covered automatically). Discover the running build's files via
+ * `sourceRoot`, then fall back to the installation registry if they cannot
+ * be listed. The optional Git checkout supplies historical provenance only.
  */
-export function diagnoseDefaultsDrift(home: string, checkoutRoot: string | null, git: Git = REAL_GIT): DefaultDrift[] {
-  const registry = readDefaultsRegistry(home);
-  const fromRegistry = (): TreeEntry[] => (registry?.files ?? []).map((f) => ({ path: f.path, failure: null }));
+export function diagnoseDefaultsDrift(
+  home: string,
+  checkoutRoot: string | null,
+  git: Git = REAL_GIT,
+  sourceRoot: string | null = checkoutRoot,
+): DefaultDrift[] {
+  const registry = readRegistryPartitioned(home);
+  const fromRegistry = (): TreeEntry[] =>
+    (registry?.registry.files ?? []).map((f) => ({ path: f.path, failure: null }));
 
-  // What to diagnose. The checkout is the real answer; the registry is a
+  // What to diagnose. The shipped defaults are the real answer; the registry is a
   // fallback that only knows the files `init` happened to copy.
   //
   // `listDefaultsTree` now contains a failure inside the subtree that caused
@@ -494,13 +773,27 @@ export function diagnoseDefaultsDrift(home: string, checkoutRoot: string | null,
   let listingFailure: DefaultDrift | null = null;
   try {
     entries =
-      checkoutRoot !== null && existsSync(join(checkoutRoot, 'defaults')) ? listDefaultsTree(join(checkoutRoot, 'defaults')) : fromRegistry();
+      sourceRoot !== null && existsSync(join(sourceRoot, 'defaults'))
+        ? listDefaultsTree(join(sourceRoot, 'defaults'))
+        : fromRegistry();
   } catch (error) {
     entries = fromRegistry();
     listingFailure = undiagnosable(
       'defaults/',
-      `non ho potuto elencare il checkout (${(error as Error).message}) — sotto c'è solo ciò che il registro d'installazione già conosceva`,
+      `non ho potuto elencare i default spediti (${(error as Error).message}) — sotto c'è solo ciò che il registro d'installazione già conosceva`,
     );
+  }
+
+  // A published first install can have an intent without a regular registry
+  // entry. Keep it visible for metadata recovery even if this build omitted
+  // that default. An intent with no live destination does not add a candidate.
+  const known = new Set(entries.map((entry) => entry.path));
+  for (const row of registry?.unparsed ?? []) {
+    const intent = parseCopyIntent(row);
+    if (intent === undefined || known.has(intent.path)) continue;
+    if (!existsSync(installedPathOf(home, intent.path))) continue;
+    entries.push({ path: intent.path, failure: null });
+    known.add(intent.path);
   }
 
   // One file's accident costs one line, never the report.
@@ -514,7 +807,7 @@ export function diagnoseDefaultsDrift(home: string, checkoutRoot: string | null,
   const diagnosed = entries.map((entry) => {
     if (entry.failure !== null) return undiagnosable(entry.path, entry.failure);
     try {
-      return diagnoseOne(home, checkoutRoot, registry, entry.path, git);
+      return diagnoseOne(home, checkoutRoot, sourceRoot, registry, entry.path, git);
     } catch (error) {
       return undiagnosable(entry.path, `non ho potuto leggerla: ${(error as Error).message}`);
     }

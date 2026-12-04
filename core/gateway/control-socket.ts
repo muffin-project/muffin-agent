@@ -7,14 +7,15 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
-  rmSync,
   rmdirSync,
+  rmSync,
   writeFileSync,
 } from 'node:fs';
 import { connect, createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, parse } from 'node:path';
 import { tightenPrivateFile } from '../config/private-fs.js';
+import { isFullBuildSha } from './installed-build.js';
 
 /**
  * Il socket di controllo — la superficie di coordinamento **posseduta dal
@@ -69,6 +70,14 @@ export type Identify = {
   /** Il commit da cui gira **questo processo**, non quello del checkout. */
   codeSha: string | null;
   startedAt: string;
+  /** Older gateways do not make these two claims. */
+  ready?: boolean;
+  verifiedBuild?: boolean;
+};
+
+export type GatewayBootReadback = Pick<Identify, 'pid' | 'home' | 'codeSha'> & {
+  ready: boolean;
+  verifiedBuild: boolean;
 };
 
 type ControlAnswer = { ok: true; verb: string; data: unknown } | { ok: false; error: string };
@@ -174,7 +183,7 @@ function assertNoMacOsDirectoryAcls(directories: readonly string[]): void {
  * grant directory writes beyond BSD mode bits. Otherwise another UID could
  * replace the private leaf after validation and race the bind-to-chmod window.
  */
-function assertTrustedSocketTempRoot(directory: string, uid: number): void {
+export function assertTrustedSocketTempRoot(directory: string, uid: number): void {
   const root = parse(directory).root;
   const checkedDirectories: string[] = [];
   let current = directory;
@@ -319,7 +328,7 @@ export async function serveControlSocket(
         return;
       }
       const verb = typeof richiesta.verb === 'string' ? richiesta.verb : '';
-      if (verb === 'run' && opts.onStream) {
+      if ((verb === 'run' || verb === 'run-project') && opts.onStream) {
         handedOver = true;
         // Il resto della connessione non passa più di qui.
         sock.removeAllListeners('data');
@@ -455,4 +464,30 @@ export async function askGateway(
   verb: 'identify' | 'status' | 'superfici',
 ): Promise<unknown | null> {
   return askRaw(home, { verb });
+}
+
+/** Use the existing local socket for a bounded, typed boot observation. */
+export async function readGatewayBoot(
+  home: string,
+  timeoutMs: number,
+): Promise<GatewayBootReadback | null> {
+  const raw = await askRaw(home, { verb: 'identify' }, timeoutMs).catch(() => null);
+  if (typeof raw !== 'object' || raw === null) return null;
+  const reply = raw as Partial<Identify>;
+  if (
+    reply.protocol !== CONTROL_PROTOCOL ||
+    typeof reply.home !== 'string' ||
+    typeof reply.pid !== 'number' ||
+    !Number.isSafeInteger(reply.pid) ||
+    reply.pid <= 0
+  ) {
+    return null;
+  }
+  return {
+    pid: reply.pid,
+    home: reply.home,
+    codeSha: isFullBuildSha(reply.codeSha) ? reply.codeSha : null,
+    ready: reply.ready === true,
+    verifiedBuild: reply.verifiedBuild === true,
+  };
 }

@@ -325,3 +325,21 @@ describe('/config', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 });
+
+describe('/stato (ADR-0118)', () => {
+  it('è elencato e risponde con il testo che chi ha il database gli dà', async () => {
+    expect(COMANDI.map((c) => c.nome)).toContain('stato');
+    expect(aiuto(false)).toContain('/stato');
+    const esito = await eseguiComando('/stato', {
+      ...contesto(),
+      attivita: () => 'niente in corso.',
+    });
+    expect(esito.testo).toBe('niente in corso.');
+    expect(esito.sconosciuto).toBeUndefined();
+  });
+
+  it('dove nessuno lo cabla lo dice, non finge un «niente in corso»', async () => {
+    const esito = await eseguiComando('/stato', contesto());
+    expect(esito.testo).toContain('non so leggere');
+  });
+});

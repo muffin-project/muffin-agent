@@ -4,8 +4,9 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createMuffinEventIntelligence, type EventWakePort } from './event-intelligence.js';
 
-// Safety-only negative control. Not a real 0.11.0-produced Home and NOT
-// proof of historical watch/receipt migration; track that under EI #426.
+// Safety-only negative control. Hand-written JSONL is not a 0.11.0-produced
+// Home and is not a live migration. The compiled-package proof lives in
+// event-intelligence.legacy-home.test.ts.
 describe('Event Intelligence historical stored-state refusal', () => {
   it('does not change an unmarked populated Home or fabricate a v1 marker', async () => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-ei-upgrade-block-'));

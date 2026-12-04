@@ -36,6 +36,8 @@ import type { AddressInfo } from 'node:net';
 
 export type FakeUpdate = Record<string, unknown>;
 
+type SentFile = { filename: string; size: number; body: Buffer };
+
 /** One outbound call the binary made, in order. */
 type SentCall = {
   method: string;
@@ -45,7 +47,7 @@ type SentCall = {
    * parts, keyed by their form field name (`document`). `size` is the real
    * byte length of the part body, not a string length — see `parseMultipart`.
    */
-  files?: Record<string, { filename: string; size: number }>;
+  files?: Record<string, SentFile>;
   /**
    * Only set for `sendMessage`/`sendMessageDraft` (D12, B13): the fresh id
    * this server invented for the message it just created. `editMessageText`/
@@ -125,8 +127,12 @@ export type FakeTelegram = {
    * exactly like a transient rejection would.
    */
   guasta(method: string, status: number, description: string): void;
+  /** Observe one raw method after receipt of its request, before any response. */
+  beforeNextResponse(method: string, observe: () => void): void;
   /** Accept one message and leave its HTTP response unreadable until the client exits. */
   withholdNextSendResponse(): void;
+  /** Accept one message, then return a readable 502 instead of its receipt. */
+  failNextAcceptedSendResponse(): void;
   close(): Promise<void>;
 };
 
@@ -144,9 +150,9 @@ export type FakeTelegram = {
 function parseMultipart(
   raw: Buffer,
   contentType: string,
-): { fields: Record<string, string>; files: Record<string, { filename: string; size: number }> } {
+): { fields: Record<string, string>; files: Record<string, SentFile> } {
   const fields: Record<string, string> = {};
-  const files: Record<string, { filename: string; size: number }> = {};
+  const files: Record<string, SentFile> = {};
   const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
   const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
   if (!boundary) return { fields, files };
@@ -169,7 +175,7 @@ function parseMultipart(
         const name = /name="([^"]*)"/.exec(headerText)?.[1];
         const filename = /filename="([^"]*)"/.exec(headerText)?.[1];
         if (name !== undefined) {
-          if (filename !== undefined) files[name] = { filename, size: body.length };
+          if (filename !== undefined) files[name] = { filename, size: body.length, body };
           else fields[name] = body.toString('utf8');
         }
       }
@@ -234,7 +240,8 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
   const bytesByPath = new Map<string, Buffer>();
   // B10-errori: one planned rejection per method, consumed in call order.
   const guasti = new Map<string, Array<{ status: number; description: string }>>();
-  let withholdSendResponse = false;
+  const responseObservers = new Map<string, () => void>();
+  let nextSendResponse: 'withhold' | 'fail' | undefined;
 
   const server: Server = createServer((req, res) => {
     // The file **download** route is not `<base>/bot<token>/METHOD` — it is
@@ -272,7 +279,7 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
       const raw = Buffer.concat(chunks);
       const contentType = String(req.headers['content-type'] ?? '');
       let payload: Record<string, unknown> = {};
-      let files: Record<string, { filename: string; size: number }> | undefined;
+      let files: Record<string, SentFile> | undefined;
       if (contentType.toLowerCase().startsWith('multipart/form-data')) {
         const parsed = parseMultipart(raw, contentType);
         payload = parsed.fields;
@@ -418,6 +425,9 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
         ...(files ? { files } : {}),
         ...(createdId !== undefined ? { messageId: createdId } : {}),
       });
+      const observe = responseObservers.get(method);
+      responseObservers.delete(method);
+      observe?.();
 
       // B10-errori: a planned rejection wins over every effect branch below
       // (`sendMessage`, `editMessageText`, …). Placed after `calls.push`, on
@@ -426,11 +436,22 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
       const guastoInCoda = guasti.get(recordedMethod)?.shift();
       if (guastoInCoda) {
         res.writeHead(guastoInCoda.status, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, description: guastoInCoda.description }));
+        res.end(
+          JSON.stringify({
+            ok: false,
+            error_code: guastoInCoda.status,
+            description: guastoInCoda.description,
+          }),
+        );
         return;
       }
-      if (recordedMethod === 'sendMessage' && withholdSendResponse) {
-        withholdSendResponse = false;
+      if (recordedMethod === 'sendMessage' && nextSendResponse !== undefined) {
+        const fault = nextSendResponse;
+        nextSendResponse = undefined;
+        if (fault === 'fail') {
+          res.writeHead(502, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ ok: false, description: 'Bad Gateway: receipt unavailable' }));
+        }
         return;
       }
 
@@ -518,8 +539,14 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
       coda.push({ status, description });
       guasti.set(method, coda);
     },
+    beforeNextResponse: (method, observe) => {
+      responseObservers.set(method, observe);
+    },
     withholdNextSendResponse: () => {
-      withholdSendResponse = true;
+      nextSendResponse = 'withhold';
+    },
+    failNextAcceptedSendResponse: () => {
+      nextSendResponse = 'fail';
     },
     close: () =>
       new Promise<void>((resolve) => {

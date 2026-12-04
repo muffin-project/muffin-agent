@@ -8,7 +8,7 @@
  */
 
 /** Gli id dei provider conosciuti. Un `enum` di stringhe, così un id sconosciuto in config non passa lo schema. */
-export type ProviderId = 'openrouter' | 'chatgpt' | 'anthropic';
+export type ProviderId = 'openrouter' | 'chatgpt' | 'anthropic' | 'xai';
 
 export type ProviderEntry = {
   id: ProviderId;
@@ -120,6 +120,22 @@ export const PROVIDERS: Readonly<Record<ProviderId, ProviderEntry>> = {
     catalogueNeedsKey: true,
     secretName: 'anthropic_api_key',
   },
+  /**
+   * xAI's developer API: OpenAI-compatible Chat Completions. The credential is
+   * a console.x.ai key (`secret://xai_api_key`) or the xAI login
+   * (`secret://xai_oauth`, `muffin auth login xai`, ADR-0113): same endpoint,
+   * same models, priced at list rates either way.
+   */
+  xai: {
+    id: 'xai',
+    label: 'xAI API',
+    kind: 'openai-compat',
+    baseUrl: 'https://api.x.ai/v1',
+    keysUrl: 'https://console.x.ai',
+    modelsPath: '/models',
+    catalogueNeedsKey: true,
+    secretName: 'xai_api_key',
+  },
 };
 
 /**
@@ -155,6 +171,18 @@ function endpointOf(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** A transport endpoint whose URL cannot carry credentials in its userinfo. */
+export function isHttpEndpointWithoutCredentials(value: string): boolean {
+  if (!URL.canParse(value)) return false;
+  const { protocol, hostname, username, password } = new URL(value);
+  return (
+    (protocol === 'http:' || protocol === 'https:') &&
+    hostname !== '' &&
+    username === '' &&
+    password === ''
+  );
 }
 
 /**
@@ -211,6 +239,12 @@ export function providerFor(provider: {
  * selezione automatica e nessuna modalità senza chiave: il motore lo nomina
  * l'owner, e con lui la destinazione delle sue query.
  */
+export const CHATGPT_SEARCH_PROVIDER = {
+  id: 'chatgpt',
+  label: 'ChatGPT',
+  endpoint: 'https://api.openai.com/v1/responses',
+} as const;
+
 export type SearchProviderId = 'tavily' | 'keenable';
 
 export type SearchProviderEntry = {

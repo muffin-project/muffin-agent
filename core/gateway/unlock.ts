@@ -63,7 +63,7 @@ const UNFENCED_GATEWAY_LOCK =
   'la colonna quando apre il database — e riprova `muffin gateway unlock`.';
 
 /** The claim on the row, or null when nothing is holding it. Creates nothing. */
-function readGatewayClaim(db: Database.Database): GatewayClaim | null {
+export function readGatewayClaim(db: Database.Database): GatewayClaim | null {
   const table = db
     .prepare(`SELECT 1 AS n FROM sqlite_master WHERE type = 'table' AND name = 'gateway_lock'`)
     .get();

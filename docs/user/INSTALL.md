@@ -80,6 +80,15 @@ for, what it will do to your machine, and how to undo it.
 runtime data home and changes nothing on the machine — useful before an install
 and for scripts that need to know where things will land.
 
+## Receiving the result of background work
+
+A result of background work goes back to the conversation that asked. A request
+from the terminal (`muffin`, or `muffin run` forwarded to the gateway) cannot
+receive messages after it exits, so its result goes to your primary messaging
+surface (`surfaces.default`, set with `muffin surface default`), in your own
+paired chat there and nowhere else. If the primary surface is the terminal or
+none is connected, Muffin reports that no job was created.
+
 ## What it does, in order
 
 | Step | What ends up where |
@@ -99,6 +108,29 @@ packages and the command shim in `/usr/local/bin`; the service account and
 program are under `/var/lib/muffin`. If passwordless `sudo` is not available on
 Linux the personal installer prints the one package-manager line it cannot
 perform and continues where it safely can.
+
+Text setup for Telegram and Discord can finish before the local voice model is
+present. Muffin prepares that model on the first attachment that needs local
+transcription. That attachment may take longer while the model downloads. Run
+`muffin doctor` to see whether the local transcription tools are available.
+
+## Updating an existing installation
+
+`muffin update` installs newly shipped defaults that are missing from your
+installation. Run `muffin migrate` to see which existing defaults are eligible
+for adoption, which budget fields can be added, and whether your previous
+identity needs a decision. The overview is read-only and omits the text of
+your preferences.
+
+Run `muffin migrate --apply` to apply the eligible changes in one command. It
+keeps existing budget values and the configured timezone. A rewritten identity
+stays active until you choose which preferences to carry forward. The command
+reports the files it updated and any failures. If an operation fails after
+another has succeeded, review `muffin migrate` again before retrying.
+
+For a narrower change, `muffin adopt` takes an explicit file or `--tutto`.
+`muffin rot migrate` shows the personal preferences eligible for `user.md`
+and asks for confirmation on a terminal.
 
 ## Linux shell containment
 

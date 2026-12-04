@@ -63,11 +63,15 @@ The current code maps these major classes under the home:
 ├── persona.md                  shared Muffin persona copied into the install
 ├── voice.md                    owner-specific learned voice, mutable by ratchet
 ├── models/                     replaceable local model assets (for example Whisper)
+├── calendar-agenda.json        selected Google Calendar ID and IANA time zone
+├── projects.json               folders the owner granted Muffin; written only by `muffin progetto`
+├── github-read.json            single GitHub repository grant; credentials stay in the secret store
 ├── vault/                      private owner data/files managed by Muffin
 ├── traces/                     retained execution/diagnostic traces
 ├── sessions/                   session-local/durable session material
 ├── secrets/                    secret-store backing material where applicable
 ├── undo/                       pre-effect undo snapshots, grouped by turn
+├── checkpoints/                shadow-git tree checkpoints of the workspace, one per workspace
 ├── incarnations/               one locked file per live process holding a claim (ADR-0094)
 └── gateway.stopped             deliberate-stop semaphore for supervision
 ```
@@ -151,12 +155,13 @@ That file is the schema. The columns on the current `dev` row are:
 | `since` | When this process acquired. Must not move on a beat. |
 | `status` | What the holder is doing, for `muffin gateway status` and `doctor`. |
 | `holder_id` | Fencing token for this acquisition (ADR-0035, amendment 3). |
+| `exited_at` | When the gateway completed its drain (ADR-0106 slice 1). Written with `pid = NULL` in the same token-fenced update. |
+| `exit_reason` | Why the recorded departure happened (`SIGTERM`, `lock`, …). `doctor` reads it from a released row. |
 
-[ADR-0106](../decisions/0106-il-gateway-e-un-ruolo.md) adds four columns. They
-are not in the schema until the slice that migrates them: `mode`
-(`persistent` or `ephemeral`, slice 2), `supervisor` (`systemd`, `launchd`,
-`docker`, `external`, or `none`, slice 4), `exited_at` and `exit_reason`
-(written when the process actually leaves, slice 1). A re-acquire after an
+[ADR-0106](../decisions/0106-il-gateway-e-un-ruolo.md) still adds `mode`
+(`persistent` or `ephemeral`, slice 2) and `supervisor` (`systemd`, `launchd`,
+`docker`, `external`, or `none`, slice 4). Those two are not in the schema
+until their slices migrate them. A re-acquire after an
 expired lease mints a new `holder_id` (`mintHolderId`, not `GatewayLock.claim`)
 and moves `taken_at`. It does not move `since`, and it does not revive the old
 token. An incarnation that is still locked does not by itself mean the holder
@@ -174,8 +179,8 @@ E, a separate CRITICAL amendment to ADR-0094 (nullable `beat_boot` and
 `beat_mono_ms`; `heldBy` and `refresh` compare `process.hrtime` within the
 same boot; old rows keep today's rule; wall clock for display only),
 decided and scheduled after slices 1–3 and before slice 4. That amendment
-is not written here, and those two columns are not part of the four above.
-A tolerance on a future timestamp is rejected. Until the amendment,
+is not written here. `beat_boot` and `beat_mono_ms` are not columns of this
+schema. A tolerance on a future timestamp is rejected. Until the amendment,
 `doctor` flags a future `taken_at` and `muffin gateway unlock --confirm`
 releases the row. ADR-0094 still calls that process alive until the hard
 horizon.
@@ -190,6 +195,28 @@ security policy.
 
 Undo snapshots are safety-critical evidence tied to an effect/turn. Lifecycle,
 retention and cleanup must not be treated like generic cache housekeeping.
+
+`checkpoints/<workspace-id>/` is the same kind of evidence for effects the
+per-file journal cannot name — chiefly shell commands. It is a git repository
+whose `GIT_DIR` lives here and whose work tree is the workspace (hooks, system
+and global config, and `.gitattributes` filters are switched off for every
+invocation; the owner's own `.git` is never read or written). One checkpoint
+before the first workspace effect of a turn and one before each writing command;
+files over 5 MiB and `node_modules` are not covered, a workspace over
+100,000 files or 1 GiB is not checkpointed at all, and turns are forgotten after
+30 days or beyond the newest 300. Restored by `muffin undo` / `/annulla`.
+An undo refuses to overwrite a path omitted from the safety checkpoint.
+For paths covered by the shadow tree, undo and redo use that tree's before-image.
+The per-file journal supplies paths outside shadow coverage. If a journaled
+path changes coverage between the original and safety checkpoints, undo stops
+before modifying either set of files.
+Operations on a workspace's shadow repository serialize across gateway and CLI
+processes, including checkpoint capture, preview and retention.
+Undo and redo also serialize across the Home from candidate selection through
+completion, including the per-file journal.
+If the first workspace effect lacks a shadow checkpoint, later effects cannot
+establish a pre-turn shadow state. Per-file undo remains available when the
+journal covers the recorded workspace effects.
 
 ## 4. Repository ↔ home boundary
 

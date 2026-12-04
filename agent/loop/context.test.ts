@@ -1,10 +1,18 @@
 import { describe, expect, it } from 'vitest';
-import type { SessionMessage } from '../../core/session/store.js';
 import type { Principal, TenantId } from '../../core/policy/types.js';
-import type { ContentBlock, ImageBlock, AudioBlock } from '../providers/types.js';
+import type { SessionMessage } from '../../core/session/store.js';
 import type { ReinjectedHistory } from '../context/history-taint.js';
+import type { AudioBlock, ContentBlock, ImageBlock } from '../providers/types.js';
+import {
+  assembleSemantic,
+  buildContext,
+  describeAssembly,
+  media,
+  primoMessaggio,
+  userAudios,
+  userImages,
+} from './context.js';
 import type { TurnInput } from './types.js';
-import { assembleSemantic, buildContext, describeAssembly, media, primoMessaggio, userAudios, userImages } from './context.js';
 
 const owner: Principal = { kind: 'owner', connector: 'cli', externalId: 'local' };
 
@@ -32,8 +40,16 @@ const sessionMessage = (over: Partial<SessionMessage> = {}): SessionMessage => (
 
 describe('primoMessaggio / media', () => {
   it('puts images and audio before the text, in that order', () => {
-    const input = baseInput({ images: [image('img1')], audios: [audio('aud1')], text: 'guarda qui' });
-    expect(primoMessaggio(input)).toEqual([image('img1'), audio('aud1'), { type: 'text', text: 'guarda qui' }]);
+    const input = baseInput({
+      images: [image('img1')],
+      audios: [audio('aud1')],
+      text: 'guarda qui',
+    });
+    expect(primoMessaggio(input)).toEqual([
+      image('img1'),
+      audio('aud1'),
+      { type: 'text', text: 'guarda qui' },
+    ]);
   });
 
   it('media() is empty when neither images nor audios are present', () => {
@@ -56,7 +72,17 @@ describe('userImages / userAudios', () => {
 describe('buildContext', () => {
   it('MUTATION: images/audio ride before the final text block, not after', () => {
     const input = baseInput({ images: [image('foto')], text: 'cosa vedi?' });
-    const messages = buildContext(input, [], noHistory, new Date(2026, 0, 1), 'test-model', 'test-profile', undefined, undefined, new Set());
+    const messages = buildContext(
+      input,
+      [],
+      noHistory,
+      new Date(2026, 0, 1),
+      'test-model',
+      'test-profile',
+      undefined,
+      undefined,
+      new Set(),
+    );
     const last = messages[messages.length - 1]!;
     const imgIndex = last.content.findIndex((b) => b.type === 'image');
     const textIndex = last.content.findIndex((b) => b.type === 'text' && b.text === 'cosa vedi?');
@@ -66,7 +92,17 @@ describe('buildContext', () => {
 
   it('an opening message carrying external evidence stays external in model context', () => {
     const input = baseInput({ text: 'wake with external evidence', inputOrigin: 'external' });
-    const messages = buildContext(input, [], noHistory, new Date(2026, 0, 1), 'test-model', 'test-profile', undefined, undefined, new Set());
+    const messages = buildContext(
+      input,
+      [],
+      noHistory,
+      new Date(2026, 0, 1),
+      'test-model',
+      'test-profile',
+      undefined,
+      undefined,
+      new Set(),
+    );
     const opening = messages[messages.length - 1]!;
 
     expect(opening.role).toBe('user');
@@ -80,11 +116,23 @@ describe('buildContext', () => {
       dropped: 0,
     };
     const input = baseInput({ surface: 'cli' });
-    const messages = buildContext(input, [], spoken, new Date(2026, 0, 1), 'test-model', 'test-profile', undefined, undefined, new Set());
-    const historyMsg = messages.find(
-      (m) => m.content.some((b) => b.type === 'text' && b.text.includes('ho scritto da telefono')),
+    const messages = buildContext(
+      input,
+      [],
+      spoken,
+      new Date(2026, 0, 1),
+      'test-model',
+      'test-profile',
+      undefined,
+      undefined,
+      new Set(),
+    );
+    const historyMsg = messages.find((m) =>
+      m.content.some((b) => b.type === 'text' && b.text.includes('ho scritto da telefono')),
     )!;
-    const block = historyMsg.content.find((b) => b.type === 'text' && b.text.includes('ho scritto da telefono'))!;
+    const block = historyMsg.content.find(
+      (b) => b.type === 'text' && b.text.includes('ho scritto da telefono'),
+    )!;
     expect(block.type).toBe('text');
     if (block.type === 'text') {
       expect(block.text).toBe('[telegram] ho scritto da telefono');
@@ -97,7 +145,17 @@ describe('buildContext', () => {
       dropped: 0,
     };
     const input = baseInput({ surface: 'cli' });
-    const messages = buildContext(input, [], spoken, new Date(2026, 0, 1), 'test-model', 'test-profile', undefined, undefined, new Set());
+    const messages = buildContext(
+      input,
+      [],
+      spoken,
+      new Date(2026, 0, 1),
+      'test-model',
+      'test-profile',
+      undefined,
+      undefined,
+      new Set(),
+    );
     const block = messages
       .flatMap((m) => m.content)
       .find((b) => b.type === 'text' && b.text.includes('stessa superficie'))!;
@@ -105,17 +163,40 @@ describe('buildContext', () => {
     if (block.type === 'text') expect(block.text).toBe('stessa superficie');
   });
 
-  it('announces how many prior messages were dropped, when any were', () => {
+  it('announces that earlier messages were dropped, without a count, when any were', () => {
     const spoken: ReinjectedHistory = { kept: [], dropped: 3 };
-    const messages = buildContext(baseInput(), [], spoken, new Date(2026, 0, 1), 'm', 'p', undefined, undefined, new Set());
+    const messages = buildContext(
+      baseInput(),
+      [],
+      spoken,
+      new Date(2026, 0, 1),
+      'm',
+      'p',
+      undefined,
+      undefined,
+      new Set(),
+    );
     const announce = messages[0]!.content[0]!;
     expect(announce.type).toBe('text');
-    if (announce.type === 'text') expect(announce.text).toContain('3 messaggi precedenti');
+    if (announce.type === 'text') {
+      expect(announce.text).toContain(
+        'Messaggi precedenti di questa sessione non sono nel contesto',
+      );
+      // a number here would change the first message of the request on every cut
+      expect(announce.text).not.toMatch(/\d/);
+    }
   });
 
   it('marks an assistant line whose trace was undone by `muffin undo`', () => {
     const spoken: ReinjectedHistory = {
-      kept: [sessionMessage({ role: 'assistant', surface: 'cli', content: 'ho scritto nota.md', traceId: 'trace-1' })],
+      kept: [
+        sessionMessage({
+          role: 'assistant',
+          surface: 'cli',
+          content: 'ho scritto nota.md',
+          traceId: 'trace-1',
+        }),
+      ],
       dropped: 0,
     };
     const messages = buildContext(
@@ -129,14 +210,26 @@ describe('buildContext', () => {
       undefined,
       new Set(['trace-1']),
     );
-    const block = messages.flatMap((m) => m.content).find((b) => b.type === 'text' && b.text.includes('ho scritto nota.md'))!;
+    const block = messages
+      .flatMap((m) => m.content)
+      .find((b) => b.type === 'text' && b.text.includes('ho scritto nota.md'))!;
     expect(block.type).toBe('text');
     if (block.type === 'text') expect(block.text).toContain('muffin undo');
   });
 
   it('memory rides in its own evidence message, ahead of the owner input', () => {
     const recalled = [{ type: 'text' as const, text: '[ricordo] qualcosa' }];
-    const messages = buildContext(baseInput(), recalled, noHistory, new Date(2026, 0, 1), 'm', 'p', undefined, undefined, new Set());
+    const messages = buildContext(
+      baseInput(),
+      recalled,
+      noHistory,
+      new Date(2026, 0, 1),
+      'm',
+      'p',
+      undefined,
+      undefined,
+      new Set(),
+    );
     const memory = messages.find((m) => m.origin === 'memory')!;
     expect(memory.content[0]).toEqual(recalled[0]);
     const ownerIndex = messages.findIndex((m) => m.origin === 'owner');
@@ -242,8 +335,28 @@ describe('P0 provenance · current owner input is isolated', () => {
 
   it('only the volatile clock moves between two builds: the rest is byte-identical', () => {
     const at = (h: number) => new Date(2026, 5, 1, h, 0, 0);
-    const first = buildContext(baseInput(), recalled, noHistory, at(12), 'm', 'p', undefined, undefined, new Set());
-    const second = buildContext(baseInput(), recalled, noHistory, at(13), 'm', 'p', undefined, undefined, new Set());
+    const first = buildContext(
+      baseInput(),
+      recalled,
+      noHistory,
+      at(12),
+      'm',
+      'p',
+      undefined,
+      undefined,
+      new Set(),
+    );
+    const second = buildContext(
+      baseInput(),
+      recalled,
+      noHistory,
+      at(13),
+      'm',
+      'p',
+      undefined,
+      undefined,
+      new Set(),
+    );
     expect(first.length).toBe(second.length);
     for (let i = 0; i < first.length; i++) {
       if (first[i]!.origin === 'runtime') {

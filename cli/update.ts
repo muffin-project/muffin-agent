@@ -6,13 +6,14 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
@@ -20,6 +21,7 @@ import { reconcileDefaults, rigaRiconciliazione } from './adopt.js';
 import { backupNow } from './backup.js';
 import { findCheckoutRoot } from './git-root.js';
 import { realishPath } from './init.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 import { makeStatusLine } from './status-line.js';
 import { styleFor } from './ui.js';
 
@@ -30,13 +32,26 @@ import { buildEndpointsUrl, parseEndpointTags } from '../core/config/endpoints.j
 import { repairStaleRouting, tagsToEvidence } from '../core/config/model-resolve.js';
 import { providerFor } from '../core/config/providers.js';
 import { schemaVersionOf } from '../core/db/migrate.js';
+import {
+  askRaw,
+  type GatewayBootReadback,
+  readGatewayBoot,
+  resolveSocketPath,
+} from '../core/gateway/control-socket.js';
+import { isFullBuildSha, writeInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { readGateway } from '../core/gateway/lock.js';
+import {
+  type ActivatedSoftwareUpdate,
+  prepareSoftwareUpdate,
+  readSoftwareUpdateIntent,
+} from '../core/gateway/software-update.js';
 import {
   checkSupervisor,
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
-import { LAUNCHD_LABEL, SERVICE_NAME } from '../core/gateway/unit.js';
+import { LAUNCHD_LABEL, SERVICE_NAME, STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
+import { readGatewayClaim } from '../core/gateway/unlock.js';
 import { keyForEndpoints } from './model.js';
 import { promptLine } from './prompt.js';
 
@@ -212,7 +227,12 @@ export function arrivalsSummary(args: {
 }
 
 type UpdateStep = { name: string; done: boolean; detail: string };
-export type UpdateResult = { steps: UpdateStep[]; code: number };
+export type UpdateResult = {
+  steps: UpdateStep[];
+  code: number;
+  installedSha?: string;
+  activated?: boolean;
+};
 
 type SpawnResult = { status: number; stdout: string; stderr: string };
 type GitRunner = (args: string[], cwd: string) => SpawnResult;
@@ -462,7 +482,7 @@ export function atomicSymlink(target: string, linkPath: string): void {
   renameSync(tmp, linkPath);
 }
 
-type ReleaseMarker = { sha: string; entry: string };
+type ReleaseMarker = { sha: string; entry: string; forwardFrom?: string };
 
 function releasesDir(checkoutRoot: string): string {
   return join(checkoutRoot, '.releases');
@@ -480,6 +500,51 @@ function readMarker(checkoutRoot: string, name: 'current' | 'previous'): Release
     return typeof raw.sha === 'string' && typeof raw.entry === 'string'
       ? (raw as ReleaseMarker)
       : null;
+  } catch {
+    return null;
+  }
+}
+
+function currentForwardUpdate(moduleDir: string): { previous: string; current: string } | null {
+  const cliDir = realpathSync(moduleDir);
+  const releases = dirname(dirname(dirname(cliDir)));
+  if (basename(releases) !== '.releases') return null;
+  const checkout = dirname(releases);
+  const current = readMarker(checkout, 'current');
+  const previous = readMarker(checkout, 'previous');
+  if (
+    previous === null ||
+    current?.forwardFrom !== previous.sha ||
+    current.entry !== join(cliDir, 'main.js')
+  ) {
+    return null;
+  }
+  return { previous: previous.sha, current: current.sha };
+}
+
+/** A flipped launcher alone is not activation: match the native release actually executing. */
+export function softwareUpdateAtBoot(
+  home: string,
+  moduleDir: string,
+  installedSha: () => string | null,
+) {
+  const pair = currentForwardUpdate(moduleDir);
+  if (pair === null || pair.current !== installedSha()) return null;
+  return readSoftwareUpdateIntent(home, pair.previous, pair.current);
+}
+
+/** Status reads a historical activation from the receipt, never attests one. */
+export function currentActivatedUpdate(
+  home: string,
+  moduleDir: string,
+): ActivatedSoftwareUpdate | null {
+  try {
+    const pair = currentForwardUpdate(moduleDir);
+    if (pair === null) return null;
+    const receipt = readSoftwareUpdateIntent(home, pair.previous, pair.current);
+    return receipt?.activatedAt === undefined
+      ? null
+      : { ...receipt, activatedAt: receipt.activatedAt };
   } catch {
     return null;
   }
@@ -523,6 +588,24 @@ function releaseDirNameOf(checkoutRoot: string, marker: ReleaseMarker): string |
   const dir = releasesDir(checkoutRoot);
   if (!marker.entry.startsWith(`${dir}/`)) return null; // the bootstrap/main-worktree marker
   return marker.entry.slice(dir.length + 1).split('/')[0] ?? null;
+}
+
+/** Without a positive absence check, a process may still load from an old release. */
+function gatewayMayUseRelease(home: string): boolean {
+  try {
+    if (existsSync(resolveSocketPath(home))) return true;
+    const file = paths(home).db;
+    if (!existsSync(file)) return false;
+    const db = new DatabaseCtor(file, { readonly: true });
+    try {
+      // Even a stale or legacy claim is a reason to defer deleting artifacts.
+      return readGatewayClaim(db) !== null;
+    } finally {
+      db.close();
+    }
+  } catch {
+    return true;
+  }
 }
 
 /** Every `.releases/<name>` directory not in `keep` — a straight `git worktree remove`, belt-and-suspenders `rm -rf` after. */
@@ -582,6 +665,36 @@ function defaultReadNewSchemaVersion(releaseDir: string): number | null {
   if (r.status !== 0) return null;
   const n = Number(r.stdout.trim());
   return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * The launcher that started update is still the previous release. Read the
+ * freshly installed code's decision, which is also what its private prompt uses.
+ */
+function installedIdentityLine(releaseDir: string, home: string): string | null {
+  const identityModule = join(releaseDir, 'dist', 'agent', 'context', 'identity.js');
+  const statusModule = join(releaseDir, 'dist', 'core', 'config', 'status.js');
+  if (!existsSync(identityModule) || !existsSync(statusModule)) return null;
+  const probe = [
+    'const [identityUrl, statusUrl, home] = process.argv.slice(1);',
+    'const { resolveIdentityLayers } = await import(identityUrl);',
+    'const { formatIdentityLine } = await import(statusUrl);',
+    'process.stdout.write(formatIdentityLine(resolveIdentityLayers(home)));',
+  ].join('\n');
+  const result = run(
+    process.execPath,
+    [
+      '--input-type=module',
+      '-e',
+      probe,
+      pathToFileURL(identityModule).href,
+      pathToFileURL(statusModule).href,
+      home,
+    ],
+    releaseDir,
+    15_000,
+  );
+  return result.status === 0 && result.stdout.trim() !== '' ? result.stdout.trim() : null;
 }
 
 function migrationsDetail(dbPath: string, newVersion: number | null): string {
@@ -739,19 +852,28 @@ export function noteDopoLoSwing(args: {
  * second `launchctl` string that could drift from this one on the next macOS
  * quirk.
  */
-export function restartCommand(platform: NodeJS.Platform): { printable: string; argv: string[] } {
+export function restartCommand(platform: NodeJS.Platform): {
+  printable: string;
+  argv: string[];
+  timeoutMs: number;
+} {
+  // The supervisor can wait for the running gateway to drain before it starts
+  // the replacement. The CLI must give it the same window as the service.
+  const timeoutMs = STOP_TIMEOUT_SEC * 1000;
   if (platform === 'darwin') {
     const uid = typeof process.getuid === 'function' ? process.getuid() : 0;
     const target = `gui/${uid}/${LAUNCHD_LABEL}`;
     return {
       argv: ['launchctl', 'kickstart', '-k', target],
       printable: `launchctl kickstart -k ${target}`,
+      timeoutMs,
     };
   }
   const unit = `${SERVICE_NAME}.service`;
   return {
     argv: ['systemctl', '--user', 'restart', unit],
     printable: `systemctl --user restart ${unit}`,
+    timeoutMs,
   };
 }
 
@@ -773,38 +895,138 @@ export function currentGatewayPid(home: string): number | null {
   }
 }
 
-/**
- * «È già cambiato?», chiesto un numero limitato di volte — mai `while(true)`:
- * un processo che non arriva mai non deve appendere la CLI in eterno per
- * un'osservazione che è comunque best-effort. Di default 8 letture ogni
- * 750ms, 6s in tutto: la claim del lock avviene presto nell'avvio di un
- * gateway sano (`cmdGatewayRun` in `cli/gateway.ts` la prende subito dopo
- * `buildRuntime`, prima di qualunque tick), quindi 6s bastano per un riavvio
- * che va bene; per uno che non va, dire onestamente «non confermato entro Ns»
- * è la risposta giusta — non un'attesa più lunga a caso.
- */
+const DEFAULT_GATEWAY_VERIFY_ATTEMPTS = 8;
+
+/** Stop polling when the observation deadline or the attempt limit is reached. */
 export async function waitForGatewayPid(
-  readPid: () => number | null,
+  readPid: () => number | null | Promise<number | null>,
   before: number | null,
   opts: {
     attempts?: number | undefined;
     intervalMs?: number | undefined;
+    deadline?: number | undefined;
     sleep?: ((ms: number) => Promise<void>) | undefined;
   } = {},
 ): Promise<number | null> {
-  const attempts = opts.attempts ?? 8;
+  const attempts = opts.attempts ?? DEFAULT_GATEWAY_VERIFY_ATTEMPTS;
   const intervalMs = opts.intervalMs ?? 750;
   const sleep =
     opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  let pid = readPid();
+  let pid = await readPid();
   for (let i = 0; i < attempts && (pid === null || pid === before); i++) {
-    await sleep(intervalMs);
-    pid = readPid();
+    const waitMs =
+      opts.deadline === undefined
+        ? intervalMs
+        : Math.min(intervalMs, opts.deadline - performance.now());
+    if (waitMs <= 0) break;
+    await sleep(waitMs);
+    pid = await readPid();
   }
   return pid;
 }
 
-export type RestartVerdict = { restarted: boolean; line: string };
+export type RestartVerdict = {
+  restarted: boolean;
+  line: string;
+  observedBoot?: GatewayBootReadback | null;
+};
+
+export type GatewayRestartOptions = {
+  restart?: (argv: string[], timeoutMs: number) => SpawnResult;
+  readGatewayPid?: () => number | null;
+  readGatewaySocketPid?: (timeoutMs: number) => Promise<number | null>;
+  expectedSha?: string;
+  readGatewayBoot?: (timeoutMs: number) => Promise<GatewayBootReadback | null>;
+  sleep?: (ms: number) => Promise<void>;
+  verifyAttempts?: number;
+  verifyIntervalMs?: number;
+};
+
+/** One supervisor request and one observed replacement, shared by restart and update. */
+export async function restartSupervisedGateway(
+  home: string,
+  request: ReturnType<typeof restartCommand>,
+  opts: GatewayRestartOptions,
+): Promise<RestartVerdict> {
+  const { printable, argv, timeoutMs } = request;
+  const readPid = opts.readGatewayPid ?? (() => currentGatewayPid(home));
+  const readSocketPid =
+    opts.readGatewaySocketPid ??
+    (async (limit: number) => {
+      const status = (await askRaw(home, { verb: 'status' }, limit)) as { pid?: number } | null;
+      return status?.pid ?? null;
+    });
+  const readBoot = opts.readGatewayBoot ?? ((limit: number) => readGatewayBoot(home, limit));
+  const expectedSha = opts.expectedSha;
+  const expectedHome = expectedSha === undefined ? undefined : realishPath(home);
+  let observedBoot: GatewayBootReadback | null = null;
+  const restart = opts.restart ?? ((args, limit) => run(args[0]!, args.slice(1), home, limit));
+  process.stderr.write(`${printable}\n`);
+  const pidBefore = readPid();
+  const deadline = performance.now() + timeoutMs;
+  const command = restart(argv, timeoutMs);
+  const intervalMs = Math.max(1, opts.verifyIntervalMs ?? 750);
+  // The claim appears before the gateway can accept commands. Confirm the
+  // same process on the control socket within the remaining service window.
+  const now = performance.now();
+  const attempts =
+    opts.verifyAttempts ??
+    (command.status === 0
+      ? Math.ceil(Math.max(0, deadline - now) / intervalMs)
+      : DEFAULT_GATEWAY_VERIFY_ATTEMPTS);
+  const pollDeadline = command.status === 0 ? deadline : now + attempts * intervalMs;
+  const pidAfter = await waitForGatewayPid(
+    async () => {
+      const claimed = readPid();
+      if (claimed === null || claimed === pidBefore) return claimed;
+      const limit = Math.min(intervalMs, pollDeadline - performance.now());
+      if (limit <= 0) return null;
+      if (expectedSha === undefined) {
+        return (await readSocketPid(limit)) === claimed ? claimed : null;
+      }
+      const boot = await readBoot(limit);
+      if (boot === null || boot.pid !== claimed || realishPath(boot.home) !== expectedHome) {
+        return null;
+      }
+      if (readPid() !== claimed) return null;
+      observedBoot = boot;
+      return boot.ready && boot.verifiedBuild && boot.codeSha === expectedSha ? claimed : null;
+    },
+    pidBefore,
+    { attempts, intervalMs, deadline: pollDeadline, sleep: opts.sleep },
+  );
+  const commandDetail = (command.stderr || command.stdout).trim();
+  const verdict = restartVerdict({
+    pidBefore,
+    pidAfter,
+    commandOk: command.status === 0,
+    commandDetail,
+  });
+  if (expectedSha === undefined) return verdict;
+  return {
+    ...verdict,
+    observedBoot,
+    line: verdict.restarted
+      ? `${verdict.line}\nGateway pronto sulla build ${expectedSha}.`
+      : `Riavvio non confermato entro il tempo di attesa. ${unconfirmedBoot(expectedSha, observedBoot)}` +
+        ' Controlla con `muffin gateway status`.' +
+        (command.status === 0
+          ? ''
+          : `\n${commandDetail || 'Il supervisore ha segnalato un errore.'}`),
+  };
+}
+
+function unconfirmedBoot(expectedSha: string, boot: GatewayBootReadback | null): string {
+  const expected = `Build attesa ${expectedSha}.`;
+  if (boot === null)
+    return `${expected} Nessuna risposta dal nuovo gateway di questa installazione.`;
+  if (!boot.verifiedBuild || boot.codeSha === null) {
+    return `${expected} Il nuovo gateway non ha fornito una prova della propria build.`;
+  }
+  if (boot.codeSha !== expectedSha)
+    return `${expected} L’ultima risposta indicava la build ${boot.codeSha}.`;
+  return `${expected} Il gateway non ha ancora completato l’avvio.`;
+}
 
 /**
  * Le tre frasi diverse per tre esiti diversi — mai la stessa consolazione per
@@ -832,16 +1054,18 @@ export function restartVerdict(args: {
       restarted: true,
       line: args.commandOk
         ? base
-        : `${base}\n(il comando di riavvio aveva segnalato un errore, ma il gateway è comunque ripartito su un processo nuovo — probabile scontro transitorio con lo stato del supervisore appena dopo lo swing del symlink, non c'è altro da fare. Dettaglio del comando: ${args.commandDetail || '(nessuno)'})`,
+        : `${base}\nIl supervisore ha segnalato un errore. ${args.commandDetail || 'Nessun dettaglio disponibile.'}`,
     };
   }
+  const lastSeen =
+    args.pidAfter === null
+      ? 'nessun nuovo gateway ha risposto sul socket'
+      : `il registro riporta ancora il pid ${args.pidAfter}`;
   return {
     restarted: false,
     line:
-      `il riavvio non è avvenuto: il gateway servito adesso è ancora lo stesso di prima (${chi}) — sei ancora sulla build vecchia.` +
-      (args.commandOk
-        ? ' Il comando è uscito 0, ma nessun processo nuovo ha preso il posto entro il tempo di attesa.'
-        : `\n${args.commandDetail || '(il comando non è uscito 0 e non ha detto perché)'}`),
+      `Riavvio non confermato entro il tempo di attesa (${lastSeen}). Controlla con \`muffin gateway status\`.` +
+      (args.commandOk ? '' : `\n${args.commandDetail || 'Il supervisore ha segnalato un errore.'}`),
   };
 }
 
@@ -854,26 +1078,22 @@ export function restartVerdict(args: {
  * pending migration runs. Said once, every time an immediate restart did not
  * happen.
  */
+export type GatewayRestartOffer =
+  | { outcome: 'deferred' }
+  | { outcome: 'verified' | 'unconfirmed'; verdict: RestartVerdict };
+
 export async function offerGatewayRestart(
   home: string,
   opts: {
     yes: boolean;
     platform: NodeJS.Platform;
     promptFn?: typeof promptLine;
-    restart?: (argv: string[]) => SpawnResult;
     /** Same injection seam `cli/doctor.ts` uses for `checkSupervisor` — real OS probes by default, overridden so a test never shells out to a real systemctl/launchctl. */
     supervisorProbes?: Partial<SupervisorProbes>;
     gatewayRunning?: boolean;
-    /** «Chi sta servendo, adesso?» — reale `currentGatewayPid(home)` di default, una coda in test. */
-    readGatewayPid?: () => number | null;
-    /** Timer reali di default; istantaneo nei test — vedi `waitForGatewayPid`. */
-    sleep?: (ms: number) => Promise<void>;
-    verifyAttempts?: number;
-    verifyIntervalMs?: number;
-  },
-): Promise<void> {
+  } & GatewayRestartOptions,
+): Promise<GatewayRestartOffer> {
   const promptFn = opts.promptFn ?? promptLine;
-  const restart = opts.restart ?? ((argv: string[]) => run(argv[0]!, argv.slice(1), home, 30_000));
   const readGatewayPid = opts.readGatewayPid ?? (() => currentGatewayPid(home));
   const status = checkSupervisor(
     opts.platform,
@@ -898,41 +1118,23 @@ export async function offerGatewayRestart(
   if (!status.engaged) {
     process.stderr.write(`nessun gateway supervisionato: ${status.detail}\n  → ${status.remedy}\n`);
     carryOn();
-    return;
+    return { outcome: 'deferred' };
   }
 
-  const { printable, argv } = restartCommand(opts.platform);
-  /**
-   * Verifica lo stato dopo, non l'output (regola della casa). Il comando che
-   * muta il supervisore viene comunque eseguito ed emesso — l'owner deve
-   * poterlo rilanciare a mano — ma l'esito che si stampa non è più il suo
-   * exit status: è se il pid che serve adesso è diverso da quello di prima.
-   * Le tre frasi che ne escono sono decise in `restartVerdict`, che questa
-   * funzione chiama e basta.
-   */
-  const doRestart = async (): Promise<void> => {
-    process.stderr.write(`\n${printable}\n`);
-    const pidBefore = readGatewayPid();
-    const r = restart(argv);
-    const commandDetail = (r.stderr || r.stdout).trim();
-    const pidAfter = await waitForGatewayPid(readGatewayPid, pidBefore, {
-      attempts: opts.verifyAttempts,
-      intervalMs: opts.verifyIntervalMs,
-      sleep: opts.sleep,
-    });
-    const verdict = restartVerdict({
-      pidBefore,
-      pidAfter,
-      commandOk: r.status === 0,
-      commandDetail,
+  const command = restartCommand(opts.platform);
+  const { printable } = command;
+  const doRestart = async (): Promise<GatewayRestartOffer> => {
+    const verdict = await restartSupervisedGateway(home, command, {
+      ...opts,
+      readGatewayPid,
     });
     process.stderr.write(`${verdict.line}\n`);
-    if (!verdict.restarted) carryOn();
+    if (!verdict.restarted && opts.expectedSha === undefined) carryOn();
+    return { outcome: verdict.restarted ? 'verified' : 'unconfirmed', verdict };
   };
 
   if (opts.yes) {
-    await doRestart();
-    return;
+    return doRestart();
   }
 
   const answer = await promptFn(
@@ -941,14 +1143,14 @@ export async function offerGatewayRestart(
   if (answer === undefined) {
     process.stderr.write(`\nPer far girare il codice nuovo ora:\n  ${printable}\n`);
     carryOn();
-    return;
+    return { outcome: 'deferred' };
   }
   if (answer !== '' && !/^(y(es)?|s(i|ì)?)$/i.test(answer)) {
     process.stderr.write(`Va bene. Quando vuoi:\n  ${printable}\n`);
     carryOn();
-    return;
+    return { outcome: 'deferred' };
   }
-  await doRestart();
+  return doRestart();
 }
 
 function rollback(
@@ -1012,8 +1214,9 @@ function rollback(
   const bindirs = deps.bindirs ?? defaultBindirs();
   const owned = findOwnedLaunchers(checkoutRoot, bindirs);
   for (const link of owned) atomicSymlink(previous.entry, link);
-  if (current) writeMarker(checkoutRoot, 'previous', current); // toggle: a rollback of a rollback un-does itself
-  writeMarker(checkoutRoot, 'current', previous);
+  // A rollback or its inverse cannot activate an earlier forward update notice.
+  if (current) writeMarker(checkoutRoot, 'previous', { sha: current.sha, entry: current.entry });
+  writeMarker(checkoutRoot, 'current', { sha: previous.sha, entry: previous.entry });
   push(
     'rollback',
     `tornato a ${previous.sha.slice(0, 7)} (${previous.entry})` +
@@ -1021,7 +1224,7 @@ function rollback(
         ? ` — launcher: ${owned.join(', ')}`
         : ' — nessun launcher trovato da flippare'),
   );
-  return { steps, code: 0 };
+  return { steps, code: 0, installedSha: previous.sha, activated: true };
 }
 
 /**
@@ -1045,11 +1248,15 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   };
   const begin = (name: string): void => deps.onBegin?.(name);
 
-  const checkoutRoot = findCheckoutRoot(moduleDir, gitRunner);
+  // A package can sit under a consumer's Git tree. Establish the running
+  // module's repository before asking Git for its primary worktree.
+  const servingCheckout = resolveShippedDefaultSources(moduleDir).checkoutRoot;
+  const checkoutRoot =
+    servingCheckout === null ? null : findCheckoutRoot(servingCheckout, gitRunner);
   if (checkoutRoot === null) {
     step(
       'checkout',
-      `questa installazione non sembra un checkout git (${moduleDir}) — l'aggiornamento automatico non è possibile così. ` +
+      `Questa installazione non appartiene a un checkout Git di Muffin (${moduleDir}). ` +
         `Aggiorna a mano, o reinstalla da un checkout git.`,
       false,
     );
@@ -1075,14 +1282,32 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     );
     return { steps, code: 1 };
   }
-  const newSha = gitRunner(['rev-parse', channelRef], checkoutRoot).stdout.trim();
-  const newShort = gitRunner(['rev-parse', '--short', channelRef], checkoutRoot).stdout.trim();
+  const resolved = gitRunner(['rev-parse', channelRef], checkoutRoot);
+  const abbreviated = gitRunner(['rev-parse', '--short', channelRef], checkoutRoot);
+  const newSha = resolved.stdout.trim();
+  const newShort = abbreviated.stdout.trim();
   const baseline = currentOrBootstrap(checkoutRoot, gitRunner);
+  if (
+    resolved.status !== 0 ||
+    !isFullBuildSha(newSha) ||
+    abbreviated.status !== 0 ||
+    !/^[a-f0-9]{4,64}$/.test(newShort) ||
+    !newSha.startsWith(newShort) ||
+    !isFullBuildSha(baseline.marker.sha)
+  ) {
+    step('fetch', 'Non riesco a identificare con certezza le build da confrontare.', false);
+    return { steps, code: 1 };
+  }
   const behindRes = gitRunner(
     ['rev-list', '--count', `${baseline.marker.sha}..${newSha}`],
     checkoutRoot,
   );
-  const behind = Number(behindRes.stdout.trim() || '0');
+  const behindText = behindRes.stdout.trim();
+  const behind = Number(behindText);
+  if (behindRes.status !== 0 || !/^\d+$/.test(behindText) || !Number.isSafeInteger(behind)) {
+    step('fetch', 'Non riesco a confrontare la build installata con il canale.', false);
+    return { steps, code: 1 };
+  }
 
   /**
    * Il ramo davanti a questo canale, misurato — mai dedotto dal fatto che il
@@ -1108,12 +1333,16 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   const bootstrapNote = baseline.bootstrap
     ? " (nessuna release registrata ancora — confronto con l'HEAD di questo checkout)"
     : '';
+  const unchanged =
+    newSha === baseline.marker.sha
+      ? `già aggiornato: origin/${channel} è alla stessa build ${newShort}`
+      : `origin/${channel} è alla build precedente ${newShort}. Resta installata ${baseline.marker.sha.slice(0, 7)}.`;
 
   if (deps.dryRun) {
     step(
       'dry-run',
       behind === 0
-        ? `già aggiornato: origin/${channel} è a ${newShort}, nessun commit di distanza${bootstrapNote}`
+        ? `${unchanged}${bootstrapNote}`
         : `dietro di ${behind} commit rispetto a origin/${channel} (${baseline.marker.sha.slice(0, 7)} → ${newShort})${bootstrapNote}`,
     );
     lag();
@@ -1123,13 +1352,34 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   step('fetch', `origin/${channel} a ${newShort}${bootstrapNote}`);
 
   if (behind === 0) {
-    step('aggiornamento', `già aggiornato: nessun commit di distanza da origin/${channel}`);
+    step('aggiornamento', unchanged);
     lag();
-    return { steps, code: 0 };
+    return { steps, code: 0, installedSha: baseline.marker.sha, activated: false };
   }
 
   const releaseDir = join(releasesDir(checkoutRoot), newShort);
   if (existsSync(releaseDir)) {
+    const previous = readMarker(checkoutRoot, 'previous');
+    const target = realishPath(releaseDir);
+    const retained = [baseline.marker, previous].some(
+      (marker) => marker !== null && realishPath(releaseRootOf(marker.entry)) === target,
+    );
+    if (retained) {
+      step(
+        'release',
+        'La release richiesta è già conservata per ripristino. Usa `muffin update --rollback` per tornare alla build precedente.',
+        false,
+      );
+      return { steps, code: 1 };
+    }
+    if (gatewayMayUseRelease(home)) {
+      step(
+        'release',
+        'La directory della release esiste e potrebbe essere ancora in uso. Ferma il gateway con `muffin gateway stop` prima di riprovare.',
+        false,
+      );
+      return { steps, code: 1 };
+    }
     // A stale attempt at the same sha (e.g. a prior run that died mid-build).
     gitRunner(['worktree', 'remove', '--force', releaseDir], checkoutRoot);
     rmSync(releaseDir, { recursive: true, force: true });
@@ -1178,6 +1428,28 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     );
     return { steps, code: 1 };
   }
+  const builtHead = gitRunner(['rev-parse', 'HEAD'], releaseDir);
+  const tracked = gitRunner(['status', '--porcelain', '--untracked-files=no'], releaseDir);
+  try {
+    if (
+      builtHead.status !== 0 ||
+      builtHead.stdout.trim() !== newSha ||
+      tracked.status !== 0 ||
+      tracked.stdout.trim() !== ''
+    ) {
+      throw new Error('il sorgente compilato non corrisponde al commit richiesto');
+    }
+    writeInstalledBuildSha(dirname(dirname(entry)), newSha);
+  } catch (error) {
+    gitRunner(['worktree', 'remove', '--force', releaseDir], checkoutRoot);
+    rmSync(releaseDir, { recursive: true, force: true });
+    step(
+      'smoke test',
+      `Non riesco a verificare la build candidata. ${(error as Error).message}`,
+      false,
+    );
+    return { steps, code: 1 };
+  }
   step('smoke test', '`--help` risponde nella release nuova, prima di toccare qualunque cosa viva');
 
   const p = paths(home);
@@ -1198,18 +1470,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     }
   }
 
-  const bindirs = deps.bindirs ?? defaultBindirs();
-  const owned = findOwnedLaunchers(checkoutRoot, bindirs);
-  for (const link of owned) atomicSymlink(entry, link);
   const previousForMarker = currentOrBootstrap(checkoutRoot, gitRunner).marker;
-  writeMarker(checkoutRoot, 'previous', previousForMarker);
-  writeMarker(checkoutRoot, 'current', { sha: newSha, entry });
-  step(
-    'flip',
-    owned.length > 0
-      ? `launcher aggiornati verso ${entry}: ${owned.join(', ')}`
-      : `nessun launcher in PATH punta a questo checkout — .releases/current aggiornato comunque (${entry}); se lanci muffin da un altro punto, ripunta il link a mano`,
-  );
 
   /**
    * Cosa è appena entrato. `--no-merges` perché in questo repository i merge
@@ -1229,6 +1490,37 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
           .map((l) => l.trim())
           .filter((l) => l !== '')
       : null;
+  // The new process consumes this only if both installed markers and its own
+  // build agree. Persist first so an interruption after the flip can be recovered.
+  let forwardFrom: string | undefined;
+  try {
+    prepareSoftwareUpdate(home, {
+      previous: previousForMarker.sha,
+      current: newSha,
+      channel,
+      count: behindRes.status === 0 && Number.isSafeInteger(behind) && behind >= 0 ? behind : null,
+      subjects,
+    });
+    forwardFrom = previousForMarker.sha;
+  } catch {
+    step('avviso', 'non ho potuto preparare il riepilogo per il prossimo avvio', false);
+  }
+
+  const bindirs = deps.bindirs ?? defaultBindirs();
+  const owned = findOwnedLaunchers(checkoutRoot, bindirs);
+  for (const link of owned) atomicSymlink(entry, link);
+  writeMarker(checkoutRoot, 'previous', previousForMarker);
+  writeMarker(checkoutRoot, 'current', {
+    sha: newSha,
+    entry,
+    ...(forwardFrom === undefined ? {} : { forwardFrom }),
+  });
+  step(
+    'flip',
+    owned.length > 0
+      ? `launcher aggiornati verso ${entry}: ${owned.join(', ')}`
+      : `nessun launcher in PATH punta a questo checkout — .releases/current aggiornato comunque (${entry}); se lanci muffin da un altro punto, ripunta il link a mano`,
+  );
   step('novità', arrivalsSummary({ subjects, fallbackCount: behind }));
   lag();
 
@@ -1237,11 +1529,17 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
       (x): x is string => x !== null,
     ),
   );
-  const pruned = pruneOldReleases(checkoutRoot, keepNames, gitRunner);
-  step(
-    'pulizia',
-    pruned.length > 0 ? `release precedenti rimosse: ${pruned.join(', ')}` : 'niente da rimuovere',
-  );
+  if (gatewayMayUseRelease(home)) {
+    step('pulizia', 'release precedenti conservate perché il gateway potrebbe ancora usarle');
+  } else {
+    const pruned = pruneOldReleases(checkoutRoot, keepNames, gitRunner);
+    step(
+      'pulizia',
+      pruned.length > 0
+        ? `release precedenti rimosse: ${pruned.join(', ')}`
+        : 'niente da rimuovere',
+    );
+  }
 
   const readNewSchemaVersion = deps.readNewSchemaVersion ?? defaultReadNewSchemaVersion;
   step('schema', migrationsDetail(p.db, readNewSchemaVersion(releaseDir)));
@@ -1278,6 +1576,8 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     rigaDefault ?? "la casa ha gia' tutti i default che questa release spedisce",
     riconciliato.falliti.length === 0,
   );
+  const identityLine = installedIdentityLine(releaseDir, home);
+  if (identityLine !== null) step('identità', identityLine);
 
   // Le due conseguenze che il comando taceva — vedi `noteDopoLoSwing`. Lo stato
   // si legge qui, dallo stesso `gitRunner` di tutto il resto; la decisione sta
@@ -1298,10 +1598,10 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     step('dopo', riga);
   }
 
-  return { steps, code: 0 };
+  return { steps, code: 0, installedSha: newSha, activated: true };
 }
 
-const UPDATE_USAGE = `uso:
+export const UPDATE_USAGE = `uso:
   muffin update [--dry-run] [--yes]     fetch del canale, costruisce una release
       [--channel main|dev]               affiancata (git worktree + npm ci),
                                          backup, poi scambio atomico del/i
@@ -1418,6 +1718,17 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
 
   if (result.code !== 0 || values['dry-run']) return result.code;
 
-  await offerGatewayRestart(home, { yes: values.yes ?? false, platform: process.platform });
-  return 0;
+  if (!result.activated) {
+    process.stderr.write(
+      'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
+    );
+    return 0;
+  }
+  if (result.installedSha === undefined) return 1;
+  const restart = await offerGatewayRestart(home, {
+    yes: values.yes ?? false,
+    platform: process.platform,
+    expectedSha: result.installedSha,
+  });
+  return restart.outcome === 'unconfirmed' ? 1 : 0;
 }

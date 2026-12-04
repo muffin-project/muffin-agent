@@ -7,15 +7,22 @@ import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
 import { makeCommitmentLane } from '../agent/commitment-run.js';
 import { runTurn } from '../agent/loop.js';
-import { attachMcp, buildRuntime } from '../agent/runtime.js';
+import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
+import {
+  deliverSoftwareUpdateSummary,
+  enqueueSoftwareUpdateSummary,
+  isSoftwareUpdateDestination,
+  type SoftwareUpdateWake,
+} from '../agent/software-update.js';
 import {
   type AttachStream,
   type LaneDeliver,
   makeLaneRunner,
   NO_SURFACE,
 } from '../agent/turn-lane.js';
-import { ConfigError, paths } from '../core/config/config.js';
+import { startBackgroundNotices } from '../core/background/notify.js';
+import { ConfigError, loadConfig, paths } from '../core/config/config.js';
 import { ensurePrivateDir, tightenPrivateFile } from '../core/config/private-fs.js';
 import {
   askRaw,
@@ -25,6 +32,7 @@ import {
 } from '../core/gateway/control-socket.js';
 import type { ExecutionQuery } from '../core/gateway/forward.js';
 import { ForwardHost } from '../core/gateway/forward.js';
+import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { type GatewayInfo, GatewayLock, readGateway } from '../core/gateway/lock.js';
 import { createNotifier, describeSupervision } from '../core/gateway/notify.js';
 import {
@@ -33,6 +41,11 @@ import {
   Gateway,
   type GatewayDeps,
 } from '../core/gateway/service.js';
+import {
+  isSoftwareUpdateSummary,
+  markSoftwareUpdateActivated,
+  scanActivatedSoftwareUpdates,
+} from '../core/gateway/software-update.js';
 import {
   checkSupervisor,
   realSupervisorProbes,
@@ -55,9 +68,9 @@ import {
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
 import { Pausa } from '../core/runtime/pausa.js';
+import { inQuietHours } from '../core/scheduler/proactivity.js';
 import { type Deliver, Scheduler } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
-import type { SurfaceRegistry } from '../core/surface/registry.js';
 import type { SaluteSuperfici } from '../core/surface/salute.js';
 import { notDelivered } from '../core/surface/types.js';
 import { type LaneEvent, TurnLane } from '../core/turns/lane.js';
@@ -66,9 +79,11 @@ import { attachSendFile, connectSurfaces } from './surface.js';
 import {
   currentGatewayPid,
   describeBuild,
+  type GatewayRestartOptions,
   restartCommand,
-  restartVerdict,
+  restartSupervisedGateway,
   run,
+  softwareUpdateAtBoot,
   waitForGatewayPid,
 } from './update.js';
 
@@ -542,38 +557,18 @@ export async function cmdGatewayStop(home: string): Promise<number> {
  * Prima erano due passi a mano: `launchctl kickstart -k …` (o `systemctl
  * --user restart …`) e poi guardare `muffin gateway status` per credergli.
  *
- * Non un comando nuovo che parla al supervisore a modo suo: `restartCommand`,
- * `waitForGatewayPid` e `restartVerdict` sono gli stessi tre pezzi che
- * `cli/update.ts`'s `offerGatewayRestart` usa dopo uno `swing` — importati, non
- * riscritti — così un `launchctl kickstart` scritto storto si romperebbe in un
- * solo posto, non in due che potrebbero disallinearsi. La sola differenza è la
- * cornice: `offerGatewayRestart` chiede il permesso (o lo dà per scontato con
- * `--yes`) dentro il flusso di un aggiornamento e parla di "codice nuovo";
- * questo è il comando che l'owner digita apposta per riavviare adesso, quindi
- * parte senza chiedere, come `gateway start`.
- *
- * **Verificato sullo stato, mai sull'exit code** — la regola di casa
- * ("verifica lo stato dopo, non l'output"), e il difetto che l'ha resa
- * esplicita è lo stesso `restartVerdict` già ripara: le tre frasi diverse per
- * pid-cambiato / comando-ok-ma-pid-uguale / comando-fallito, decise da un pid
- * letto DOPO e confrontato con quello di PRIMA, mai dal solo `status === 0`
- * del comando che ha toccato il supervisore.
+ * Standalone restart shares the supervisor request and PID verification with
+ * the restart offered by `muffin update`.
  */
 export async function cmdGatewayRestart(
   home: string,
   deps: {
     platform?: NodeJS.Platform;
     supervisorProbes?: Partial<SupervisorProbes>;
-    restart?: (argv: string[]) => { status: number; stdout: string; stderr: string };
-    readGatewayPid?: () => number | null;
-    sleep?: (ms: number) => Promise<void>;
-    verifyAttempts?: number;
-    verifyIntervalMs?: number;
-  } = {},
+  } & GatewayRestartOptions = {},
 ): Promise<number> {
   const platform = deps.platform ?? process.platform;
   const readGatewayPid = deps.readGatewayPid ?? (() => currentGatewayPid(home));
-  const restart = deps.restart ?? ((argv: string[]) => run(argv[0]!, argv.slice(1), home, 30_000));
 
   const status = checkSupervisor(platform, home, readGatewayPid() !== null, {
     ...realSupervisorProbes(),
@@ -584,17 +579,10 @@ export async function cmdGatewayRestart(
     return 1;
   }
 
-  const { printable, argv } = restartCommand(platform);
-  process.stderr.write(`${printable}\n`);
-  const pidBefore = readGatewayPid();
-  const r = restart(argv);
-  const commandDetail = (r.stderr || r.stdout).trim();
-  const pidAfter = await waitForGatewayPid(readGatewayPid, pidBefore, {
-    attempts: deps.verifyAttempts,
-    intervalMs: deps.verifyIntervalMs,
-    sleep: deps.sleep,
+  const verdict = await restartSupervisedGateway(home, restartCommand(platform), {
+    ...deps,
+    readGatewayPid,
   });
-  const verdict = restartVerdict({ pidBefore, pidAfter, commandOk: r.status === 0, commandDetail });
   if (verdict.restarted) {
     process.stdout.write(`${verdict.line}\n`);
     return 0;
@@ -1039,6 +1027,9 @@ export async function cmdGatewayRun(
    */
   const forward = new ForwardHost({
     modelLane,
+    ...(runtime.deps.resolveProjectSelection === undefined
+      ? {}
+      : { resolveProjectSelection: runtime.deps.resolveProjectSelection }),
     stillOwner: () => lock.isCurrentClaim(),
     turns: runtime.deps.turns,
     openSession: (id) => runtime.deps.sessions.open(id),
@@ -1055,16 +1046,10 @@ export async function cmdGatewayRun(
   runtime.approvers.set('cli', (request, where) => forward.approve(request, where));
 
   /**
-   * The registry exists only after the claim is won — `connectSurfaces` starts
-   * polling Telegram, and a second gateway must not do that before it finds out
-   * it lost. So the scheduler is handed an indirection rather than the registry,
-   * and the window before surfaces are up reports itself as what it is.
-   *
-   * "Not connected yet" is a *state*, not the old lie: it comes back as
-   * `{ delivered: false }`, so a job that somehow fires in that window is
-   * recorded as undelivered instead of silently marked run.
+   * Attach delivery only after winning the claim and starting the surfaces.
+   * A job that fires during startup gets an explicit disconnected outcome.
    */
-  let registry: SurfaceRegistry | null = null;
+  let deliverToChannel: Deliver | null = null;
   /**
    * Assegnato dopo, letto pigramente dal socket: il canale di controllo si apre
    * **prima** delle superfici di proposito (vedi `serveControlSocket` qui
@@ -1073,9 +1058,9 @@ export async function cmdGatewayRun(
    */
   let saluteSuperfici: SaluteSuperfici | null = null;
   const deliver: Deliver = async (channel, text, turn) =>
-    registry === null
+    deliverToChannel === null
       ? notDelivered('le superfici non sono ancora connesse')
-      : registry.deliver(channel, text, turn);
+      : deliverToChannel(channel, text, turn);
 
   const pausa = new Pausa(runtime.db);
   /**
@@ -1193,6 +1178,7 @@ export async function cmdGatewayRun(
    * indirection is the seam B2's two-phase delivery attaches to.
    */
   let deliverFromLane: LaneDeliver = NO_SURFACE;
+  let softwareUpdateDestination: () => 'telegram' | 'discord' | null = () => null;
   /**
    * Late-bound for the same reason `deliverFromLane` is, immediately above:
    * the surfaces this call attaches to do not exist until `connectSurfaces`
@@ -1218,7 +1204,12 @@ export async function cmdGatewayRun(
   };
   const turnLane = new TurnLane({
     turns: runtime.deps.turns,
-    pendingReply: () => runtime.jobFires.pendingTelegramReply(),
+    pendingReply: () =>
+      runtime.jobFires.pendingTelegramReply() ??
+      runtime.deps.turns.pendingOwnerQuestionFinal()?.id ??
+      (softwareUpdateDestination() === null
+        ? undefined
+        : runtime.deps.turns.pendingSoftwareUpdateDelivery()?.id),
     run: makeLaneRunner(
       runtime.deps,
       (turn, text, recovered) => deliverFromLane(turn, text, recovered),
@@ -1247,15 +1238,26 @@ export async function cmdGatewayRun(
   onAssembled?.({ turnLane, lock });
 
   let stopSurfaces: ((budgetMs: number) => Promise<void>) | null = null;
+  let stopNotices: (() => void) | null = null;
   let controlSocket: ControlServer | undefined;
   const avviatoAlle = new Date().toISOString();
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const installedShaAtBoot = readInstalledBuildSha(moduleDir);
+  const codeShaAtBoot = installedShaAtBoot ?? describeBuild(moduleDir)?.sha ?? null;
+  let wakeSoftwareUpdate: (now: Date) => void = () => {};
   const envTickMs = tickMsFromEnv(process.env['MUFFIN_GATEWAY_TICK_MS']);
   const gateway = new Gateway({
     ...(envTickMs === undefined ? {} : { tickMs: envTickMs }),
     ...gatewayOverrides,
     lock,
     notify,
-    scheduler,
+    scheduler: {
+      isRunning: () => scheduler.isRunning(),
+      tick: (now, afterWork) => {
+        wakeSoftwareUpdate(now ?? new Date());
+        scheduler.tick(now, afterWork);
+      },
+    },
     turnLane,
     jobs: runtime.jobs,
     close: async (remainingMs) => {
@@ -1280,8 +1282,8 @@ export async function cmdGatewayRun(
       // budget after its busy-wait — not a second budget invented here, so the
       // "fino a Xs" the owner already read stays true of the whole shutdown,
       // comfortably inside `unit.ts`'s `TimeoutStopSec` margin.
+      stopNotices?.();
       await stopSurfaces?.(remainingMs);
-      runtime.close();
     },
     log: (line) => process.stderr.write(`${line}\n`),
   });
@@ -1322,8 +1324,10 @@ export async function cmdGatewayRun(
             protocol: CONTROL_PROTOCOL,
             pid: process.pid,
             home,
-            codeSha: describeBuild(dirname(fileURLToPath(import.meta.url)))?.sha ?? null,
+            codeSha: codeShaAtBoot,
             startedAt: avviatoAlle,
+            ready: gateway.isServing() && lock.isCurrentClaim(),
+            verifiedBuild: installedShaAtBoot !== null,
           };
         }
         if (verb === 'superfici') {
@@ -1380,11 +1384,52 @@ export async function cmdGatewayRun(
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot
   // sequence, and the honest direction inside it is "undelivered", not "sent".
-  deliverFromLane = surfaces.deliver;
+  softwareUpdateDestination = () => {
+    if (inQuietHours(new Date(), runtime.quietHours)) return null;
+    try {
+      const { enabled, default: channel } = loadConfig(home).surfaces;
+      return isSoftwareUpdateDestination(channel) &&
+        enabled.includes(channel) &&
+        surfaces.registry.find(channel) !== null
+        ? channel
+        : null;
+    } catch {
+      return null;
+    }
+  };
+  deliverFromLane = async (turn, text, recovered) => {
+    if (!isSoftwareUpdateSummary(turn)) return surfaces.deliver(turn, text, recovered);
+    const channel = softwareUpdateDestination();
+    if (channel === null || !lock.isCurrentClaim()) return 'deferred';
+    return deliverSoftwareUpdateSummary(
+      runtime.deps.turns,
+      turn.id,
+      channel,
+      text,
+      surfaces.deliverToChannel,
+    );
+  };
   attachStreamFromLane = surfaces.attachStream;
   // The scheduler has been holding an indirection to this since before the
   // claim; from here on a due job reaches whatever is actually connected.
-  registry = surfaces.registry;
+  deliverToChannel = surfaces.deliverToChannel;
+  // ADR-0118 U3: work that outlives its turn tells the chat it came from, once,
+  // when it ends. Started only now that a channel can actually be reached, and
+  // swept first: a task still `queued`/`running` in the ledger belongs to a
+  // previous process, whose children died with it (they are the sandbox's, bound
+  // to the gateway) — so it is `lost`, said out loud, not awaited forever. A
+  // producer that outlives the gateway (F8/F12) replaces this predicate.
+  const lostTasks = runtime.background.sweep(() => false);
+  if (lostTasks.length > 0) {
+    process.stderr.write(
+      `background: ${lostTasks.length} lavori di un avvio precedente segnati come persi\n`,
+    );
+  }
+  const notices = startBackgroundNotices(runtime.background, deliver, (line) =>
+    process.stderr.write(`${line}\n`),
+  );
+  stopNotices = notices.stop;
+  void notices.pass();
   saluteSuperfici = surfaces.salute;
   // DAY-1 requirement B14, same as runRepl: a file the model produces during a job's
   // turn can reach the owner as a real attachment. I canali `forward:<id>` non
@@ -1395,12 +1440,27 @@ export async function cmdGatewayRun(
       ? forward.deliverFile(channel, file)
       : surfaces.registry.deliverFile(channel, file),
   );
-  let mcpLines: string[] = [];
-  try {
-    mcpLines = await attachMcp(runtime, home);
-  } catch (error) {
-    mcpLines = [`mcp: ${error instanceof Error ? error.message : String(error)}`];
+  const mcpStartup = await readMcpStartup(runtime, home);
+  if (!mcpStartup.ok) {
+    process.stderr.write(`${mcpStartup.refusal.message}\n`);
+    stopNotices?.();
+    void controlSocket?.close();
+    try {
+      await stopSurfaces?.(0);
+    } finally {
+      try {
+        lock.completeDrain(
+          process.pid,
+          new Date().toISOString(),
+          'event-intelligence-legacy-startup',
+        );
+      } finally {
+        runtime.close();
+      }
+    }
+    return 1;
   }
+  const mcpLines = mcpStartup.lines;
   // `runtime.bootLines` below was rendered inside `buildRuntime`, before
   // `attachSendFile`/`attachMcp` just above registered anything — the tool
   // most at risk of a silent cut (`send_file`, DAY-1 B14) is exactly the one
@@ -1409,6 +1469,55 @@ export async function cmdGatewayRun(
   // returns the lines to print alongside it, rather than trusting a snapshot
   // that predates this gateway's own two `attach*` calls.
   const exposureLines = runtime.recomputeExposure();
+
+  // The first serving tick happens after readiness and a successful claim.
+  // The same beat can pick up an owner destination configured after boot.
+  let updateReceiptCursor: string | null = null;
+  let updateWakeInFlight = false;
+  const reportedUpdateWaits = new Set<SoftwareUpdateWake | 'unreadable'>();
+  const reportUpdateWait = (result: SoftwareUpdateWake | 'unreadable') => {
+    if (reportedUpdateWaits.has(result)) return;
+    if (result === 'pending-destination') {
+      process.stderr.write(
+        'aggiornamento attivo: riepilogo in attesa di una destinazione privata dell’owner\n',
+      );
+    } else if (result === 'unreadable') {
+      process.stderr.write('aggiornamento: riepilogo in attesa di verifica della ricevuta\n');
+    }
+    reportedUpdateWaits.add(result);
+  };
+  wakeSoftwareUpdate = (now) => {
+    if (updateWakeInFlight || installedShaAtBoot === null) return;
+    updateWakeInFlight = true;
+    void (async () => {
+      try {
+        const intent = softwareUpdateAtBoot(home, moduleDir, () => installedShaAtBoot);
+        if (intent !== null) markSoftwareUpdateActivated(home, intent, now);
+      } catch {
+        reportUpdateWait('unreadable');
+      }
+      const page = scanActivatedSoftwareUpdates(home, updateReceiptCursor);
+      updateReceiptCursor = page.next;
+      if (page.unreadable) reportUpdateWait('unreadable');
+      for (const activated of page.receipts) {
+        if (!lock.isCurrentClaim()) return;
+        const result = await enqueueSoftwareUpdateSummary(
+          activated,
+          runtime.defaultChannel(),
+          (channel) => surfaces.registry.find(channel) !== null,
+          runtime.deps,
+        );
+        reportUpdateWait(result);
+        if (result === 'queued') break;
+      }
+    })()
+      .catch(() => {
+        reportUpdateWait('unreadable');
+      })
+      .finally(() => {
+        updateWakeInFlight = false;
+      });
+  };
 
   // Only when there is something to decide — see `reviewBootLine`.
   const review = reviewBootLine(runtime.db, CONSOLIDATION_TENANT);
@@ -1428,7 +1537,13 @@ export async function cmdGatewayRun(
       `supervisione: ${describeSupervision(process.env, process.platform)}\n`,
   );
 
-  return gateway.serve();
+  try {
+    return await gateway.serve();
+  } finally {
+    // Gateway publishes the fenced departure after connector drain and needs
+    // the still-open runtime connection for that final write.
+    runtime.close();
+  }
 }
 
 /**

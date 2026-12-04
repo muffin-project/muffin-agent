@@ -83,9 +83,12 @@ describe('the shell tool exists only where a containment was proved', () => {
    * be the absence of the tool: no unsandboxed fallback, no degraded variant,
    * nothing for the model to reach for.
    */
-  it('a probe that could not prove containment removes it — no unsandboxed fallback', () => {
+  it('a trusted bubblewrap version without proven containment registers neither shell lane', () => {
     verdict.current = doesNot;
-    const names = toolNames();
+    verdict.version = 'bubblewrap 0.12.0';
+    const runtime = build();
+    const names = runtime.deps.tools.map((t) => t.spec.name);
+    expect(runtime.executor).toBeNull();
     expect(names).not.toContain('shell_run');
     // Dal 06/09 (ADR-0074 punto 4) le corsie sono due, e la sola lettura non è un
     // ripiego per un host senza sandbox: è la *più stretta* delle due e la sua

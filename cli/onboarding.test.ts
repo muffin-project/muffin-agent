@@ -281,6 +281,20 @@ describe('describeSandboxProbe — the probe said in full during init, not only 
     expect(line.toLowerCase()).toContain('sudo');
     expect(line).toContain('init non lo esegue da solo');
   });
+
+  it('git_hooks_unprotected does not say bubblewrap is unavailable as if the binary were missing', () => {
+    const probe: SandboxProbe = {
+      available: false,
+      mechanism: 'bubblewrap',
+      reason: 'git_hooks_unprotected',
+      detail: 'a contained process installed a hook via hardlink into hooks',
+      remedy: 'render scripts/install/bwrap.apparmor and load it with apparmor_parser -r',
+    };
+    const line = describeSandboxProbe(probe);
+    expect(line).toContain('git_hooks_unprotected');
+    expect(line).toContain('apparmor_parser -r');
+    expect(line).not.toContain('bubblewrap non disponibile');
+  });
 });
 
 describe('probeLocalRuntime — real loopback server, never the network', () => {
@@ -343,23 +357,35 @@ describe('askLocalOrApi — the local-or-API question, asked only once a probe f
   it('"y" also accepts, same convention offerGateway already uses for its Y/n', async () => {
     const { input, output } = fakeTty();
     const pending = askLocalOrApi(
-      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [] },
+      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: ['a'] },
       input,
       output,
     );
     input.write('y\n');
-    await expect(pending).resolves.toEqual({ baseUrl: 'http://127.0.0.1:11434/v1', models: [] });
+    await expect(pending).resolves.toEqual({ baseUrl: 'http://127.0.0.1:11434/v1', models: ['a'] });
   });
 
   it('"n" declines — the caller falls through to the ordinary API-key prompt', async () => {
     const { input, output } = fakeTty();
     const pending = askLocalOrApi(
-      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [] },
+      { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: ['a'] },
       input,
       output,
     );
     input.write('n\n');
     await expect(pending).resolves.toBeUndefined();
+  });
+
+  it('skips the local offer when discovery found no chat models', async () => {
+    const { input, output } = fakeTty();
+    await expect(
+      askLocalOrApi(
+        { available: true, baseUrl: 'http://127.0.0.1:11434/v1', models: [] },
+        input,
+        output,
+      ),
+    ).resolves.toBeUndefined();
+    expect(output.read()).toBeNull();
   });
 });
 

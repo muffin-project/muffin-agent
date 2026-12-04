@@ -1,13 +1,17 @@
-import DatabaseCtor from 'better-sqlite3';
 import { EventEmitter } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { HARD_STALE_MULTIPLIER } from '../lock/durable.js';
-import { DELIVERED } from '../surface/types.js';
+import { JobFireStore } from '../scheduler/job-fires.js';
 import { JobStore } from '../scheduler/jobs.js';
-import { Scheduler, type FireDeferred, type RunJob } from '../scheduler/scheduler.js';
+import { type FireDeferred, type RunJob, Scheduler } from '../scheduler/scheduler.js';
+import { DELIVERED } from '../surface/types.js';
 import { ModelLane } from '../turns/model-lane.js';
-import { createNotifier } from './notify.js';
 import { GatewayLock, readGateway, STALE_AFTER_MS } from './lock.js';
+import { createNotifier } from './notify.js';
 import { EXIT_STOPPED, Gateway, STATUS } from './service.js';
 
 /**
@@ -23,14 +27,22 @@ import { EXIT_STOPPED, Gateway, STATUS } from './service.js';
 function harness(
   over: {
     runJob?: RunJob;
+    db?: DatabaseCtor.Database;
+    close?: () => Promise<void>;
     tickMs?: number;
     /** Pass an array to make it supervised: every datagram lands here. */
     sent?: string[];
     /** A lane whose `isRunning` this test drives — for the drain that waits on it. */
     turnLane?: { tick: () => void; isRunning: () => boolean };
+    /**
+     * Wire `stillOwner` to this gateway's claim, the way `cli/gateway.ts` does.
+     * The default stays always-true so the lifecycle tests keep their old
+     * scheduler.
+     */
+    wireStillOwner?: boolean;
   } = {},
 ) {
-  const db = new DatabaseCtor(':memory:');
+  const db = over.db ?? new DatabaseCtor(':memory:');
   /**
    * One clock for this whole world, anchored to the real now and moved by hand.
    *
@@ -55,6 +67,8 @@ function harness(
   const signals = new EventEmitter();
   let closed = 0;
 
+  const sent = over.sent;
+  const lock = new GatewayLock(db, () => true);
   const scheduler = new Scheduler(
     jobs,
     over.runJob ?? (async () => ({ stopped: 'answered', text: 'fatto', turnId: 'turn-test' })),
@@ -65,11 +79,11 @@ function harness(
     undefined,
     undefined,
     new ModelLane(),
+    over.wireStillOwner ? () => lock.isCurrentClaim(4242) : () => true,
   );
 
-  const sent = over.sent;
   const gateway = new Gateway({
-    lock: new GatewayLock(db, () => true),
+    lock,
     // Supervised only when the test asked: `WATCHDOG_USEC` of 4 000 µs gives a
     // 2 ms ping, so a 50 ms drain is dozens of beats rather than a coin flip.
     notify: sent
@@ -85,6 +99,7 @@ function harness(
     jobs,
     close: () => {
       closed += 1;
+      return over.close?.();
     },
     log: (line) => logs.push(line),
     signals,
@@ -98,6 +113,7 @@ function harness(
   return {
     db,
     jobs,
+    lock,
     gateway,
     delivered,
     logs,
@@ -113,7 +129,12 @@ function harness(
 
 /** A job that is due the moment the world advances past the next minute. */
 function dueJob(h: ReturnType<typeof harness>): ReturnType<typeof h.jobs.add> {
-  const job = h.jobs.add({ cron: '* * * * *', timezone: 'Europe/Rome', goal: 'brief', channel: 'cli' });
+  const job = h.jobs.add({
+    cron: '* * * * *',
+    timezone: 'Europe/Rome',
+    goal: 'brief',
+    channel: 'cli',
+  });
   h.advance(90_000);
   return job;
 }
@@ -173,10 +194,14 @@ describe('the gateway owns the scheduler', () => {
 
   it('holds the lock while it serves and lets it go when it stops', async () => {
     const h = harness();
+    expect(h.gateway.start().started).toBe(true);
+    expect(h.gateway.isServing()).toBe(false);
     const served = h.gateway.serve();
     await vi.waitFor(() => expect(readGateway(h.db, h.now(), () => true)?.pid).toBe(4242));
+    expect(h.gateway.isServing()).toBe(true);
 
     h.signals.emit('SIGTERM');
+    expect(h.gateway.isServing()).toBe(false);
     await served;
 
     expect(readGateway(h.db, h.now(), () => true)).toBeNull();
@@ -360,7 +385,9 @@ describe('supervision hooks', () => {
       lock: new GatewayLock(db, () => true),
       // A supervisor that is listening, faked at the transport so no systemd is
       // involved: the module under test is the cadence, not the socket.
-      notify: createNotifier({ NOTIFY_SOCKET: '/run/notify', WATCHDOG_USEC: '4000' }, (p) => sent.push(p)),
+      notify: createNotifier({ NOTIFY_SOCKET: '/run/notify', WATCHDOG_USEC: '4000' }, (p) =>
+        sent.push(p),
+      ),
       scheduler: new Scheduler(
         jobs,
         async () => ({ stopped: 'answered', text: '', turnId: 'turn-test' }),
@@ -389,9 +416,12 @@ describe('supervision hooks', () => {
     // and a gateway that announced ready and then lost the lock would have told
     // systemd a crash-loop was a healthy boot.
     await vi.waitFor(() => expect(sent[0]).toMatch(/^READY=1/));
-    await vi.waitFor(() => expect(sent.filter((p) => p.startsWith('WATCHDOG=1')).length).toBeGreaterThan(1), {
-      timeout: 2000,
-    });
+    await vi.waitFor(
+      () => expect(sent.filter((p) => p.startsWith('WATCHDOG=1')).length).toBeGreaterThan(1),
+      {
+        timeout: 2000,
+      },
+    );
 
     signals.emit('SIGTERM');
     await served;
@@ -473,4 +503,201 @@ describe('supervision hooks', () => {
     await served;
     expect(h.signals.listenerCount('SIGTERM')).toBe(0);
   });
+});
+
+describe('ADR-0106 slice 1 — re-acquire, and the message', () => {
+  type LockRow = {
+    holder_id: string | null;
+    since: string | null;
+    taken_at: string | null;
+    status: string | null;
+    pid: number | null;
+    exited_at: string | null;
+    exit_reason: string | null;
+  };
+
+  const rowOf = (db: ReturnType<typeof harness>['db']): LockRow =>
+    db
+      .prepare(
+        `SELECT holder_id, since, taken_at, status, pid, exited_at, exit_reason FROM gateway_lock WHERE id = 1`,
+      )
+      .get() as LockRow;
+
+  it('re-acquires past the hard horizon, finishes the in-flight model call, and does not call claim', async () => {
+    const calls: string[] = [];
+    let release!: (outcome: { stopped: 'answered'; text: string; turnId: string }) => void;
+    const pending = new Promise<{ stopped: 'answered'; text: string; turnId: string }>(
+      (resolve) => {
+        release = resolve;
+      },
+    );
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const claimFire: { run?: (jobId: string, scheduledFor: string) => void } = {};
+    const laneTicks = vi.fn();
+    const h = harness({
+      wireStillOwner: true,
+      turnLane: { tick: laneTicks, isRunning: () => false },
+      runJob: async (job) => {
+        calls.push(job.id);
+        claimFire.run?.(job.id, job.nextFireAt.toISOString());
+        markStarted();
+        return pending;
+      },
+    });
+    const fires = new JobFireStore(h.db);
+    claimFire.run = (jobId, scheduledFor) => {
+      fires.claim(jobId, scheduledFor);
+    };
+    const claims = vi.spyOn(h.lock, 'claim');
+    dueJob(h);
+    expect(h.gateway.start()).toEqual({ started: true });
+    expect(claims).toHaveBeenCalledTimes(1);
+    const before = rowOf(h.db);
+    h.gateway.tick();
+    await started;
+    expect(calls).toEqual([expect.any(String)]);
+
+    laneTicks.mockClear();
+    const schedTicks = vi.spyOn(h.gateway.scheduler, 'tick');
+    h.advance(90_001 + STALE_AFTER_MS * HARD_STALE_MULTIPLIER);
+    h.gateway.tick(h.now());
+
+    const after = rowOf(h.db);
+    expect(schedTicks).not.toHaveBeenCalled();
+    expect(laneTicks).not.toHaveBeenCalled();
+    expect(claims).toHaveBeenCalledTimes(1);
+    expect(after.holder_id).not.toBe(before.holder_id);
+    expect(after.holder_id).toBe(h.lock.ownHolderId());
+    expect(after.since).toBe(before.since);
+    expect(after.exited_at).toBeNull();
+    expect(after.exit_reason).toBeNull();
+    expect(h.logs.join('\n')).not.toContain('presa da un altro processo');
+    expect(h.logs.join('\n')).toContain('ri-acquisisco');
+    expect(h.lock.isCurrentClaim(4242)).toBe(true);
+    // The refresh predicate, with the token this process no longer holds.
+    const stale = h.db
+      .prepare(`UPDATE gateway_lock SET taken_at = ? WHERE id = 1 AND pid = ? AND holder_id = ?`)
+      .run(h.now().toISOString(), 4242, before.holder_id);
+    expect(stale.changes).toBe(0);
+
+    release({ stopped: 'answered', text: 'fatto', turnId: 'turn-test' });
+    await vi.waitFor(() => expect(h.delivered).toEqual(['fatto']));
+    expect(calls).toHaveLength(1);
+    expect((h.db.prepare(`SELECT count(*) AS n FROM job_fires`).get() as { n: number }).n).toBe(1);
+    expect(h.closed()).toBe(0);
+    expect(rowOf(h.db).exited_at).toBeNull();
+  });
+
+  it('drains outside the transaction without changing a successor with the same PID', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let markStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      markStarted = resolve;
+    });
+    const dir = mkdtempSync(join(tmpdir(), 'muffin-gateway-drain-'));
+    const file = join(dir, 'gateway.db');
+    const db = new DatabaseCtor(file);
+    const observer = new DatabaseCtor(file, { timeout: 0 });
+    const h = harness({
+      db,
+      wireStillOwner: true,
+      runJob: async () => {
+        markStarted();
+        await gate;
+        return { stopped: 'answered', text: 'fatto', turnId: 'turn-test' };
+      },
+    });
+    dueJob(h);
+    const served = h.gateway.serve();
+    try {
+      await started;
+      const ours = h.lock.ownHolderId();
+      h.advance(90_000 + STALE_AFTER_MS * HARD_STALE_MULTIPLIER + 5_000);
+      const successor = new GatewayLock(observer, () => true);
+      expect(successor.claim(h.now(), 'in attesa', 4242)).not.toHaveProperty('held');
+      const winner = rowOf(observer);
+
+      await vi.waitFor(() => expect(h.logs.join('\n')).toContain('la riga è tenuta dal pid 4242'));
+      expect(h.lock.ownHolderId()).toBe(ours);
+      expect(h.lock.isCurrentClaim(4242)).toBe(false);
+      expect(winner.holder_id).not.toBe(ours);
+      expect(h.lock.markDraining()).toBe(0);
+      expect(rowOf(observer)).toEqual(winner);
+      // `.immediate()` on the other connection would fail if drain held a writer.
+      expect(observer.transaction(() => 1).immediate()).toBe(1);
+
+      release();
+      expect(await served).toBe(0);
+      expect(h.delivered).toEqual([]);
+      expect(rowOf(observer)).toEqual(winner);
+    } finally {
+      release();
+      h.signals.emit('SIGTERM');
+      await served;
+      observer.close();
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('writes drenaggio with the fenced update and records the exit only when the process leaves', async () => {
+    let finishClose!: () => void;
+    const close = new Promise<void>((resolve) => {
+      finishClose = resolve;
+    });
+    const h = harness({ close: () => close });
+    h.gateway.start(h.now());
+    const before = rowOf(h.db);
+    const drained = h.gateway.drain('SIGTERM');
+    const marked = rowOf(h.db);
+    const closing = h.closed();
+    h.advance(5_000);
+    finishClose();
+    await drained;
+
+    expect(closing).toBe(1);
+    expect(marked.pid).toBe(before.pid);
+    expect(marked.status).toBe('drenaggio');
+    expect(marked.taken_at).toBe(before.taken_at);
+    expect(marked.exited_at).toBeNull();
+
+    const after = rowOf(h.db);
+    expect(after.status).toBe('drenaggio');
+    expect(after.taken_at).toBe(before.taken_at);
+    expect(after.pid).toBeNull();
+    expect(after.exited_at).toBe(h.now().toISOString());
+    expect(after.exit_reason).toBe('SIGTERM');
+  });
+
+  it.each(['markDraining', 'close', 'completeDrain'] as const)(
+    'settles serve without a clean departure when %s fails',
+    async (stage) => {
+      const failure = new Error(`synthetic ${stage} failure`);
+      const h = harness({
+        close: async () => {
+          if (stage === 'close') throw failure;
+        },
+      });
+      if (stage !== 'close') {
+        vi.spyOn(h.lock, stage).mockImplementation(() => {
+          throw failure;
+        });
+      }
+      const served = h.gateway.serve();
+      await h.gateway.drain('SIGTERM');
+
+      expect(await served).toBe(1);
+      expect(h.closed()).toBe(1);
+      expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+      expect(h.logs.join('\n')).toContain(failure.message);
+      expect(rowOf(h.db)).toMatchObject({ pid: 4242, exited_at: null, exit_reason: null });
+      h.db.close();
+    },
+  );
 });

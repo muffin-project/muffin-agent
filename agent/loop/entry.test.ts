@@ -1,10 +1,10 @@
-import { mkdtempSync, readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApprovalStore, APPROVAL_WINDOW_MS } from '../../core/approvals/store.js';
+import { APPROVAL_WINDOW_MS, ApprovalStore } from '../../core/approvals/store.js';
 import { createDecide } from '../../core/policy/decide.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
 import type { Principal } from '../../core/policy/types.js';
@@ -333,7 +333,10 @@ describe('i rifiuti terminali restano con le porte d ingresso', () => {
 
     // Una domanda ancora aperta su questo turno: il rifiuto terminale la
     // ritira (#742), o resterebbe `decision IS NULL` per sempre.
-    const aperta = w.approvals.ask({ turnId: id, capability: 'sys.shell', resource: 'rm', prompt: 'eseguo?', taint: 0 }, NOW());
+    const aperta = w.approvals.ask(
+      { turnId: id, capability: 'sys.shell', resource: 'rm', prompt: 'eseguo?', taint: 0 },
+      NOW(),
+    );
 
     return barrel.resumeTurn({ ...w.deps, model: 'un-altro-modello' }, id).then((esito) => {
       expect('why' in esito && esito.why).toBe('model_changed');
@@ -511,11 +514,7 @@ describe('continueTurn rifiuta senza toccare la riga', () => {
     expect(w.turns.get('cont-1')?.status).toBe('continuable');
   });
 
-  function deadRow(
-    w: ReturnType<typeof world>,
-    deadStreak: number,
-    at = NOW().toISOString(),
-  ) {
+  function deadRow(w: ReturnType<typeof world>, deadStreak: number, at = NOW().toISOString()) {
     const created = w.turns.create(
       {
         id: 'cont-1',
@@ -633,8 +632,26 @@ describe('#741 — la ripresa aspetta tutte le domande aperte, non una', () => {
       },
       4242,
     );
-    const a = w.approvals.ask({ turnId: record.id, capability: 'sys.shell', resource: 'echo a', prompt: 'eseguo a?', taint: 0 }, NOW());
-    const b = w.approvals.ask({ turnId: record.id, capability: 'sys.shell', resource: 'echo b', prompt: 'eseguo b?', taint: 0 }, NOW());
+    const a = w.approvals.ask(
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo a',
+        prompt: 'eseguo a?',
+        taint: 0,
+      },
+      NOW(),
+    );
+    const b = w.approvals.ask(
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo b',
+        prompt: 'eseguo b?',
+        taint: 0,
+      },
+      NOW(),
+    );
     w.turns.suspend(
       record.id,
       {
@@ -707,9 +724,24 @@ describe('#741 — la ripresa aspetta tutte le domande aperte, non una', () => {
     );
     // A decisa, B aperta ma chiesta **oltre** la finestra: è la forma della
     // scadenza, non del click.
-    const a = w.approvals.ask({ turnId: record.id, capability: 'sys.shell', resource: 'echo a', prompt: 'eseguo a?', taint: 0 }, NOW());
+    const a = w.approvals.ask(
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo a',
+        prompt: 'eseguo a?',
+        taint: 0,
+      },
+      NOW(),
+    );
     const b = w.approvals.ask(
-      { turnId: record.id, capability: 'sys.shell', resource: 'echo b', prompt: 'eseguo b?', taint: 0 },
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo b',
+        prompt: 'eseguo b?',
+        taint: 0,
+      },
       new Date(NOW().getTime() - APPROVAL_WINDOW_MS - 60_000),
     );
     w.turns.suspend(
@@ -778,8 +810,26 @@ describe('#749 — la guardia multi-ask non scavalca un referto di processo usci
       4242,
     );
     // A decisa (non consumata), B aperta: la firma di un risveglio da click.
-    const a = w.approvals.ask({ turnId: record.id, capability: 'sys.shell', resource: 'echo a', prompt: 'eseguo a?', taint: 0 }, NOW());
-    w.approvals.ask({ turnId: record.id, capability: 'sys.shell', resource: 'echo b', prompt: 'eseguo b?', taint: 0 }, NOW());
+    const a = w.approvals.ask(
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo a',
+        prompt: 'eseguo a?',
+        taint: 0,
+      },
+      NOW(),
+    );
+    w.approvals.ask(
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo b',
+        prompt: 'eseguo b?',
+        taint: 0,
+      },
+      NOW(),
+    );
     // Ma la barriera della riga è un processo uscito: l'ultima attesa del giro
     // ha vinto (`wait_for` è uno solo). Il pid non esiste — è uscito.
     const morto = 999_999_999;
@@ -802,7 +852,9 @@ describe('#749 — la guardia multi-ask non scavalca un referto di processo usci
     // Il modello riparte col referto dell'uscita, non ri-sospende su B.
     expect('stopped' in esito && esito.stopped).toBe('answered');
     expect((w.deps.provider as Scripted).seen).toHaveLength(1);
-    expect(JSON.stringify((w.deps.provider as Scripted).seen[0])).toContain(`il processo ${morto} è uscito`);
+    expect(JSON.stringify((w.deps.provider as Scripted).seen[0])).toContain(
+      `il processo ${morto} è uscito`,
+    );
   });
 });
 
@@ -857,11 +909,23 @@ describe('#762 — il referto di risveglio dice il vero', () => {
       4242,
     );
     const a = w.approvals.ask(
-      { turnId: record.id, capability: 'sys.shell', resource: 'echo a', prompt: 'eseguo a?', taint: 0 },
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo a',
+        prompt: 'eseguo a?',
+        taint: 0,
+      },
       NOW(),
     );
     w.approvals.ask(
-      { turnId: record.id, capability: 'sys.shell', resource: 'echo b', prompt: 'eseguo b?', taint: 0 },
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo b',
+        prompt: 'eseguo b?',
+        taint: 0,
+      },
       NOW(),
     );
     w.turns.suspend(
@@ -937,11 +1001,23 @@ describe('#762 — il referto di risveglio dice il vero', () => {
       4242,
     );
     const a = w.approvals.ask(
-      { turnId: record.id, capability: 'sys.shell', resource: 'echo a', prompt: 'eseguo a?', taint: 0 },
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo a',
+        prompt: 'eseguo a?',
+        taint: 0,
+      },
       NOW(),
     );
     const b = w.approvals.ask(
-      { turnId: record.id, capability: 'sys.shell', resource: 'echo b', prompt: 'eseguo b?', taint: 0 },
+      {
+        turnId: record.id,
+        capability: 'sys.shell',
+        resource: 'echo b',
+        prompt: 'eseguo b?',
+        taint: 0,
+      },
       NOW(),
     );
     w.turns.suspend(
@@ -978,4 +1054,28 @@ describe('#762 — il referto di risveglio dice il vero', () => {
     );
     expect(span).toBeDefined();
   });
+});
+
+it('closes queued project Work when its grant is gone so the next tick can reach other work', async () => {
+  const w = world([answer('must not be called')]);
+  let grant: import('../../core/projects/registry.js').ProjectSelection | undefined = {
+    id: 'fixture',
+    path: '/fixture',
+    version: 'fixture-version',
+  };
+  w.deps.resolveProjectSelection = () => grant;
+  const input = {
+    principal: owner,
+    tenant: 'host',
+    surface: 'cli',
+    session: w.sessions.open('project-queue'),
+    text: 'fixture',
+  };
+  const id = barrel.enqueueTurn(w.deps, { ...input, projectSelection: grant });
+  const next = barrel.enqueueTurn(w.deps, { ...input, id: 'next-work' });
+  grant = undefined;
+  expect(await barrel.resumeTurn(w.deps, id)).toMatchObject({ why: 'project_unavailable' });
+  expect(w.turns.get(id)).toMatchObject({ status: 'done', outcome: 'error' });
+  expect(w.turns.due(NOW(), 1).map(({ id }) => id)).toEqual([next]);
+  expect((w.deps.provider as Scripted).seen).toEqual([]);
 });

@@ -677,7 +677,7 @@ describe('command-bearing attribute activation (#657)', () => {
     expect(existsSync(mal.filterCanary)).toBe(false);
   });
 
-  it('a sterile re-add does not run the global clean filter that git rm --cached did', () => {
+  it('keeps the host clean filter unavailable while replacing an index entry', () => {
     const { base, dir } = repo();
     const mal = maliciousDrivers(base);
     const host: NodeJS.ProcessEnv = {
@@ -697,14 +697,16 @@ describe('command-bearing attribute activation (#657)', () => {
     expect(readFileSync(mal.filterCanary, 'utf8')).toContain('FILTER');
     rmSync(mal.filterCanary, { force: true });
 
-    expect(runGit(dir, ['rm', '--cached', '-q', '--', 'victim.txt'], host).status).toBe(0);
-    expect(readFileSync(mal.filterCanary, 'utf8')).toContain('FILTER');
-    rmSync(mal.filterCanary, { force: true });
-
     const hidden = runGit(dir, ['config', '--get', 'filter.probe.clean'], sterile);
     expect(hidden.status).not.toBe(0);
     expect(hidden.stdout).toBe('');
+    // The host add above proves the filter is installed. Removing an unchanged
+    // index entry may not inspect the worktree on every Git run.
+    expect(runGit(dir, ['rm', '--cached', '-q', '--', 'victim.txt'], sterile).status).toBe(0);
+    expect(runGit(dir, ['ls-files', '--', 'victim.txt'], sterile).stdout.trim()).toBe('');
+    expect(existsSync(mal.filterCanary)).toBe(false);
     expect(runGit(dir, ['add', 'victim.txt'], sterile).status).toBe(0);
+    expect(runGit(dir, ['ls-files', '--', 'victim.txt'], sterile).stdout.trim()).toBe('victim.txt');
     expect(existsSync(mal.filterCanary)).toBe(false);
   });
 });

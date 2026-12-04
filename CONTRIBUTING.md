@@ -42,6 +42,11 @@ certifying legacy rights. These rules grant no retroactive permissions; see
 The `Muffin` name and logo are **not** covered by that grant — see
 `TRADEMARK.md`.
 
+**If the `dco` check fails on your PR:** a commit has no `Signed-off-by` trailer
+matching its Git author. Add it to your own commits (`git rebase --signoff
+origin/dev`, or `git commit --amend -s` for the last one) and push the branch.
+Never add someone else's sign-off.
+
 ## Start here
 
 Read [`AGENTS.md`](AGENTS.md) first, then use
@@ -110,6 +115,9 @@ Before writing:
 - compare the scope with other active claims, worktrees and files changed in open
   PRs. Independent scopes may proceed in parallel; coordinate or narrow overlap.
 
+A claim lapses after 14 days without a commit, comment or draft PR; a maintainer
+comments first, then unassigns, so someone else can take it. Say so if you stop.
+
 Use the issue body for durable dependencies and acceptance, and the linked PR for
 candidate SHA and check/review evidence. When work is duplicated or superseded,
 link the surviving issue/PR and close the stale claim with a short reason. Do not
@@ -138,6 +146,17 @@ attention.
   material may remain Italian where the project already uses it; do not maintain
   duplicate translations as separate truths.
 
+## What to expect from us
+
+Muffin has one maintainer, so these are best-effort targets, not a service
+level. A new issue or PR gets a first human response (triage label, a question,
+or "not now" with a reason) within 7 days. A PR with required checks green and a
+claimed issue is reviewed in order; one merge owner merges one PR at a time
+(`docs/development/STANDING-RULES.md`). A draft with no activity for 30 days gets
+a status comment, not a silent close. Merging into `dev` closes issues named
+with `Closes #N` in the PR title or body automatically (GitHub itself only does
+that on `main`). Security reports go to `SECURITY.md`, never a public issue.
+
 ## What review expects
 
 The PR template (`.github/pull_request_template.md`) asks for a single
@@ -157,12 +176,59 @@ That normally means:
 - for CRITICAL work, the independent judge path described in `docs/development/JUDGE.md`,
   run by a fresh evaluator rather than the same session being its sole certifier.
 
-Optional fast feedback ships in the repository: `.githooks/pre-push` runs
-`tsc --noEmit`, Biome on the files changed against `origin/dev`, and the tests
-those files affect. Activate it once per clone with
-`git config core.hooksPath .githooks`; bypass it with `MUFFIN_SKIP_HOOKS=1`.
-`npm test` stays the full local suite; CI partitions a few suites across the
-narrow required checks (see `.github/workflows/ci.yml`).
+### Local checks and CI
+
+Fast checks run on your machine and CI runs everything. Hooks give you
+feedback; the required GitHub checks are the gate (client-side hooks are not
+copied on clone and can always be skipped, so policy lives on the server).
+
+| Level | Where | Budget | What runs |
+|---|---|---|---|
+| pre-push | `.githooks/pre-push` | ~90 s typical, 180 s ceiling | `tsc --noEmit`; Biome on files changed vs `origin/dev`; the tests those files affect |
+| full local | `npm test`, `npm run gate:local` | minutes | the whole suite; the clean-clone gate |
+| CI (required) | `verifica`, `accettazione`, `collegamenti`, `strumenti`, `install`, `dco` | ≤ 20 min | everything, with the environment capabilities **required** |
+
+`npm ci` (its `prepare` script) activates the hook for you by setting
+`core.hooksPath=.githooks` in a contributor clone; opt out with
+`MUFFIN_SKIP_GIT_HOOKS=1` or `git config --unset core.hooksPath`, and do it by
+hand with `git config core.hooksPath .githooks` if `prepare` did not run.
+It prints how long each step took and the total. If it goes past the ceiling,
+report it, because the hook needs trimming. CI partitions a few suites across
+the narrow required checks (see `.github/workflows/ci.yml`).
+
+**Environment-dependent tests.** Some tests need something not every machine
+has: the production sandbox with its Git-hook protection, a working
+`systemd-analyze`, `plutil`, or a trusted temporary directory for the Unix
+socket fallback. These tests ask `test-support/requires.ts`
+instead of probing on their own, and wrap their name with `withReason`.
+- The capabilities are measured once per run in `vitest.capabilities.ts`.
+- Every such test carries a label: `[richiede sandbox]` when it runs,
+  `[richiede sandbox — saltato: <reason>]` when it skips. It never passes
+  silently, and an early `return` is not allowed.
+- The pre-push hook ends with a summary of these skips and their reasons.
+- The required Linux `verifica` job sets
+  `MUFFIN_REQUIRE_CAPABILITIES=sandbox,shell-boundary,systemd-analyze,socket-temp-root`,
+  which has two effects:
+  - a missing required capability stops the run before the first test;
+  - `scripts/test-capability-report.ts --ci` then fails on any skipped test
+    labelled with a **required** capability, and on fewer tests labelled with
+    a required capability than `test-support/capability-minimums.json`
+    records. Raise the minimum when you add tests. Lower it only in a reviewed
+    change that says which test went and why.
+- Both Linux and macOS extended unit suites also require `socket-temp-root`.
+  The capability covers the positive fallback test. The rejection tests still
+  run on their supported platforms independently of that capability.
+- `plutil` skips with a reason in the required Linux suite. The extended macOS
+  suite requires it.
+- `MUFFIN_FORCE_CAPABILITIES` runs labelled tests anyway, so they fail for the
+  real reason (the AppArmor mutation step uses it).
+
+**Hooks are never skipped.** Agents, automations and people do not bypass
+the pre-push hook: no `git push --no-verify`, and the hook has no bypass
+variable. If it fails for a reason outside your change, open an issue and fix
+the cause (the hook, or the test's capability label) instead of skipping it.
+An environment test failing locally is such a cause: it should skip with a
+label, so fix the label. Either way, the required CI checks are the gate.
 
 Green Actions are not evidence for behaviour the hosted runner cannot observe,
 such as a fresh public VPS install or an owner-controlled external service.

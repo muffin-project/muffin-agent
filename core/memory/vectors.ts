@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
-import { toVectorBlob, type Embedder } from './embed.js';
+import { type Embedder, type EmbeddingBudget, toVectorBlob } from './embed.js';
 import { requestPredicateSql } from './schema.js';
 
 /**
@@ -97,7 +97,9 @@ function sqlBacklog(perTenant: boolean): string {
  * riprodotto dalla manopola nuova come stato normale del dopo-cambio.
  */
 export function quantiNonIndicizzati(db: Database.Database, embedderId: string): number {
-  const row = db.prepare(`SELECT count(*) AS n FROM (${sqlBacklog(false)})`).get({ ev: embedderId });
+  const row = db
+    .prepare(`SELECT count(*) AS n FROM (${sqlBacklog(false)})`)
+    .get({ ev: embedderId });
   return (row as { n: number }).n;
 }
 
@@ -206,7 +208,9 @@ export class VectorIndex {
     // sa fare una DELETE con sottoquery.
     const dropVector = this.db.prepare(`DELETE FROM chunks_vec WHERE rowid = ?`);
     this.db.transaction(() => {
-      const vecchie = this.db.prepare(`SELECT id FROM chunks WHERE embedding_v <> ?`).all(this.embedder.id) as {
+      const vecchie = this.db
+        .prepare(`SELECT id FROM chunks WHERE embedding_v <> ?`)
+        .all(this.embedder.id) as {
         id: number;
       }[];
       if (vecchie.length === 0) return;
@@ -277,7 +281,10 @@ export class VectorIndex {
     entries: { kind: ChunkSource; sourceId: number; text: string }[],
     now: string,
   ): Promise<number> {
-    return this.indexEntries(entries.map((entry) => ({ ...entry, tenantId })), now);
+    return this.indexEntries(
+      entries.map((entry) => ({ ...entry, tenantId })),
+      now,
+    );
   }
 
   private async indexEntries(entries: TenantIndexEntry[], now: string): Promise<number> {
@@ -334,8 +341,14 @@ export class VectorIndex {
     tenantId: string,
     query: string,
     limit = 10,
-  ): Promise<{ chunkId: number; kind: ChunkSource; sourceId: number; text: string; distance: number }[]> {
-    const [vector] = await this.embedder.embed([query]);
+    budget?: EmbeddingBudget,
+  ): Promise<
+    { chunkId: number; kind: ChunkSource; sourceId: number; text: string; distance: number }[]
+  > {
+    budget?.checkDeadline();
+    const [vector] = await this.embedder.embed([query], budget);
+    // HTTP completion can resume before the timer callback. Check before entering SQLite.
+    budget?.checkDeadline();
     if (!vector) return [];
     return this.db
       .prepare(
@@ -491,7 +504,10 @@ export class VectorIndex {
     return (row as { n: number }).n;
   }
 
-  private alreadyIndexed(tenantId: string, entry: { kind: ChunkSource; sourceId: number }): boolean {
+  private alreadyIndexed(
+    tenantId: string,
+    entry: { kind: ChunkSource; sourceId: number },
+  ): boolean {
     return (
       this.db
         .prepare(

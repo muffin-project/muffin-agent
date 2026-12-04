@@ -23,10 +23,10 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: 'auth',
-    summary: 'collega OpenRouter e sceglie l’account attivo',
+    summary: 'collega OpenRouter, ChatGPT e xAI e sceglie l’account attivo',
     audience: 'owner',
     primary: true,
-    subcommands: ['login', 'status', 'list', 'switch'],
+    subcommands: ['login', 'status', 'list', 'switch', 'logout'],
   },
   {
     name: 'chatgpt',
@@ -41,11 +41,24 @@ export const COMMANDS: readonly CommandSpec[] = [
     primary: true,
   },
   {
+    name: 'fallback',
+    summary: 'ripieghi in ordine quando il provider principale si ferma',
+    audience: 'owner',
+    primary: true,
+    subcommands: ['add', 'remove', 'reset'],
+  },
+  {
     name: 'workspace',
     summary: 'dichiara il progetto in cui lavorano i turni',
     audience: 'owner',
     primary: true,
     subcommands: ['set', 'clear'],
+  },
+  {
+    name: 'progetto',
+    summary: 'concede a Muffin cartelle da leggere o modificare',
+    audience: 'owner',
+    subcommands: ['aggiungi', 'home', 'revoca'],
   },
   {
     name: 'surface',
@@ -69,7 +82,18 @@ export const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: 'update',
-    summary: 'aggiorna Muffin oppure torna alla release precedente',
+    summary: 'aggiorna o torna alla release precedente. Piano dei file con muffin migrate',
+    audience: 'owner',
+    primary: true,
+  },
+  {
+    name: 'migrate',
+    summary: 'mostra il piano per aggiornare i file di un’installazione esistente',
+    audience: 'recovery',
+  },
+  {
+    name: 'status',
+    summary: 'in breve: versione, gateway, modelli, identità, ricerca, memoria',
     audience: 'owner',
     primary: true,
   },
@@ -101,9 +125,9 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: 'restore', summary: 'ripristino esplicito da backup', audience: 'recovery' },
   {
     name: 'rot',
-    summary: 'Root of Trust: verifica, reseal, hardening',
+    summary: 'Configurazione in rot/: verifica e migrazione dei default',
     audience: 'recovery',
-    subcommands: ['verify', 'reseal', 'harden'],
+    subcommands: ['verify', 'migrate'],
   },
   { name: 'uninstall', summary: 'rimuove la Home dopo conferma', audience: 'recovery' },
   {
@@ -111,7 +135,17 @@ export const COMMANDS: readonly CommandSpec[] = [
     summary: 'ispezione e manutenzione della memoria',
     audience: 'inspection',
     aliases: ['memoria'],
-    subcommands: ['why', 'search', 'extract', 'stats', 'check', 'review', 'pin', 'unpin'],
+    subcommands: [
+      'why',
+      'search',
+      'extract',
+      'stats',
+      'check',
+      'review',
+      'pin',
+      'unpin',
+      'repair-taint',
+    ],
   },
   {
     name: 'vault',
@@ -120,10 +154,28 @@ export const COMMANDS: readonly CommandSpec[] = [
     subcommands: ['reindex', 'add', 'ls', 'check'],
   },
   {
+    name: 'calendar',
+    summary: 'calendario selezionato per l’agenda',
+    audience: 'operator',
+    subcommands: ['select', 'connect', 'status', 'disconnect'],
+  },
+  {
+    name: 'gmail',
+    summary: 'account Gmail per la lettura dei metadati',
+    audience: 'operator',
+    subcommands: ['select', 'status', 'disconnect'],
+  },
+  {
     name: 'mcp',
     summary: 'gestione operator di server MCP',
     audience: 'operator',
     subcommands: ['list', 'add', 'remove'],
+  },
+  {
+    name: 'github',
+    summary: 'repository GitHub in sola lettura',
+    audience: 'operator',
+    subcommands: ['connect', 'status', 'disconnect'],
   },
   {
     name: 'jobs',
@@ -185,6 +237,50 @@ export function canonicalCommand(input: string): string {
     COMMANDS.find((command) => command.name === input || command.aliases?.includes(input))?.name ??
     input
   );
+}
+
+/** The spec for a dispatchable name (canonical or alias), or `undefined`. */
+export function commandSpec(input: string): CommandSpec | undefined {
+  const name = canonicalCommand(input);
+  return COMMANDS.find((command) => command.name === name);
+}
+
+/**
+ * `--help` / `-h` anywhere among a command's own arguments, before a `--`
+ * terminator (POSIX: what follows `--` is an operand, never an option).
+ *
+ * Asked once, in `main`, before any command runs: a command that does not
+ * parse `--help` itself must still answer it, and must never *act* on a line
+ * that only asked how to use it (`muffin adopt --help` used to adopt).
+ */
+export function wantsHelp(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (arg === '--') return false;
+    if (arg === '--help' || arg === '-h') return true;
+  }
+  return false;
+}
+
+/**
+ * The help page for one command, projected from the same vocabulary as the
+ * rest: summary and aliases from `COMMANDS`, then the command's own usage
+ * text when it has one, else a usage line built from its subcommands.
+ */
+export function commandHelp(input: string, usage?: string): string | null {
+  const spec = commandSpec(input);
+  if (spec === undefined) return null;
+  const lines = [`muffin ${spec.name} — ${spec.summary}`];
+  if (spec.aliases?.length) lines.push(`alias: ${spec.aliases.join(', ')}`);
+  lines.push('');
+  if (usage !== undefined && usage.trim() !== '') {
+    lines.push(usage.trimEnd());
+  } else if (spec.subcommands?.length) {
+    lines.push(`uso: muffin ${spec.name} <${spec.subcommands.join('|')}>`);
+  } else {
+    lines.push(`uso: muffin ${spec.name}`);
+  }
+  lines.push('', 'Tutti i comandi: muffin help --all');
+  return `${lines.join('\n')}\n`;
 }
 
 export function primaryHelp(): string {

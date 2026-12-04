@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -29,10 +29,16 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
  * names the sink it resolves for.
  */
 const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
-  'agent/providers/configured.ts': 'constructs only authenticated production adapters for runtime and doctor; resolved credentials go directly to the provider, never into tool data',
-  'agent/runtime.ts': 'builds the model provider and the search backend — the key is passed straight into the SDK/fetch client that puts it on the wire, never stored in a variable of its own',
-  'cli/surface.ts': 'builds TelegramApi/DiscordApi at pairing/setup time, and one existence check (hasSecret) that discards the value',
-  'cli/doctor.ts': 'diagnostic: reports backend, path and byte length only — never a character of the value (see doctor.test.ts)',
+  'agent/providers/configured.ts':
+    'constructs only authenticated production adapters for runtime and doctor; resolved credentials go directly to the provider, never into tool data',
+  'agent/runtime.ts':
+    'builds the model provider and the search backend — the key is passed straight into the SDK/fetch client that puts it on the wire, never stored in a variable of its own',
+  'core/judgment/build.ts':
+    'turns config.judgment into a System One port — the key resolved here is passed straight into the TypeSafePort/LocalJudgePort constructor (same shape as agent/runtime.ts, which used to do this inline); no intermediate structure holds it',
+  'cli/surface.ts':
+    'builds TelegramApi/DiscordApi at pairing/setup time, and one existence check (hasSecret) that discards the value',
+  'cli/doctor.ts':
+    'diagnostic: reports backend, path and byte length only — never a character of the value (see doctor.test.ts)',
   'evals/character/con-la-chiave.ts':
     'launches the character eval with the installation model key in the CHILD ENV only — run.ts refuses to read ~/.muffin by design, and the key never touches argv or disk (same shape as evals/e2e/telegram.ts)',
   /**
@@ -58,7 +64,16 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
    */
   'cli/model.ts':
     "probes the configured embedder to MEASURE its dimension instead of asking the owner to guess it — the key goes straight into makeEmbedder's constructor and onto the wire; the model catalogue path resolves nothing on OpenRouter (catalogueNeedsKey: false)",
-  'core/mcp/connect.ts': "resolves a server's `secret://` env refs at spawn time — the value goes into the child's environment (never argv, never the registry on disk) and no intermediate structure holds it",
+  'core/github/read.ts':
+    'resolves the dedicated credential inside the GitHub adapter and sends it only to the fixed API origin, with redirects disabled',
+  'core/calendar/oauth.ts':
+    'reads owner-provisioned Google Desktop client configuration only for the fixed OAuth token endpoint',
+  'core/calendar/agenda.ts':
+    'reads the dedicated Google Calendar credential at dispatch to the single fixed-origin events-list endpoint, with redirects disabled',
+  'core/gmail/metadata.ts':
+    'passes the Gmail metadata credential only to fixed-origin, non-redirecting Google API GETs after local grant and egress validation',
+  'core/mcp/connect.ts':
+    "resolves a server's `secret://` env refs at spawn time — the value goes into the child's environment (never argv, never the registry on disk) and no intermediate structure holds it",
   /**
    * Aggiunto il 27/08/2026, ed è una decisione sul confine, non una formalità.
    *
@@ -99,7 +114,8 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
    */
   'evals/e2e/telegram.ts':
     'installa una home usa-e-getta: chiave del provider a `muffin init` e token a `muffin secret set`, entrambi da stdin, mai da argv',
-  'evals/floor/run.ts': 'runs the real loop against the real model — the key goes straight into the provider constructor and onto the wire, same shape as agent/runtime.ts; env vars still win, this is the fallback so nobody has to paste a secret into a shell to measure something',
+  'evals/floor/run.ts':
+    'runs the real loop against the real model — the key goes straight into the provider constructor and onto the wire, same shape as agent/runtime.ts; env vars still win, this is the fallback so nobody has to paste a secret into a shell to measure something',
   /**
    * Aggiunto il 18/09/2026 per l'A/B sull'execution policy (issue #498).
    *
@@ -136,7 +152,8 @@ const isTestFile = (name: string): boolean => name.endsWith('.test.ts');
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.')) continue;
+    if (entry.name === 'node_modules' || entry.name === 'dist' || entry.name.startsWith('.'))
+      continue;
     const full = join(dir, entry.name);
     if (entry.isDirectory()) walk(full, out);
     else if (entry.name.endsWith('.ts') && !isTestFile(entry.name)) out.push(full);
@@ -161,7 +178,10 @@ describe('readSecret has a fixed, small set of callers', () => {
   it('no tool handler under agent/tools/ ever resolves a secret', () => {
     const toolFiles = walk(join(ROOT, 'agent', 'tools')).map((f) => relative(ROOT, f));
     const offenders = toolFiles.filter((f) => CALL.test(readFileSync(join(ROOT, f), 'utf8')));
-    expect(offenders, 'a tool file calls readSecret — a resolved value could reach args/results').toEqual([]);
+    expect(
+      offenders,
+      'a tool file calls readSecret — a resolved value could reach args/results',
+    ).toEqual([]);
   });
 
   it('no connector calls readSecret directly — the token arrives already resolved, from cli/surface.ts', () => {

@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { isatty } from 'node:tty';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { assicuraVoce } from '../core/audio/trascrivi.js';
+import { detectLocalServers } from '../agent/providers/local-servers.js';
 import { rememberKeyProfile } from '../core/config/auth-profile.js';
 import {
   ConfigError,
@@ -13,22 +13,33 @@ import {
   locateSecretAll,
   type ProviderKind,
   paths,
+  requireOrdinarySecretName,
   writeAuthoritativeSecret,
 } from '../core/config/config.js';
+import { endpointLocality } from '../core/config/local-endpoint.js';
 import { ALL_API_KEY_NAMES, LEGACY_API_KEY_NAME } from '../core/config/providers.js';
 import { checkTemporalWindow, EVERY_INSTANT, normaliseDate } from '../core/memory/recall.js';
 import type { TrustTier } from '../core/policy/types.js';
-import { buildHardenPlan, formatHardenPlan } from '../core/rot/harden.js';
-import { seal, verify } from '../core/rot/verify.js';
+import { verify } from '../core/rot/verify.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { cmdAdopt } from './adopt.js';
-import { cmdAuth } from './auth.js';
-import { cmdBackup, cmdRestore } from './backup.js';
-import { cmdChatGPT } from './chatgpt.js';
-import { allHelp, canonicalCommand, completion, primaryHelp } from './command-surface.js';
-import { cmdConfig } from './config.js';
+import { AUTH_USAGE, cmdAuth } from './auth.js';
+import { BACKUP_USAGE, cmdBackup, cmdRestore } from './backup.js';
+import { CALENDAR_USAGE, cmdCalendar } from './calendar.js';
+import { CHATGPT_USAGE, cmdChatGPT } from './chatgpt.js';
+import {
+  allHelp,
+  canonicalCommand,
+  commandHelp,
+  commandSpec,
+  completion,
+  primaryHelp,
+  wantsHelp,
+} from './command-surface.js';
+import { CONFIG_USAGE, cmdConfig } from './config.js';
 import { formatReport, runDoctor } from './doctor.js';
-import { cmdEffects } from './effects.js';
+import { cmdEffects, EFFECTS_USAGE } from './effects.js';
+import { cmdFallback, FALLBACK_USAGE } from './fallback.js';
 import {
   cmdGatewayInstall,
   cmdGatewayRestart,
@@ -40,6 +51,8 @@ import {
   cmdGatewayUnlock,
   GATEWAY_USAGE,
 } from './gateway.js';
+import { cmdGithub, GITHUB_USAGE } from './github.js';
+import { cmdGmail, GMAIL_USAGE } from './gmail.js';
 import {
   defaultModels,
   type InitStep,
@@ -49,13 +62,14 @@ import {
 } from './init.js';
 import { acquireInitCredential } from './init-auth.js';
 import { cmdJobsAdd, cmdJobsCap, cmdJobsList, cmdJobsRemove, JOBS_USAGE } from './jobs.js';
-import { cmdJudgments } from './judgments.js';
+import { cmdJudgments, JUDGMENTS_USAGE } from './judgments.js';
 import { cmdMcpAdd, cmdMcpList, cmdMcpRemove, MCP_USAGE } from './mcp.js';
 import {
   cmdMemoryCheck,
   cmdMemoryExtract,
   cmdMemoryPin,
   cmdMemoryProposals,
+  cmdMemoryRepairTaint,
   cmdMemoryReview,
   cmdMemoryReviewKeep,
   cmdMemorySearch,
@@ -64,13 +78,13 @@ import {
   cmdMemoryWhy,
   MEMORY_USAGE,
 } from './memory.js';
-import { cmdModel } from './model.js';
-import { cmdObserve } from './observe.js';
+import { cmdMigrationPlan, MIGRATION_PLAN_USAGE } from './migration-plan.js';
+import { cmdModel, MODEL_USAGE } from './model.js';
+import { cmdObserve, OBSERVE_USAGE } from './observe.js';
 import {
   askLocalOrApi,
   askModelChoice,
   chooseProvider,
-  DEFAULT_LOCAL_RUNTIME_URL,
   describeModelChoice,
   describeProviderChoice,
   describeSandboxProbe,
@@ -81,15 +95,17 @@ import {
   type ModelChoiceReason,
   OPENROUTER_BASE_URL,
   OPENROUTER_MODEL_FAMILIES,
-  probeLocalRuntime,
 } from './onboarding.js';
 import { probeSavedRoute } from './openrouter-connect.js';
-import { cmdOrientamento } from './orientamento.js';
+import { cmdOrientamento, ORIENTAMENTO_USAGE } from './orientamento.js';
+import { cmdProgetto } from './progetto.js';
 import { promptLine, promptSecret, resolveSecretInput, secretStoreHint } from './prompt.js';
 import { cmdPromptShow, cmdPromptVersion, PROMPT_USAGE } from './prompt-show.js';
 import { runRepl } from './repl.js';
+import { rotMigrateUsage, runRotMigrate } from './rot-migrate.js';
 import { runHeadless } from './run.js';
 import { cmdSearch } from './search-setup.js';
+import { cmdStatus, STATUS_USAGE } from './status.js';
 import {
   cmdSurfaceDefault,
   cmdSurfaceDisable,
@@ -99,10 +115,10 @@ import {
 } from './surface.js';
 import { formatSpan, formatTurn, readSpans } from './trace.js';
 import { styleFor } from './ui.js';
-import { cmdUndo } from './undo.js';
-import { cmdUpdate, describeBuild } from './update.js';
+import { cmdUndoAll, UNDO_USAGE } from './undo.js';
+import { cmdUpdate, describeBuild, UPDATE_USAGE } from './update.js';
 import { cmdVaultAdd, cmdVaultCheck, cmdVaultLs, cmdVaultReindex, VAULT_USAGE } from './vault.js';
-import { cmdWorkspace } from './workspace.js';
+import { cmdWorkspace, WORKSPACE_USAGE } from './workspace.js';
 
 /**
  * Entry point.
@@ -183,6 +199,77 @@ function streamOverride(argv: string[]): boolean | undefined {
   return undefined;
 }
 
+/**
+ * What `muffin <command> --help` prints under the summary. A command's own
+ * usage text where it already has one (the same constant its error path
+ * prints), a short one here for the commands that only ever parsed flags.
+ * A command missing from this map still gets a page, built from its
+ * subcommands in `COMMANDS`.
+ */
+const COMMAND_USAGE: Readonly<Record<string, string>> = {
+  init: `uso:
+  muffin init                          configurazione guidata (su terminale)
+  muffin init --provider <anthropic|openai-compat> [--base-url URL] [--model M] [--light-model M]
+  muffin init --local <dir>            una seconda Home usa e getta per provare un'installazione nuova
+  muffin init --force                  ricopia i file di serie mancanti; non tocca mai config.json
+La chiave si incolla al prompt nascosto o arriva da stdin, mai da un argomento.`,
+  auth: AUTH_USAGE,
+  chatgpt: CHATGPT_USAGE,
+  model: MODEL_USAGE,
+  fallback: FALLBACK_USAGE,
+  workspace: WORKSPACE_USAGE,
+  surface: SURFACE_USAGE,
+  search: `uso:
+  muffin search                 com'è configurata la ricerca web
+  muffin search <motore>        la accende (chatgpt, tavily, keenable); la chiave si chiede al terminale
+  muffin search off             la spegne`,
+  run: `uso: muffin run [--session ID] [--project ID] [--json] [--timeout SECONDI] [--image FILE]... <obiettivo>
+Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va dopo «--».
+--project usa un ID da \`muffin progetto lista\` e avvia un turno senza strumenti sul gateway.`,
+  update: UPDATE_USAGE,
+  migrate: MIGRATION_PLAN_USAGE,
+  status: STATUS_USAGE,
+  doctor: `uso: muffin doctor [--online] [--json]
+  --online   prova anche i collegamenti ai provider (una chiamata minima ciascuno)
+  --json     il rapporto completo per uno script
+Per un riassunto di poche righe: muffin status`,
+  config: CONFIG_USAGE,
+  adopt: `uso: muffin adopt [<percorso>... | --tutto]
+  senza argomenti mostra cosa si può adottare; non copia niente.`,
+  backup: BACKUP_USAGE,
+  restore: BACKUP_USAGE,
+  uninstall: 'uso: muffin uninstall [--yes]   rimuove la Home dopo conferma',
+  memory: MEMORY_USAGE,
+  vault: VAULT_USAGE,
+  mcp: MCP_USAGE,
+  github: GITHUB_USAGE,
+  calendar: CALENDAR_USAGE,
+  gmail: GMAIL_USAGE,
+  jobs: JOBS_USAGE,
+  gateway: GATEWAY_USAGE,
+  observe: OBSERVE_USAGE,
+  prompt: PROMPT_USAGE,
+  secret: 'uso: muffin secret set NOME   (valore da stdin, o al prompt nascosto su un terminale)',
+  trace:
+    'uso: muffin trace tail [-n N] [--errors] [--json] | muffin trace grep PATTERN | muffin trace turn <id>',
+  resume: 'uso: muffin resume <turn-id> [--json]',
+  undo: UNDO_USAGE,
+  orientamento: ORIENTAMENTO_USAGE,
+  effects: EFFECTS_USAGE,
+  judgments: JUDGMENTS_USAGE,
+  completion: 'uso: muffin completion <bash|zsh|fish>',
+  repl: 'uso: muffin repl [--stream|--no-stream] [--debug]',
+};
+
+function usageFor(command: string, home: string): string | undefined {
+  if (command === 'rot') {
+    return `uso:
+  muffin rot verify             confronta rot/ con il manifest (diagnostica, non un incidente)
+${rotMigrateUsage(home)}`;
+  }
+  return COMMAND_USAGE[command];
+}
+
 async function main(rawArgv: string[]): Promise<number> {
   loadDotenvIfPresent();
   // Stripped before the switch below, not parsed per-branch, so reading them
@@ -199,6 +286,13 @@ async function main(rawArgv: string[]): Promise<number> {
   // only ever sees canonical command names. `typed` itself is undefined for a
   // bare `muffin`, which must not become the string "undefined" in a lookup.
   const command = typed !== undefined ? canonicalCommand(typed) : typed;
+  // `--help` is answered here, once, for every known command — before the
+  // command runs. Several parsed their flags strictly and died on it
+  // ("Unknown option '--help'"); one (`adopt`) ignored it and *acted*.
+  if (command !== undefined && command !== 'help' && commandSpec(command) && wantsHelp(rest)) {
+    process.stdout.write(commandHelp(command, usageFor(command, paths().home)) ?? primaryHelp());
+    return 0;
+  }
   switch (command) {
     case 'run':
       return cmdRun(rest);
@@ -213,6 +307,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdConfig(paths().home, rest);
     case 'workspace':
       return cmdWorkspace(paths().home, rest);
+    case 'progetto':
+      return cmdProgetto(paths().home, rest);
     case 'chatgpt':
       return cmdChatGPT(paths().home, rest, { out: (line) => process.stdout.write(`${line}\n`) });
     case 'auth':
@@ -229,6 +325,10 @@ async function main(rawArgv: string[]): Promise<number> {
         interactive: isatty(0),
       });
     }
+    case 'fallback':
+      return cmdFallback(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+      });
     case 'search':
       // `readKey` legge stdin **solo** quando un motore e' stato nominato: senza
       // questa pigrizia, `muffin search` da solo si bloccherebbe su un
@@ -263,6 +363,11 @@ async function main(rawArgv: string[]): Promise<number> {
             }
           : {}),
       });
+    case 'status':
+      return cmdStatus(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+        version: readOwnVersion(),
+      });
     case 'doctor':
       return cmdDoctor(rest);
     case 'adopt': {
@@ -276,6 +381,11 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdRestore(rest);
     case 'update':
       return cmdUpdate(rest);
+    case 'migrate':
+      return cmdMigrationPlan(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+        err: (line) => process.stderr.write(`${line}\n`),
+      });
     case 'rot':
       return cmdRot(rest);
     case 'uninstall':
@@ -286,8 +396,14 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdVault(rest);
     case 'surface':
       return cmdSurface(rest);
+    case 'calendar':
+      return cmdCalendar(paths().home, rest);
+    case 'gmail':
+      return cmdGmail(paths().home, rest);
     case 'mcp':
       return cmdMcp(rest);
+    case 'github':
+      return cmdGithub(paths().home, rest);
     case 'jobs':
       return cmdJobs(rest);
     case 'gateway':
@@ -310,7 +426,7 @@ async function main(rawArgv: string[]): Promise<number> {
       return runResume({ turnId: target, ...(rest.includes('--json') ? { json: true } : {}) });
     }
     case 'undo':
-      return cmdUndo(rest);
+      return cmdUndoAll(rest);
     case 'orientamento':
       return cmdOrientamento(rest);
     case 'effects':
@@ -326,9 +442,20 @@ async function main(rawArgv: string[]): Promise<number> {
       process.stdout.write(script);
       return 0;
     }
-    case 'help':
+    case 'help': {
+      const topic = rest.find((a) => !a.startsWith('-'));
+      if (topic !== undefined) {
+        const page = commandHelp(topic, usageFor(canonicalCommand(topic), paths().home));
+        if (page === null) {
+          process.stderr.write(`comando sconosciuto: ${topic}\n\n${primaryHelp()}`);
+          return 78;
+        }
+        process.stdout.write(page);
+        return 0;
+      }
       process.stdout.write(rest.includes('--all') ? allHelp() : primaryHelp());
       return 0;
+    }
     case undefined: {
       // Bare `muffin` opens the REPL — but on a first run there is no config to
       // open it with. Detect that and route into setup instead of failing with a
@@ -424,6 +551,10 @@ function readKeyFromStdin(): string | undefined {
   return value === '' ? undefined : value;
 }
 
+function quoteInitHome(path: string): string {
+  return /^[A-Za-z0-9_./-]+$/.test(path) ? path : `'${path.replace(/'/g, "'\\''")}'`;
+}
+
 async function cmdInit(argv: string[]): Promise<number> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -439,6 +570,14 @@ async function cmdInit(argv: string[]): Promise<number> {
     },
     allowPositionals: true,
   });
+
+  if (values.hardened) {
+    process.stderr.write(
+      'The --hardened option is retired. Use `muffin init` for a personal install, ' +
+        'or `muffin doctor` to inspect OS hardening on an existing install.\n',
+    );
+    return 78;
+  }
 
   if (!values.local && positionals.length > 0) {
     process.stderr.write(
@@ -471,6 +610,19 @@ async function cmdInit(argv: string[]): Promise<number> {
     }
     home = local;
   }
+
+  // Keep the installed provider unless explicitly changed. A corrupt config
+  // still fails closed with its original error when runInit reads it.
+  let priorProvider: ReturnType<typeof loadConfig>['provider'] | undefined;
+  try {
+    priorProvider = loadConfig(home).provider;
+  } catch {
+    priorProvider = undefined;
+  }
+  const keepKeyless =
+    priorProvider?.auth === 'none' &&
+    (providerFlag === undefined || providerFlag === priorProvider.kind) &&
+    (values['base-url'] === undefined || values['base-url'] === priorProvider.baseUrl);
 
   // "Durante l'installazione deve capire la macchina" (owner, verbatim) —
   // before any question, not instead of doctor. `SandboxExecutor.verify()`
@@ -544,14 +696,16 @@ async function cmdInit(argv: string[]): Promise<number> {
     // Ogni nome, non uno: questa riga gira prima che esista un `config.json`,
     // quindi non c'e' ancora un provider da cui dedurre come si chiami la chiave.
     const dove = values.local === undefined ? paths().home : home;
-    const gia =
-      ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, dove)).find((l) => l !== null) ??
-      null;
+    const gia = keepKeyless
+      ? null
+      : (ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, dove)).find(
+          (l) => l !== null,
+        ) ?? null);
     process.stderr.write(
       `MUFFIN_API_KEY non e piu una sorgente supportata: l'environment e un vettore generico, e un segreto non ci passa.\n` +
         `  Togli la variabile dall'ambiente (e dalla shell rc, se e li) e ruota la chiave se e stata esposta.\n`,
     );
-    if (gia === null) {
+    if (gia === null && !keepKeyless) {
       process.stderr.write(
         `  ${secretStoreHint(LEGACY_API_KEY_NAME)}\n` +
           `  Oppure passala a init:  echo -n "$KEY" | muffin init\n`,
@@ -560,9 +714,10 @@ async function cmdInit(argv: string[]): Promise<number> {
     }
     // Una chiave registrata c'e' gia': il comando non ha bisogno di quella
     // variabile per fare il suo lavoro, e fermarsi qui non protegge niente.
-    process.stderr.write(
-      `  (una chiave registrata c'e' gia' in ${gia.path} — proseguo senza guardare la variabile)\n`,
-    );
+    if (gia)
+      process.stderr.write(
+        `  (una chiave registrata c'e' gia' in ${gia.path} — proseguo senza guardare la variabile)\n`,
+      );
   }
   // stdin quando non e un terminale: il percorso di script e CI, lo stesso che
   // `secret set` usa da sempre.
@@ -577,10 +732,12 @@ async function cmdInit(argv: string[]): Promise<number> {
     );
     return 78;
   }
-  const stored = apiKey
-    ? null
-    : (ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, home)).find((l) => l !== null) ??
-      null);
+  const stored =
+    apiKey || keepKeyless
+      ? null
+      : (ALL_API_KEY_NAMES.map((n) => locateSecret(`secret://${n}`, home)).find(
+          (l) => l !== null,
+        ) ?? null);
   if (stored) {
     process.stderr.write(`✓ chiave già presente (${stored.backend}): ${stored.path}\n`);
   }
@@ -597,6 +754,7 @@ async function cmdInit(argv: string[]): Promise<number> {
     process.stdin.isTTY &&
     !providerFlag &&
     values['base-url'] === undefined &&
+    !keepKeyless &&
     !apiKey &&
     !stored
   ) {
@@ -606,14 +764,24 @@ async function cmdInit(argv: string[]): Promise<number> {
     // con ollama spento la domanda sul runtime non esiste, e la seconda
     // domanda diventa la prima. Serve anche a chi tiene un runtime su una
     // porta diversa da quella indovinata.
-    const probe = await probeLocalRuntime(
-      process.env['MUFFIN_LOCAL_RUNTIME_URL'] ?? DEFAULT_LOCAL_RUNTIME_URL,
-    );
-    if (probe.available) localRuntime = await askLocalOrApi(probe);
+    // Ollama, LM Studio, llama.cpp and vLLM on their default loopback ports, or
+    // only the owner's URL when MUFFIN_LOCAL_RUNTIME_URL names one. The first that lists a chat model is
+    // offered: the question stays one question, never a menu of servers.
+    const override = process.env['MUFFIN_LOCAL_RUNTIME_URL'];
+    const found = await detectLocalServers({ ...(override ? { only: [override] } : {}) });
+    const offered = found.find((s) => s.models.length > 0) ?? found[0];
+    if (offered) {
+      localRuntime = await askLocalOrApi({
+        available: true,
+        baseUrl: offered.baseUrl,
+        models: offered.models,
+        label: offered.label,
+      });
+    }
   }
 
   let openRouterOAuth = false;
-  if (!localRuntime && !apiKey && !stored && process.stdin.isTTY) {
+  if (!keepKeyless && !localRuntime && !apiKey && !stored && process.stdin.isTTY) {
     const baseFlag = values['base-url'];
     const offerOAuth =
       providerFlag !== 'anthropic' && (baseFlag === undefined || baseFlag === OPENROUTER_BASE_URL);
@@ -634,16 +802,11 @@ async function cmdInit(argv: string[]): Promise<number> {
     }
   }
 
-  // A local runtime needs no key from the owner, but `readSecret` at boot
-  // (agent/runtime.ts) still requires *something* to be on file for
-  // `provider.apiKeyRef` — an empty secret is a hard failure there, not a
-  // degrade. Writing this placeholder through the same `apiKey` option a real
-  // key travels through is not new secret-handling, just a harmless value
-  // flowing through the existing one; skipped whenever a real key already
-  // answers (fresh, stored, or the owner pasted one instead of going local).
-  if (localRuntime && !apiKey && !stored) {
-    apiKey = 'local-runtime-no-key-needed';
-  }
+  // A local runtime the owner chose needs no key: the config says `auth:
+  // 'none'` instead of pointing at a placeholder secret (which used to be
+  // written here just so boot found *something* on file). Skipped whenever a
+  // real key already answers (fresh, stored, or pasted instead of going local).
+  const localNoKey = localRuntime !== undefined && !apiKey && !stored;
 
   // Caught regardless of --provider: a pasted Telegram token is not a key for
   // any provider, so there is no reading of an explicit flag that should still
@@ -682,7 +845,11 @@ async function cmdInit(argv: string[]): Promise<number> {
           baseUrl: OPENROUTER_BASE_URL,
           reason: 'oauth' as const,
         }
-      : chooseProvider(providerFlag, keyForInference, values['base-url']);
+      : chooseProvider(
+          keepKeyless ? 'openai-compat' : providerFlag,
+          keyForInference,
+          keepKeyless ? priorProvider?.baseUrl : values['base-url'],
+        );
   process.stderr.write(
     describeProviderChoice(choice, openRouterOAuth ? undefined : keyForInference),
   );
@@ -694,7 +861,7 @@ async function cmdInit(argv: string[]): Promise<number> {
   let mainModel = values.model;
   let lightModel = values['light-model'];
   let modelReason: ModelChoiceReason = mainModel || lightModel ? 'explicit' : 'default';
-  if (!mainModel && process.stdin.isTTY) {
+  if (!mainModel && !keepKeyless && process.stdin.isTTY) {
     const pick = localRuntime
       ? await askModelChoice(
           localModelChoices(localRuntime.models),
@@ -716,38 +883,48 @@ async function cmdInit(argv: string[]): Promise<number> {
   });
   process.stderr.write(describeModelChoice(resolvedModels.main, resolvedModels.light, modelReason));
 
-  // An existing Home keeps its provider unless explicitly re-flagged: `choice`
-  // carries inference/defaults for fresh setup, and passing those through
-  // unconditionally would rename the provider out from under a working config
-  // (same clobber class as the 2026-09-18 incident — `runInit` itself now
-  // also prefers the prior provider, this keeps the intent explicit at the
-  // call site). A corrupt config reads as no-prior here; `runInit` then fails
-  // closed with the real error instead of silently rebuilding.
-  let priorProvider: { kind: ProviderKind; baseUrl?: string } | undefined;
-  try {
-    const prior = loadConfig(home);
-    priorProvider = {
-      kind: prior.provider.kind,
-      ...(prior.provider.baseUrl ? { baseUrl: prior.provider.baseUrl } : {}),
-    };
-  } catch {
-    priorProvider = undefined;
-  }
   const effProvider =
     providerFlag ?? (openRouterOAuth ? choice.provider : (priorProvider?.kind ?? choice.provider));
   const effBaseUrl =
     values['base-url'] ??
-    (openRouterOAuth ? choice.baseUrl : (priorProvider?.baseUrl ?? choice.baseUrl));
+    (keepKeyless
+      ? priorProvider?.baseUrl
+      : openRouterOAuth
+        ? choice.baseUrl
+        : (priorProvider?.baseUrl ?? choice.baseUrl));
+  const localHomeArgument = values.local ? quoteInitHome(home) : undefined;
+  if (localNoKey && (effProvider !== choice.provider || effBaseUrl !== choice.baseUrl)) {
+    // The saved provider can take precedence over the endpoint selected in the wizard.
+    const modelCommand =
+      localHomeArgument === undefined
+        ? 'muffin model'
+        : `MUFFIN_HOME=${localHomeArgument} muffin model`;
+    process.stderr.write(
+      '! Il runtime locale scelto è diverso dal collegamento salvato. ' +
+        `Usa \`${modelCommand}\` per cambiare il collegamento prima della verifica.\n`,
+    );
+    return 1;
+  }
+  // An unsuccessful first probe leaves a saved keyless connection. Interactive
+  // retries must verify it again before advancing, without redoing discovery.
+  const retryLocalProbe =
+    keepKeyless &&
+    process.stdin.isTTY &&
+    providerFlag === undefined &&
+    values['base-url'] === undefined &&
+    effProvider === 'openai-compat' &&
+    endpointLocality(effBaseUrl) === 'loopback';
+  const verifyLocalRoute = localNoKey || retryLocalProbe;
   let steps: InitStep[];
   try {
     steps = runInit({
-      ...(values.hardened ? { hardened: true } : {}),
       ...(values.force ? { force: true } : {}),
       provider: effProvider,
       ...(effBaseUrl ? { baseUrl: effBaseUrl } : {}),
       ...(mainModel ? { mainModel } : {}),
       ...(lightModel ? { lightModel } : {}),
       ...(apiKey ? { apiKey } : {}),
+      ...(localNoKey ? { auth: 'none' as const } : {}),
       // The interactive owner flow has one durable source of truth. `runInit`
       // keeps its home default for isolated programmatic fixtures and legacy API
       // callers; the public CLI must not create a competing copy.
@@ -768,8 +945,10 @@ async function cmdInit(argv: string[]): Promise<number> {
     process.stderr.write(`${s.done ? '✓' : '!'} ${s.name.padEnd(16)} ${s.detail}\n`);
   const incomplete = steps.filter((s) => !s.done);
   if (incomplete.length > 0) {
+    const retry =
+      localHomeArgument === undefined ? 'muffin init' : `muffin init --local ${localHomeArgument}`;
     process.stderr.write(
-      `\nRilancia \`muffin init\` quando è risolto — riprende da dove si era fermato.\n`,
+      `\nRilancia \`${retry}\` quando è risolto — riprende da dove si era fermato.\n`,
     );
     return 1;
   }
@@ -781,34 +960,26 @@ async function cmdInit(argv: string[]): Promise<number> {
       method: 'oauth-pkce',
       secretName: 'openrouter_api_key',
     });
+  }
+  // A model in the local catalog is not proof that the chosen route can run it.
+  if (openRouterOAuth || verifyLocalRoute) {
     const probeCode = await probeSavedRoute(home, (line) => process.stderr.write(`${line}\n`));
     if (probeCode !== 0) {
       process.stderr.write(
-        'La chiave è salvata. Riprova la prova con `muffin doctor --online` senza ripetere il login.\n',
+        verifyLocalRoute
+          ? `La configurazione è salvata in ${home}. Riprova con \`muffin doctor --online\` usando questa Home.\n`
+          : 'La chiave è salvata. Riprova la prova con `muffin doctor --online` senza ripetere il login.\n',
       );
       return 1;
     }
   }
 
-  // Il fallback vocale, assicurato una volta sola e mai a sorpresa: solo se
-  // una superficie vocale è accesa (una CLI sola non scarica 142 MiB per
-  // niente), e senza far fallire l'init se la rete non c'è — il rimedio
-  // rumoroso a runtime resta l'ultima spiaggia.
-  try {
-    const riga = await assicuraVoce(home, loadConfig(home));
-    if (riga !== null) process.stderr.write(`${riga}\n`);
-  } catch (error) {
-    process.stderr.write(
-      `voce: controllo modello whisper saltato (${error instanceof Error ? error.message : String(error)})\n`,
-    );
-  }
-
-  if (values.local) {
+  if (localHomeArgument !== undefined) {
     // Never `offerGateway()` here: it installs a *system* unit pointed at
     // `paths().home` unconditionally (`cli/gateway.ts`'s `planUnit`) — the
     // real home, not this one — which is exactly backwards for a directory
     // that exists to be thrown away.
-    process.stderr.write(`\nPer usarla: export MUFFIN_HOME=${home}\n`);
+    process.stderr.write(`\nPer usarla: export MUFFIN_HOME=${localHomeArgument}\n`);
   } else {
     await offerGateway();
   }
@@ -894,6 +1065,11 @@ async function cmdUninstall(argv: string[]): Promise<number> {
       'Removing local credentials does not revoke ChatGPT access. Disconnect Muffin in ChatGPT Settings, or run `muffin chatgpt logout` before uninstalling.\n',
     );
   }
+  if (existsSync(join(home, 'secrets', 'xai_oauth'))) {
+    process.stderr.write(
+      'Removing local credentials does not revoke the xAI login. Run `muffin auth logout xai` before uninstalling.\n',
+    );
+  }
   // Deleting keys and memory is not something a pipe should trigger by accident.
   if (!values.yes) {
     const answer = await promptLine(
@@ -961,7 +1137,7 @@ async function cmdDoctor(argv: string[]): Promise<number> {
   return report.exitCode;
 }
 
-function cmdRot(argv: string[]): number {
+async function cmdRot(argv: string[]): Promise<number> {
   const [sub] = argv;
   let mode: 'hardened' | 'single-user' = 'single-user';
   try {
@@ -974,63 +1150,38 @@ function cmdRot(argv: string[]): number {
   if (sub === 'verify') {
     const outcome = verify(paths().home, mode);
     if (outcome.ok) {
-      process.stdout.write(
-        `root of trust intact: ${outcome.fileCount} files, mode ${outcome.mode}\n`,
-      );
+      process.stdout.write(`rot/: ${outcome.fileCount} files, mode ${outcome.mode}\n`);
       return 0;
     }
-    process.stderr.write(
-      `root of trust diverged (${outcome.reason}):\n` +
+    process.stdout.write(
+      `rot/ diagnostic (${outcome.reason}), mode ${outcome.mode} — not an incident (ADR-0108):\n` +
         outcome.diverged.map((f) => `  ${f}\n`).join('') +
-        `→ ${outcome.remedy}\n`,
+        'Edits take effect without a seal. `muffin rot migrate` applies additive shipped fields and keeps timezone and identity.\n',
     );
-    return outcome.action === 'refuse' ? 2 : 1;
+    return 0;
   }
 
   if (sub === 'reseal') {
-    // The one failure this command was built to produce, and the only one it
-    // used to answer with a Node stack trace.
-    //
-    // `muffin rot harden` tells the owner, correctly, that after hardening
-    // "`muffin rot reseal` ti servirà un privilegio che oggi non ti serve"
-    // (`core/rot/harden.ts`). Following that advice and forgetting `sudo` is
-    // therefore the expected mistake, not an exotic one — and `main()` has no
-    // top-level catch, so the reward for doing what we asked was a raw
-    // `Error: EACCES` with a stack. Named by the judge on PR #138.
-    try {
-      const manifest = seal(paths().home, '1', new Date());
-      process.stdout.write(
-        `resealed ${manifest.files.length} files — the change is now yours and declared\n`,
-      );
-      return 0;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'EACCES' || code === 'EPERM') {
-        process.stderr.write(
-          `non posso riscrivere il sigillo in ${paths().home}/rot: permesso negato.\n` +
-            'Se hai reso vera la modalità hardened, il RoT non è più tuo ed è voluto: ' +
-            'rifai questo comando con il privilegio che serve (es. `sudo`).\n',
-        );
-        return 77; // EX_NOPERM
-      }
-      process.stderr.write(`reseal fallito: ${(error as Error).message}\n`);
-      return 74; // EX_IOERR
-    }
+    process.stderr.write(
+      'The data-tier seal ceremony is retired (ADR-0108). Edits to rot/ take effect on the next load. There is nothing to reseal.\n' +
+        'Use `muffin rot migrate` to apply additive shipped fields without overwriting timezone or identity.\n',
+    );
+    return 78;
+  }
+
+  if (sub === 'migrate') {
+    return runRotMigrate(paths().home, argv.slice(1));
   }
 
   if (sub === 'harden') {
-    // Explains and proposes, never executes — see core/rot/harden.ts. Every
-    // line of the plan goes to stdout ("stdout carries the answer", this
-    // file's own header above), the same as `muffin doctor`: this command's
-    // whole job is the printed report, not a side comment on some other
-    // action.
-    const plan = buildHardenPlan(paths().home, mode);
-    process.stdout.write(formatHardenPlan(plan));
-    if (!plan.owner.known) return 2;
-    return plan.done ? 0 : 1;
+    process.stderr.write(
+      'The manual hardening recipe is retired. OS hardening does not change approvals. ' +
+        'Use `muffin doctor` to inspect this installation.\n',
+    );
+    return 78;
   }
 
-  process.stderr.write(`usage: muffin rot verify | reseal | harden\n`);
+  process.stderr.write(`usage: muffin rot verify | migrate\n`);
   return 78;
 }
 
@@ -1098,6 +1249,14 @@ async function cmdMemory(argv: string[]): Promise<number> {
       return 78;
     }
     return sub === 'pin' ? cmdMemoryPin(home, id) : cmdMemoryUnpin(home, id);
+  }
+
+  if (sub === 'repair-taint') {
+    const { values } = parseArgs({
+      args: rest,
+      options: { apply: { type: 'boolean' }, 'dry-run': { type: 'boolean' } },
+    });
+    return cmdMemoryRepairTaint(home, values.apply === true);
   }
 
   if (sub === 'search') {
@@ -1339,6 +1498,13 @@ async function cmdSecret(argv: string[]): Promise<number> {
     );
     return 78;
   }
+  try {
+    requireOrdinarySecretName(name);
+  } catch (error) {
+    if (!(error instanceof ConfigError)) throw error;
+    process.stderr.write(`${error.message}\n${error.remedy}\n`);
+    return 78;
+  }
   // Value from the masked TTY prompt or from piped stdin — never from argv
   // (a key in a shell argument is a key in the shell history and in every
   // `ps` on the machine) and never from the environment (no variable is
@@ -1439,6 +1605,7 @@ async function cmdRun(argv: string[]): Promise<number> {
     options: {
       json: { type: 'boolean' },
       session: { type: 'string' },
+      project: { type: 'string' },
       timeout: { type: 'string' },
       // Ripetibile: piu' immagini nello stesso turno sono un caso normale
       // («cosa e' cambiato fra queste due?») ed entrambe le API lo prevedono.
@@ -1457,6 +1624,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   }
   return runHeadless({
     goal,
+    ...(values.project === undefined ? {} : { project: values.project }),
     ...(values.json ? { json: true } : {}),
     ...(values.session ? { sessionId: values.session } : {}),
     ...(values.timeout ? { timeoutSeconds: Number(values.timeout) } : {}),

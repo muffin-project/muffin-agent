@@ -2,8 +2,8 @@ export const CAPABILITY_SEARCH_TOOL_NAME = 'capability_search';
 
 /**
  * Volatile harness guidance shown only when the current turn is actually using
- * progressive capability projection. The ordinary under-cap path sees neither
- * this text nor the discovery schema.
+ * progressive capability projection. The full projection needs neither this
+ * text nor the discovery schema.
  */
 export const CAPABILITY_DISCOVERY_GUIDANCE =
   '[Il menu tool di questo turno è una proiezione parziale del catalogo autorizzato. ' +
@@ -13,17 +13,21 @@ export const CAPABILITY_DISCOVERY_GUIDANCE =
 /**
  * The initial always-visible native kernel when catalogue pressure exists.
  *
- * These are retrieval/orientation primitives, not business/domain capabilities.
- * The list is deliberately small; missing entries are filled from the existing
- * eligible registration order so a custom runtime is not left with an empty
- * kernel merely because it does not ship Muffin's built-ins.
+ * Keep common workspace read and write operations and orientation tools visible.
+ * The list only selects from the catalogue already filtered by authority.
  */
 export const DEFAULT_CORE_TOOL_NAMES = [
   'fs_read',
+  'fs_write',
   'fs_list',
   'fs_search',
   'memory_search',
   'skill_read',
+  // Visible whenever search is actually in the eligible catalogue, including
+  // when inference has failed over to another provider. Omitting it from the
+  // core is how a "cerca sul web…" turn silently reaches for composed
+  // `http_get` instead.
+  'web_search',
 ] as const;
 
 type CapabilityTool = {
@@ -42,6 +46,7 @@ export type CapabilityLoadResult = {
 
 export type CapabilityExposureSnapshot = {
   readonly visible: readonly string[];
+  readonly eligibleCount: number;
   readonly pressured: boolean;
   readonly hiddenCount: number;
 };
@@ -55,18 +60,105 @@ export type CapabilityDiscoveryPort = {
    * tool still reaches the normal kernel path, preserving Muffin's existing
    * defence-in-depth rule for forbidden calls.
    */
-  readonly searchAndLoad: (query: string, maxResults: number) => CapabilityLoadResult;
-  /** Apply the last staged selection at the next round boundary. */
-  readonly activatePending: () => void;
-  /** Current model-visible projection, for truthful runtime inspection. */
-  readonly snapshot: () => CapabilityExposureSnapshot;
+  readonly searchAndLoad: (
+    query: string,
+    maxResults: number,
+    firstName?: string,
+  ) => CapabilityLoadResult;
+  /** Apply the batch at the model boundary and return whether discovery remains available. */
+  readonly activatePending: () => boolean;
 };
+
+/**
+ * The tool menu of ONE session, kept between turns.
+ *
+ * Every provider caches a prefix of the rendered request, and the order is
+ * `tools` → `system` → `messages` (Anthropic: "changes at each level invalidate
+ * that level and all subsequent levels"; OpenAI: "cache reuse requires the
+ * entire rendered prefix to match … changes tool names, descriptions, schemas,
+ * ordering"; xAI: "any edit, removal, or reorder breaks the cache from that
+ * point onward"). A menu that is rebuilt per turn — fixed core plus whatever
+ * the preload picked for *this* message — therefore re-pays the whole system
+ * prompt and history whenever the last two entries differ. Measured on grok-4.7
+ * (live-eval 2026-12-01 §2d): hit rate 32% on turns whose menu differed from
+ * the previous turn, 70–79% on turns whose menu was the same.
+ *
+ * So the menu is `fixed core` + `union of every tool this session has loaded`,
+ * ordered by first activation, append-only: a tool is never reordered and never
+ * dropped at the end of a turn. The only thing that shrinks it is `reset()`,
+ * which belongs to compaction — the one moment the prefix is rewritten anyway,
+ * so the cache break is already paid.
+ *
+ * Process memory, not disk: a restart rebuilds the menu from the core (one
+ * cache miss) and the provider's own entry would be gone by then.
+ */
+export class SessionToolMenu {
+  private readonly order: string[] = [];
+  private lastRequest: readonly unknown[] | undefined;
+
+  /** Tool names loaded so far, first activation first. */
+  loaded(): readonly string[] {
+    return this.order;
+  }
+
+  /** Appends `name` unless it is already there; never moves an existing entry. */
+  remember(name: string): void {
+    if (!this.order.includes(name)) this.order.push(name);
+  }
+
+  /**
+   * Compaction is the only caller: the prefix is being rewritten, so the menu
+   * may be rebuilt from the core without paying a break that was not already due.
+   */
+  reset(): void {
+    this.order.length = 0;
+    this.lastRequest = undefined;
+  }
+
+  /**
+   * Did the tool menu of this request differ from the previous request **of the
+   * session** (not of the turn)? `undefined` for the session's first request.
+   * Specs are shared objects, so identity is enough and nothing is hashed or logged.
+   */
+  menuChangedSinceLastRequest(specs: readonly unknown[]): boolean | undefined {
+    const previous = this.lastRequest;
+    this.lastRequest = specs;
+    if (previous === undefined) return undefined;
+    return (
+      previous.length !== specs.length || specs.some((spec, index) => spec !== previous[index])
+    );
+  }
+}
+
+/** Menus per session id, bounded so a long-lived gateway does not grow without limit. */
+export class SessionToolMenus {
+  private readonly bySession = new Map<string, SessionToolMenu>();
+  constructor(private readonly max = 256) {}
+
+  for(sessionId: string): SessionToolMenu {
+    const existing = this.bySession.get(sessionId);
+    if (existing !== undefined) {
+      // Refresh recency: Map iterates in insertion order.
+      this.bySession.delete(sessionId);
+      this.bySession.set(sessionId, existing);
+      return existing;
+    }
+    const fresh = new SessionToolMenu();
+    this.bySession.set(sessionId, fresh);
+    if (this.bySession.size > this.max) {
+      const oldest = this.bySession.keys().next().value;
+      if (oldest !== undefined) this.bySession.delete(oldest);
+    }
+    return fresh;
+  }
+}
 
 export type CapabilityExposure<T extends CapabilityTool> = {
   /** Mutable only at round boundaries; runTool receives this same array. */
   readonly exposed: T[];
   readonly pressured: boolean;
-  readonly hiddenCount: number;
+  /** Current schema menu in both selective and flat mode. */
+  readonly snapshot: () => CapabilityExposureSnapshot;
   readonly discovery?: CapabilityDiscoveryPort | undefined;
 };
 
@@ -143,83 +235,80 @@ function takeCore<T extends CapabilityTool>(
  * Build one turn's model-visible tool projection from an already authority-
  * filtered catalogue.
  *
- * Under the cap, the old fast path is byte-for-byte in the same order and no
- * discovery schema is added. Under pressure, a small retrieval kernel stays
- * visible, capability_search occupies one slot, and the remaining slots are a
- * replaceable task-local projection loaded by deterministic lexical search.
+ * There is no numeric cap. Tools named in the core stay visible. Every other
+ * eligible tool stays reachable: when a discovery tool exists it is not in
+ * the first schema list and loads by deterministic lexical search. The
+ * eligible catalogue is shown whole when discovery is absent or the turn
+ * cannot use it.
  *
  * eligible must already be principal/grant filtered. Execution remains on the
  * normal tool path and therefore gets the kernel's full policy re-check.
  */
 export function createCapabilityExposure<T extends CapabilityTool>(input: {
   readonly eligible: readonly T[];
-  readonly maxToolsExposed: number;
   readonly discoveryTool?: T | undefined;
+  readonly canDiscover?: (() => boolean) | undefined;
   readonly coreNames?: readonly string[] | undefined;
+  /**
+   * The session's append-only menu. Tools it already holds are exposed from the
+   * first round, in the order they were first loaded; new activations are
+   * appended to it. Absent: the menu is per-turn, as before.
+   */
+  readonly sessionMenu?: SessionToolMenu | undefined;
 }): CapabilityExposure<T> {
-  const max = input.maxToolsExposed;
-  if (!Number.isInteger(max) || max <= 0) {
-    throw new Error('maxToolsExposed must be a positive integer');
-  }
-
   const discoveryName = input.discoveryTool?.spec.name;
   const catalog =
     discoveryName === undefined
       ? [...input.eligible]
       : input.eligible.filter((tool) => tool.spec.name !== discoveryName);
 
-  if (catalog.length <= max) {
-    return {
-      exposed: [...catalog],
-      pressured: false,
-      hiddenCount: 0,
-    };
-  }
-
-  if (input.discoveryTool === undefined) {
-    throw new Error(
-      'capability_search is required when the authorized catalogue exceeds maxToolsExposed',
-    );
-  }
-  const discoveryTool = input.discoveryTool;
-
   const preferred = input.coreNames ?? DEFAULT_CORE_TOOL_NAMES;
-  // Reserve one slot for discovery and, where possible, at least one slot for
-  // a task-local schema. Five is only the preferred maximum core, never a
-  // reason to violate the profile ceiling.
-  const coreTarget =
-    max === 1 ? 0 : Math.min(preferred.length, catalog.length, Math.max(0, max - 2));
-  const core = takeCore(catalog, coreTarget, preferred);
-  const fixed = [...core, discoveryTool];
-  const exposed = [...fixed];
+  const core = takeCore(catalog, preferred.length, preferred).filter((tool) =>
+    preferred.includes(tool.spec.name),
+  );
   const coreNames = new Set(core.map((tool) => tool.spec.name));
   const searchable = catalog.filter((tool) => !coreNames.has(tool.spec.name));
-  const dynamicCapacity = Math.max(0, max - fixed.length);
 
-  let pending: T[] | null = null;
+  const discoveryTool = searchable.length === 0 ? undefined : input.discoveryTool;
+  const fixed = discoveryTool === undefined ? catalog : [...core, discoveryTool];
+  const loadedTools = new Map<string, T>();
+  if (discoveryTool !== undefined && input.sessionMenu !== undefined) {
+    // A name the session remembers but the catalogue no longer offers (a grant
+    // withdrawn, a tool gone) is skipped for this request, never reordered
+    // around: it stays in the session list until compaction.
+    for (const name of input.sessionMenu.loaded()) {
+      const tool = searchable.find((candidate) => candidate.spec.name === name);
+      if (tool !== undefined) loadedTools.set(name, tool);
+    }
+  }
+  const exposed = [...fixed, ...loadedTools.values()];
+  let discoveryAvailable = discoveryTool !== undefined;
+  const snapshot = (): CapabilityExposureSnapshot => ({
+    visible: exposed.map((tool) => tool.spec.name),
+    eligibleCount: input.eligible.length,
+    pressured: discoveryAvailable,
+    hiddenCount: discoveryAvailable ? searchable.length : 0,
+  });
+
+  if (discoveryTool === undefined) return { exposed, pressured: false, snapshot };
+
+  const pending = new Map<string, T>();
 
   const discovery: CapabilityDiscoveryPort = {
-    searchAndLoad(query, maxResults) {
+    searchAndLoad(query, maxResults, firstName) {
       const limit = Math.max(1, Math.floor(maxResults));
       const ranked = searchable
-        .map((tool, index) => ({ tool, index, score: score(tool, query) }))
+        .map((tool, index) => ({
+          tool,
+          index,
+          score: tool.spec.name === firstName ? Number.MAX_SAFE_INTEGER : score(tool, query),
+        }))
         .filter((row) => row.score > 0)
         .sort((left, right) => right.score - left.score || left.index - right.index);
 
-      const matches = ranked.slice(0, limit);
-      const selected =
-        max === 1
-          ? matches.slice(0, 1).map((row) => row.tool)
-          : matches.slice(0, dynamicCapacity).map((row) => row.tool);
-
-      if (max === 1) {
-        // With a one-schema custom profile the search door temporarily swaps
-        // with the selected schema. On a miss it stays in place, but a miss is
-        // still reported as a miss rather than pretending discovery loaded
-        // itself.
-        pending = selected.length > 0 ? selected : [discoveryTool];
-      } else {
-        pending = selected;
+      const selected = ranked.slice(0, limit).map((row) => row.tool);
+      for (const tool of selected) {
+        if (!loadedTools.has(tool.spec.name)) pending.set(tool.spec.name, tool);
       }
 
       const loaded = selected.map((tool) => ({
@@ -235,29 +324,29 @@ export function createCapabilityExposure<T extends CapabilityTool>(input: {
     },
 
     activatePending() {
-      if (pending === null) return;
-      if (max === 1) {
-        exposed.splice(0, exposed.length, ...pending);
-      } else {
-        exposed.splice(fixed.length);
-        exposed.push(...pending);
+      const available = input.canDiscover?.() ?? true;
+      const selectionChanged = pending.size > 0;
+      for (const [name, tool] of pending) {
+        loadedTools.set(name, tool);
+        input.sessionMenu?.remember(name);
       }
-      pending = null;
-    },
-
-    snapshot() {
-      return {
-        visible: exposed.map((tool) => tool.spec.name),
-        pressured: true,
-        hiddenCount: searchable.length,
-      };
+      pending.clear();
+      if (available !== discoveryAvailable || (available && selectionChanged)) {
+        discoveryAvailable = available;
+        exposed.splice(
+          0,
+          exposed.length,
+          ...(available ? [...fixed, ...loadedTools.values()] : catalog),
+        );
+      }
+      return discoveryAvailable;
     },
   };
 
   return {
     exposed,
     pressured: true,
-    hiddenCount: searchable.length,
+    snapshot,
     discovery,
   };
 }
@@ -267,16 +356,16 @@ export function createCapabilityExposure<T extends CapabilityTool>(input: {
  * round from the task text. This is the provider-neutral fallback for models
  * that do not reliably decide to invoke the discovery meta-tool themselves.
  *
- * The search door remains visible (except on the intentionally tiny one-slot
- * profile), so a later need can still replace the task-local selection.
+ * Later searches add to this task's selection. A tool chosen for a later
+ * step, such as sending a file, stays available while other work is done.
  */
 export function preloadCapabilitiesForTask<T extends CapabilityTool>(
   exposure: CapabilityExposure<T>,
   query: string,
   maxResults = 2,
+  firstName?: string,
 ): CapabilityLoadResult | null {
   if (!exposure.pressured || exposure.discovery === undefined) return null;
-  const result = exposure.discovery.searchAndLoad(query, maxResults);
-  exposure.discovery.activatePending();
-  return result;
+  const result = exposure.discovery.searchAndLoad(query, maxResults, firstName);
+  return exposure.discovery.activatePending() ? result : null;
 }

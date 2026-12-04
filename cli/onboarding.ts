@@ -1,6 +1,6 @@
 import { discoverOpenAICompatModels } from '../agent/providers/models-discovery.js';
 import type { ProviderKind } from '../core/config/config.js';
-import type { SandboxProbe } from '../core/sandbox/probe.js';
+import { describeSandboxProbeFailure, type SandboxProbe } from '../core/sandbox/probe.js';
 import { promptLine } from './prompt.js';
 
 /** The one base URL we special-case, because it is the key most users bring. */
@@ -137,10 +137,7 @@ export function describeSupervisor(platform: NodeJS.Platform): string {
 export function describeSandboxProbe(probe: SandboxProbe): string {
   const label = 'sandbox'.padEnd(16);
   if (probe.available) return `✓ ${label} ${probe.mechanism}: contenimento verificato\n`;
-  const lines = [
-    `! ${label} ${probe.mechanism} non disponibile (${probe.reason}): ${probe.detail}`,
-    `  → ${probe.remedy}`,
-  ];
+  const lines = [`! ${label} ${describeSandboxProbeFailure(probe)}`, `  → ${probe.remedy}`];
   // The fix is a privileged step (apparmor_parser -r, or lowering the sysctl)
   // that init must never take for you — weakening a sandbox with a sudo the
   // owner never typed is exactly the kind of silent decision ADR-0036 forbids
@@ -188,17 +185,18 @@ export async function probeLocalRuntime(
 /**
  * The one question the owner asked for verbatim: "chiedere se si vuole andare
  * in locale o in API" — but only once a probe already found something to
- * offer; `cmdInit` never calls this when `probeLocalRuntime` came back empty,
- * so there is never a question with only one real answer.
+ * offer. A server that lists no chat models cannot be selected as the
+ * conversational provider during automatic setup.
  */
 export async function askLocalOrApi(
-  local: Extract<LocalRuntimeProbe, { available: true }>,
+  local: Extract<LocalRuntimeProbe, { available: true }> & { label?: string },
   input: NodeJS.ReadStream = process.stdin,
   output: NodeJS.WriteStream = process.stdout,
 ): Promise<{ baseUrl: string; models: readonly string[] } | undefined> {
-  const count = local.models.length > 0 ? ` (${local.models.length} modelli)` : '';
+  if (local.models.length === 0) return undefined;
+
   const answer = await promptLine(
-    `\nTrovato un runtime locale su ${local.baseUrl}${count}. Usarlo invece di una chiave API? [Y/n] `,
+    `\nTrovato un runtime locale${local.label === undefined ? '' : ` (${local.label})`} su ${local.baseUrl} (${local.models.length} modelli). Usarlo invece di una chiave API? [Y/n] `,
     input,
     output,
   );

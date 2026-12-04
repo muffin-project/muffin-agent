@@ -6,16 +6,12 @@ import { runInit } from '../../cli/init.js';
 import { buildRuntime } from '../runtime.js';
 
 /**
- * Declared fixture for the #642 shell boundary: on a Linux host whose real
- * bwrap is < 0.12.0 (centria-zero: 0.11.1) the runtime registers no shell
- * lanes, and these description claims are then unprovable here — not wrong.
- * The fixture makes the claim host-independent; the gate itself is tested in
- * `agent/sandbox-gate.test.ts` and `core/sandbox/shell-boundary.test.ts`.
- * macOS/seatbelt never reads the version, so the mock is inert there.
+ * The fixture registers both shell lanes so their descriptions are examined.
+ * These tests inspect metadata. The gate and real containment have their own tests.
  */
-vi.mock('../../core/sandbox/bubblewrap-version.js', async (importOriginal) => {
-  const mod = await importOriginal<typeof import('../../core/sandbox/bubblewrap-version.js')>();
-  return { ...mod, readBubblewrapVersion: () => 'bubblewrap 0.12.0' };
+vi.mock('../../core/sandbox/probe.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../core/sandbox/probe.js')>();
+  return { ...mod, probeSandbox: () => ({ available: true, mechanism: 'seatbelt' }) };
 });
 
 /**
@@ -98,15 +94,7 @@ describe('ogni tool esposto dice quando usarlo e quando no', () => {
     try {
       const shell = runtime.deps.tools.find((t) => t.spec.name === 'shell_run');
       const write = runtime.deps.tools.find((t) => t.spec.name === 'shell_run_write');
-      // Non skippato in silenzio: se il sandbox non è disponibile su questa
-      // macchina, la claim di D13 non è verificabile e il test lo dice invece
-      // di passare per assenza di prove (schema-conformance.test.ts nomina
-      // shell_run allo stesso modo, quindi ci si aspetta che sia registrato
-      // in questo harness).
-      expect(
-        shell,
-        'shell_run non registrato: sandbox non disponibile su questo host, la claim D13 non è provata qui',
-      ).toBeDefined();
+      expect(shell, 'shell_run missing from the registered sandbox fixture').toBeDefined();
       expect(
         write,
         'shell_run_write non registrato: le due corsie si registrano insieme o per niente',

@@ -1,17 +1,29 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { dirname } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { findCheckoutRoot } from './git-root.js';
-import { PLAIN, type Style } from './ui.js';
 import {
-  REAL_GIT,
-  diagnoseDefaultsDrift,
-  installedPathOf,
-  recordCopied,
-  shippedPathOf,
+  chmodSync,
+  copyFileSync,
+  linkSync,
+  lstatSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import {
   type DefaultDrift,
+  diagnoseDefaultsDrift,
   type Git,
+  installedPathOf,
+  REAL_GIT,
+  shippedPathOf,
+  withDefaultsRegistryWrite,
 } from '../core/config/defaults-drift.js';
+import { ensurePrivateDir, isSelfOwned, PRIVATE_FILE_MODE } from '../core/config/private-fs.js';
+import { backupOwnerConfigFile } from '../core/rot/backup.js';
+import { sha256 } from '../core/rot/verify.js';
+import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
+import { PLAIN, type Style } from './ui.js';
 
 /**
  * `muffin adopt` — il verbo che mancava a una diagnosi già completa.
@@ -76,22 +88,10 @@ import {
  *    presente decide la regola 2 di `defaults-drift.ts` (la storia Git), e
  *    quando neanche quella sa rispondere la direzione sicura e' non toccare.
  *
- * ## Il sigillo resta dell'owner
- *
- * Questo comando **non scrive mai dentro `rot/`**. Non perché sia impossibile,
- * ma perché adottare lì dentro fa divergere l'hash sigillato e manda
- * l'installazione in safe mode finché non gira `muffin rot reseal` — un atto
- * dell'autorità dell'owner (ADR-0003, e la stessa postura di
- * `core/rot/harden.ts`, che il piano lo stampa e non lo esegue). Per quei file
- * `adopt` stampa i due comandi in ordine e si ferma: la porta sul sigillo
- * resta una sola, e sono le mani dell'owner.
- *
- * Vale identico per un file di `defaults/rot/` **assente**: installarlo non
- * distrugge niente, ma fa divergere l'hash sigillato lo stesso e manda
- * l'installazione in safe mode finche' non gira `muffin rot reseal`. Quindi
- * anche li' si nomina e non si scrive — `muffin init` e' l'unico percorso che
- * copia dentro il sigillo, ed e' l'unico perche' risigilla nello stesso giro
- * (`cli/init.ts`, `seal()` come ultimo passo).
+ * `rot/` contains owner configuration. ADR-0108 retired the seal and kept
+ * the separate write path: init restores missing files, and migration can
+ * add budget fields without replacing owner values. Ordinary adoption only
+ * handles defaults outside `rot/`.
  */
 
 export type AdoptDeps = {
@@ -99,8 +99,10 @@ export type AdoptDeps = {
   style?: Style;
   /** `undefined` = risolvilo da solo. `null` = nessun checkout (il caso che va provato). */
   checkoutRoot?: string | null;
+  /** Source of shipped bytes, separate from optional Git history. */
+  sourceRoot?: string | null;
   git?: Git;
-  /** Iniettabile perché un test deve poter guardare *cosa* sarebbe stato copiato senza copiarlo. */
+  /** Stage a copy at a temporary path before publishing it. */
   copy?: (src: string, dst: string) => void;
 };
 
@@ -133,7 +135,7 @@ function riga(d: DefaultDrift, style: Style): string {
 }
 
 /**
- * I due stati che questo comando ha il diritto di scrivere, e nient'altro.
+ * Copies only missing or adoptable files; a matching intent can finish registration.
  *
  * `'missing'` sta accanto a `'adoptable'` e non e' un allargamento: e' il caso
  * **piu'** sicuro dei due, perche' non c'e' nessun file da sostituire e quindi
@@ -141,7 +143,7 @@ function riga(d: DefaultDrift, style: Style): string {
  * fuori, ed e' la stessa riga di prima: non so dire se e' tuo → e' tuo.
  */
 function scrivibile(d: DefaultDrift): boolean {
-  return d.status === 'adoptable' || d.status === 'missing';
+  return d.status === 'adoptable' || d.status === 'missing' || d.pendingCopy !== undefined;
 }
 
 /**
@@ -159,6 +161,7 @@ function resoconto(drift: DefaultDrift[], style: Style, out: (l: string) => void
   const sigillati = scrivibili.filter((d) => d.sealed);
 
   out('');
+  out('  Piano di tutti i cambiamenti disponibili con `muffin migrate`.');
   if (scrivibili.length === 0) {
     out('Niente da adottare: ogni file è allineato a HEAD, o è tuo.');
     return 0;
@@ -170,96 +173,159 @@ function resoconto(drift: DefaultDrift[], style: Style, out: (l: string) => void
     // con le sue parole.
     const mancanti = liberi.filter((d) => d.status === 'missing');
     if (mancanti.length > 0) {
-      out(`${String(mancanti.length)} mai arrivati in questa casa: ${mancanti.map((d) => d.path).join(', ')}`);
+      out(
+        `${String(mancanti.length)} mai arrivati in questa casa: ${mancanti.map((d) => d.path).join(', ')}`,
+      );
     }
     const vecchi = liberi.filter((d) => d.status === 'adoptable');
-    if (vecchi.length > 0) out(`${String(vecchi.length)} da adottare: ${vecchi.map((d) => d.path).join(', ')}`);
-    out(`  → \`muffin adopt --tutto\`, oppure \`muffin adopt ${liberi[0]?.path ?? ''}\` per uno solo`);
+    if (vecchi.length > 0)
+      out(`${String(vecchi.length)} da adottare: ${vecchi.map((d) => d.path).join(', ')}`);
+    out(
+      `  → \`muffin adopt --tutto\`, oppure \`muffin adopt ${liberi[0]?.path ?? ''}\` per uno solo`,
+    );
   }
-  for (const d of sigillati) out(`  ${style.warn('!')} ${d.path} è dentro il sigillo: ${consegnaSigillata(d)}`);
+  for (const d of sigillati) out(`  ${style.warn('!')} ${d.path} — ${consegnaRot(d)}`);
+  if (liberi.some((d) => d.copyFingerprint?.shipped != null)) {
+    out('  Applica i cambiamenti idonei del piano con `muffin migrate --apply`.');
+  }
   return 0;
 }
 
-/**
- * La frase che accompagna un file sigillato — la conseguenza **prima** del
- * comando, mai dopo. Chi la legge deve poter smettere di leggere a metà e non
- * aver già mandato l'installazione in safe mode.
- */
-function consegnaSigillata(d: DefaultDrift): string {
+function consegnaRot(d: DefaultDrift): string {
   if (d.status === 'missing') {
-    return (
-      `manca, ma installarlo fa divergere l'hash sigillato e manda l'installazione in safe mode. ` +
-      '`muffin init` lo copia e risigilla nello stesso giro — è l\'unico percorso che entra nel sigillo senza lasciarlo rotto'
-    );
+    return 'manca. Puoi ripristinarlo da un backup o con `muffin init` (ADR-0108).';
   }
-  return (
-    `adottarlo fa divergere l'hash sigillato e manda l'installazione in safe mode. ` +
-    `Se la vuoi: \`${d.adoptCommand ?? '(comando non disponibile)'}\`, poi \`muffin rot reseal\``
-  );
+  return 'configurazione dell’owner (ADR-0108). `muffin migrate` mostra il piano e `muffin rot migrate` lo limita a rot/.';
 }
 
-/**
- * La copia vera, in un posto solo.
- *
- * `cmdAdopt` (l'owner che digita) e `reconcileDefaults` (l'aggiornamento che
- * passa) devono copiare **e registrare** nello stesso identico modo: due
- * copie di questo ciclo sarebbero libere di divergere proprio sul ramo che
- * nessuno guarda, e la meta' che si perde per prima e' `recordCopied` — cioe'
- * la regola 1 di `defaults-drift.ts`, quella che al giro dopo distingue «di
- * serie» da «tuo». Chi copia registra, sempre, da qui.
- */
+function fileMatchesFingerprint(path: string, fingerprint: string | null): boolean {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (fingerprint === null) return file === undefined;
+  return file?.isFile() === true && sha256(readFileSync(path)) === fingerprint;
+}
+
+function verifyAdoptDestination(path: string, fingerprint: string | null): void {
+  if (!fileMatchesFingerprint(path, fingerprint)) {
+    throw new Error(`destinazione cambiata dopo la diagnosi: ${path}`);
+  }
+  if (fingerprint !== null && !isSelfOwned(path)) {
+    throw new Error(`destinazione di un altro utente: ${path}`);
+  }
+}
+
+/** Publishes and registers the defaults selected by `adopt` or `update`. */
 function copiaERegistra(
   home: string,
-  checkoutRoot: string,
+  checkoutRoot: string | null,
   scelti: DefaultDrift[],
   copy: (src: string, dst: string) => void,
   nota: (path: string, esito: string) => void,
-): { copiati: string[]; falliti: { path: string; why: string }[] } {
-  const registrare: { path: string; content: Buffer }[] = [];
+  installOnly = false,
+): { copiati: string[]; registrati: string[]; falliti: { path: string; why: string }[] } {
+  const copiati: string[] = [];
+  const registrati: string[] = [];
   const falliti: { path: string; why: string }[] = [];
+  const paths = [...new Map(scelti.map((d) => [d.path, d])).values()];
 
-  for (const d of scelti) {
-    const src = shippedPathOf(checkoutRoot, d.path);
-    const dst = installedPathOf(home, d.path);
-    // Un percorso che il **registro** conosce ma che `defaults/` non spedisce
-    // piu' (un default ritirato): non e' un guasto, e non e' niente da copiare.
-    if (!existsSync(src)) {
-      falliti.push({ path: d.path, why: `defaults/${d.path} non esiste piu' in questo checkout` });
-      continue;
-    }
-    try {
-      // `skills/<nome>/SKILL.md`: la cartella intermedia non esiste in una casa
-      // che quel default non l'ha mai avuto, ed e' esattamente il caso per cui
-      // questa funzione esiste.
-      mkdirSync(dirname(dst), { recursive: true });
-      copy(src, dst);
-    } catch (error) {
-      falliti.push({ path: d.path, why: (error as Error).message });
-      continue;
-    }
-    // Letto **dalla destinazione**, non dalla sorgente: e' l'hash di cio' che
-    // adesso sta davvero in casa che la regola 1 confrontera', e una copia
-    // andata storta a meta' deve registrarsi per com'e' finita.
-    try {
-      registrare.push({ path: d.path, content: readFileSync(dst) });
-    } catch (error) {
-      falliti.push({ path: d.path, why: `copiato, ma non rileggibile per il registro: ${(error as Error).message}` });
-      continue;
-    }
-    nota(d.path, d.status === 'missing' ? 'installato (mancava)' : 'adottato');
+  try {
+    withDefaultsRegistryWrite(home, (registry) => {
+      for (const d of paths) {
+        const dst = installedPathOf(home, d.path);
+        let staging: string | undefined;
+        let backup: string | null = null;
+        let published = false;
+        try {
+          if (d.pendingCopy !== undefined) {
+            registry.completeCopy(d.pendingCopy);
+            registrati.push(d.path);
+            nota(d.path, 'registrazione completata');
+            if (installOnly || d.status !== 'adoptable') continue;
+          }
+          if (checkoutRoot === null) throw new Error('il default spedito non è disponibile');
+          const src = shippedPathOf(checkoutRoot, d.path);
+          const expected = d.copyFingerprint;
+          if (
+            expected === undefined ||
+            expected.shipped === null ||
+            !fileMatchesFingerprint(src, expected.shipped)
+          ) {
+            throw new Error(`default spedito cambiato o non disponibile dopo la diagnosi: ${src}`);
+          }
+          verifyAdoptDestination(dst, expected.installed);
+          if (!ensurePrivateDir(dirname(dst))) {
+            throw new Error(
+              `non posso scrivere in ${dirname(dst)}: directory privata non disponibile`,
+            );
+          }
+          staging = mkdtempSync(join(dirname(dst), '.muffin-adopt-'));
+          const staged = join(staging, 'default');
+          copy(src, staged);
+          const content = readFileSync(staged);
+          if (sha256(content) !== expected.shipped) {
+            throw new Error('la copia non corrisponde al default spedito nella diagnosi');
+          }
+          chmodSync(staged, PRIVATE_FILE_MODE);
+
+          if (expected.installed !== null) {
+            verifyAdoptDestination(dst, expected.installed);
+            backup = backupOwnerConfigFile(home, dst);
+            if (backup === null || !fileMatchesFingerprint(backup, expected.installed)) {
+              throw new Error(`backup non verificato per ${dst}`);
+            }
+          }
+          if (!fileMatchesFingerprint(src, expected.shipped)) {
+            throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
+          }
+          verifyAdoptDestination(dst, expected.installed);
+          const intent = { path: d.path, previous: expected.installed, proposed: expected.shipped };
+          registry.beginCopy(intent);
+          if (!fileMatchesFingerprint(src, expected.shipped)) {
+            throw new Error(`default spedito cambiato durante l'adozione: ${src}`);
+          }
+          verifyAdoptDestination(dst, expected.installed);
+          if (expected.installed === null) {
+            // The atomic link fails if another writer installed the file first.
+            linkSync(staged, dst);
+          } else {
+            renameSync(staged, dst);
+          }
+          published = true;
+          registry.completeCopy(intent);
+          copiati.push(d.path);
+          nota(d.path, backup === null ? 'installato (mancava)' : `adottato · backup: ${backup}`);
+        } catch (error) {
+          const failure = (error as Error).message;
+          falliti.push({
+            path: d.path,
+            why: `${published ? `copiato, registro non aggiornato: ${failure}` : failure}${backup === null ? '' : ` · backup: ${backup}`}`,
+          });
+        } finally {
+          if (staging !== undefined) {
+            try {
+              rmSync(staging, { recursive: true, force: true });
+            } catch (error) {
+              falliti.push({
+                path: d.path,
+                why: `pulizia di ${staging}: ${(error as Error).message}`,
+              });
+            }
+          }
+        }
+      }
+    });
+  } catch (error) {
+    for (const d of paths) falliti.push({ path: d.path, why: (error as Error).message });
   }
-
-  // Una sola scrittura del registro, alla fine, e solo con cio' che e' stato
-  // davvero copiato *e* riletto.
-  if (registrare.length > 0) recordCopied(home, registrare);
-  return { copiati: registrare.map((r) => r.path), falliti };
+  return { copiati, registrati, falliti };
 }
 
 /** Cio' che questa riconciliazione ha fatto, e — piu' importante — cio' che ha deciso di non fare. */
 export type EsitoRiconciliazione = {
   /** Installati adesso perche' **assenti**: non c'era niente dell'owner da perdere. */
   installati: string[];
-  /** Assenti ma dentro `rot/`: nominati, mai scritti — servirebbe un `muffin rot reseal`. */
+  /** Existing files whose interrupted provenance was completed without copying them. */
+  registrati: string[];
+  /** Missing owner configuration under `rot/`, reported for explicit recovery. */
   sigillati: DefaultDrift[];
   /** Riscritti dall'owner: mai toccati, dichiarati divergenti. */
   divergenti: DefaultDrift[];
@@ -274,7 +340,7 @@ export type EsitoRiconciliazione = {
  * Porta in una casa **esistente** i default spediti dopo la sua nascita.
  *
  * Installa solo cio' che manca (vedi l'invariante in cima al file), non scrive
- * mai dentro il sigillo, e non sostituisce mai un file che c'e' gia' — nemmeno
+ * mai in `rot/`, e non sostituisce mai un file che c'e' gia' — nemmeno
  * uno che potrebbe essere adottato: quello resta una decisione dell'owner.
  *
  * Funzione, non comando: la chiamano `cmdAdopt` (la porta che l'owner digita)
@@ -288,6 +354,7 @@ export function reconcileDefaults(
   const drift = diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT);
   const esito: EsitoRiconciliazione = {
     installati: [],
+    registrati: [],
     sigillati: [],
     divergenti: [],
     incerti: [],
@@ -296,18 +363,23 @@ export function reconcileDefaults(
   };
   const daInstallare: DefaultDrift[] = [];
   for (const d of drift) {
+    if (d.pendingCopy !== undefined) daInstallare.push(d);
     if (d.status === 'missing') (d.sealed ? esito.sigillati : daInstallare).push(d);
     else if (d.status === 'owner-modified') esito.divergenti.push(d);
     else if (d.status === 'unknown') esito.incerti.push(d);
     else if (d.status === 'adoptable') esito.adottabili.push(d);
   }
   if (daInstallare.length === 0) return esito;
-  if (checkoutRoot === null) {
-    for (const d of daInstallare) esito.falliti.push({ path: d.path, why: 'nessun checkout da cui copiare' });
-    return esito;
-  }
-  const fatto = copiaERegistra(home, checkoutRoot, daInstallare, deps.copy ?? ((src, dst) => copyFileSync(src, dst)), () => undefined);
+  const fatto = copiaERegistra(
+    home,
+    checkoutRoot,
+    daInstallare,
+    deps.copy ?? ((src, dst) => copyFileSync(src, dst)),
+    () => undefined,
+    true,
+  );
   esito.installati = fatto.copiati;
+  esito.registrati = fatto.registrati;
   esito.falliti = fatto.falliti;
   return esito;
 }
@@ -320,24 +392,55 @@ export function reconcileDefaults(
  */
 export function rigaRiconciliazione(e: EsitoRiconciliazione): string | null {
   const pezzi: string[] = [];
-  if (e.installati.length > 0) pezzi.push(`installati in casa ${String(e.installati.length)} default che mancavano: ${e.installati.join(', ')}`);
+  if (e.installati.length > 0)
+    pezzi.push(
+      `installati in casa ${String(e.installati.length)} default che mancavano: ${e.installati.join(', ')}`,
+    );
+  if (e.registrati.length > 0) pezzi.push(`registrazione completata: ${e.registrati.join(', ')}`);
   if (e.sigillati.length > 0)
     pezzi.push(
-      `${String(e.sigillati.length)} dentro il sigillo non installati (${e.sigillati.map((d) => d.path).join(', ')}) — ` +
-        '`muffin init` li copia e risigilla nello stesso giro',
+      `File di configurazione mancanti in rot/ (${e.sigillati.map((d) => d.path).join(', ')}). ` +
+        'Per ripristinarli usa un backup o `muffin init`.',
     );
   if (e.adottabili.length > 0)
-    pezzi.push(`${String(e.adottabili.length)} da aggiornare, mai modificati da te: \`muffin adopt --tutto\``);
-  for (const f of e.falliti) pezzi.push(`${f.path} non installato: ${f.why}`);
+    pezzi.push(
+      `${String(e.adottabili.length)} default aggiornabili, mai modificati da te. Rivedi il piano con \`muffin migrate\`.`,
+    );
+  for (const f of e.falliti) pezzi.push(`${f.path} — ${f.why}`);
   return pezzi.length > 0 ? pezzi.join(' · ') : null;
 }
 
+export function inspectAdoptDefaults(
+  home: string,
+  deps: Pick<AdoptDeps, 'checkoutRoot' | 'sourceRoot' | 'git'> = {},
+): AdoptPlan {
+  const resolved =
+    deps.checkoutRoot === undefined
+      ? resolveShippedDefaultSources(dirname(fileURLToPath(import.meta.url)))
+      : { checkoutRoot: deps.checkoutRoot, sourceRoot: deps.checkoutRoot };
+  const { checkoutRoot } = resolved;
+  const sourceRoot = deps.sourceRoot === undefined ? resolved.sourceRoot : deps.sourceRoot;
+  return {
+    checkoutRoot,
+    sourceRoot,
+    drift: diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT, sourceRoot),
+  };
+}
+
+type AdoptPlan = { checkoutRoot: string | null; sourceRoot: string | null; drift: DefaultDrift[] };
+
 export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number {
+  return runAdoptPlan(home, leggiArgv(argv), inspectAdoptDefaults(home, deps), deps);
+}
+
+export function runAdoptPlan(
+  home: string,
+  request: Richiesta,
+  { sourceRoot, drift }: AdoptPlan,
+  deps: AdoptDeps,
+): number {
   const out = deps.out;
   const style = deps.style ?? PLAIN;
-  const checkoutRoot =
-    deps.checkoutRoot !== undefined ? deps.checkoutRoot : findCheckoutRoot(dirname(fileURLToPath(import.meta.url)));
-  const drift = diagnoseDefaultsDrift(home, checkoutRoot, deps.git ?? REAL_GIT);
 
   if (drift.length === 0) {
     // Stessa scelta di `cli/doctor.ts`: una riga dichiarata, non N righe mute.
@@ -345,22 +448,27 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
     return 1;
   }
 
-  const { tutto, paths } = leggiArgv(argv);
+  const { tutto, paths } = request;
   if (!tutto && paths.length === 0) return resoconto(drift, style, out);
 
   const perPath = new Map(drift.map((d) => [d.path, d] as const));
-  // `--tutto` prende i liberi: quelli da aggiornare **e** quelli che mancano
-  // del tutto. I sigillati non ci finiscono dentro *per selezione*, non per un
-  // rifiuto stampato dopo: un flag che chiede «tutto» non deve poter
-  // significare «e anche il sigillo».
+  // `--tutto` includes eligible updates and missing defaults outside `rot/`.
   const scelti: DefaultDrift[] = tutto
     ? drift.filter((d) => scrivibile(d) && !d.sealed)
-    : paths.map((p) => perPath.get(p) ?? { path: p, sealed: false, status: 'unknown' as const, detail: 'non è un file di defaults/ che io conosca' });
+    : paths.map(
+        (p) =>
+          perPath.get(p) ?? {
+            path: p,
+            sealed: false,
+            status: 'unknown' as const,
+            detail: 'non è un file di defaults/ che io conosca',
+          },
+      );
 
   if (tutto && scelti.length === 0) {
     out('Niente da adottare.');
     for (const d of drift.filter((x) => scrivibile(x) && x.sealed)) {
-      out(`  ${style.warn('!')} ${d.path} è dentro il sigillo: ${consegnaSigillata(d)}`);
+      out(`  ${style.warn('!')} ${d.path} — ${consegnaRot(d)}`);
     }
     return 0;
   }
@@ -370,7 +478,7 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
 
   for (const d of scelti) {
     if (d.sealed) {
-      out(`${style.warn('!')} ${d.path} — ${consegnaSigillata(d)}`);
+      out(`${style.warn('!')} ${d.path} — ${consegnaRot(d)}`);
       problemi += 1;
       continue;
     }
@@ -381,8 +489,8 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
       problemi += 1;
       continue;
     }
-    if (checkoutRoot === null) {
-      out(`${style.warn('!')} ${d.path} — nessun checkout da cui copiare`);
+    if (sourceRoot === null && d.pendingCopy === undefined) {
+      out(`${style.warn('!')} ${d.path} — il default spedito non è disponibile`);
       problemi += 1;
       continue;
     }
@@ -390,11 +498,11 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
   }
 
   const fatto =
-    checkoutRoot === null || daCopiare.length === 0
-      ? { copiati: [] as string[], falliti: [] as { path: string; why: string }[] }
+    daCopiare.length === 0
+      ? { copiati: [], registrati: [], falliti: [] }
       : copiaERegistra(
           home,
-          checkoutRoot,
+          sourceRoot,
           daCopiare,
           deps.copy ?? ((src, dst) => copyFileSync(src, dst)),
           (path, esito) => out(`${style.ok('↑')} ${path} ${esito}`),
@@ -404,9 +512,13 @@ export function cmdAdopt(home: string, argv: string[], deps: AdoptDeps): number 
     problemi += 1;
   }
 
-  if (fatto.copiati.length > 0) {
+  if (fatto.copiati.length > 0 || fatto.registrati.length > 0) {
     out('');
-    out(style.dim(`registro d'installazione aggiornato — al prossimo giro questi file restano adottabili, non "modificati da te"`));
+    out(
+      style.dim(
+        `registro d'installazione aggiornato — al prossimo giro questi file restano adottabili, non "modificati da te"`,
+      ),
+    );
   }
   return problemi > 0 ? 1 : 0;
 }

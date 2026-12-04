@@ -3,8 +3,12 @@ import type DatabaseCtor from 'better-sqlite3';
 import { ApprovalStore } from '../core/approvals/store.js';
 import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
+import { BackgroundTaskStore } from '../core/background/tasks.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
+import { makeCheckpointer } from '../core/checkpoint/checkpointer.js';
+import { CheckpointStore } from '../core/checkpoint/shadow.js';
+import { AuxiliaryHealth } from '../core/config/auxiliary.js';
 import {
   type Config,
   inferenceProvider,
@@ -15,12 +19,13 @@ import {
   readSecret,
 } from '../core/config/config.js';
 import { tightenHome } from '../core/config/private-fs.js';
+import { formatIdentityLine } from '../core/config/status.js';
 import { requestedWorkspace, resolveWorkspace } from '../core/config/workspace.js';
 import { migrate } from '../core/db/migrate.js';
 import { openDb } from '../core/db/open.js';
+import { buildJudgmentPort } from '../core/judgment/build.js';
 import { makeShadowJudge, type ShadowJudge } from '../core/judgment/shadow.js';
 import { JudgmentStore } from '../core/judgment/store.js';
-import { TypeSafePort } from '../core/judgment/typesafe.js';
 import { loadMcpRegistry } from '../core/mcp/registry.js';
 import {
   CONSOLIDATION_CAPABILITY,
@@ -31,15 +36,19 @@ import { makeEmbedder } from '../core/memory/embed.js';
 import { ingestPending } from '../core/memory/ingest.js';
 import { sweepDuplicates } from '../core/memory/maintenance.js';
 import type { RecallDeps } from '../core/memory/recall.js';
-import { LlmReranker } from '../core/memory/rerank.js';
+import { makeSignalAnnotator, type SignalAnnotator } from '../core/memory/recent-events.js';
+import { RERANK_COOLDOWN_MS, type Reranker } from '../core/memory/rerank.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { VectorIndex } from '../core/memory/vectors.js';
 import { type EgressPolicy, hostAllowed, loadEgress } from '../core/net/egress.js';
 import { createDecide } from '../core/policy/decide.js';
+import { replyCapability } from '../core/policy/doors.js';
 import { loadPolicyMatrix } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
+import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
 import { type HardeningCheck, hardeningHolds, verify } from '../core/rot/verify.js';
 import { Delega } from '../core/runtime/delega.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
@@ -62,6 +71,11 @@ import {
   renderSystemPrompts,
   type SystemPromptBlocks,
 } from './context/assemble.js';
+import { resolveIdentityLayers } from './context/identity.js';
+import {
+  type EventIntelligenceLegacyStartupRefused,
+  isEventIntelligenceLegacyStartupRefusal,
+} from './event-intelligence-startup.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
 import type { Approver, LoopDeps, RegisteredTool, SpendEntry, TurnRuntimeInfo } from './loop.js';
 import {
@@ -72,9 +86,13 @@ import {
   selectSourcedProfile,
   withThinking,
 } from './profiles/profile.js';
+import { buildAuxiliaryReranker } from './providers/auxiliary.js';
+import type { ChainEvent } from './providers/chain.js';
 import { configuredProvider } from './providers/configured.js';
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
 import type { Provider } from './providers/types.js';
+import { diagnoseConfiguredSearch } from './search-readiness.js';
+import { calendarAgendaCapability, makeCalendarAgendaTool } from './tools/calendar-agenda.js';
 import {
   capabilityDiscoveryCapability,
   makeCapabilitySearchTool,
@@ -83,9 +101,11 @@ import { type CapabilityGap, formatCapabilityGap } from './tools/capability-stat
 import { documentCapability, makeDocumentTool } from './tools/document.js';
 import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
+import { githubReadCapability, makeGithubReadTool } from './tools/github-read.js';
+import { gmailMetadataCapability, makeGmailMetadataTool } from './tools/gmail-metadata.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
-import { buildMcpTools } from './tools/mcp.js';
+import { buildMcpTools, type McpDeps } from './tools/mcp.js';
 import {
   memoryCapability,
   memorySearchSpec,
@@ -102,7 +122,7 @@ import {
 } from './tools/memory-propose.js';
 import { makeProcessTools, processCapabilities } from './tools/process.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
-import { diagnoseSearch, makeSearchTool, searchCapability } from './tools/search.js';
+import { makeSearchTool, searchCapability } from './tools/search.js';
 import {
   makeShellTool,
   makeShellWriteTool,
@@ -113,6 +133,7 @@ import { makeSkillTool, skillCapability } from './tools/skill.js';
 import { makeTodoTool, todoCapability } from './tools/todo.js';
 import { makeVaultSaveTool, vaultWriteCapability } from './tools/vault-save.js';
 import { makeWaitTool, waitCapability } from './tools/wait.js';
+import { makeWorkMessageTool } from './tools/work-message.js';
 
 /**
  * Assembly.
@@ -198,6 +219,12 @@ export type Runtime = {
   defaultChannel: () => string;
   /** Scheduled jobs, on the same connection as everything else (ADR-0022). */
   jobs: JobStore;
+  /**
+   * Work that outlives the turn that started it (ADR-0118, U3): the ledger a
+   * background process (F8) or an external harness (F12) registers in, and the
+   * one the completion notice and `/stato` read.
+   */
+  background: BackgroundTaskStore;
   /**
    * Durable definitions for non-time automation rules (#605).
    * Definition state only: execution remains in the RuntimeEvent/ActionRequest seam.
@@ -335,6 +362,7 @@ export function baseToolOrder(input: {
     'fs_search',
     'fs_write',
     'fs_edit',
+    'apply_patch',
     'memory_search',
     'memory_why',
     'memory_forget',
@@ -372,7 +400,11 @@ export function baseToolOrder(input: {
     'wait',
     'todo',
     'schedule_recurring',
+    'schedule_once',
     'sys_inspect',
+    'github_read',
+    'calendar_agenda',
+    'gmail_metadata',
   ];
 }
 
@@ -449,8 +481,8 @@ export function buildRuntime(
   const tracer = new SimpleTracer(exporter);
   exporter.pruneOlderThan(config.traces.retentionDays);
 
-  // Root of trust before anything reads policy from it: in single-user mode a
-  // divergence degrades instead of refusing, but it is never ignored.
+  // Policy is still read from rot/ after this diagnostic. ADR-0108 retired
+  // hash-mismatch as a boot incident; `verify` no longer drives safe mode.
   const rot = verify(home, config.rot.mode);
 
   // `hardened` is checked, never believed. The mode in `config.json` is a
@@ -473,14 +505,15 @@ export function buildRuntime(
     );
   }
 
-  let safeMode: Runtime['safeMode'] = null;
+  // ADR-0108: a leftover manifest, an owner edit, or a drifted default is
+  // not an incident. Hash mismatch must not refuse boot or drop the
+  // installation into safe mode. The agent still cannot write rot/ files
+  // (`rot.write` stays denied). `verify` is kept as a diagnostic.
+  const safeMode: Runtime['safeMode'] = null;
   if (!rot.ok) {
-    if (rot.action === 'refuse') {
-      throw new Error(
-        `root of trust diverged (${rot.reason}): ${rot.diverged.join(', ')}\n→ ${rot.remedy}`,
-      );
-    }
-    safeMode = { reason: rot.reason, diverged: rot.diverged };
+    rotNotes.push(
+      `rot/: ${rot.reason}${rot.diverged.length > 0 ? ` (${rot.diverged.join(', ')})` : ''} — gli edit valgono comunque, senza sigillo (ADR-0108)`,
+    );
   }
 
   // The permission matrix, read here and nowhere else: `decide` is synchronous
@@ -512,6 +545,7 @@ export function buildRuntime(
   migrate(db, { backupDir: join(p.home, 'backups') });
   const budget = new BudgetEngine(db, budgets.caps);
   const jobs = new JobStore(db);
+  const background = new BackgroundTaskStore(db);
   // Non-time automation definitions live beside jobs/turns on the one runtime
   // connection, but own neither clock nor execution state (#605).
   const automationRules = new AutomationRuleStore(db);
@@ -606,14 +640,44 @@ export function buildRuntime(
 
   // Each inference lane owns an adapter and credential route; neither lane
   // borrows the other's provider simply because its model id is different.
+  // A lane with fallbacks is an ordered chain (ADR-0110). Its transitions are
+  // persisted for `muffin doctor` and traced; the chain never names a provider.
+  const reportFailover = (event: ChainEvent): void => {
+    const span = tracer.start('muffin.provider.failover', {
+      'muffin.provider.lane': event.lane,
+      'muffin.provider.from': event.from.label,
+      'muffin.provider.to': event.to?.label ?? '(none)',
+      'muffin.provider.reason': event.reason,
+      'muffin.provider.until': new Date(event.until).toISOString(),
+    });
+    span.end();
+  };
+  const chainOptions = { persistChainState: true, onFailover: reportFailover };
   const createMainProvider = (source: Config): Provider =>
-    configuredProvider(source, home, undefined, 'main');
+    configuredProvider(source, home, undefined, 'main', chainOptions);
+  const mainChainFingerprint = (source: Config): string =>
+    JSON.stringify({
+      provider: inferenceProvider(source, 'main'),
+      fallbacks: source.fallbacks?.main ?? [],
+    });
+  const lightChainFingerprint = (source: Config): string =>
+    JSON.stringify({
+      provider: inferenceProvider(source, 'light'),
+      light: source.models.light,
+      fallbacks: source.fallbacks?.light ?? [],
+    });
+  // The rerank's routes come from both chains and from `auxiliary`, so it
+  // follows more than the light lane does — without rebuilding the light lane.
+  const auxiliaryFingerprint = (source: Config): string =>
+    JSON.stringify({
+      light: lightChainFingerprint(source),
+      main: mainChainFingerprint(source),
+      auxiliary: source.auxiliary ?? null,
+    });
   let provider: Provider = createMainProvider(config);
-  let providerFingerprint = JSON.stringify(inferenceProvider(config, 'main'));
-  let lightFingerprint = JSON.stringify({
-    provider: inferenceProvider(config, 'light'),
-    light: config.models.light,
-  });
+  let providerFingerprint = mainChainFingerprint(config);
+  let lightFingerprint = lightChainFingerprint(config);
+  let rerankFingerprint = auxiliaryFingerprint(config);
 
   const profileProblems: string[] = [];
   const sourcedProfiles = loadEffectiveProfiles(home, undefined, (line) =>
@@ -646,16 +710,21 @@ export function buildRuntime(
     // machine behind it is funded outside the spend caps, so the served model
     // and the requested route both stop mattering here. Only the sealed list
     // decides — a model-reachable config.json never reaches this branch (#499).
+    // A chain call is billed as the link that served it (ADR-0110): a ChatGPT
+    // lane that fell through to a metered endpoint must not ride at $0.
+    const servedKind = entry.route?.kind ?? kind;
+    const servedBaseUrl = entry.route === undefined ? baseUrl : entry.route.baseUrl;
     const usd =
-      kind === 'openai-chatgpt' ||
-      (baseUrl !== undefined && isUnmeteredEndpoint(baseUrl, budgets.unmetered))
+      servedKind === 'openai-chatgpt' ||
+      (servedBaseUrl !== undefined && isUnmeteredEndpoint(servedBaseUrl, budgets.unmetered))
         ? 0
-        : costUsd(entry.model, entry, baseUrl, entry.requestedModel);
+        : costUsd(entry.model, entry, servedBaseUrl, entry.requestedModel);
     // `entry` porta già `jobId` quando il turno è il giro di un job
     // (`agent/loop.ts`), e lo spread lo passa dritto alla riga di `spend`:
     // niente da tenere in sincrono qui, e nessun secondo posto in cui
     // l'attribuzione possa perdersi.
-    budget.record({ ...entry, usd });
+    const { route: _route, ...row } = entry;
+    budget.record({ ...row, usd });
     return usd;
   };
   const makeRecordSpend =
@@ -695,7 +764,13 @@ export function buildRuntime(
     });
     span.end();
   };
-  let lightRouteProvider: Provider = configuredProvider(config, home, undefined, 'light');
+  let lightRouteProvider: Provider = configuredProvider(
+    config,
+    home,
+    undefined,
+    'light',
+    chainOptions,
+  );
   let light = lightLane(lightRouteProvider, {
     profile: selectSourcedProfile(config.models.light, sourcedProfiles)?.profile ?? CONSERVATIVE,
     record: (entry) =>
@@ -715,38 +790,49 @@ export function buildRuntime(
     model: config.models.light,
   };
 
-  // Memory. The vector half is optional and its absence is reported rather than
-  // hidden: an embedder that is not running turns semantic recall into keyword
-  // search, and the difference has to be visible in `doctor` and in the traces.
+  // Recall and consolidation both work with full-text memory when vector
+  // indexing is disabled or the configured embedder cannot be constructed.
   const memoryStore = new MemoryStore(db);
   let vectors: VectorIndex | undefined;
-  try {
-    // Dalla config, non cablato: l'embedder è una scelta di installazione (il
-    // primo commento di `core/memory/embed.ts` lo dice da sempre, e finora non
-    // si poteva fare). Su una VPS senza Ollama, un `new OllamaEmbedder()` fisso
-    // significa che niente viene indicizzato e il recall resta solo testuale.
-    vectors = new VectorIndex(
-      db,
-      makeEmbedder(
-        config.embedder,
-        (ref) => readSecret(ref, home),
-        // Entrare in modalità degradata è un evento, non uno stato da scoprire
-        // leggendo `doctor` di propria iniziativa: passa dallo stesso writer
-        // del consolidamento, quindi nel REPL rispetta la riga di stato invece
-        // di incollarcisi dentro.
-        (motivo) =>
-          (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
-            `embedder: ${motivo.message} — passo al fallback, e ci resto fino al riavvio`,
-          ),
-      ),
-    );
-  } catch {
-    vectors = undefined;
+  if (config.embedder?.enabled !== false) {
+    try {
+      vectors = new VectorIndex(
+        db,
+        makeEmbedder(
+          config.embedder,
+          (ref) => readSecret(ref, home),
+          (motivo) =>
+            (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+              `embedder: ${motivo.message} — passo al fallback, e ci resto fino al riavvio`,
+            ),
+        ),
+      );
+    } catch {
+      vectors = undefined;
+    }
   }
+  // `auxiliary.rerank` (ADR-0119, modelli ausiliari per compito): the routes
+  // come from the user's own chains and the latency guard lives per route, so
+  // it outlives a refresh of the light model.
+  const auxiliaryHealth = new AuxiliaryHealth(RERANK_COOLDOWN_MS);
+  const makeRerankerFor = (source: Config): Reranker | undefined =>
+    buildAuxiliaryReranker(source, {
+      home,
+      health: auxiliaryHealth,
+      profileFor: (model) => selectSourcedProfile(model, sourcedProfiles)?.profile,
+      record: (entry, link) =>
+        void recordSpendWithBaseUrl(
+          { ...entry, tenant: CONSOLIDATION_TENANT, capability: CONSOLIDATION_CAPABILITY },
+          link.provider.baseUrl,
+          link.provider.kind,
+        ),
+      onAttempt: reportLightAttempt,
+      onUnavailable: (line) => (opts.log ?? ((l: string) => process.stderr.write(`${l}\n`)))(line),
+    });
   const recallDeps: RecallDeps = {
     store: memoryStore,
     vectors,
-    reranker: new LlmReranker(light, config.models.light),
+    reranker: makeRerankerFor(config),
   };
 
   // One vault per runtime, shared by the tool that reads documents and by the
@@ -782,12 +868,21 @@ export function buildRuntime(
   // and the shell dotfiles were in neither, and both are the same escape: a
   // contained write that becomes an uncontained execution the next time the
   // owner commits, or opens a shell.
+  const checkpointer = openCheckpointer(p.checkpoints, workspace);
   const guards = mandatoryGuards(home, workspace);
   const denyRead = [...guards.denyRead, ...(opts.extraDenyRead ?? [])];
+  // I progetti concessi dall'owner (ADR-0117, F1): un registro nella casa che
+  // nessun turno può scrivere, riletto a ogni chiamata dal confine dei tool
+  // file — una revoca vale dal comando successivo, senza riavviare il gateway.
+  const projects = ProjectRegistry.forHome(home);
   const scope: FsScope = {
     root: workspace,
     denyWrite: guards.denyWrite,
     denyRead,
+    rootsDeny: projects.hardDeny(),
+    get roots() {
+      return projects.scopeRoots();
+    },
   };
   /**
    * Ogni capacità spenta o tagliata a questo assemblaggio, riempito via `push`
@@ -979,7 +1074,12 @@ export function buildRuntime(
   } catch {
     egress = { allow: [] };
   }
-  tools.push(makeHttpTool());
+  tools.push(
+    makeHttpTool(),
+    makeGithubReadTool(home),
+    makeCalendarAgendaTool(home),
+    makeGmailMetadataTool(home),
+  );
 
   // Search is registered only when it is configured, so an unconfigured install
   // has no `web_search` in its tool list rather than one that fails at the first
@@ -989,7 +1089,9 @@ export function buildRuntime(
   // the same function rather than re-deriving the sentence, which is the
   // defect this whole slice exists to close (the owner's 03/09/2026 turn: three
   // retries against a reason that was sitting in `gateway.err` the whole time).
-  const searchDiagnosis = diagnoseSearch(config, egress, (ref) => readSecret(ref, home));
+  const searchDiagnosis = diagnoseConfiguredSearch(config, egress, home, (ref) =>
+    readSecret(ref, home),
+  );
   const searchOn = searchDiagnosis.on;
   if (searchDiagnosis.on) {
     tools.push(makeSearchTool(searchDiagnosis.backend));
@@ -1013,19 +1115,17 @@ export function buildRuntime(
   // «cosa hai fatto oggi» chiesto al gateway (launchd/systemd, `TZ` del
   // supervisore) risponderebbe su una giornata diversa da quella che
   // `muffin effects` stampa sul terminale dell'owner.
+  const scheduleToolDeps = {
+    jobs,
+    defaultTimezone: budgets.quietHours.timezone,
+    ownerPrimarySurface: () => readDefaultChannel(home, config.surfaces.default),
+  };
   tools.push(
     makeWaitTool(turns),
     makeTodoTool(todos),
     makeEffectsTool(turns, budgets.quietHours.timezone),
-    // La porta conversazionale sui job ricorrenti («ricordamelo ogni giorno
-    // alle 9»): valida e persiste sullo stesso `JobStore` della CLI, con la
-    // provenance del turno che ha chiesto. È una primitive del runtime; quando
-    // non è nella proiezione iniziale resta caricabile via capability_search.
-    makeScheduleTool({
-      jobs,
-      defaultTimezone: budgets.quietHours.timezone,
-      defaultChannel: () => readDefaultChannel(home, config.surfaces.default),
-    }),
+    makeScheduleTool(scheduleToolDeps),
+    makeScheduleTool(scheduleToolDeps, 'once'),
   );
 
   const capabilities = new Map<string, CapabilityDecl>(
@@ -1044,6 +1144,9 @@ export function buildRuntime(
       shellCapability,
       shellWriteCapability,
       httpCapability,
+      githubReadCapability,
+      calendarAgendaCapability,
+      gmailMetadataCapability,
       ...processCapabilities,
       skillCapability,
       inspectCapability,
@@ -1120,35 +1223,32 @@ export function buildRuntime(
    */
   const judgmentNotes: string[] = [];
   let judgment: ShadowJudge | undefined;
+  let eventSignals: SignalAnnotator | undefined;
   if (config.judgment !== undefined) {
-    const chiave = (() => {
-      try {
-        return readSecret(config.judgment.apiKeyRef, home);
-      } catch {
-        return null;
-      }
-    })();
-    if (chiave === null) {
-      judgmentNotes.push(
-        '! system one: config presente ma il segreto manca — nessun giudizio shadow',
-      );
+    const built = buildJudgmentPort(config.judgment, home);
+    if ('note' in built) {
+      judgmentNotes.push(built.note);
     } else {
+      const { port } = built;
       judgment = makeShadowJudge({
-        port: new TypeSafePort({
-          apiKey: chiave,
-          ...(config.judgment.baseUrl === undefined ? {} : { baseUrl: config.judgment.baseUrl }),
-          ...(config.judgment.model === undefined ? {} : { model: config.judgment.model }),
-          ...(config.judgment.timeoutMs === undefined
-            ? {}
-            : { timeoutMs: config.judgment.timeoutMs }),
-          ...(config.judgment.maxRetries === undefined
-            ? {}
-            : { maxRetries: config.judgment.maxRetries }),
-        }),
+        port,
         store: new JudgmentStore(db),
         tracer,
         log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
       });
+      // Acceso a parte (`judgment.eventSignals`): manda frasi della memoria, non
+      // comandi di shell. Stesso provider, stessa chiave, stesso confine.
+      if (config.judgment.eventSignals === true) {
+        eventSignals = makeSignalAnnotator({
+          store: memoryStore,
+          port,
+          limits: config.recentEvents,
+          onFailure: (detail) =>
+            (opts.log ?? ((line: string) => process.stderr.write(`${line}\n`)))(
+              `system one: segnali degli eventi non disponibili (${detail}) — la routine procede senza stime`,
+            ),
+        });
+      }
     }
   }
 
@@ -1206,6 +1306,7 @@ export function buildRuntime(
   // and `promptBlocks` below describe the identical assembly rather than two
   // calls that could drift apart.
   const skillsSection = skillsPromptSection(skillScan.skills, promptNonce(home));
+  const identity = resolveIdentityLayers(home);
   const promptBlocks = buildSystemPromptBlocks(
     home,
     safeMode !== null,
@@ -1214,6 +1315,7 @@ export function buildRuntime(
     // scrive quel campo e `promptVersion` lo legge, quindi il comando non può
     // annunciare una versione diversa da quella che il turno riceve.
     promptVersion(config),
+    identity,
   );
   const workRules = promptBlocks.owner.find((block) => block.name === 'work-rules')?.text ?? '';
 
@@ -1336,7 +1438,7 @@ export function buildRuntime(
   const refreshMainModel = (): void => {
     const persisted = loadConfig(home);
     const mainProviderConfig = inferenceProvider(persisted, 'main');
-    const fingerprint = JSON.stringify(mainProviderConfig);
+    const fingerprint = mainChainFingerprint(persisted);
     if (fingerprint !== providerFingerprint) {
       provider = createMainProvider(persisted);
       providerFingerprint = fingerprint;
@@ -1355,6 +1457,7 @@ export function buildRuntime(
       lightProvider: inferenceProvider(persisted, 'light'),
       models: { ...config.models, main: persisted.models.main, light: persisted.models.light },
       thinking: persisted.thinking,
+      fallbacks: persisted.fallbacks,
     });
     Object.assign(profile, nextProfile);
     // An explicit custom profile without activity keeps its legacy policy.
@@ -1406,16 +1509,26 @@ export function buildRuntime(
   const refreshLightModel = (): void => {
     const persisted = loadConfig(home);
     const lightProviderConfig = inferenceProvider(persisted, 'light');
-    const fingerprint = JSON.stringify({
-      provider: lightProviderConfig,
-      light: persisted.models.light,
-    });
-    if (fingerprint === lightFingerprint) return;
+    const fingerprint = lightChainFingerprint(persisted);
+    if (fingerprint === lightFingerprint) {
+      const nextRerankFingerprint = auxiliaryFingerprint(persisted);
+      if (nextRerankFingerprint !== rerankFingerprint) {
+        recallDeps.reranker = makeRerankerFor(persisted);
+        rerankFingerprint = nextRerankFingerprint;
+      }
+      return;
+    }
     const nextLightProvider = { ...lightProviderConfig };
     // Build the complete replacement before publishing any part of it. In
     // particular, resolving the selected lane's secret can throw; retaining
     // the old fingerprint in that case makes the next prepareTurn retry.
-    const nextLightRouteProvider = configuredProvider(persisted, home, undefined, 'light');
+    const nextLightRouteProvider = configuredProvider(
+      persisted,
+      home,
+      undefined,
+      'light',
+      chainOptions,
+    );
     const nextLight = lightLane(nextLightRouteProvider, {
       profile:
         selectSourcedProfile(persisted.models.light, sourcedProfiles)?.profile ?? CONSERVATIVE,
@@ -1431,11 +1544,12 @@ export function buildRuntime(
         ),
       onAttempt: reportLightAttempt,
     });
-    const nextReranker = new LlmReranker(nextLight, persisted.models.light);
+    const nextReranker = makeRerankerFor(persisted);
 
     lightRouteProvider = nextLightRouteProvider;
     light = nextLight;
     lightFingerprint = fingerprint;
+    rerankFingerprint = auxiliaryFingerprint(persisted);
     recallDeps.reranker = nextReranker;
     lightInfo.provider = nextLight;
     lightInfo.model = persisted.models.light;
@@ -1469,7 +1583,9 @@ export function buildRuntime(
       .filter((riga) => riga.length > 0),
     provider: `main ${inferenceProvider(config, 'main').kind} · light ${inferenceProvider(config, 'light').kind}`,
     jobAttivi: jobs.list().filter((j) => j.active).length,
-    safeMode: safeMode ? { reason: safeMode.reason } : null,
+    // Always null after ADR-0108; kept on the fact object so inspect/ambiente stay typed.
+    safeMode: null,
+    ...(searchDiagnosis.gap === null ? {} : { webSearchUnavailable: searchDiagnosis.blockedBy }),
   });
 
   const runtime: Runtime = {
@@ -1480,6 +1596,7 @@ export function buildRuntime(
     quietHours: budgets.quietHours,
     defaultChannel: () => readDefaultChannel(home, config.surfaces.default),
     jobs,
+    background,
     automationRules,
     jobFires,
     db,
@@ -1492,6 +1609,7 @@ export function buildRuntime(
       ...(config.provider.kind === 'openai-chatgpt'
         ? ['Using ChatGPT plan · quota and credits: https://chatgpt.com/settings/usage']
         : []),
+      ...(identity.mode === 'legacy-home' ? [`! Identità · ${formatIdentityLine(identity)}`] : []),
       ...workspaceNotes,
       ...turnNotes,
       ...waitingNotes,
@@ -1525,6 +1643,7 @@ export function buildRuntime(
     memory: { store: memoryStore, recall: recallDeps },
     vault,
     deps: {
+      resolveProjectSelection: (id) => projects.select(id),
       prepareTurn: () => {
         refreshMainModel();
         refreshLightModel();
@@ -1542,6 +1661,8 @@ export function buildRuntime(
       provider,
       profile,
       model: config.models.main,
+      workMessageOwner: () =>
+        telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram),
       tools,
       decide,
       // The declarations, so the loop derives the policy resource from
@@ -1558,6 +1679,10 @@ export function buildRuntime(
       // del kernel senza implementazione a valle — quindi la cucitura ha un test
       // suo in `runtime.test.ts`, non solo il ramo nel loop.
       undo: new UndoJournal(p.undo),
+      // Il git ombra del workspace (S2): un livello in più sopra `undo`, che
+      // copre anche ciò che fanno i comandi di shell. Assente se il workspace
+      // non si può risolvere: nessun checkpoint, nessun altro cambiamento.
+      ...(checkpointer === undefined ? {} : { checkpoints: checkpointer }),
       approvals,
       // La postura che consuma gli ask di ogni lavoro: letta fresca dal
       // registro a ogni domanda, mai copiata in memoria (issue #740).
@@ -1565,6 +1690,8 @@ export function buildRuntime(
       // System One in shadow (issue #740 fase 1): presente solo quando la
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
+      ...(eventSignals === undefined ? {} : { eventSignals }),
+      ...(config.recentEvents === undefined ? {} : { recentEvents: config.recentEvents }),
       /**
        * L'instradatore, e il fatto che sia qui e non su una superficie è la
        * proprietà: chi chiede è **la superficie da cui il turno è arrivato**,
@@ -1618,6 +1745,7 @@ export function buildRuntime(
     },
   };
   loopDeps = runtime.deps;
+  runtime.register(makeWorkMessageTool(), replyCapability);
   return runtime;
 }
 
@@ -1627,10 +1755,14 @@ export function buildRuntime(
  * async, and a runtime for `muffin memory why` has no reason to pay it.
  * Returns the report lines for the surface to print.
  */
-export async function attachMcp(runtime: Runtime, home = paths().home): Promise<string[]> {
+export async function attachMcp(
+  runtime: Runtime,
+  home = paths().home,
+  mcp: McpDeps = {},
+): Promise<string[]> {
   const registry = loadMcpRegistry(home);
   if (Object.keys(registry.servers).length === 0) return [];
-  const attachment = await buildMcpTools(registry);
+  const attachment = await buildMcpTools(registry, mcp);
   // **Ordine deterministico, e non è pedanteria.** Nella gerarchia della cache
   // di prompt i `tools` vengono **prima** del `system` (documentazione
   // Anthropic sul prompt caching: «tools, system, then messages»), quindi un
@@ -1652,25 +1784,17 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
       const { attachEventIntelligence } = await import('./event-intelligence.js');
       report.push(...(await attachEventIntelligence(runtime, attachment.eventConnections, home)));
     } catch (error) {
-      // Upgrading an existing 0.11 Home can fail the v1 Pattern signature
-      // check before any watch is hydrated. Never treat that as a recoverable
-      // optional integration failure: chat could continue while old watches
-      // silently stop waking the owner. The old Home remains untouched.
-      const code = error && typeof error === 'object'
-        ? Object.getOwnPropertyDescriptor(error, 'code')?.value
-        : undefined;
-      if (code === 'EVENT_INTELLIGENCE_PATTERN_V2_SIGNATURE_INCOMPATIBLE') {
+      // A populated 0.11 home fails the Pattern signature check before any
+      // watch is hydrated. Continuing here would leave chat up and those
+      // watches unwoken. Close the new MCP sessions and refuse startup.
+      // The legacy directory is not rewritten, paused, or replaced.
+      if (isEventIntelligenceLegacyStartupRefusal(error)) {
         try {
           await attachment.close();
         } catch {
-          // The original compatibility blocker remains authoritative.
+          // The startup refusal stays authoritative.
         }
-        throw new Error(
-          'Event Intelligence upgrade blocked: stored watches require an ' +
-            'explicit offline migration or rollback to the previous SDK and ' +
-            'unaltered Home. No existing watch was activated.',
-          { cause: error },
-        );
+        throw error;
       }
       report.push(
         `event-intelligence — unavailable: ${error instanceof Error ? error.message : String(error)}`,
@@ -1679,4 +1803,44 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
   }
   runtime.onClose(() => attachment.close());
   return report;
+}
+
+/**
+ * The startup seam gateway, REPL and headless run share.
+ * A legacy-home refusal is not an MCP report line: the process must stop
+ * before it serves a turn. Every other attachment failure stays a report line.
+ */
+export async function readMcpStartup(
+  runtime: Runtime,
+  home = paths().home,
+  mcp: McpDeps = {},
+): Promise<
+  { ok: true; lines: string[] } | { ok: false; refusal: EventIntelligenceLegacyStartupRefused }
+> {
+  try {
+    return { ok: true, lines: await attachMcp(runtime, home, mcp) };
+  } catch (error) {
+    if (isEventIntelligenceLegacyStartupRefusal(error)) return { ok: false, refusal: error };
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: true, lines: [`mcp: ${message}`] };
+  }
+}
+
+/**
+ * Il git ombra di questo workspace, o `undefined` se non si può aprire (il
+ * workspace non esiste ancora, per esempio). La retention gira in background e
+ * non blocca l'avvio: toglie ciò che è oltre i giorni o il tetto, e non fa
+ * niente — nemmeno un processo — quando non c'è niente da togliere.
+ */
+function openCheckpointer(
+  baseDir: string,
+  workspace: string,
+): ReturnType<typeof makeCheckpointer> | undefined {
+  try {
+    const store = new CheckpointStore(baseDir, workspace);
+    void store.prune().catch(() => undefined);
+    return makeCheckpointer(store);
+  } catch {
+    return undefined;
+  }
 }

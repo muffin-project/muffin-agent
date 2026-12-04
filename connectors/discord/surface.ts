@@ -1,8 +1,17 @@
 import { readFileSync, statSync } from 'node:fs';
-import { DELIVERED, fileModeFor, notDelivered, type DeliveryOutcome, type FileSpec, type Negotiation, type Place, type Surface } from '../../core/surface/types.js';
+import {
+  DELIVERED,
+  type DeliveryOutcome,
+  type FileSpec,
+  fileModeFor,
+  type Negotiation,
+  notDelivered,
+  type Place,
+  type Surface,
+} from '../../core/surface/types.js';
+import { type IngressPort, makeIngressPort } from '../shared/ingress/types.js';
 import type { DiscordApi } from './api.js';
 import { DISCORD_MAX, renderForDiscord } from './render.js';
-import { makeIngressPort, type IngressPort } from '../shared/ingress/types.js';
 
 /**
  * Discord as a delivery target, separate from Discord as a listener — the
@@ -42,7 +51,11 @@ function channelIdFor(channel: string, ownerUserId: string | undefined): string 
 /** Sentinel meaning "resolve the owner's DM lazily" — never sent to the API as a literal id. */
 const DEFAULT_CHANNEL = '__owner_dm__';
 
-async function resolveChannelId(api: DiscordApi, channelId: string, ownerUserId: string | undefined): Promise<string> {
+async function resolveChannelId(
+  api: DiscordApi,
+  channelId: string,
+  ownerUserId: string | undefined,
+): Promise<string> {
   if (channelId !== DEFAULT_CHANNEL) return channelId;
   // `ownerUserId` is checked non-undefined by `channelIdFor` before this sentinel
   // is ever produced, so this call site only reaches Discord once that holds.
@@ -66,10 +79,16 @@ const DISCORD_DM: Negotiation = {
 };
 
 export function negoziazioneDiscord(place: Place): Negotiation {
-  return place === 'direct' ? DISCORD_DM : { stream: ['off'], editEveryMs: 0, maxEditsPerMinute: 0, draftTtlMs: 0, files: ['say'] };
+  return place === 'direct'
+    ? DISCORD_DM
+    : { stream: ['off'], editEveryMs: 0, maxEditsPerMinute: 0, draftTtlMs: 0, files: ['say'] };
 }
 
-export function discordSurface(api: DiscordApi, ownerUserId: string | undefined): Surface {
+export function discordSurface(
+  api: DiscordApi,
+  ownerUserId: string | undefined,
+  isCurrentOwner: () => boolean = () => true,
+): Surface {
   // N1 (judge, PR #42): `deliverFile`'s size check used to hand-write
   // `10 * 1024 * 1024` again instead of reading the number it had already
   // declared here — two literals that agreed today and had no reason to keep
@@ -97,23 +116,41 @@ export function discordSurface(api: DiscordApi, ownerUserId: string | undefined)
     places: DISCORD_PLACES,
     negotiate: negoziazioneDiscord,
 
-    handles: (channel) => channelIdFor(channel, ownerUserId) !== null,
+    handles: (channel) =>
+      channelIdFor(channel, ownerUserId) !== null && (channel !== DISCORD_ID || isCurrentOwner()),
 
-    deliver: async (channel, text): Promise<DeliveryOutcome> => {
+    deliver: async (channel, text, turn): Promise<DeliveryOutcome> => {
       const target = channelIdFor(channel, ownerUserId);
-      if (target === null) return notDelivered(`"${channel}" non è un canale discord indirizzabile`);
+      const ownerChanged = () => channel === DISCORD_ID && !isCurrentOwner();
+      if (ownerChanged())
+        return {
+          delivered: false,
+          status: 'deferred',
+          why: 'binding Discord cambiato prima della consegna',
+        };
+      if (target === null)
+        return notDelivered(`"${channel}" non è un canale discord indirizzabile`);
 
       let channelId: string;
       try {
         channelId = await resolveChannelId(api, target, ownerUserId);
       } catch (error) {
-        return notDelivered(`impossibile aprire il DM con l'owner: ${error instanceof Error ? error.message : String(error)}`);
+        return notDelivered(
+          `impossibile aprire il DM con l'owner: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
 
       const parts = renderForDiscord(text);
       for (const [i, part] of parts.entries()) {
+        if (ownerChanged())
+          return {
+            delivered: false,
+            status: i === 0 ? 'deferred' : 'possibly_sent',
+            why: 'binding Discord cambiato durante la consegna',
+          };
         try {
-          await api.sendMessage(channelId, part);
+          if (turn?.singleAttempt) await api.sendMessage(channelId, part, { singleAttempt: true });
+          else await api.sendMessage(channelId, part);
         } catch (error) {
           const why = error instanceof Error ? error.message : String(error);
           return notDelivered(
@@ -128,19 +165,25 @@ export function discordSurface(api: DiscordApi, ownerUserId: string | undefined)
 
     deliverFile: async (channel, file: FileSpec): Promise<DeliveryOutcome> => {
       const target = channelIdFor(channel, ownerUserId);
-      if (target === null) return notDelivered(`"${channel}" non è un canale discord indirizzabile`);
+      if (target === null)
+        return notDelivered(`"${channel}" non è un canale discord indirizzabile`);
 
       let bytes: number;
       try {
         bytes = statSync(file.absolutePath).size;
       } catch (error) {
-        return notDelivered(`${file.absolutePath} non è leggibile: ${error instanceof Error ? error.message : String(error)}`);
+        return notDelivered(
+          `${file.absolutePath} non è leggibile: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
       // Stessa catena di Telegram, stesso fondo: un file troppo grande non è
       // un fallimento muto, è un percorso detto a parole.
       if (fileModeFor(negoziazioneDiscord('direct'), limits, bytes) !== 'native') {
         const target2 = await resolveChannelId(api, target, ownerUserId).catch(() => null);
-        if (target2 === null) return notDelivered(`impossibile aprire il DM con l'owner per dire dove sta ${file.filename}`);
+        if (target2 === null)
+          return notDelivered(
+            `impossibile aprire il DM con l'owner per dire dove sta ${file.filename}`,
+          );
         try {
           await api.sendMessage(
             target2,
@@ -148,7 +191,9 @@ export function discordSurface(api: DiscordApi, ownerUserId: string | undefined)
           );
           return DELIVERED;
         } catch (error) {
-          return notDelivered(`discord ha rifiutato anche il messaggio con il percorso: ${error instanceof Error ? error.message : String(error)}`);
+          return notDelivered(
+            `discord ha rifiutato anche il messaggio con il percorso: ${error instanceof Error ? error.message : String(error)}`,
+          );
         }
       }
 
@@ -156,15 +201,24 @@ export function discordSurface(api: DiscordApi, ownerUserId: string | undefined)
       try {
         channelId = await resolveChannelId(api, target, ownerUserId);
       } catch (error) {
-        return notDelivered(`impossibile aprire il DM con l'owner: ${error instanceof Error ? error.message : String(error)}`);
+        return notDelivered(
+          `impossibile aprire il DM con l'owner: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
 
       try {
         const content = readFileSync(file.absolutePath);
-        await api.sendFile(channelId, content, file.filename, file.caption ? { content: file.caption } : {});
+        await api.sendFile(
+          channelId,
+          content,
+          file.filename,
+          file.caption ? { content: file.caption } : {},
+        );
         return DELIVERED;
       } catch (error) {
-        return notDelivered(`discord ha rifiutato l'allegato: ${error instanceof Error ? error.message : String(error)}`);
+        return notDelivered(
+          `discord ha rifiutato l'allegato: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     },
   };

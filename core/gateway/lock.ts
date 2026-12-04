@@ -1,5 +1,11 @@
 import type Database from 'better-sqlite3';
-import { DurableLock, heldBy, type Liveness, type LockOutcome } from '../lock/durable.js';
+import {
+  DurableLock,
+  ensureColumn,
+  heldBy,
+  type Liveness,
+  type LockOutcome,
+} from '../lock/durable.js';
 import { holderLiveness } from '../lock/incarnation.js';
 
 /**
@@ -48,7 +54,9 @@ CREATE TABLE IF NOT EXISTS gateway_lock (
   taken_at  TEXT,
   since     TEXT,
   status    TEXT,
-  holder_id TEXT
+  holder_id TEXT,
+  exited_at TEXT,
+  exit_reason TEXT
 );
 `;
 
@@ -74,6 +82,9 @@ export class GatewayLock {
   private readonly lock: DurableLock;
   private readonly claimInfo: Database.Statement;
   private readonly beatInfo: Database.Statement;
+  /** Fenced drain publication. Not `beatInfo`: that update has no `holder_id`. */
+  private readonly drainInfo: Database.Statement;
+  private readonly exitInfo: Database.Statement;
 
   constructor(
     db: Database.Database,
@@ -94,6 +105,8 @@ export class GatewayLock {
       },
       alive,
     );
+    ensureColumn(db, 'gateway_lock', 'exited_at', 'exited_at TEXT');
+    ensureColumn(db, 'gateway_lock', 'exit_reason', 'exit_reason TEXT');
     // `since` is set only here: a heartbeat that touched it would reset uptime
     // every thirty seconds, and `doctor` would report a process that has been
     // up for a week as thirty seconds old, forever.
@@ -101,6 +114,13 @@ export class GatewayLock {
       `UPDATE gateway_lock SET since = @at, status = @status WHERE id = 1`,
     );
     this.beatInfo = db.prepare(`UPDATE gateway_lock SET status = @status WHERE id = 1`);
+    this.drainInfo = db.prepare(
+      `UPDATE gateway_lock SET status = 'drenaggio' WHERE id = 1 AND holder_id = ?`,
+    );
+    this.exitInfo = db.prepare(
+      `UPDATE gateway_lock SET pid = NULL, exited_at = ?, exit_reason = ?
+       WHERE id = 1 AND pid = ? AND holder_id = ?`,
+    );
   }
 
   /** Claim it for this process, or name the gateway that has it. */
@@ -123,6 +143,46 @@ export class GatewayLock {
     return this.lock.refresh(now, pid, () => this.beatInfo.run({ status }));
   }
 
+  /**
+   * Expired lease, same process, new token. The immediate transaction holds
+   * only `heldBy` and the mint (`DurableLock.reacquire`). `since` stays: this
+   * is not `claim`.
+   */
+  reacquire(
+    now: Date,
+    pid: number = process.pid,
+  ): { renewed: true } | { renewed: false; holder: number } {
+    return this.lock.reacquire(now, pid);
+  }
+
+  /** The token this instance holds. Null before a successful claim or re-acquire. */
+  ownHolderId(): string | null {
+    return this.lock.ownHolderId();
+  }
+
+  /**
+   * Publish drain on the row this instance still owns. One short update, no
+   * `heldBy` check, `taken_at` left where it is. `0` means the token is no
+   * longer on the row: the caller must not retry against the new holder and
+   * must not run the unfenced status statement.
+   */
+  markDraining(): number {
+    const token = this.lock.ownHolderId();
+    if (token === null) return 0;
+    return this.drainInfo.run(token).changes;
+  }
+
+  /**
+   * Publish completed teardown and release in the same fenced write. An
+   * earlier acquisition cannot clear its successor, even if a PID is reused.
+   */
+  completeDrain(pid: number, at: string, reason: string): number {
+    const token = this.lock.ownHolderId();
+    if (token === null) return 0;
+    return this.exitInfo.run(at, reason, pid, token).changes;
+  }
+
+  /** Administrative release for a caller without the in-memory holder token. */
   release(pid: number = process.pid): void {
     this.lock.release(pid);
   }
@@ -187,6 +247,24 @@ export function readGateway(
     status: row.status ?? 'sconosciuto',
     lastBeat: new Date(row.taken_at ?? now.toISOString()),
   };
+}
+
+/**
+ * Read the last published departure from a released row. An expired holder
+ * can still be draining, so lease liveness alone does not establish departure.
+ * Older homes can lack the columns and doctor opens the database read-only.
+ */
+export function readGatewayDeparture(db: Database.Database): { at: string; reason: string } | null {
+  let row: { exited_at: string | null; exit_reason: string | null } | undefined;
+  try {
+    row = db
+      .prepare(`SELECT exited_at, exit_reason FROM gateway_lock WHERE id = 1 AND pid IS NULL`)
+      .get() as { exited_at: string | null; exit_reason: string | null } | undefined;
+  } catch {
+    return null;
+  }
+  if (!row?.exited_at) return null;
+  return { at: row.exited_at, reason: row.exit_reason ?? '' };
 }
 
 /**

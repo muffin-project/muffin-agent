@@ -1,9 +1,19 @@
+import {
+  isSoftwareUpdateSummary,
+  UPDATE_WITHOUT_DETAILS,
+} from '../../core/gateway/software-update.js';
 import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
-import type { CapabilityId, Decision, DecisionRequest } from '../../core/policy/types.js';
+import type {
+  CapabilityId,
+  Decision,
+  DecisionRequest,
+  TrustTier,
+} from '../../core/policy/types.js';
 import { redactText, scrubResourceEchoes } from '../../core/tracing/redact.js';
 import { ATTR, type AttributeValue } from '../../core/tracing/types.js';
 import type { ContinuableClass } from '../../core/turns/store.js';
+import { CAPABILITY_DISCOVERY_GUIDANCE, type SessionToolMenu } from '../capability-exposure.js';
 import { checkCompletion } from '../completion.js';
 import { minimalSystemPrompt, type TenantClass } from '../context/assemble.js';
 import { placeCacheBreakpoints } from '../context/cache-breakpoints.js';
@@ -11,6 +21,7 @@ import { compactToolResults } from '../context/compact.js';
 import { type RecoveryFailure, recoveryStep } from '../profiles/recovery.js';
 import {
   ReasoningConfigurationError,
+  type ReasoningResolution,
   reasoningFromLegacyThinking,
 } from '../providers/reasoning.js';
 import {
@@ -20,6 +31,11 @@ import {
   ProviderError,
   ProviderStreamError,
 } from '../providers/types.js';
+import {
+  isWorkQuestion,
+  parseWorkMessageArgs,
+  WORK_MESSAGE_TOOL_NAME,
+} from '../tools/work-message.js';
 import { ownedOpenRows } from './completion-gate.js';
 import { resolveConversationId } from './conversation.js';
 import {
@@ -35,13 +51,17 @@ import type {
   ModelCallLease,
   ModelCallTelemetry,
 } from './execution-budget.js';
+import { promoteQualifiedPreamble, recordDeliveredInterim } from './interim-deliver.js';
 import {
   harnessMessage,
+  isHarnessMessage,
   isPartialMessage,
   ownerMessage,
   partialMessage,
   toolMessage,
 } from './message-origin.js';
+import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
+import { resourceFor } from './permissions.js';
 import type { TurnRun } from './run-state.js';
 import {
   continuationDedup,
@@ -51,6 +71,7 @@ import {
   retryDelayMs,
 } from './stream.js';
 import { runTool } from './tool-call.js';
+
 import {
   ApprovalRequired,
   MAX_AUTO_RENEW_LEASES,
@@ -60,6 +81,7 @@ import {
   TOOL_RESULT_BUDGET_CHARS,
   type TurnResult,
 } from './types.js';
+import { sanitizeWorkCall } from './work-message.js';
 
 /**
  * What the provider said before a call failed, on the span that failed.
@@ -166,6 +188,8 @@ export type RoundScope = TurnScope & {
   readonly doorRefusal: (decision: Decision) => Exclude<Decision, { effect: 'allow' }> | undefined;
   readonly refusalLabel: (refusal: Exclude<Decision, { effect: 'allow' }>) => string;
   readonly memoryDoorOpen: () => boolean;
+  /** The session's append-only tool menu (`SessionToolMenu`): also where the last request's menu is remembered. */
+  readonly toolMenu: SessionToolMenu;
 };
 
 /**
@@ -422,9 +446,14 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     execution,
     snapshot,
     toolContext,
+    toolMenu,
     turn,
     turnClass,
   } = scope;
+
+  const updateConfirmationOnly =
+    isSoftwareUpdateSummary(record) && record.replyTo?.updateDetailsUnavailable === true;
+  let previousToolSpecs: NonNullable<ChatCall['tools']> | undefined;
 
   while (true) {
     // Suspension point 1 (design §T3): nothing is in flight, so everything
@@ -444,7 +473,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // the hard horizon, or a genuine crash-and-reclaim elsewhere) discovers
     // it here, before the next model call rather than after it.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
-    if (deps.budgetExhausted(input.tenant)) {
+    if (!updateConfirmationOnly && deps.budgetExhausted(input.tenant)) {
       return finish(scope, 'budget', 'Budget esaurito: mi fermo prima di spendere altro.');
     }
     // An abort discovered here — e.g. the owner stopped during a retry wait,
@@ -497,6 +526,17 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       turn.setAttributes({ 'muffin.reply.refused': refusalLabel(replyRefusal) });
       return finish(scope, 'answered', replyRefusedText(replyRefusal));
     }
+    if (updateConfirmationOnly) {
+      deps.sessions.append(input.session, {
+        role: 'assistant',
+        content: UPDATE_WITHOUT_DETAILS,
+        surface: record.surface,
+        createdAt: now().toISOString(),
+        traceId: record.id,
+        tier: snapshot.currentTaint(),
+      });
+      return finish(scope, 'answered', UPDATE_WITHOUT_DETAILS, 'software_update_without_details');
+    }
     // `/steer` (ADR-0054 §2): l'owner ha corretto il turno mentre girava. Il
     // confine sicuro è **qui** — i tool del giro prima hanno finito, il
     // modello non è ancora stato chiamato — e la correzione entra come un
@@ -535,11 +575,21 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       });
     }
 
-    // #469: a capability search stages schemas during a tool batch and changes
-    // the provider-visible projection only at the following model boundary.
-    // Execution authority is deliberately unchanged: a directly named
-    // registered tool still goes through runTool + the kernel.
-    toolContext.capabilityDiscovery?.activatePending();
+    // A tool result can raise the taint enough to close discovery this round.
+    // Project the full eligible catalogue and drop only the lease's now-stale
+    // guidance when the model cannot use discovery to expand a partial menu.
+    const discovering = toolContext.capabilityDiscovery?.activatePending() === true;
+    const messages = discovering
+      ? compacted.messages
+      : compacted.messages.filter((message) => {
+          const [block] = message.content;
+          return !(
+            isHarnessMessage(message) &&
+            message.content.length === 1 &&
+            block?.type === 'text' &&
+            block.text === CAPABILITY_DISCOVERY_GUIDANCE
+          );
+        });
 
     const reasoning = reasoningFromLegacyThinking(deps.profile.thinking);
     // Interactive is the conversation. Minimal is a task: a job, or a future
@@ -549,9 +599,22 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       input.promptMode === 'minimal'
         ? (deps.minimalPrompt ?? minimalSystemPrompt(false))
         : deps.systemPrompts[turnClass];
+    // A stored goal can retain how the owner asked to schedule it. The
+    // durable job lineage tells the worker that this turn is that execution.
+    const jobContext =
+      input.jobId !== undefined &&
+      input.principal.kind === 'system' &&
+      input.principal.source === 'scheduler'
+        ? '\n\nYou are executing an already scheduled job. Do the work in the goal during this run. ' +
+          'Any request to schedule this work or run it in the background refers to this job. ' +
+          'Report what happened in this run. The scheduler handles delivery.'
+        : '';
     // One breakpoint on the fixed prefix, up to three on the last messages,
     // never more than four. Copies: the session transcript is not a cache map.
-    const placed = placeCacheBreakpoints([{ type: 'text', text: systemText }], compacted.messages);
+    const placed = placeCacheBreakpoints(
+      [{ type: 'text', text: systemText + jobContext }],
+      messages,
+    );
     const call: ChatCall = {
       model: deps.model,
       system: placed.system,
@@ -602,11 +665,35 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       // `requestChatResult` below never touches `chatStream` at all.
       stream: Boolean(input.onDelta && deps.provider.chatStream),
     };
+    // The projection reuses registered specs. Record its ordered change
+    // beside provider cache usage without logging names, schemas or prompts.
+    const toolSpecs = call.tools ?? [];
+    const toolProjectionChanged =
+      previousToolSpecs === undefined
+        ? undefined
+        : previousToolSpecs.length !== toolSpecs.length ||
+          toolSpecs.some((spec, index) => spec !== previousToolSpecs?.[index]);
+    previousToolSpecs = toolSpecs;
+    // Against the previous request of the SESSION, not of the turn: the cache
+    // prefix does not know where a turn starts, and the break that cost 30
+    // points of hit rate was always between turns (the in-turn flag above reads
+    // `None` on a turn's first request, which is where it happened).
+    // The key avoids the word "session": the tracer redacts attributes whose name carries it.
+    const menuChangedSinceSession = toolMenu.menuChangedSinceLastRequest(toolSpecs);
     const chatSpan = deps.tracer.start(
       'muffin.chat_call',
       {
         [ATTR.requestModel]: deps.model,
         [ATTR.turnIteration]: run.iterations,
+        'muffin.chat_call.tools_exposed': toolSpecs.length,
+        ...(toolProjectionChanged === undefined
+          ? {}
+          : { 'muffin.chat_call.tool_projection_changed': toolProjectionChanged }),
+        ...(menuChangedSinceSession === undefined
+          ? {}
+          : {
+              'muffin.chat_call.tool_menu_changed_vs_previous_request': menuChangedSinceSession,
+            }),
         'muffin.chat_call.requested_max_output_tokens': call.maxOutputTokens,
         'muffin.chat_call.reasoning_requested_mode': call.reasoning?.mode ?? 'unset',
         ...(call.reasoning?.effort === undefined
@@ -618,29 +705,6 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       },
       turn,
     );
-    const reasoningResolution = await deps.provider.resolveReasoning?.(call);
-    if (reasoningResolution !== undefined) {
-      chatSpan.setAttributes({
-        'muffin.chat_call.reasoning_capability_source': reasoningResolution.capabilitySource,
-        'muffin.chat_call.reasoning_effective_mode':
-          reasoningResolution.effective?.mode ?? 'omitted',
-        ...(reasoningResolution.effective?.effort === undefined
-          ? {}
-          : {
-              'muffin.chat_call.reasoning_effective_effort': reasoningResolution.effective.effort,
-            }),
-        ...(reasoningResolution.effective?.maxTokens === undefined
-          ? {}
-          : {
-              'muffin.chat_call.reasoning_effective_max_tokens':
-                reasoningResolution.effective.maxTokens,
-            }),
-        'muffin.chat_call.reasoning_constraint_degraded': reasoningResolution.status !== 'applied',
-        ...(reasoningResolution.reason === undefined
-          ? {}
-          : { 'muffin.chat_call.reasoning_resolution_reason': reasoningResolution.reason }),
-      });
-    }
     // `chatSpan`'s own clock is not readable back from `SpanHandle` (it only
     // exposes `setAttributes`/`end`), so `ms` for the `model` progress event
     // below is timed here, at the same call site that starts the span it
@@ -720,7 +784,10 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
      * request that never finished, so what the surface already showed of it
      * is closed as `'superseded'` before the replacement starts arriving.
      */
-    const invoke = async (stream: boolean): Promise<ChatResult> => {
+    const invoke = async (
+      stream: boolean,
+      reasoningResolution: ReasoningResolution | undefined,
+    ): Promise<ChatResult> => {
       const lease = execution.beginModelCall(input.signal, (progress) => {
         input.onProgress?.({ type: 'model_status', ...progress });
       });
@@ -765,10 +832,12 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       }
     };
 
-    const requestChatResult = async (): Promise<ChatResult> => {
-      if (!call.stream || !deps.provider.chatStream) return invoke(false);
+    const requestChatResult = async (
+      reasoningResolution: ReasoningResolution | undefined,
+    ): Promise<ChatResult> => {
+      if (!call.stream || !deps.provider.chatStream) return invoke(false, reasoningResolution);
       try {
-        return await invoke(true);
+        return await invoke(true, reasoningResolution);
       } catch (error) {
         if (!(error instanceof ProviderStreamError)) throw error;
         closeLive('superseded');
@@ -776,13 +845,37 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           'muffin.stream.fell_back_to_non_stream': true,
           'muffin.stream.partial': error.partial,
         });
-        return invoke(false);
+        return invoke(false, reasoningResolution);
       }
     };
 
     let result: ChatResult;
     try {
-      result = await requestChatResult();
+      const reasoningResolution = await deps.provider.resolveReasoning?.(call);
+      if (reasoningResolution !== undefined) {
+        chatSpan.setAttributes({
+          'muffin.chat_call.reasoning_capability_source': reasoningResolution.capabilitySource,
+          'muffin.chat_call.reasoning_effective_mode':
+            reasoningResolution.effective?.mode ?? 'omitted',
+          ...(reasoningResolution.effective?.effort === undefined
+            ? {}
+            : {
+                'muffin.chat_call.reasoning_effective_effort': reasoningResolution.effective.effort,
+              }),
+          ...(reasoningResolution.effective?.maxTokens === undefined
+            ? {}
+            : {
+                'muffin.chat_call.reasoning_effective_max_tokens':
+                  reasoningResolution.effective.maxTokens,
+              }),
+          'muffin.chat_call.reasoning_constraint_degraded':
+            reasoningResolution.status !== 'applied',
+          ...(reasoningResolution.reason === undefined
+            ? {}
+            : { 'muffin.chat_call.reasoning_resolution_reason': reasoningResolution.reason }),
+        });
+      }
+      result = await requestChatResult(reasoningResolution);
     } catch (error) {
       const abortReason = lastAbortReason;
       chatSpan.setAttributes({
@@ -925,7 +1018,16 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       model: result.model,
       // The route it was asked with, for the billing contract: the ledger
       // identity stays `result.model`, and the price seam decides (#499).
-      requestedModel: deps.model,
+      requestedModel: result.route?.model ?? deps.model,
+      // Which chain link served it (ADR-0110), so a fallback is priced as itself.
+      ...(result.route === undefined
+        ? {}
+        : {
+            route: {
+              kind: result.route.kind,
+              ...(result.route.baseUrl === undefined ? {} : { baseUrl: result.route.baseUrl }),
+            },
+          }),
       // Attribuzione, non contabilità: la riga di spesa porta il job da cui
       // il turno è nato, così il tetto per-job ha un contatore da leggere.
       ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
@@ -1247,6 +1349,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         // reinject as if it, too, had derived from the tainted content —
         // the ratchet, not the provenance rule.
         tier: snapshot.intrinsicTaint(),
+        // The model's own reasoning for this answer travels with it, so the next
+        // turn can hand it back (xAI Responses, ADR-0110). Only when the stored
+        // text IS what this response wrote: after a truncation the answer is a
+        // concatenation of several responses, and no single reasoning is its own.
+        ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
+          ? { providerMetadata: result.providerMetadata }
+          : {}),
       });
       if (deps.memory && memoryDoorOpen()) {
         deps.memory.store.addEpisode({
@@ -1351,12 +1460,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // the model's and the contents are opaque. A `?? []` because an adapter
     // may legitimately have none (openai-compat says so with `[]`), not
     // because absence is expected here.
+    const toolCalls = result.toolCalls.map((call) => sanitizeWorkCall(run, call));
     run.messages.push({
       role: 'assistant',
       content: [
         ...(result.thinking ?? []),
         ...(result.text ? [{ type: 'text' as const, text: result.text }] : []),
-        ...result.toolCalls.map((c) => ({
+        ...toolCalls.map((c) => ({
           type: 'tool_use' as const,
           id: c.id,
           name: c.name,
@@ -1392,51 +1502,179 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // that stops a tool call already in flight from completing.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
 
+    await promoteQualifiedPreamble({
+      deps,
+      turnInput: input,
+      turnId: record.id,
+      traceId: turn.traceId,
+      text: result.text,
+      sensitiveResourceEchoes: run.sensitiveResourceEchoes,
+      toolCalls,
+      tier: snapshot.intrinsicTaint(),
+      now: now(),
+    });
+
     const results: ContentBlock[] = [];
-    for (const call_ of result.toolCalls) {
+    const ceilingReached = (): boolean =>
+      record.counters.activityAllowance === undefined &&
+      deps.profile.maxToolCallsPerTurn !== null &&
+      run.toolCallsMade >= deps.profile.maxToolCallsPerTurn;
+    const refuseOverCeiling = (callId: string): ContentBlock => ({
+      type: 'tool_result',
+      toolCallId: callId,
+      content:
+        `Tetto di ${deps.profile.maxToolCallsPerTurn} tool call per turno raggiunto: chiamata non eseguita. ` +
+        `Chiudi il turno con quello che hai, o dì all'owner cosa resta da fare.`,
+      isError: true,
+    });
+    const peekReadAllow = (
+      call_: (typeof toolCalls)[number],
+    ): { decision: Decision } | undefined => {
+      const tool = deps.tools.find((candidate) => candidate.spec.name === call_.name);
+      if (!tool) return undefined;
+      const decl = deps.capabilities?.get(tool.capability);
+      const args = (call_.args ?? {}) as Record<string, unknown>;
+      const decision = snapshot.check(tool.capability, resourceFor(decl, args), args);
+      if (!isParallelReadAllow({ name: call_.name, decl, decision })) return undefined;
+      return { decision };
+    };
+    const handleApproval = (error: unknown): TurnResult | undefined => {
+      if (!(error instanceof ApprovalRequired)) return undefined;
+      turn.setAttributes({ 'muffin.policy.approval': 'unavailable' });
+      const stop = finish(
+        scope,
+        'ask',
+        `Serve la tua approvazione per "${error.request.capability}"${error.request.resource ? ` su ${error.request.resource}` : ''}. Su questa superficie non posso chiederla.`,
+      );
+      return { ...stop, pending: error.request };
+    };
+    const recordWorkMessage = async (
+      call_: (typeof toolCalls)[number],
+      outcome: ContentBlock,
+    ): Promise<void> => {
+      if (
+        call_.name === WORK_MESSAGE_TOOL_NAME &&
+        outcome.type === 'tool_result' &&
+        !outcome.isError &&
+        !isWorkQuestion(call_.args)
+      ) {
+        const args = parseWorkMessageArgs(call_.args);
+        const text = args?.text.trim() ?? '';
+        if (text !== '') {
+          await recordDeliveredInterim(deps, input, {
+            text,
+            source: 'work_message',
+            traceId: turn.traceId,
+            tier: snapshot.intrinsicTaint(),
+            createdAt: now().toISOString(),
+          });
+        }
+      }
+    };
+
+    let index = 0;
+    while (index < toolCalls.length) {
       // Checked between tools, not only before the next model call: a Ctrl+C
       // during a run of tool calls used to do nothing visible until the batch
       // finished, which for a slow batch is indistinguishable from being
       // ignored.
       if (input.signal?.aborted) return finish(scope, 'aborted', 'Interrotto.');
+      const call_ = toolCalls[index];
+      if (call_ === undefined) break;
       // The ceiling counts CALLS, not iterations. Nothing upstream bounds how
       // many `tool_use` blocks one completion carries — a single response
       // with 40 calls used to execute all 40 under a profile that promised 15
       // (E6, RETURN S3). Refused calls still get a tool_result: a hole in the
       // batch is a protocol error every provider rejects, and the model should
       // read why it was stopped instead of retrying blind.
-      if (
-        record.counters.activityAllowance === undefined &&
-        deps.profile.maxToolCallsPerTurn !== null &&
-        run.toolCallsMade >= deps.profile.maxToolCallsPerTurn
-      ) {
-        results.push({
-          type: 'tool_result',
-          toolCallId: call_.id,
-          content:
-            `Tetto di ${deps.profile.maxToolCallsPerTurn} tool call per turno raggiunto: chiamata non eseguita. ` +
-            `Chiudi il turno con quello che hai, o dì all'owner cosa resta da fare.`,
-          isError: true,
-        });
+      if (ceilingReached()) {
+        results.push(refuseOverCeiling(call_.id));
+        index += 1;
         continue;
       }
+
+      // Grow a contiguous run of already-allowed, pure read-only calls and
+      // execute it concurrently. Policy is decided up front at the pre-batch
+      // taint; results and taint raises are applied in the original call
+      // order. Writes, ask/draft, and work_message stay strictly sequential.
+      const group: { call: (typeof toolCalls)[number]; index: number; decision: Decision }[] = [];
+      while (
+        index + group.length < toolCalls.length &&
+        group.length < PARALLEL_READ_CONCURRENCY &&
+        !(
+          record.counters.activityAllowance === undefined &&
+          deps.profile.maxToolCallsPerTurn !== null &&
+          run.toolCallsMade + group.length >= deps.profile.maxToolCallsPerTurn
+        )
+      ) {
+        const next = toolCalls[index + group.length];
+        if (next === undefined) break;
+        const peeked = peekReadAllow(next);
+        if (peeked === undefined) break;
+        group.push({ call: next, index: index + group.length, decision: peeked.decision });
+      }
+
+      if (group.length >= 2) {
+        run.toolCallsMade += group.length;
+        const captured: { tier: TrustTier; origin: string }[] = new Array(group.length);
+        try {
+          const outcomes = await Promise.all(
+            group.map((item, offset) =>
+              runTool(
+                deps,
+                snapshot,
+                turn,
+                item.call,
+                input,
+                exposed,
+                toolContext,
+                { record, run, size: toolCalls.length, index: item.index },
+                undefined,
+                {
+                  decided: item.decision,
+                  captureTaint: (tier, origin) => {
+                    captured[offset] = { tier, origin };
+                  },
+                },
+              ),
+            ),
+          );
+          for (const [offset, item] of group.entries()) {
+            const raised = captured[offset];
+            const outcome = outcomes[offset];
+            if (outcome === undefined) {
+              throw new Error(`missing tool result at index ${item.index}`);
+            }
+            if (raised !== undefined) snapshot.raiseTaint(raised.tier, raised.origin);
+            results.push(outcome);
+            noteSensitiveResourceEcho(item.call, outcome);
+          }
+        } catch (error) {
+          const stopped = handleApproval(error);
+          if (stopped) return stopped;
+          throw error;
+        }
+        index += group.length;
+        continue;
+      }
+
       run.toolCallsMade += 1;
       try {
-        const outcome = await runTool(deps, snapshot, turn, call_, input, exposed, toolContext);
+        const outcome = await runTool(deps, snapshot, turn, call_, input, exposed, toolContext, {
+          record,
+          run,
+          size: toolCalls.length,
+          index,
+        });
         results.push(outcome);
         noteSensitiveResourceEcho(call_, outcome);
+        await recordWorkMessage(call_, outcome);
       } catch (error) {
-        if (error instanceof ApprovalRequired) {
-          turn.setAttributes({ 'muffin.policy.approval': 'unavailable' });
-          const stop = finish(
-            scope,
-            'ask',
-            `Serve la tua approvazione per "${error.request.capability}"${error.request.resource ? ` su ${error.request.resource}` : ''}. Su questa superficie non posso chiederla.`,
-          );
-          return { ...stop, pending: error.request };
-        }
+        const stopped = handleApproval(error);
+        if (stopped) return stopped;
         throw error;
       }
+      index += 1;
     }
     // Tool evidence, not owner words: the provider compiler may be forced to
     // render this as `role: 'user'` (Anthropic carries `tool_result` inside a
