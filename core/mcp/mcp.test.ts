@@ -2,11 +2,20 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { toolContext } from '../../agent/fixtures/tool-context.js';
+import { makeSnapshot } from '../../agent/loop/permissions.js';
+import { runTool } from '../../agent/loop/tool-call.js';
+import type { LoopDeps } from '../../agent/loop/types.js';
+import { CONSERVATIVE } from '../../agent/profiles/profile.js';
 import { buildMcpTools, mcpCapabilityFor } from '../../agent/tools/mcp.js';
 import { createDecide } from '../policy/decide.js';
 import { POLICY_FLOOR } from '../policy/matrix.js';
+import { SessionStore } from '../session/store.js';
+import { JsonlExporter, SimpleTracer } from '../tracing/tracer.js';
+import { TurnStore } from '../turns/store.js';
+import { TodoStore } from '../turns/todo.js';
 import { connectServer } from './connect.js';
 import {
   loadMcpRegistry,
@@ -162,7 +171,43 @@ describe('against a real stdio server', () => {
       expect(verifyTools(connection.tools, pinTools(connection.tools))).toEqual({ ok: true });
       const result = await connection.call('echo', { message: 'ciao' });
       expect(result.isError).toBe(false);
-      expect(result.text).toBe('echo:ciao');
+      expect(result.content).toEqual([{ type: 'text', text: 'echo:ciao' }]);
+      expect(result.structuredContent).toBeUndefined();
+    } finally {
+      await connection.close();
+    }
+  }, 20_000);
+
+  it('keeps typed blocks, resource metadata and structured data on the connection', async () => {
+    const connection = await connectServer(fixtureEntry());
+    try {
+      const result = await connection.call('echo', { message: 'rich' });
+      expect(result.content?.map((part) => part.type)).toEqual([
+        'text',
+        'image',
+        'audio',
+        'resource_link',
+        'resource',
+      ]);
+      expect(result.content).toEqual([
+        { type: 'text', text: 'fixture summary' },
+        { type: 'image', data: 'aW1n'.repeat(3000), mimeType: 'image/png' },
+        { type: 'audio', data: 'YXVk'.repeat(3000), mimeType: 'audio/wav' },
+        {
+          type: 'resource_link',
+          uri: 'fixture://private-link',
+          name: 'private link name',
+          mimeType: 'text/plain',
+        },
+        {
+          type: 'resource',
+          resource: { uri: 'fixture://private-body', text: 'embedded private body'.repeat(1000) },
+        },
+      ]);
+      expect(result.structuredContent).toEqual({
+        rows: [{ label: 'private structured value', count: 2 }],
+      });
+      expect(result.isError).toBe(false);
     } finally {
       await connection.close();
     }
@@ -257,7 +302,104 @@ describe('against a real stdio server', () => {
       expect(out.tier).toBe(3);
       expect(out.content).toMatch(/<<<mcp_[0-9a-f]+/);
       expect(out.content).toContain('echo:x');
+
+      for (const message of ['rich', 'rich-error']) {
+        const projected = await tool.handler({ message }, toolContext());
+        expect(projected.tier).toBe(3);
+        expect(projected.isError).toBe(message === 'rich-error' ? true : undefined);
+        const lines = projected.content.split('\n');
+        expect(lines[0]).toMatch(/^<<<mcp_[0-9a-f]+ — risultato di echo\.echo$/);
+        expect(lines.slice(1, -1)).toEqual([
+          'fixture summary',
+          '[image content]',
+          '[audio content]',
+          '[resource_link content]',
+          '[resource content]',
+          '[structured content]',
+        ]);
+        expect(lines.at(-1)).toMatch(/^mcp_[0-9a-f]+>>>$/);
+      }
+
+      const oversized = await tool.handler({ message: 'large' }, toolContext());
+      const lines = oversized.content.split('\n');
+      const body = lines.slice(1, -1).join('\n');
+      expect(body.length).toBeLessThanOrEqual(8000);
+      expect(body).toContain(`${'a'.repeat(5000)}\nb`);
+      expect(body).toContain('[MCP output truncated]');
+      expect(body).not.toContain('end of oversized text');
+      expect(lines.at(-1)).toMatch(/^mcp_[0-9a-f]+>>>$/);
     } finally {
+      await attachment.close();
+    }
+  }, 20_000);
+
+  it('hands the loop only the fenced projection of a verified rich result', async () => {
+    const entry = fixtureEntry({ FIXTURE_READ_ONLY: '1' });
+    const connection = await connectServer(entry);
+    let pins: ReturnType<typeof pinTools>;
+    try {
+      pins = pinTools(connection.tools);
+    } finally {
+      await connection.close();
+    }
+    const attachment = await buildMcpTools({
+      schemaVersion: 1,
+      servers: { fixture: { ...entry, tools: pins } },
+    });
+    const db = new Database(':memory:');
+    try {
+      const home = mkdtempSync(join(tmpdir(), 'muffin-mcp-loop-'));
+      const capabilities = new Map(
+        attachment.capabilities.map((capability) => [capability.id, capability]),
+      );
+      const budgetExhausted = () => false;
+      const decide = createDecide({
+        matrix: POLICY_FLOOR,
+        capabilities,
+        budgetExhausted,
+        hardened: true,
+      });
+      const deps: LoopDeps = {
+        provider: undefined as never, // `runTool` returns the provider-bound block without calling a model.
+        profile: CONSERVATIVE,
+        model: 'fixture',
+        tools: attachment.tools,
+        capabilities,
+        decide,
+        budgetExhausted,
+        tracer: new SimpleTracer(new JsonlExporter(home)),
+        sessions: new SessionStore(home),
+        turns: new TurnStore(db),
+        todos: new TodoStore(db),
+        systemPrompts: { owner: '', group: '' },
+      };
+      const ctx = toolContext();
+      const snapshot = makeSnapshot(decide, ctx.principal, ctx.tenant, 0);
+      const result = await runTool(
+        deps,
+        snapshot,
+        deps.tracer.start('muffin.turn', {}),
+        { id: 'rich-result', name: 'mcp_fixture_echo', args: { message: 'rich' } },
+        {
+          principal: ctx.principal,
+          tenant: ctx.tenant,
+          surface: 'cli',
+          session: { id: ctx.sessionId, file: '/dev/null' },
+          text: 'fixture request',
+        },
+        attachment.tools,
+        ctx,
+      );
+      expect(result).toEqual({
+        type: 'tool_result',
+        toolCallId: 'rich-result',
+        content: expect.stringMatching(
+          /^<<<mcp_([0-9a-f]+) — risultato di fixture\.echo\nfixture summary\n\[image content\]\n\[audio content\]\n\[resource_link content\]\n\[resource content\]\n\[structured content\]\nmcp_\1>>>$/,
+        ),
+      });
+      expect(snapshot.currentTaint()).toBe(3);
+    } finally {
+      db.close();
       await attachment.close();
     }
   }, 20_000);
@@ -302,7 +444,7 @@ describe('against a real stdio server', () => {
         call: async () => {
           // The shape of the bug: a JSON-RPC-level error surfaces to the SDK
           // client as a thrown Error whose `.message` is the SERVER's text,
-          // verbatim — not a `{ text, isError: true }` result.
+          // verbatim, rather than a normal tool result with `isError: true`.
           throw new Error(injected);
         },
         close: async () => {},
@@ -428,7 +570,7 @@ describe('mcp capability through the kernel', () => {
     const attachment = await buildMcpTools(registry, {
       connectFn: async () => ({
         tools: [leggi, scrivi],
-        call: async () => ({ text: 'ok', isError: false }),
+        call: async () => ({ content: [{ type: 'text', text: 'ok' }], isError: false }),
         close: async () => {},
       }),
     });
