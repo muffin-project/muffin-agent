@@ -24,7 +24,7 @@ export type ResumeOptions = {
 
 export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 | 5 | 6 | 7> {
   const home = options.home ?? paths().home;
-  let runtime;
+  let runtime: ReturnType<typeof buildRuntime>;
   try {
     runtime = buildRuntime(home);
   } catch (error) {
