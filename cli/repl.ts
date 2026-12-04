@@ -39,7 +39,7 @@ import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
 import { formatFileReady } from '../core/surface/cli.js';
 import { OWNER_SESSION_KEY } from '../core/surface/types.js';
 import { LANE_JOBS, LANE_TURNS, ModelLane } from '../core/turns/model-lane.js';
-import { describeAbort } from './abort.js';
+import { describeAbort } from './abort/receipt.js';
 import { makeFondo } from './fondo.js';
 import { cmdModel } from './model.js';
 import { intestazione } from './riquadro.js';
