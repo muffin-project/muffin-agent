@@ -8,6 +8,7 @@ import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
 import { buildRuntime } from '../../agent/runtime.js';
 import { runInit } from '../../cli/init.js';
+import { sealOwnerBinding } from '../../core/rot/owner.js';
 import { Pausa } from '../../core/runtime/pausa.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TurnRecord } from '../../core/turns/store.js';
@@ -96,6 +97,9 @@ function harness(script: Risposta[], opts: { notifications?: 'important' | 'all'
   const home = mkdtempSync(join(tmpdir(), 'muffin-busy-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-busy-tg-ws-'));
   runInit({ home, apiKey: 'sk-busy-never-called' });
+  expect(
+    sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+  ).toBe(true);
   const runtime = buildRuntime(home, workspace);
 
   const sent: { method: string; text: string; replyTo?: number; silent?: boolean }[] = [];

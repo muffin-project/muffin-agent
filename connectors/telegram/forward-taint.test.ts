@@ -11,6 +11,7 @@ import { runInit } from '../../cli/init.js';
 import { telegramVault } from '../../cli/surface.js';
 import { paths } from '../../core/config/config.js';
 import type { Decision, DecisionRequest } from '../../core/policy/types.js';
+import { sealOwnerBinding } from '../../core/rot/owner.js';
 import { OWNER_SESSION_KEY } from '../../core/surface/types.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
@@ -132,6 +133,9 @@ function harness(
   const home = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-ws-'));
   runInit({ home, apiKey: 'sk-fwdtaint-never-called' });
+  expect(
+    sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+  ).toBe(true);
   const runtime = buildRuntime(home, workspace);
 
   const seen: ChatCall[] = [];
@@ -535,6 +539,9 @@ describe('(c, with a real vault) filename fencing does not depend on the arrival
     const home = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-vault-'));
     const workspace = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-vault-ws-'));
     runInit({ home, apiKey: 'sk-fwdtaint-vault-never-called' });
+    expect(
+      sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+    ).toBe(true);
     const runtime = buildRuntime(home, workspace);
     const vaultRoot = paths(home).vault;
     mkdirSync(join(vaultRoot, 'inbox'), { recursive: true });
