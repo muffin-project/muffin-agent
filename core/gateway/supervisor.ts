@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { LAUNCHD_LABEL, planUnit, SERVICE_NAME } from './unit.js';
 
 /**
@@ -31,7 +31,7 @@ import { LAUNCHD_LABEL, planUnit, SERVICE_NAME } from './unit.js';
 export type SupervisorProbes = {
   /** Is the unit/plist file where `planUnit` would write it? */
   unitFileExists: (path: string) => boolean;
-  /** Linux doctor: read back the Home binding from the manager's loaded unit. */
+  /** Linux doctor: read back the Home binding, or return undefined when unverified. */
   systemdHome?: (home: string) => { directory: string; matches: boolean } | undefined;
   /** Linux: `systemctl --user is-enabled <service>` exited 0. */
   systemdEnabled?: () => boolean;
@@ -107,15 +107,27 @@ export function checkSupervisor(
     };
   }
 
+  const failedRemedy = `systemctl --user status ${SERVICE_NAME}.service, e journalctl --user -u ${SERVICE_NAME}.service -n 50 per il perché`;
   if (probes.systemdHome !== undefined) {
     const binding = probes.systemdHome(home);
-    if (!binding?.matches) {
+    const readbackRemedy = `verifica con systemctl --user show --property=WorkingDirectory ${SERVICE_NAME}.service`;
+    if (!binding) {
+      const detail = `WorkingDirectory di ${SERVICE_NAME}.service non verificabile per la Home ${home}`;
+      // A failed state is evidence about the unit name even without its Home binding.
+      if (probes.systemdFailed?.()) {
+        return {
+          engaged: false,
+          detail: `${SERVICE_NAME}.service è in stato failed. ${detail}`,
+          remedy: failedRemedy,
+        };
+      }
+      return { engaged: false, detail, remedy: readbackRemedy };
+    }
+    if (!binding.matches) {
       return {
         engaged: false,
-        detail: binding
-          ? `${SERVICE_NAME}.service ha WorkingDirectory=${binding.directory}, diversa dalla Home ${home}`
-          : `WorkingDirectory di ${SERVICE_NAME}.service non verificabile per la Home ${home}`,
-        remedy: `verifica con systemctl --user show --property=WorkingDirectory ${SERVICE_NAME}.service`,
+        detail: `${SERVICE_NAME}.service ha WorkingDirectory=${binding.directory}, diversa dalla Home ${home}`,
+        remedy: readbackRemedy,
       };
     }
   }
@@ -136,7 +148,7 @@ export function checkSupervisor(
       detail:
         `${plan.path} è enabled ma il servizio è in stato failed — ` +
         `su questa unit non riparte da solo (RestartPreventExitStatus), quindi resta giù finché non lo si guarda`,
-      remedy: `systemctl --user status ${SERVICE_NAME}.service, e journalctl --user -u ${SERVICE_NAME}.service -n 50 per il perché`,
+      remedy: failedRemedy,
     };
   }
   if (!(probes.lingerEnabled?.() ?? false)) {
@@ -159,10 +171,11 @@ export function readSystemdHome(home: string): { directory: string; matches: boo
   if (result.error || result.status !== 0) return undefined;
   const directory = result.stdout.replace(/\r?\n$/, '');
   if (!isAbsolute(directory) || /[\r\n]/.test(directory)) return undefined;
+  if (directory === home) return { directory, matches: true };
   try {
     return { directory, matches: realpathSync(directory) === realpathSync(home) };
   } catch {
-    return { directory, matches: resolve(directory) === resolve(home) };
+    return undefined;
   }
 }
 

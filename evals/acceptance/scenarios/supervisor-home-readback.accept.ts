@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { expect, it } from 'vitest';
@@ -9,13 +9,15 @@ it.runIf(process.platform === 'linux')(
   async () => {
     const bin = mkdtempSync(join(tmpdir(), 'muffin-fake-systemd-'));
     const workingDirectory = join(bin, 'working-directory');
+    const failed = join(bin, 'failed');
     writeFileSync(
       join(bin, 'systemctl'),
       `#!/bin/sh
 case "$*" in
   '--user show --property=WorkingDirectory --value muffin-gateway.service')
     cat "$FIXTURE_SYSTEMD_WORKING_DIRECTORY" ;;
-  '--user is-enabled --quiet muffin-gateway.service') exit 0 ;;
+  '--user is-enabled --quiet muffin-gateway.service') test ! -f "$FIXTURE_SYSTEMD_FAILED" ;;
+  '--user is-failed --quiet muffin-gateway.service') test -f "$FIXTURE_SYSTEMD_FAILED" ;;
   *) exit 1 ;;
 esac
 `,
@@ -31,6 +33,7 @@ esac
           MUFFIN_EXEC_LOCAL: '',
           PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
           FIXTURE_SYSTEMD_WORKING_DIRECTORY: workingDirectory,
+          FIXTURE_SYSTEMD_FAILED: failed,
         },
         main: [],
       });
@@ -62,13 +65,33 @@ esac
         detail: `muffin-gateway.service ha WorkingDirectory=${inst.home}, diversa dalla Home ${secondHome}`,
       });
 
-      writeFileSync(workingDirectory, '');
-      const unknown = await inst.muffin(doctor);
-      expect(supervisor(unknown.out)).toMatchObject({
+      const alias = join(inst.workspace, 'home-alias');
+      symlinkSync(inst.home, alias);
+      writeFileSync(workingDirectory, `${alias}\n`);
+      const aliased = await inst.muffin(doctor);
+      expect(supervisor(aliased.out)).toMatchObject({ level: 'ok' });
+
+      const unverifiedDetail = `WorkingDirectory di muffin-gateway.service non verificabile per la Home ${inst.home}`;
+      writeFileSync(workingDirectory, `${join(inst.workspace, 'missing-directory')}\n`);
+      const unresolved = await inst.muffin(doctor);
+      expect.soft(supervisor(unresolved.out)).toMatchObject({
         level: 'warn',
-        detail: expect.stringContaining(
-          'WorkingDirectory di muffin-gateway.service non verificabile',
-        ),
+        detail: unverifiedDetail,
+      });
+
+      rmSync(workingDirectory);
+      const unavailable = await inst.muffin(doctor);
+      expect(supervisor(unavailable.out)).toMatchObject({
+        level: 'warn',
+        detail: unverifiedDetail,
+      });
+
+      writeFileSync(failed, '');
+      const failedWithoutBinding = await inst.muffin(doctor);
+      expect.soft(supervisor(failedWithoutBinding.out)).toMatchObject({
+        level: 'warn',
+        detail: `muffin-gateway.service è in stato failed. ${unverifiedDetail}`,
+        remedy: expect.stringContaining('systemctl --user status muffin-gateway.service'),
       });
       expect(inst.provider.main()).toHaveLength(0);
     } finally {
