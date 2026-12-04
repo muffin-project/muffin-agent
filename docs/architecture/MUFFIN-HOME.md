@@ -130,6 +130,14 @@ Secret contents are never normal diagnostic context. Prefer presence, reference,
 backend health and permission checks. A system that requires showing the model a
 secret in order to prove the secret system works is designed incorrectly.
 
+`secrets/terminal-work-artifact-receipts/` shares this read boundary. The local
+owner can register or replace a receipt for one file from a completed terminal
+Work and read it with the original Work and session identifiers. The Work row
+holds a fingerprint of its original workspace, and the receipt holds the
+selected relative path, byte count and digest at recording time. The terminal
+command keeps that payload outside provider context, conversation history and
+shared memory.
+
 ### F. Operational evidence — `traces/`, gateway claim/state, sessions
 
 These answer “what actually happened?” and are often more valuable than prose

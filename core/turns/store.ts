@@ -974,7 +974,7 @@ export class TurnStore {
      * Writable callers must run the central `migrate()` lifecycle before
      * constructing the store; this constructor only creates fresh-install DDL.
      */
-    options: { readOnly?: boolean } = {},
+    private readonly options: { readOnly?: boolean; artifactWorkspace?: () => string | null } = {},
   ) {
     // Migrations are owned by `core/db/migrate.ts`; the store constructor only
     // applies idempotent fresh-install DDL on writable handles.
@@ -996,9 +996,9 @@ export class TurnStore {
       options.readOnly === true
         ? null
         : db.prepare(
-            `INSERT INTO turns (id, principal, tenant, surface, session_id, input_text, project_selection, model, messages, taint, counters,
+            `INSERT INTO turns (id, principal, tenant, surface, session_id, input_text, project_selection, artifact_workspace, model, messages, taint, counters,
                           reply_to, job_id, status, claimed_by, claimed_at, claim_token, delivery, created_at, updated_at)
-       VALUES (@id, @principal, @tenant, @surface, @sessionId, @inputText, @projectSelection, @model, @messages, @taint, @counters,
+       VALUES (@id, @principal, @tenant, @surface, @sessionId, @inputText, @projectSelection, @artifactWorkspace, @model, @messages, @taint, @counters,
                @replyTo, @jobId, @status, @pid, @claimedAt, @claimToken, @delivery, @now, @now)`,
           );
     this.getStmt = db.prepare(`SELECT * FROM turns WHERE id = ?`);
@@ -1418,6 +1418,16 @@ export class TurnStore {
         inputText: spec.inputText == null ? null : redactText(spec.inputText),
         projectSelection:
           spec.projectSelection === undefined ? null : JSON.stringify(spec.projectSelection),
+        artifactWorkspace:
+          spec.tenant === 'host' &&
+          spec.surface === 'cli' &&
+          spec.principal.kind === 'owner' &&
+          spec.principal.connector === 'cli' &&
+          spec.principal.externalId === 'local' &&
+          spec.jobId === undefined &&
+          spec.projectSelection === undefined
+            ? (this.options.artifactWorkspace?.() ?? null)
+            : null,
         model: providerLease.model,
         messages: serializzaCheckpoint(providerLease.checkpoint),
         taint: spec.taint,
