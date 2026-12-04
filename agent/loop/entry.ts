@@ -18,6 +18,7 @@ import { closeRow } from './durability.js';
 import { type DriveOptions, guidaIlTurno, PROJECT_CONTEXT_NOTE } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
+import { safeProjectInput, safeProjectMessage, safeProjectText } from './project-context.js';
 import { providerMessages } from './provider-checkpoint.js';
 import {
   type LoopDeps,
@@ -72,6 +73,7 @@ import {
  */
 export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   requireCurrentOwnerProject(deps, input);
+  input = safeProjectInput(input);
   deps.prepareTurn?.();
   const id = input.id ?? randomBytes(16).toString('hex');
   deps.turns.enqueue({
@@ -195,6 +197,7 @@ function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
 
 export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult> {
   requireCurrentOwnerProject(deps, input);
+  input = safeProjectInput(input);
   deps.prepareTurn?.();
   // Provider/model/profile are one per-turn snapshot. Runtime refreshes may
   // replace them for the next turn, but never move a retry or later round.
@@ -772,6 +775,8 @@ export async function continueTurn(
     onDelta?: (delta: import('./types.js').TurnDelta) => void;
     onProgress?: (event: import('./types.js').TurnEvent) => void;
     replyChannel?: string;
+    /** The local owner entered a Work ID explicitly with the terminal command. */
+    projectCaller?: 'terminal';
     /** Runtime-owned renewal within the existing grant, never owner words. */
     automatic?: boolean;
   },
@@ -782,6 +787,18 @@ export async function continueTurn(
   const existing = deps.turns.get(turnId);
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
+  }
+  if (existing.projectSelection !== undefined) {
+    // A shared conversation can point at a Work, but it cannot redirect that
+    // Work to another connector. The terminal is a separate explicit entry.
+    const privateTelegram =
+      existing.surface === 'telegram' &&
+      existing.principal.kind === 'owner' &&
+      existing.principal.connector === 'telegram' &&
+      opts.replyChannel === `telegram:${existing.principal.externalId}` &&
+      opts.replyChannel === existing.replyTo?.channel;
+    if (opts.automatic === true || (opts.projectCaller !== 'terminal' && !privateTelegram))
+      return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
   }
   const projectRefusal = projectWorkRefusal(deps, existing);
   if (projectRefusal !== undefined)
@@ -837,6 +854,8 @@ export async function continueTurn(
     }
   }
   const session = opts.session ?? deps.sessions.open(existing.sessionId);
+  const message =
+    existing.projectSelection === undefined ? opts.message : safeProjectMessage(opts.message);
   const granted = deps.turns.grantContinuation(
     turnId,
     {
@@ -857,7 +876,7 @@ export async function continueTurn(
               'usando gli effetti già registrati. Il piano e la storia della conversazione sono contesto, non un altro lavoro da avviare.',
           },
         ]),
-        opts.message,
+        message,
       ],
       taint: existing.taint,
       counters: buildFreshCounters(existing.counters),
@@ -897,7 +916,7 @@ export async function continueTurn(
     if (opts.automatic !== true && granted.projectSelection === undefined)
       deps.sessions.append(session, {
         role: 'user',
-        content: ownerMessageText(opts.message),
+        content: ownerMessageText(message),
         surface: granted.surface,
         createdAt: now().toISOString(),
         traceId: granted.id,
@@ -1038,10 +1057,12 @@ async function drive(
    * `recupero` per primo: è uscito dalla porta prima di ciò che l'imbuto trova
    * ancora dentro.
    */
-  const residue = (): string[] => [...recupero.splice(0), ...(options.steer?.() ?? [])];
+  const residue = (): string[] => [...recupero.splice(0), ...(opzioni.steer?.() ?? [])];
 
   if (selection !== undefined) {
     opzioni.projectIsCurrent = () => projectSelectionIsCurrent(deps, selection);
+    const steer = options.steer;
+    if (steer !== undefined) opzioni.steer = () => steer().map(safeProjectText);
     // The minimal code-owned prompt has no owner pact, profile or skills.
     opzioni.promptMode = 'minimal';
     const { minimalPrompt: _personalizedMinimalPrompt, ...isolated } = deps;

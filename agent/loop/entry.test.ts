@@ -1132,6 +1132,7 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   w.deps.provider = provider;
   const followUp = 'project continuation fixture marker';
   const continued = await barrel.continueTurn(w.deps, first.turnId, {
+    projectCaller: 'terminal',
     session,
     message: { role: 'user', origin: 'owner', content: [{ type: 'text', text: followUp }] },
   });
@@ -1141,6 +1142,73 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   const settled = w.turns.get(first.turnId);
   if (settled === null || 'why' in continued) throw new Error('fixture Work did not settle');
   expect(recoveredText(w.sessions, settled)).toBe(continued.text);
+});
+
+it('keeps a Telegram project continuation on its authenticated private channel', async () => {
+  const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);
+  const selection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  const speaker: Principal = { kind: 'owner', connector: 'telegram', externalId: '424242' };
+  const session = w.sessions.open('private-conversation');
+  w.deps.resolveProjectSelection = () => selection;
+  const first = await barrel.runTurn(w.deps, {
+    principal: speaker,
+    tenant: 'host',
+    surface: 'telegram',
+    session,
+    text: 'project fixture goal',
+    projectSelection: selection,
+    replyTo: { channel: 'telegram:424242', chatId: 424242 },
+  });
+  expect(first.stopped).toBe('continuable');
+  const provider = new Scripted([answer('project fixture answer')]);
+  w.deps.provider = provider;
+  const message: Message = { role: 'user', content: [{ type: 'text', text: 'fixture follow-up' }] };
+  const refused = await barrel.continueTurn(w.deps, first.turnId, {
+    session,
+    message,
+    replyChannel: 'discord:fixture-dm',
+  });
+  expect(refused).toMatchObject({ why: 'project_unavailable' });
+  expect(provider.seen).toEqual([]);
+  expect(w.turns.get(first.turnId)?.leaseIndex).toBe(0);
+  const allowed = await barrel.continueTurn(w.deps, first.turnId, {
+    session,
+    message,
+    replyChannel: 'telegram:424242',
+  });
+  expect(allowed).toMatchObject({ stopped: 'answered' });
+  expect(provider.seen).toHaveLength(1);
+});
+
+it('omits recognized credential-shaped placeholders before project storage and dispatch', async () => {
+  const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);
+  const projectSelection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  w.deps.resolveProjectSelection = () => projectSelection;
+  const session = w.sessions.open('private-conversation');
+  const placeholders = ['fixture-opening', 'fixture-steer', 'fixture-continuation'];
+  const corrections = [`"token": "${placeholders[1]}"`];
+  const first = await barrel.runTurn(w.deps, {
+    principal: owner,
+    tenant: 'host',
+    surface: 'cli',
+    session,
+    text: `"token": "${placeholders[0]}"`,
+    projectSelection,
+    steer: () => corrections.splice(0),
+  });
+  expect(first.stopped).toBe('continuable');
+  const openingProvider = w.deps.provider as Scripted;
+  const provider = new Scripted([answer('fixture answer')]);
+  w.deps.provider = provider;
+  const continued = await barrel.continueTurn(w.deps, first.turnId, {
+    projectCaller: 'terminal',
+    session,
+    message: { role: 'user', content: [{ type: 'text', text: `"token": "${placeholders[2]}"` }] },
+  });
+  expect(continued).toMatchObject({ stopped: 'answered' });
+  const recorded = JSON.stringify([openingProvider.seen, provider.seen, w.turns.get(first.turnId)]);
+  for (const placeholder of placeholders) expect(recorded).not.toContain(placeholder);
+  expect(recorded).toContain('Project text omitted');
 });
 
 it('shows project IDs in the shared continuation chooser without copying project goals', async () => {
@@ -1263,6 +1331,7 @@ it.each(['resume', 'continue'] as const)(
         ),
       ).toBe(true);
       return barrel.continueTurn(w.deps, id, {
+        projectCaller: 'terminal',
         session,
         message: { role: 'user', content: [{ type: 'text', text: 'continue fixture' }] },
       });

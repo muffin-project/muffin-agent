@@ -64,6 +64,7 @@ import {
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
 import { resourceFor } from './permissions.js';
+import { safeProjectMessage } from './project-context.js';
 import type { TurnRun } from './run-state.js';
 import {
   continuationDedup,
@@ -636,7 +637,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // never more than four. Copies: the session transcript is not a cache map.
     const placed = placeCacheBreakpoints(
       [{ type: 'text', text: systemText + jobContext }],
-      messages,
+      projectWork ? messages.map(safeProjectMessage) : messages,
     );
     const call: ChatCall = {
       model: deps.model,
