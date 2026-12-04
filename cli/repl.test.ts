@@ -591,16 +591,11 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
         // secondo ridisegno che lo cancella: applicare i byte è l'unico modo di
         // saperlo (`cli/schermo.ts`, header del file).
         expect(testo).not.toContain('⚠');
-        // Il vocabolario dei passi resta lo stesso di ogni altro tool: una riga
-        // `⏸` mentre aspetta, `✓`/il capability quando si risolve.
-        //
-        // Cosa c'è **su** quella riga è cambiato con ADR-0074 punto 2: era
-        // `sys.shell: aspetto la tua approvazione` — il nome della capability
-        // più una frase che non dice nulla — ed è diventata il testo del
-        // kernel, che dice cosa non si può annullare. Il terminale buttava via
-        // `ApprovalRequest.prompt`; Telegram lo mostrava già.
+        // Il passo spiega cosa resta fuori dal checkpoint e conserva lo
+        // stesso vocabolario degli altri tool fra domanda e verdetto.
         expect(testo).toContain('⏸ Vuoi che esegua questo comando?');
-        expect(testo).toContain('Questo comando non si può annullare.');
+        expect(testo).toContain('Il comando può avere effetti che /annulla non copre.');
+        expect(testo).toContain('Comando (JSON):');
         expect(testo).not.toContain('sys.shell');
         expect(testo).not.toContain('taint');
         expect(testo).not.toContain('livello 3');
