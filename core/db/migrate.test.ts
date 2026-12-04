@@ -89,7 +89,7 @@ it('migrates populated v11 owner proposals without assigning them a new source',
 
     const result = migrate(db, { backupDir: backups });
 
-    expect(result.applied).toEqual([12, 13]);
+    expect(result.applied).toEqual([12, 13, 14]);
     expect(db.prepare('SELECT * FROM memory_proposals').get()).toEqual({
       ...(before as object),
       owner_ingress_episode_id: null,
@@ -338,7 +338,7 @@ describe('migrazione 2 — jobs.kind', () => {
     // (`slice/una-promessa-torna`) are genuine no-ops here — but `migrate()` still runs and stamps them, the
     // same way migration 2 itself no-ops (and still counts) on a database where
     // `jobs` is absent, two tests below.
-    expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     const riga = db.prepare(`SELECT goal, kind FROM jobs WHERE id = 'j1'`).get() as {
       goal: string;
       kind: string;
@@ -358,7 +358,7 @@ describe('migrazione 2 — jobs.kind', () => {
     // e prima che `MemoryStore` crei `facts` e `TodoStore` crei `todos`,
     // motivo per cui la 3 e la 4 arrivano fin qui allo stesso modo.
     expect(() => migrate(db, { backupDir: backups })).not.toThrow();
-    expect(schemaVersionOf(db)).toBe(13);
+    expect(schemaVersionOf(db)).toBe(14);
   });
 });
 
@@ -401,7 +401,7 @@ describe('migrazione 3 — facts.pinned', () => {
 
     const res = migrate(db, { backupDir: backups });
 
-    expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     const pinned = db.prepare(`SELECT id FROM facts WHERE pinned = 1 ORDER BY id`).all() as {
       id: number;
     }[];
@@ -457,7 +457,7 @@ describe('migrazione 3 — facts.pinned', () => {
     // The fresh-install case: `MemoryStore` has not run yet, so `facts` is not
     // there for this migration to touch — same guard, same reason as jobs.kind.
     expect(() => migrate(db, { backupDir: backups })).not.toThrow();
-    expect(schemaVersionOf(db)).toBe(13);
+    expect(schemaVersionOf(db)).toBe(14);
   });
 });
 
@@ -485,7 +485,7 @@ describe('migrazioni 4 e 5 — todos.due_at, poi todos.due_tier', () => {
 
     const res = migrate(db, { backupDir: backups });
 
-    expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     const colonne = (db.prepare(`PRAGMA table_info(todos)`).all() as Array<{ name: string }>).map(
       (c) => c.name,
     );
@@ -555,7 +555,7 @@ describe('migrazioni 4 e 5 — todos.due_at, poi todos.due_tier', () => {
 
     const res = migrate(db, { backupDir: backups });
 
-    expect(res.applied).toEqual([5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    expect(res.applied).toEqual([5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     const colonne = (db.prepare(`PRAGMA table_info(todos)`).all() as Array<{ name: string }>).map(
       (c) => c.name,
     );
@@ -728,7 +728,7 @@ describe('migrazione 8 — Turn schema authority', () => {
 
       const res = migrate(db, { backupDir: join(dir, 'backups') });
 
-      expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+      expect(res.applied).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
       const row = db
         .prepare(`SELECT input_text, status, model, messages FROM turns WHERE id = 't1'`)
         .get();
@@ -830,7 +830,7 @@ describe('migrazione 8 — Turn schema authority', () => {
 
     const res = migrate(db, { backupDir: backups });
 
-    expect(res.applied).toEqual([9, 10, 11, 12, 13]);
+    expect(res.applied).toEqual([9, 10, 11, 12, 13, 14]);
     const colonne = (db.prepare(`PRAGMA table_info(turns)`).all() as Array<{ name: string }>).map(
       (c) => c.name,
     );
@@ -1062,8 +1062,8 @@ describe('migrazione 8 — rebuildTable su una casa v7 popolata (#766)', () => {
 
     const res = migrate(db, { backupDir: backups });
 
-    expect(res.applied).toEqual([8, 9, 10, 11, 12, 13]);
-    expect(schemaVersionOf(db)).toBe(13);
+    expect(res.applied).toEqual([8, 9, 10, 11, 12, 13, 14]);
+    expect(schemaVersionOf(db)).toBe(14);
     // Not a stamp: every old value is still there, on every row.
     expect(dump(db, 'turns', OLD_TURNS_COLS, 'id')).toBe(beforeTurns);
     expect(dump(db, 'turn_tool_calls', OLD_CALL_COLS, 'turn_id, call_id')).toBe(beforeCalls);
@@ -1139,4 +1139,30 @@ describe('migrazione 8 — rebuildTable su una casa v7 popolata (#766)', () => {
     }
     db.close();
   });
+});
+
+it('upgrades a v13 Work without granting a receipt workspace to a legacy row', () => {
+  const { db, backups } = fileDb();
+  const legacy = [{ version: 13, description: 'v13 fixture', up: () => {} }];
+  try {
+    const oldDdl = TURN_TABLE_SCHEMA.replace('  artifact_workspace TEXT,\n', '');
+    expect(oldDdl).not.toBe(TURN_TABLE_SCHEMA);
+    db.exec(oldDdl);
+    db.exec(`INSERT INTO turns
+      (id,principal,tenant,surface,session_id,model,messages,taint,counters,status,created_at,updated_at)
+      VALUES ('legacy','{"kind":"owner","connector":"cli","externalId":"local"}',
+              'host','cli','session','fixture','[]',0,'{}','done','2026-12-04','2026-12-04')`);
+    stampFresh(db, legacy);
+    const before = db.prepare('SELECT * FROM turns').get();
+
+    const result = migrate(db, { backupDir: backups });
+
+    expect(result.applied).toEqual([14]);
+    expect(db.prepare('SELECT * FROM turns').get()).toEqual({
+      ...(before as object),
+      artifact_workspace: null,
+    });
+  } finally {
+    db.close();
+  }
 });

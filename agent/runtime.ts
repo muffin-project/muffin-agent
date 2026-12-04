@@ -62,6 +62,7 @@ import { discoverSkills, skillsPromptSection } from '../core/skills/skills.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import { describeInterrupted, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
+import { workArtifactWorkspace } from '../core/turns/work-artifacts.js';
 import { UndoJournal } from '../core/undo/journal.js';
 import { Vault } from '../core/vault/vault.js';
 import {
@@ -545,7 +546,9 @@ export function buildRuntime(
   // Non-time automation definitions live beside jobs/turns on the one runtime
   // connection, but own neither clock nor execution state (#605).
   const automationRules = new AutomationRuleStore(db);
-  const turns = new TurnStore(db);
+  const turns = new TurnStore(db, undefined, undefined, {
+    artifactWorkspace: () => workArtifactWorkspace(workspace),
+  });
   const forgetSource = (turnId: string): ForgetSource | null => {
     const turn = turns.get(turnId);
     if (!turn || turn.status !== 'running') return null;
@@ -889,7 +892,7 @@ export function buildRuntime(
    */
   const capabilityGaps: CapabilityGap[] = [];
   const tools: RegisteredTool[] = [
-    ...makeFsTools(scope, { artifacts: { home, turns } }),
+    ...makeFsTools(scope),
     {
       capability: memoryCapability.id,
       spec: memorySearchSpec,

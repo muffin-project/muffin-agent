@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -8,32 +8,13 @@ import { runInit } from '../cli/init.js';
 import { paths } from '../core/config/config.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
 import { runTurn } from './loop.js';
-import type { ChatCall, ChatResult, Provider } from './providers/types.js';
+import type { ChatCall, Provider } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
 
-const owner = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
-const sessionId = 'artifact-fixture';
-const usage = { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
-
-function scripted(...toolCalls: ChatResult['toolCalls'][]): Provider & { seen: ChatCall[] } {
-  const seen: ChatCall[] = [];
-  return {
-    kind: 'openai-compat',
-    seen,
-    async chat(call) {
-      seen.push(call);
-      const calls = toolCalls.shift();
-      return calls === undefined
-        ? { text: 'Done.', toolCalls: [], stopReason: 'end', usage, model: 'fixture' }
-        : { text: null, toolCalls: calls, stopReason: 'tool_use', usage, model: 'fixture' };
-    },
-  };
-}
-
-it('records declared files for the same private Work origin across runtime restart', async () => {
+it('keeps a local receipt bound to its original Work and REPL workspace across restart', async () => {
   const root = mkdtempSync(join(tmpdir(), 'muffin-artifact-fixture-'));
   const home = join(root, '.muffin');
-  const workspace = join(root, 'workspace');
+  const workspace = join(root, 'repl-workspace');
   const configured = join(root, 'configured-workspace');
   const project = join(workspace, 'project');
   mkdirSync(project, { recursive: true });
@@ -46,125 +27,118 @@ it('records declared files for the same private Work origin across runtime resta
   config.workspace = configured;
   writeFileSync(configPath, JSON.stringify(config));
   const projects = ProjectRegistry.forHome(home);
-  projects.add({ path: project, name: 'fixture-project', access: 'write' });
+  const granted = projects.add({ path: project, name: 'fixture-project', access: 'write' });
+  const projectSelection = projects.select(granted.id);
+  if (projectSelection === undefined) throw new Error('Fixture project could not be selected');
   const fetch = vi
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(new Error('Fixture network disabled'));
   vi.stubEnv('MUFFIN_HOME', home);
   vi.stubEnv('MUFFIN_WORKSPACE', '');
-  const render = (id: string, session: string, cwd = workspace) => {
+  const command = (id: string, session: string, file?: string, cwd = workspace) => {
     const currentDirectory = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
     const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
-      const code = cmdEffects(['--artifacts', '--turn', id, '--session', session]);
-      return { code, out: out.mock.calls.map(([data]) => data).join('') };
+      const args = ['--artifacts', '--turn', id, '--session', session];
+      if (file !== undefined) args.push('--record', file);
+      return { code: cmdEffects(args), out: out.mock.calls.map(([data]) => data).join('') };
     } finally {
       out.mockRestore();
       err.mockRestore();
       currentDirectory.mockRestore();
     }
   };
+  const seen: ChatCall[] = [];
+  const provider: Provider = {
+    kind: 'openai-compat',
+    async chat(call) {
+      seen.push(call);
+      return {
+        text: 'Ordinary synthetic reply.',
+        toolCalls: [],
+        stopReason: 'end',
+        usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        model: 'fixture',
+      };
+    },
+  };
   let runtime: ReturnType<typeof buildRuntime> | undefined;
   try {
     runtime = buildRuntime(home, workspace);
-    const text = 'Contenuto fittizio, π.\n';
-    const artifact = 'outputs/report.txt';
-    const secretPath = 'sk-synthetic-000000000000000000.txt';
-    const provider = scripted(
-      [
-        {
-          id: 'declared',
-          name: 'fs_write',
-          args: { path: artifact, content: text, artifact: true },
-        },
-      ],
-      [{ id: 'scratch', name: 'fs_write', args: { path: 'scratch.txt', content: 'scratch' } }],
-      [
-        {
-          id: 'wrong-project',
-          name: 'fs_write',
-          args: { path: 'project/elsewhere.txt', content: text, artifact: true },
-        },
-      ],
-      [
-        {
-          id: 'redacted',
-          name: 'fs_write',
-          args: { path: secretPath, content: text, artifact: true },
-        },
-      ],
-    );
-    const input = { principal: owner, tenant: 'host', surface: 'cli', text: 'Write a fixture.' };
     const deps = { ...runtime.deps, provider };
-    const source = await runTurn(deps, {
+    for (const name of ['fs_write', 'sys_effects']) {
+      const tool = deps.tools.find(({ spec }) => spec.name === name);
+      expect(tool).toBeDefined();
+      expect(JSON.stringify(tool?.spec.inputSchema)).not.toContain('artifact');
+    }
+    const owner = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
+    const input = {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      text: 'Finish synthetic Work.',
+    };
+    const session = 'receipt-fixture';
+    const source = await runTurn(deps, { ...input, session: deps.sessions.open(session) });
+    const projectWork = await runTurn(deps, {
       ...input,
-      session: deps.sessions.open(sessionId),
-      contentTaint: 3,
+      session: deps.sessions.open(session),
+      projectSelection,
     });
-    expect(readFileSync(join(workspace, artifact), 'utf8')).toBe(text);
-    expect(existsSync(join(workspace, 'scratch.txt'))).toBe(true);
-    expect(existsSync(join(project, 'elsewhere.txt'))).toBe(false);
-    expect(existsSync(join(workspace, secretPath))).toBe(false);
-    const digest = createHash('sha256').update(text).digest('hex');
-    const receiptBytes = `${Buffer.byteLength(text)} bytes`;
-    const output = runtime.deps.turns.recordedOutcomes(source.turnId).get('declared');
-    expect(output?.content).toContain('File written and private receipt recorded.');
-    const journal = runtime.deps.turns.effects({ turnId: source.turnId }).calls;
-    expect(journal.find((call) => call.callId === 'declared')?.resource).toBeNull();
-    expect(journal.find((call) => call.callId === 'scratch')?.resource).toContain('scratch.txt');
+    const otherSurface = await runTurn(deps, {
+      ...input,
+      principal: { ...owner, connector: 'telegram', externalId: '123' },
+      surface: 'telegram',
+      session: deps.sessions.open('fixture-other-surface'),
+    });
 
-    const shared = JSON.stringify({
-      session: deps.sessions.read(deps.sessions.open(sessionId)),
-      checkpoint: deps.turns.get(source.turnId)?.providerLease.checkpoint,
-      calls: provider.seen,
+    const artifact = 'outputs/report.txt';
+    const body = 'Synthetic output, π.\n';
+    const digest = createHash('sha256').update(body).digest('hex');
+    mkdirSync(join(workspace, 'outputs'));
+    writeFileSync(join(workspace, artifact), body);
+    writeFileSync(join(project, 'report.txt'), body);
+    const calls = seen.length;
+    expect(command(source.turnId, session, artifact, configured)).toEqual({ code: 1, out: '' });
+    expect(command(source.turnId, 'other-session', artifact)).toEqual({ code: 1, out: '' });
+    expect(command(source.turnId, session, 'project/report.txt')).toEqual({ code: 1, out: '' });
+    expect(command(projectWork.turnId, session, artifact)).toEqual({ code: 1, out: '' });
+    expect(command(otherSurface.turnId, 'fixture-other-surface', artifact)).toEqual({
+      code: 1,
+      out: '',
     });
-    expect(shared).not.toContain(digest);
-    expect(shared).not.toContain(receiptBytes);
-    expect(shared).not.toContain('Work artifact receipt v1');
+    expect(command(source.turnId, session, artifact)).toEqual({
+      code: 0,
+      out: 'Private Work receipt recorded.\n',
+    });
+    expect(seen).toHaveLength(calls);
     runtime.close();
     runtime = undefined;
 
-    writeFileSync(join(workspace, artifact), 'Later replacement');
+    writeFileSync(join(workspace, artifact), 'Later replacement.');
     runtime = buildRuntime(home, workspace);
-    const receipt = render(source.turnId, sessionId);
-    expect(receipt.code).toBe(0);
-    expect(receipt.out).toContain(artifact);
-    expect(receipt.out).toContain(digest);
-    expect(receipt.out).toContain(receiptBytes);
-    expect(render(source.turnId, sessionId, configured)).toEqual({ code: 1, out: '' });
-    for (const hidden of [
-      text,
-      'Later replacement',
-      root,
-      'scratch.txt',
-      'elsewhere.txt',
-      secretPath,
-    ])
-      expect(receipt.out).not.toContain(hidden);
-
-    const report = [{ id: 'report-effects', name: 'sys_effects', args: { scope: 'today' } }];
-    for (const origin of [
-      { principal: owner, surface: 'cli' },
-      { principal: { ...owner, connector: 'telegram', externalId: '123' }, surface: 'telegram' },
-    ]) {
-      const nextProvider = scripted(report);
-      const nextDeps = { ...runtime.deps, provider: nextProvider };
-      const next = await runTurn(nextDeps, {
-        ...input,
-        ...origin,
-        session: nextDeps.sessions.open('other-work'),
-      });
-      const returned = nextDeps.turns.recordedOutcomes(next.turnId).get('report-effects');
-      expect(returned?.isError).toBe(false);
-      const projected = JSON.stringify({ returned, calls: nextProvider.seen });
-      for (const field of [artifact, digest, receiptBytes]) expect(projected).not.toContain(field);
-      expect(render(next.turnId, sessionId)).toEqual({ code: 1, out: '' });
+    const read = command(source.turnId, session);
+    expect(read.code).toBe(0);
+    expect(read.out).toContain(artifact);
+    expect(read.out).toContain(digest);
+    expect(read.out).toContain(`${Buffer.byteLength(body)} bytes`);
+    expect(read.out).not.toContain(body);
+    expect(read.out).not.toContain('Later replacement');
+    expect(command(source.turnId, session, undefined, configured)).toEqual({ code: 1, out: '' });
+    expect(command(source.turnId, 'other-session')).toEqual({ code: 1, out: '' });
+    const later = { ...runtime.deps, provider };
+    await runTurn(later, { ...input, session: later.sessions.open('another-work') });
+    const transcript = JSON.stringify(later.sessions.read(later.sessions.open(session)));
+    const memory = runtime.db
+      .prepare("SELECT content FROM episodes WHERE tenant_id = 'host'")
+      .all();
+    expect(JSON.stringify(memory)).toContain('Ordinary synthetic reply.');
+    for (const field of [artifact, digest]) {
+      expect(JSON.stringify(seen)).not.toContain(field);
+      expect(transcript).not.toContain(field);
+      expect(JSON.stringify(memory)).not.toContain(field);
     }
-    expect(render(source.turnId, 'other-work')).toEqual({ code: 1, out: '' });
-
-    runtime.deps.turns.markUndone(source.turnId, ['declared']);
-    expect(render(source.turnId, sessionId)).toEqual({ code: 1, out: '' });
     expect(fetch).not.toHaveBeenCalled();
   } finally {
     runtime?.close();

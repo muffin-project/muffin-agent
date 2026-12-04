@@ -60,8 +60,6 @@ export type ToolContext = {
    * turn it is running in has somewhere to attach it.
    */
   turnId: string;
-  /** Runtime-assigned identity of the invocation with a durable effect intent. */
-  toolCallId?: string;
   /**
    * The scheduled job this turn belongs to, when one does — `TurnInput.jobId`,
    * threaded through like `turnId` so a handler that spends model calls on the

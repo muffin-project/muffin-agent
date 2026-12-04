@@ -3,32 +3,19 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { install } from '../harness.js';
-import type { ScriptedReply } from '../provider.js';
 
-it('renders a declared receipt only to its local owner after gateway restart', async ({
+it('records and reads a receipt directly at the terminal across a gateway restart', async ({
   onTestFinished,
 }) => {
-  const path = 'output/synthetic.txt';
+  const file = 'output/terminal-receipt.txt';
   const text = 'Synthetic file, π.\n';
   const digest = createHash('sha256').update(text).digest('hex');
   const bytes = `${Buffer.byteLength(text)} bytes`;
   const session = 'f9-fixture';
-  const script: ScriptedReply[] = [
-    { tool: { name: 'fs_write', args: { path, content: text, artifact: true } } },
-    { text: 'Synthetic write complete.' },
-    {
-      tool: {
-        name: 'capability_search',
-        args: { query: 'sys_effects recorded effects', max_results: 1 },
-      },
-    },
-    { tool: { name: 'sys_effects', args: { scope: 'today' } } },
-    { text: 'Synthetic follow-up complete.' },
-  ];
   const inst = await install({
     compiled: true,
     env: { MUFFIN_EXEC_LOCAL: '', MUFFIN_WORKSPACE: '' },
-    main: script,
+    main: () => ({ text: 'Ordinary synthetic reply.' }),
   });
   onTestFinished(() => inst.cleanup());
   const configPath = join(inst.home, 'config.json');
@@ -41,57 +28,59 @@ it('renders a declared receipt only to its local owner after gateway restart', a
 
   let gateway = await inst.gateway();
   const firstBoot = await gateway.waitFor(/muffin gateway · pid [0-9]+/);
-  const wrote = await inst.muffin([
+  const completed = await inst.muffin([
     'run',
     '--session',
     session,
     '--json',
-    'Write the synthetic file.',
+    'Finish fixture Work.',
   ]);
-  expect(wrote.code, wrote.err).toBe(0);
-  expect(wrote.err).toContain('esecuzione sul gateway');
-  expect(readFileSync(join(configured, path), 'utf8')).toBe(text);
-  const { turnId } = JSON.parse(wrote.out);
-  const ownerRead = (id: string, originalSession: string) =>
-    inst.muffin(['effects', '--artifacts', '--turn', id, '--session', originalSession]);
+  expect(completed.code, completed.err).toBe(0);
+  expect(completed.err).toContain('esecuzione sul gateway');
+  const { turnId } = JSON.parse(completed.out);
+
+  mkdirSync(join(configured, 'output'));
+  writeFileSync(join(configured, file), text);
+  const command = (id: string, source: string, extra: string[] = []) =>
+    inst.muffin(['effects', '--artifacts', '--turn', id, '--session', source, ...extra]);
+  const calls = inst.provider.main().length;
+  expect((await command(turnId, 'wrong-session', ['--record', file])).code).toBe(1);
+  const saved = await command(turnId, session, ['--record', file]);
+  expect(saved.code, saved.err).toBe(0);
+  expect(saved.out).toBe('Private Work receipt recorded.\n');
+  expect(inst.provider.main()).toHaveLength(calls);
 
   await gateway.stop();
   gateway = await inst.gateway();
   expect(await gateway.waitFor(/muffin gateway · pid [0-9]+/)).not.toBe(firstBoot);
-  const first = await ownerRead(turnId, session);
-  expect(first.code, first.err).toBe(0);
-  expect(first.out).toContain(path);
-  expect(first.out).toContain(digest);
-  expect(first.out).toContain(bytes);
-  expect(first.out).not.toContain(text);
-
-  const next = await inst.muffin([
+  const read = await command(turnId, session);
+  expect(read.code, read.err).toBe(0);
+  expect(read.out).toContain(file);
+  expect(read.out).toContain(digest);
+  expect(read.out).toContain(bytes);
+  expect(read.out).not.toContain(text);
+  const different = await inst.muffin([
     'run',
     '--session',
-    'other-work',
+    'different',
     '--json',
-    'Summarize effects.',
+    'Continue normally.',
   ]);
-  expect(next.code, next.err).toBe(0);
-  const differentWork = JSON.parse(next.out).turnId;
-  for (const result of [
-    await ownerRead(turnId, 'other-work'),
-    await ownerRead(differentWork, session),
-  ]) {
-    expect(result.code).toBe(1);
-    expect(result.out).toBe('');
-    expect(result.err).not.toContain(digest);
+  expect(different.code, different.err).toBe(0);
+  expect((await command(JSON.parse(different.out).turnId, session)).code).toBe(1);
+  expect((await command(turnId, 'different')).code).toBe(1);
+
+  const shared = inst.db((db) =>
+    db.prepare("SELECT content FROM episodes WHERE tenant_id = 'host'").all(),
+  );
+  expect(JSON.stringify(shared)).toContain('Ordinary synthetic reply.');
+  const requests = inst.provider
+    .main()
+    .map(({ transcript }) => transcript)
+    .join('\n');
+  for (const field of [file, digest, bytes]) {
+    expect(requests).not.toContain(field);
+    expect(JSON.stringify(shared)).not.toContain(field);
   }
-  expect((await ownerRead(turnId, session)).out).toBe(first.out);
-  const modelRequests = inst.provider.main();
-  expect(
-    modelRequests.some(({ transcript }) => transcript.includes('private receipt recorded')),
-  ).toBe(true);
-  expect(modelRequests.some(({ tools }) => tools.includes('sys_effects'))).toBe(true);
-  expect(
-    modelRequests.every(
-      ({ transcript }) => !transcript.includes(digest) && !transcript.includes(bytes),
-    ),
-  ).toBe(true);
   await gateway.stop();
 }, 90_000);

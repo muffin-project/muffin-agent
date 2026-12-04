@@ -1,8 +1,7 @@
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import { formatEffects, localDay } from '../../core/turns/effects.js';
 import type { TurnStore } from '../../core/turns/store.js';
-import { ARTIFACTS_UNAVAILABLE } from '../../core/turns/work-artifacts.js';
-import type { RegisteredTool } from '../loop/types.js';
+import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 
 /**
@@ -97,7 +96,8 @@ const effectsSpec: ToolSpec = {
       scope: {
         type: 'string',
         enum: ['turn', 'today'],
-        description: "'turn' = solo questo turno. 'today' = tutta la giornata locale (default).",
+        description:
+          "'turn' = solo questo turno. 'today' = tutta la giornata locale. Default: 'today'.",
       },
     },
     required: [],
@@ -153,8 +153,6 @@ export function makeEffectsTool(
     keepResult: true,
     handler: (args, ctx) => {
       const a = (args ?? {}) as { scope?: unknown };
-      if (a.scope === 'artifacts')
-        return { content: ARTIFACTS_UNAVAILABLE, tier: 0, isError: true };
       const scope = a.scope === 'turn' ? 'turn' : 'today';
       const report =
         scope === 'turn'

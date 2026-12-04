@@ -6,8 +6,11 @@ import {
   lstatSync,
   openSync,
   readFileSync,
+  readSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -25,29 +28,104 @@ const receipt = z.strictObject({
   bytes: z.number().int().nonnegative(),
 });
 
-export type WorkArtifactReceipt = z.infer<typeof receipt>;
 export const ARTIFACTS_UNAVAILABLE = 'Work artifact receipts are unavailable in this origin.';
-const WORK_ARTIFACT_LIST_LIMIT = 20;
 const MAX_RECEIPT_BYTES = 8192;
 
-function receiptFile(home: string, turnId: string, callId: string): string {
-  const key = createHash('sha256')
-    .update(JSON.stringify([turnId, callId]))
-    .digest('hex');
-  // The existing Home secret directory is denied to both fs tools and contained
-  // processes. Ordinary turn and effect readers never open these sidecars.
-  return join(secretDir('home', home), 'work-artifact-receipts', key);
+export function workArtifactWorkspace(dir: string): string | null {
+  try {
+    const root = realpathSync(dir);
+    const stat = statSync(root, { bigint: true });
+    if (!stat.isDirectory()) return null;
+    return createHash('sha256')
+      .update(JSON.stringify([root, stat.dev.toString(), stat.ino.toString()]))
+      .digest('hex');
+  } catch {
+    return null;
+  }
 }
 
-export function writeWorkArtifact(
+/** The terminal command can only operate on an exact, completed local owner Work. */
+export function privateArtifactWorkspace(
+  db: Database.Database,
+  turnId: string,
+  sessionId: string,
+): string | null {
+  const found = db
+    .prepare(
+      `SELECT artifact_workspace AS workspace FROM turns t
+     WHERE t.id = ? AND t.session_id = ? AND t.tenant = 'host' AND t.surface = 'cli'
+       AND t.status = 'done' AND t.job_id IS NULL AND t.project_selection IS NULL
+       AND json_extract(t.principal, '$.kind') = 'owner'
+       AND json_extract(t.principal, '$.connector') = 'cli'
+       AND json_extract(t.principal, '$.externalId') = 'local'
+       AND NOT EXISTS (
+         SELECT 1 FROM turn_tool_calls c WHERE c.turn_id = t.id AND c.undone_at IS NOT NULL
+       )`,
+    )
+    .get(turnId, sessionId) as { workspace: string | null } | undefined;
+  const parsed = digest.safeParse(found?.workspace);
+  return parsed.success ? parsed.data : null;
+}
+
+function receiptFile(home: string, turnId: string): string {
+  const key = createHash('sha256').update(turnId).digest('hex');
+  // The existing Home secrets directory is excluded from fs and shell reads.
+  return join(secretDir('home', home), 'terminal-work-artifact-receipts', key);
+}
+
+/** Read only the file the owner selected, with bounded memory and a stable file snapshot. */
+function hashFile(full: string): { sha256: string; bytes: number } {
+  const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (
+      !before.isFile() ||
+      before.nlink !== 1n ||
+      before.size > BigInt(Number.MAX_SAFE_INTEGER) ||
+      realpathSync(full) !== full
+    )
+      throw new Error(ARTIFACTS_UNAVAILABLE);
+    const hash = createHash('sha256');
+    const buffer = Buffer.alloc(64 * 1024);
+    let bytes = 0;
+    while (BigInt(bytes) < before.size) {
+      const read = readSync(fd, buffer, 0, buffer.length, null);
+      if (read === 0) break;
+      bytes += read;
+      hash.update(buffer.subarray(0, read));
+    }
+    const after = fstatSync(fd, { bigint: true });
+    const current = lstatSync(full, { bigint: true });
+    if (
+      BigInt(bytes) !== before.size ||
+      after.size !== before.size ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs ||
+      current.dev !== before.dev ||
+      current.ino !== before.ino ||
+      realpathSync(full) !== full
+    )
+      throw new Error(ARTIFACTS_UNAVAILABLE);
+    return { sha256: hash.digest('hex'), bytes };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Only the local terminal command calls this after authorizing its Work and file. */
+export function recordTerminalWorkArtifact(
   home: string,
   turnId: string,
-  callId: string,
-  value: WorkArtifactReceipt,
+  target: { full: string; path: string; workspace: string },
 ): void {
-  const content = JSON.stringify(receipt.parse(value));
+  const value = receipt.parse({
+    workspace: target.workspace,
+    path: target.path,
+    ...hashFile(target.full),
+  });
+  const content = JSON.stringify(value);
   if (redactText(content) !== content) throw new Error(ARTIFACTS_UNAVAILABLE);
-  const file = receiptFile(home, turnId, callId);
+  const file = receiptFile(home, turnId);
   if (!ensurePrivateDir(dirname(file))) throw new Error(ARTIFACTS_UNAVAILABLE);
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
@@ -58,8 +136,10 @@ export function writeWorkArtifact(
   }
 }
 
-function readReceipt(home: string, file: string): WorkArtifactReceipt | null {
+/** Called by the local terminal command after the same Work and workspace checks. */
+export function readTerminalWorkArtifact(home: string, turnId: string, workspace: string) {
   try {
+    const file = receiptFile(home, turnId);
     if (
       !lstatSync(secretDir('home', home)).isDirectory() ||
       !lstatSync(dirname(file)).isDirectory()
@@ -72,38 +152,11 @@ function readReceipt(home: string, file: string): WorkArtifactReceipt | null {
       const content = readFileSync(fd, 'utf8');
       if (redactText(content) !== content) return null;
       const decoded = receipt.safeParse(JSON.parse(content));
-      return decoded.success ? decoded.data : null;
+      return decoded.success && decoded.data.workspace === workspace ? decoded.data : null;
     } finally {
       closeSync(fd);
     }
   } catch {
     return null;
   }
-}
-
-/** Called by the local owner command. Only completed, successful, live effects can name a receipt. */
-export function readPrivateTerminalWorkArtifacts(
-  db: Database.Database,
-  home: string,
-  turnId: string,
-  sessionId: string,
-): WorkArtifactReceipt[] {
-  const rows = db
-    .prepare(
-      `SELECT c.call_id AS callId FROM turn_tool_calls c JOIN turns t ON t.id = c.turn_id
-       WHERE t.id = ? AND t.session_id = ? AND t.tenant = 'host' AND t.surface = 'cli'
-         AND t.job_id IS NULL AND t.project_selection IS NULL
-         AND json_extract(t.principal, '$.kind') = 'owner'
-         AND json_extract(t.principal, '$.connector') = 'cli'
-         AND json_extract(t.principal, '$.externalId') = 'local'
-         AND c.tool = 'fs_write' AND c.capability = 'fs.write' AND c.resource IS NULL
-         AND c.ended_at IS NOT NULL AND c.is_error = 0 AND c.undone_at IS NULL
-       ORDER BY c.ended_at DESC, c.rowid DESC LIMIT ?`,
-    )
-    .all(turnId, sessionId, WORK_ARTIFACT_LIST_LIMIT) as { callId: string }[];
-
-  return rows.flatMap(({ callId }) => {
-    const result = readReceipt(home, receiptFile(home, turnId, callId));
-    return result === null ? [] : [result];
-  });
 }

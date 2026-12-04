@@ -31,6 +31,8 @@ export const TURN_TABLE_SCHEMA = `CREATE TABLE IF NOT EXISTS turns (
   -- mapping on every gateway restart.
   continuation_candidates TEXT,
   project_selection TEXT,
+  -- Fingerprint of the local terminal Work's runtime workspace. No path is kept here.
+  artifact_workspace TEXT,
   created_at    TEXT NOT NULL,
   updated_at    TEXT NOT NULL
 )`;
