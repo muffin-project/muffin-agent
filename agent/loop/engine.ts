@@ -51,7 +51,11 @@ import { sessionHistoryForOwner, visiblePrivateHistoryScope } from './private-hi
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
-import { recentEventsBlock, routineMayRecallOwnerMemory } from './routine-context.js';
+import {
+  recentEventsBlock,
+  routineCreationBlock,
+  routineMayRecallOwnerMemory,
+} from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
 import {
@@ -715,6 +719,8 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
+    const creation = routineCreationBlock(deps, input);
+    if (creation !== null) recalled.push(creation);
     if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
