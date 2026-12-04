@@ -45,7 +45,7 @@ it.each([
 ] as const)(
   'checks the configured service from the install plan on %s',
   (platform, serviceName) => {
-    const homeDir = '/home/fixture';
+    const homeDir = join(tmpdir(), 'muffin-fixture-owner');
     const configHome = join(homeDir, 'xdg');
     const planned = plan({ platform, homeDir, configHome });
     const unitFileExists = vi.fn(() => true);
