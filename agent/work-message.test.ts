@@ -80,7 +80,7 @@ it('exposes the work message on the first owner DM round under catalogue pressur
     expect(firstMenu).toEqual(
       expect.arrayContaining(['work_message', 'fs_write', 'capability_search']),
     );
-    expect(firstMenu).not.toContain('fs_edit');
+    expect(firstMenu).toContain('fs_edit');
     expect(h.send.mock.calls).toEqual([
       [result.turnId, expect.stringMatching(/^[a-f0-9]{64}$/), 'I’ll check.'],
     ]);

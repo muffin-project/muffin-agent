@@ -483,12 +483,23 @@ async function runClaimedTurn(
       )
     : [];
   const toolMenu = toolMenusFor(deps).for(input.session.id);
+  const initialTools: string[] = [...DEFAULT_CORE_TOOL_NAMES];
+  // Keep short owner follow-ups independent of the editor's discovery keywords.
+  // The projection still selects only from eligibleTools.
+  if (
+    input.principal.kind === 'owner' &&
+    turnClass === 'owner' &&
+    inputOrigin === 'owner' &&
+    input.authoredText?.trim().length
+  ) {
+    initialTools.push('fs_edit');
+  }
   const capabilityExposure = createCapabilityExposure({
     eligible: eligibleTools,
     sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
-      ...DEFAULT_CORE_TOOL_NAMES,
+      ...initialTools,
       ...resumedToolNames,
     ],
     ...(discoveryTool === undefined

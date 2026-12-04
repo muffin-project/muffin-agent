@@ -17,48 +17,48 @@ const quote = { source: 'quoted', tier: 2, text: link } as const;
 const author = { source: 'author', tier: 0, text: work } as const;
 
 it.each([
-  { label: 'a direct request with a link', text: request, first: 'http_get' },
-  { label: 'a link whose concrete call is denied', text: request, first: 'http_get', deny: true },
+  { label: 'a direct request with a link', text: request, preferReader: true },
+  { label: 'a link whose concrete call is denied', text: request, preferReader: true, deny: true },
   {
     label: 'the same text from an external input',
     text: request,
-    first: 'fs_edit',
+    preferReader: false,
     external: true,
   },
-  { label: 'a short unrelated request', text: work, first: 'fs_edit' },
-  { label: 'a missing reader', text: request, first: 'fs_edit', missing: true },
-  { label: 'a denied reader', text: request, first: 'fs_edit', safeMode: true },
+  { label: 'a short unrelated request', text: work, preferReader: false },
+  { label: 'a missing reader', text: request, preferReader: false, missing: true },
+  { label: 'a denied reader', text: request, preferReader: false, safeMode: true },
   // Eligible (budget_exhausted is not an eligibility code), but the
   // availability probe denies it for a reason other than the URL: the reader
   // must not be prioritized (agent/loop/engine.ts, #1039).
   {
     label: 'an eligible reader denied by its availability probe',
     text: request,
-    first: 'fs_edit',
+    preferReader: false,
     unavailable: true,
   },
-  { label: 'an invalid URL-shaped token', text: `https://? ${work}`, first: 'fs_edit' },
+  { label: 'an invalid URL-shaped token', text: `https://? ${work}`, preferReader: false },
   {
     label: 'a Markdown link with a port',
     text: `[calendario](https://example.org:8443) ${work}`,
-    first: 'http_get',
+    preferReader: true,
   },
   {
     label: 'a link only in a quote',
     text: composeTurnText([author, quote]),
-    first: 'fs_edit',
+    preferReader: false,
     quoted: true,
   },
   {
     label: 'a link only in a forward',
     text: composeTurnText([author, { ...quote, source: 'forwarded' }]),
-    first: 'fs_edit',
+    preferReader: false,
     quoted: true,
   },
   {
     label: 'an authored link alongside a quote',
     text: composeTurnText([{ ...author, text: request }, quote]),
-    first: 'http_get',
+    preferReader: true,
     quoted: true,
   },
 ] as const)('projects the native reader for $label', async (scene) => {
@@ -138,8 +138,11 @@ it.each([
     }
     const names = calls[0]?.tools?.map((tool) => tool.name) ?? [];
     expect(names).toContain('capability_search');
-    expect(names[names.indexOf('capability_search') + 1]).toBe(scene.first);
-    expect(names).toContain('fs_edit');
+    const discoveryIndex = names.indexOf('capability_search');
+    expect(names[discoveryIndex + 1] === 'http_get').toBe(scene.preferReader);
+    const editorIndex = names.indexOf('fs_edit');
+    expect(editorIndex).toBeGreaterThanOrEqual(0);
+    expect(editorIndex < discoveryIndex).toBe(!('external' in scene));
     expect(
       runtime.db.prepare("SELECT call_id FROM turn_tool_calls WHERE tool = 'http_get'").all(),
     ).toEqual([]);
