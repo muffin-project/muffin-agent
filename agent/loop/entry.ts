@@ -1,4 +1,4 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { APPROVAL_WINDOW_MS } from '../../core/approvals/store.js';
 import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
@@ -16,7 +16,7 @@ import { projectReferenceReader } from '../tools/fs.js';
 import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
 import { closeRow } from './durability.js';
-import { type DriveOptions, guidaIlTurno } from './engine.js';
+import { type DriveOptions, guidaIlTurno, PROJECT_CONTEXT_NOTE } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
 import { providerMessages } from './provider-checkpoint.js';
@@ -145,6 +145,24 @@ function projectSelectionIsCurrent(
     current.path === selection.path &&
     current.version === selection.version
   );
+}
+
+function projectWorkRefusal(deps: LoopDeps, record: TurnRecord): string | undefined {
+  if (record.projectSelection === undefined) return undefined;
+  if (!projectSelectionIsCurrent(deps, record.projectSelection)) return PROJECT_UNAVAILABLE;
+  if (
+    record.counters.contextBuilt &&
+    !providerMessages(record).some(
+      (message) =>
+        message.origin === 'work' &&
+        message.content.some(
+          (block) => block.type === 'text' && block.text === PROJECT_CONTEXT_NOTE,
+        ),
+    )
+  ) {
+    return 'Questo lavoro è iniziato prima dell’isolamento del contesto di progetto. Apri un nuovo lavoro con lo stesso progetto.';
+  }
+  return undefined;
 }
 
 function requireCurrentOwnerProject(deps: LoopDeps, input: TurnInput): void {
@@ -568,8 +586,9 @@ export async function resumeTurn(
    * click differito è un esito del turno come gli altri, e prima usciva di
    * qui senza lasciare traccia nel trace.
    */
-  if (!projectSelectionIsCurrent(deps, record.projectSelection)) {
-    const detail = PROJECT_UNAVAILABLE + codaMaiVista(record);
+  const projectRefusal = projectWorkRefusal(deps, record);
+  if (projectRefusal !== undefined) {
+    const detail = projectRefusal + codaMaiVista(record);
     closeRow(deps, span, record, 'error', detail);
     span.end({ status: 'error', error: 'project_unavailable' });
     return { turnId, why: 'project_unavailable', detail };
@@ -765,8 +784,9 @@ export async function continueTurn(
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
   }
-  if (!projectSelectionIsCurrent(deps, existing.projectSelection))
-    return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
+  const projectRefusal = projectWorkRefusal(deps, existing);
+  if (projectRefusal !== undefined)
+    return { turnId, why: 'project_unavailable', detail: projectRefusal };
   if (existing.status !== 'continuable') {
     return {
       turnId,
@@ -875,7 +895,7 @@ export async function continueTurn(
     remoteParent(granted.id),
   );
   try {
-    if (opts.automatic !== true)
+    if (opts.automatic !== true && granted.projectSelection === undefined)
       deps.sessions.append(session, {
         role: 'user',
         content: ownerMessageText(opts.message),
@@ -923,6 +943,7 @@ function scriviCorrezioniInSessione(
   record: TurnRecord,
   correzioni: readonly string[],
 ): string[] {
+  if (record.projectSelection !== undefined) return [...correzioni];
   const now = deps.now ?? (() => new Date());
   const nonScritte: string[] = [];
   for (const residua of correzioni) {
@@ -1002,12 +1023,7 @@ async function drive(
    * `open` per lo stesso turno; risolverla qui e passarla giù ne lascia una.
    */
   const selection = record.projectSelection;
-  // Use the Work ID for context while keeping the original session ID for
-  // routing. Project-derived replies must not become ordinary chat history.
-  const session =
-    selection === undefined
-      ? (options.session ?? deps.sessions.open(record.sessionId))
-      : deps.sessions.open(`project-work-${createHash('sha256').update(record.id).digest('hex')}`);
+  const session = options.session ?? deps.sessions.open(record.sessionId);
   /**
    * Le correzioni che il motore ha già tolto dalla porta ma non è riuscito a
    * mettere da nessuna parte — oggi solo il ramo che fallisce la scrittura di
@@ -1040,8 +1056,6 @@ async function drive(
       tools: [],
       memory: undefined,
       onTurnEnd: undefined,
-      istanza: undefined,
-      timeZone: undefined,
     };
   }
   let risultato: TurnResult;

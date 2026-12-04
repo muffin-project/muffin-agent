@@ -164,6 +164,7 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(firstRequest?.transcript).not.toContain('different project fixture marker');
   expect(firstRequest?.transcript).not.toContain(ownerOverlay);
   expect(firstRequest?.transcript).not.toContain(inst.workspace);
+  expect(firstRequest?.transcript).not.toContain('## Questo turno');
   rmSync(join(other, 'AGENTS.md'));
   expect(opened.err).toContain(`progetto selezionato: ${id} (${JSON.stringify(project)})`);
   const [first] = work();

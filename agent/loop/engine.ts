@@ -37,7 +37,7 @@ import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
 import { DISK_TIER } from '../tools/fs.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
-import { buildContext, userAudios, userImages } from './context.js';
+import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
 import {
   announceEnd,
   checkpoint,
@@ -47,7 +47,7 @@ import {
   releaseContinuable,
 } from './durability.js';
 import { ExecutionBudget } from './execution-budget.js';
-import { harnessMessage, provenanceMessage } from './message-origin.js';
+import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
@@ -68,6 +68,9 @@ import {
   type TurnResult,
 } from './types.js';
 import { workMessagesAvailable } from './work-message.js';
+
+export const PROJECT_CONTEXT_NOTE =
+  'This project Work uses context isolated from other conversations.';
 
 /**
  * The engine of a turn: the deterministic pre-loop, and the round loop it hands
@@ -646,7 +649,31 @@ async function runClaimedTurn(
     projectIsCurrent: options.project?.isCurrent,
   };
 
-  if (!run.contextBuilt) {
+  if (!run.contextBuilt && options.project !== undefined) {
+    const reference = options.project.readReference(
+      (path) => door('fs.read', { kind: 'path', value: path }).effect === 'allow',
+    );
+    if (!options.project.isCurrent())
+      return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
+    run.messages.length = 0;
+    run.messages.push(
+      provenanceMessage('user', 'work', [{ type: 'text', text: PROJECT_CONTEXT_NOTE }]),
+    );
+    if (reference !== undefined) {
+      snapshot.raiseTaint(DISK_TIER, 'un riferimento letto dal progetto');
+      run.messages.push(provenanceMessage('user', 'work', [{ type: 'text', text: reference }]));
+    }
+    run.messages.push(
+      inputMessage(
+        primoMessaggio(input),
+        inputOrigin,
+        input.authoredText,
+        input.hasVerifiedInputText,
+      ),
+    );
+    run.contextBuilt = true;
+    if (!checkpoint(scope)) return finish(scope, 'error', '');
+  } else if (!run.contextBuilt) {
     /**
      * La finestra di history, letta **prima** del recall e non dopo.
      *
@@ -823,21 +850,6 @@ async function runClaimedTurn(
         spoken.kept.length === 0,
     );
 
-    if (options.project !== undefined) {
-      const reference = options.project.readReference(
-        (path) => door('fs.read', { kind: 'path', value: path }).effect === 'allow',
-      );
-      if (!options.project.isCurrent()) return finish(scope, 'error', PROJECT_UNAVAILABLE);
-      if (reference !== undefined) {
-        snapshot.raiseTaint(DISK_TIER, 'un riferimento letto dal progetto');
-        builtContext.splice(
-          builtContext.length - 1,
-          0,
-          provenanceMessage('user', 'work', [{ type: 'text', text: reference }]),
-        );
-      }
-    }
-
     if (initialProjection.pressured) {
       // Local progressive discovery is not provider magic: the model must know
       // that the current schema menu is intentionally partial. Keep that fact
@@ -975,7 +987,7 @@ async function runClaimedTurn(
       const text = providerErrorReply(error);
       scope.run.messages.push(markProviderErrorReplyForRecovery(text));
       const result = finish(scope, 'error', text, 'provider_error');
-      if (result.text !== '') {
+      if (result.text !== '' && record.projectSelection === undefined) {
         try {
           deps.sessions.append(input.session, {
             role: 'assistant',

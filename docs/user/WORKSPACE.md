@@ -48,7 +48,8 @@ with the running gateway, or `/progetto <id> <goal>` in your private Telegram ch
 with Muffin. The Work can use up to 32 KiB of the project's root `AGENTS.md` as
 reference material. If that file is absent, it looks for `CLAUDE.md` in the same
 directory. The Work has its own conversation context and an empty tool menu.
-The existing grant must still match when the Work resumes.
+The existing grant must still match when the Work resumes. For Work started
+before project context was isolated, open a fresh Work with the same project.
 
 ## Shell commands still ask
 
