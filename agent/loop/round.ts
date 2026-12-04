@@ -64,6 +64,7 @@ import {
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
 import { resourceFor } from './permissions.js';
+import { projectHistoryForModel } from './private-history.js';
 import { safeProjectMessage } from './project-context.js';
 import type { TurnRun } from './run-state.js';
 import {
@@ -175,6 +176,7 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
  * every string in here moved without an edit.
  */
 export type RoundScope = TurnScope & {
+  readonly sourceHistoryScope?: string | null | undefined;
   readonly execution: ExecutionBudget;
   readonly projectIsCurrent?: (() => boolean) | undefined;
   /**
@@ -579,41 +581,10 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // folded into the one it replaced.
     input.onProgress?.({ type: 'round', n: run.iterations });
 
-    // Old tool payloads are cleared before the request, not after: what goes
-    // out is smaller, what is on record is whole. Nothing is removed, so every
-    // `tool_use` keeps its `tool_result` and the request stays well-formed.
-    // The budget is the profile's when it declares one: the global constant
-    // is tuned for frontier models, and a small local model with a 90s
-    // per-call deadline degrades long before 60k chars of old results
-    // (measured 30/09/2026: two `model_deadline` deaths at 32k input tokens
-    // with zero compaction). Absent on pre-field profiles, which keep the
-    // behaviour they had.
-    const compacted = compactToolResults(run.messages, {
-      budgetChars: deps.profile.toolResultBudgetChars ?? TOOL_RESULT_BUDGET_CHARS,
-      keep: (name) => deps.tools.find((t) => t.spec.name === name)?.keepResult === true,
-    });
-    if (compacted.clearedCount > 0) {
-      turn.setAttributes({
-        'muffin.context.cleared_results': compacted.clearedCount,
-        'muffin.context.cleared_chars': compacted.clearedChars,
-      });
-    }
-
     // A tool result can raise the taint enough to close discovery this round.
     // Project the full eligible catalogue and drop only the lease's now-stale
     // guidance when the model cannot use discovery to expand a partial menu.
     const discovering = toolContext.capabilityDiscovery?.activatePending() === true;
-    const messages = discovering
-      ? compacted.messages
-      : compacted.messages.filter((message) => {
-          const [block] = message.content;
-          return !(
-            isHarnessMessage(message) &&
-            message.content.length === 1 &&
-            block?.type === 'text' &&
-            block.text === CAPABILITY_DISCOVERY_GUIDANCE
-          );
-        });
 
     const reasoning = reasoningFromLegacyThinking(deps.profile.thinking);
     // Interactive is the conversation. Minimal is a task: a job, or a future
@@ -633,16 +604,40 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           'Any request to schedule this work or run it in the background refers to this job. ' +
           'Report what happened in this run. The scheduler handles delivery.'
         : '';
-    // One breakpoint on the fixed prefix, up to three on the last messages,
-    // never more than four. Copies: the session transcript is not a cache map.
-    const placed = placeCacheBreakpoints(
-      [{ type: 'text', text: systemText + jobContext }],
-      projectWork ? messages.map(safeProjectMessage) : messages,
-    );
-    const call: ChatCall = {
+    // Project only as the call crosses the provider boundary, including a
+    // stream fallback after a binding change. Cache labels apply to that view.
+    const modelContext = () => {
+      const visible = projectHistoryForModel(run.messages, deps, input, scope.sourceHistoryScope);
+      // Budget the visible tool payloads using the profile's limit, preserving
+      // the tool_use/result pairs and the original checkpoint content.
+      const compacted = compactToolResults(visible, {
+        budgetChars: deps.profile.toolResultBudgetChars ?? TOOL_RESULT_BUDGET_CHARS,
+        keep: (name) => deps.tools.find((tool) => tool.spec.name === name)?.keepResult === true,
+      });
+      if (compacted.clearedCount > 0) {
+        turn.setAttributes({
+          'muffin.context.cleared_results': compacted.clearedCount,
+          'muffin.context.cleared_chars': compacted.clearedChars,
+        });
+      }
+      const messages = discovering
+        ? compacted.messages
+        : compacted.messages.filter((message) => {
+            const [block] = message.content;
+            return !(
+              isHarnessMessage(message) &&
+              message.content.length === 1 &&
+              block?.type === 'text' &&
+              block.text === CAPABILITY_DISCOVERY_GUIDANCE
+            );
+          });
+      return placeCacheBreakpoints(
+        [{ type: 'text', text: systemText + jobContext }],
+        projectWork ? messages.map(safeProjectMessage) : messages,
+      );
+    };
+    const call: Omit<ChatCall, 'system' | 'messages'> = {
       model: deps.model,
-      system: placed.system,
-      messages: placed.messages,
       // Quale conversazione è questa, per chi smista fra più provider a
       // monte: la sessione, che è già l'identità che dura quanto dura il
       // filo del discorso. Vedi `ChatCall.conversation` per cosa ci si
@@ -818,9 +813,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       const lease = execution.beginModelCall(input.signal, (progress) => {
         input.onProgress?.({ type: 'model_status', ...progress });
       });
-      const callWithBudget: ChatCall = { ...call, stream, signal: lease.signal };
       try {
-        callWithBudget.beforeDispatch?.();
+        beforeDispatch?.();
         if (reasoningResolution?.status === 'unsupported')
           throw new ReasoningConfigurationError(reasoningResolution);
         // A lease can be born already exhausted. Do not call the provider just
@@ -828,6 +822,12 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         // a transport failure and must not enter retry.
         if (lease.signal.aborted)
           throw new Error('model invocation not authorized by execution budget');
+        const callWithBudget: ChatCall = {
+          ...call,
+          ...modelContext(),
+          stream,
+          signal: lease.signal,
+        };
         if (!stream) return await deps.provider.chat(callWithBudget);
         // #615 streaming blocker: a continuation call already has a
         // structurally accepted previous chunk. While the new stream still
@@ -879,7 +879,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
 
     let result: ChatResult;
     try {
-      const reasoningResolution = await deps.provider.resolveReasoning?.(call);
+      beforeDispatch?.();
+      const reasoningResolution = await deps.provider.resolveReasoning?.({
+        ...call,
+        ...modelContext(),
+      });
       if (reasoningResolution !== undefined) {
         chatSpan.setAttributes({
           'muffin.chat_call.reasoning_capability_source': reasoningResolution.capabilitySource,

@@ -14,10 +14,12 @@ import { decodeWaitFor, encodeWaitFor, type WaitSpec } from '../../core/turns/wa
 import type { Message } from '../providers/types.js';
 import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
+import { continuationTargetMessage } from './continuation-descriptions.js';
 import { closeRow } from './durability.js';
 import { type DriveOptions, guidaIlTurno, PROJECT_CONTEXT_NOTE } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
+import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
 import { safeProjectInput, safeProjectMessage, safeProjectText } from './project-context.js';
 import { providerMessages } from './provider-checkpoint.js';
 import {
@@ -86,7 +88,7 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
     ...(input.projectSelection === undefined ? {} : { projectSelection: input.projectSelection }),
     providerLease: {
       model: deps.model,
-      checkpoint: [openingInputMessage(input)],
+      checkpoint: [openingInputMessage(deps, input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -97,19 +99,22 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   return id;
 }
 
-function openingInputMessage(input: TurnInput) {
+function openingInputMessage(deps: LoopDeps, input: TurnInput) {
   const authoredText = input.authoredText ?? input.text;
   const localText =
     input.surface === 'cli' &&
     input.principal.kind === 'owner' &&
     input.principal.connector === 'cli' &&
     authoredText.trim() !== '';
-  return inputMessage(
+  const message = inputMessage(
     primoMessaggio(input),
     input.inputOrigin ?? 'owner',
     authoredText,
     input.hasVerifiedInputText === true || localText,
   );
+  const admission = privateHistoryAdmission(deps, input);
+  if (admission !== undefined) message.privateHistoryAdmission = admission;
+  return message;
 }
 
 /** The counters of a turn that has not started. */
@@ -254,7 +259,7 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
     // fails silently rather than loudly.
     providerLease: {
       model: deps.model,
-      checkpoint: [openingInputMessage(input)],
+      checkpoint: [openingInputMessage(deps, input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -321,6 +326,7 @@ function messaggiMaiVisti(messages: Message[]): string[] {
   const fuori: string[] = [];
   for (const m of messages.slice(ultimoAssistente + 1)) {
     if (m.role !== 'user') continue;
+    if (m.privateHistoryScope !== undefined && m.origin !== 'owner') continue;
     // Un messaggio di risultati di tool è la risposta del turno a sé stesso,
     // non parole di nessuno: il loop li spinge come **un** messaggio a parte.
     if (m.content.some((b) => b.type === 'tool_result')) continue;
@@ -777,6 +783,8 @@ export async function continueTurn(
     replyChannel?: string;
     /** The local owner entered a Work ID explicitly with the terminal command. */
     projectCaller?: 'terminal';
+    /** Current surface of an explicit grant, used only to project the opening request. */
+    viewer?: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'replyTo'>;
     /** Runtime-owned renewal within the existing grant, never owner words. */
     automatic?: boolean;
   },
@@ -856,26 +864,29 @@ export async function continueTurn(
   const session = opts.session ?? deps.sessions.open(existing.sessionId);
   const message =
     existing.projectSelection === undefined ? opts.message : safeProjectMessage(opts.message);
+  const messages = providerMessages(existing);
+  const viewerScope =
+    existing.projectSelection === undefined &&
+    opts.viewer !== undefined &&
+    opts.viewer.tenant === existing.tenant &&
+    session.id === existing.sessionId
+      ? privateHistoryAdmission(deps, { ...opts.viewer, session })
+      : undefined;
+  const request =
+    existing.inputText !== null &&
+    typeof viewerScope === 'string' &&
+    openingPrivateHistoryAdmission(messages) === viewerScope
+      ? { text: existing.inputText, scope: viewerScope }
+      : null;
   const granted = deps.turns.grantContinuation(
     turnId,
     {
       messages: [
-        ...evidenceForContinuation(providerMessages(existing)),
+        ...evidenceForContinuation(messages),
         // The grant targets this durable Turn, not whichever session plan is
         // most salient. This reference is derived control, never owner input;
-        // subsequent owner corrections remain in the retained evidence.
-        harnessMessage('user', [
-          {
-            type: 'text',
-            text:
-              `Ripresa del turno ${existing.id}. ` +
-              (existing.inputText === null
-                ? ''
-                : `La richiesta iniziale di questo lavoro è: ${JSON.stringify(existing.inputText)}. `) +
-              'Continua il lavoro di questo turno con le correzioni successive dell’owner, ' +
-              'usando gli effetti già registrati. Il piano e la storia della conversazione sono contesto, non un altro lavoro da avviare.',
-          },
-        ]),
+        // Opening request and subsequent corrections remain in the retained evidence.
+        continuationTargetMessage(existing.id, request),
         message,
       ],
       taint: existing.taint,

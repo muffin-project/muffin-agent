@@ -1,10 +1,13 @@
 import type { Principal } from '../../core/policy/types.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import { tierOf } from '../../core/surface/types.js';
-import type { StoredContinuationCandidate, TurnCounters, TurnRecord, TurnStore } from '../../core/turns/store.js';
+import type { TurnCounters, TurnRecord, TurnStore } from '../../core/turns/store.js';
 import type { Message } from '../providers/types.js';
+import { renderContinuationQuestion } from './continuation-descriptions.js';
 import { harnessMessage, splitWorkEvidence } from './message-origin.js';
-import { MAX_TRANSPORT_RETRIES, type TurnResult } from './types.js';
+import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
+import { providerMessages } from './provider-checkpoint.js';
+import { type LoopDeps, MAX_TRANSPORT_RETRIES, type TurnResult } from './types.js';
 
 /**
  * Conversational continuation on an explicit owner grant (P0-B).
@@ -36,8 +39,7 @@ export const CONTINUATION_TTL_MS = 24 * 60 * 60 * 1000;
  * continuarlo», so a bare ask right after one has a deterministic target:
  * the newest continuable row. That reading expires — after this window the
  * ask is no longer plausibly an answer to the newest diagnostic alone, and
- * more than one candidate becomes genuine ambiguity again (the question
- * then lists each request's own words, never just the class).
+ * more than one candidate becomes genuine ambiguity again.
  */
 export const INVITATION_WINDOW_MS = 2 * 60 * 60 * 1000;
 
@@ -86,19 +88,19 @@ export function explicitResumeMessage(turnShortId: string): Message {
   ]);
 }
 
-export type ContinuationCandidate = StoredContinuationCandidate & {
-  /**
-   * The request that opened the yielded work. Question material only: used to
-   * make the ambiguity question answerable («Mi mandi una storia…» vs
-   * «turno provider_empty»), never to decide anything.
-   */
-  readonly inputText?: string | null;
-};
-
 export type ContinuationMatch =
   | { kind: 'single'; turnId: string }
-  | { kind: 'ambiguous'; candidates: ContinuationCandidate[] }
+  | { kind: 'ambiguous'; candidateIds: string[] }
   | { kind: 'none' };
+
+type ContinuationInput = {
+  principal: Principal;
+  tenant: string;
+  sessionId: string;
+  text: string;
+  hasAttachment: boolean;
+  nowMs: number;
+};
 
 const KEYWORDS = ['riprendi', 'continua', 'vai avanti', 'prosegui', 'riparti'] as const;
 
@@ -151,7 +153,7 @@ function requestSnippet(text: string | null | undefined): string | null {
   return line.length > 80 ? `${line.slice(0, 79)}…` : line;
 }
 
-export function describeCandidate(
+function describeCandidate(
   reason: TurnRecord['continuableReason'],
   updatedAt: string,
   inputText?: string | null,
@@ -160,7 +162,10 @@ export function describeCandidate(
   const what = reason === null ? 'turno interrotto' : `turno ${reason.class}`;
   const request = requestSnippet(inputText);
   const asked = request === null ? '' : ` — «${request}»`;
-  const done = reason !== null && reason.completed !== undefined ? `, ${reason.completed.toolCalls} tool call completate` : '';
+  const done =
+    reason !== null && reason.completed !== undefined
+      ? `, ${reason.completed.toolCalls} tool call completate`
+      : '';
   return `${what}${asked} (${when}${done})`;
 }
 
@@ -177,31 +182,20 @@ export function describeCandidate(
  * ordinary conversation. Messages with attachments carry new content and
  * never resolve.
  */
-export function resolveContinuation(input: {
-  turns: Pick<TurnStore, 'continuableFor'>;
-  principal: Principal;
-  sessionId: string;
-  text: string;
-  hasAttachment: boolean;
-  nowMs: number;
-}): ContinuationMatch {
+export function resolveContinuation(
+  input: {
+    turns: Pick<TurnStore, 'continuableFor'>;
+  } & ContinuationInput,
+): ContinuationMatch {
   if (input.hasAttachment || !isContinuationAsk(input.text)) return { kind: 'none' };
   const since = new Date(input.nowMs - CONTINUATION_TTL_MS).toISOString();
-  const rows = input.turns.continuableFor(input.sessionId, input.principal, since);
+  const rows = input.turns.continuableFor(input.sessionId, input.principal, since, input.tenant);
   if (rows.length === 0) return { kind: 'none' };
   const newest = rows[0]!;
   if (rows.length === 1 || input.nowMs - Date.parse(newest.updatedAt) <= INVITATION_WINDOW_MS) {
     return { kind: 'single', turnId: newest.id };
   }
-  return {
-    kind: 'ambiguous',
-    candidates: rows.map((r) => ({
-      id: r.id,
-      updatedAt: r.updatedAt,
-      summary: describeCandidate(r.reason, r.updatedAt, r.inputText),
-      inputText: r.inputText,
-    })),
-  };
+  return { kind: 'ambiguous', candidateIds: rows.map((row) => row.id) };
 }
 
 /**
@@ -219,14 +213,12 @@ export function resolveContinuation(input: {
  * cannot shift the numbering.
  */
 export function resolveFollowup(
-  turns: Pick<TurnStore, 'latestContinuationQuestion'>,
-  sessionId: string,
-  text: string,
-  nowMs: number,
+  input: {
+    turns: Pick<TurnStore, 'latestContinuationQuestion' | 'ownsContinuationChoice'>;
+  } & ContinuationInput,
 ): { turnId: string } | null {
-  const since = new Date(nowMs - PENDING_TTL_MS).toISOString();
-  const pending = turns.latestContinuationQuestion(sessionId, since);
-  if (pending === null) return null;
+  const { turns, sessionId, principal, tenant, text, nowMs, hasAttachment } = input;
+  if (hasAttachment) return null;
   const line = normalizeText(text);
   const positionals: Record<string, number> = {
     'il primo': 0,
@@ -246,15 +238,15 @@ export function resolveFollowup(
     '3': 2,
   };
   const at = positionals[line];
-  if (at !== undefined) {
-    const hit = pending.candidates[at];
-    return hit === undefined ? null : { turnId: hit.id };
-  }
-  if (/^[0-9a-f]{6,32}$/.test(line)) {
-    const hit = pending.candidates.find((c) => c.id.startsWith(line));
-    return hit === undefined ? null : { turnId: hit.id };
-  }
-  return null;
+  if (typeof at !== 'number' && !/^[0-9a-f]{6,32}$/.test(line)) return null;
+  const since = new Date(nowMs - PENDING_TTL_MS).toISOString();
+  const pending = turns.latestContinuationQuestion(sessionId, since, principal, tenant);
+  if (pending === null) return null;
+  const id =
+    typeof at === 'number' ? pending[at] : pending.find((candidate) => candidate?.startsWith(line));
+  return id !== undefined && turns.ownsContinuationChoice(id, sessionId, principal, tenant)
+    ? { turnId: id }
+    : null;
 }
 
 /** Split the durable transcript for a new lease: evidence continues, harness control stays archived. */
@@ -270,15 +262,15 @@ export function evidenceForContinuation(messages: readonly Message[]): Message[]
  * a fresh identity and `runWork` asks the question instead. Both layers
  * re-verify at execution time; this only routes the binding.
  */
-export function routeContinuationTarget(input: {
-  turns: Pick<TurnStore, 'continuableFor' | 'latestContinuationQuestion'>;
-  principal: Principal;
-  sessionId: string;
-  text: string;
-  hasAttachment: boolean;
-  nowMs: number;
-}): string | null {
-  const follow = resolveFollowup(input.turns, input.sessionId, input.text, input.nowMs);
+export function routeContinuationTarget(
+  input: {
+    turns: Pick<
+      TurnStore,
+      'continuableFor' | 'latestContinuationQuestion' | 'ownsContinuationChoice'
+    >;
+  } & ContinuationInput,
+): string | null {
+  const follow = resolveFollowup(input);
   if (follow !== null) return follow.turnId;
   const match = resolveContinuation(input);
   return match.kind === 'single' ? match.turnId : null;
@@ -301,8 +293,9 @@ export class ContinuationGone extends Error {
  * Ask which continuable work to continue, without calling the model.
  *
  * More than one eligible row is genuine ambiguity: guessing would continue
- * the wrong work. The deterministic question lists the candidates (short
- * id + summary) and records them, in order, on the question row itself so a
+ * the wrong work. The deterministic question lists the candidates by short
+ * id and adds a description only when the opening and current surface have
+ * the same verified private scope. It records the ordered ids so a
  * numeric answer can resolve them after a restart; the row it writes
  * is an ordinary answered turn, so delivery, settle and session history
  * behave exactly like any other exchange. The followup ("il primo", "2",
@@ -314,7 +307,7 @@ export async function askWhichContinuation(
     sessions: SessionStore;
     model: string;
     now?: () => Date;
-  },
+  } & Pick<LoopDeps, 'workMessageOwner'>,
   opts: {
     /**
      * The identity the ingress already committed for this event. The question
@@ -327,35 +320,60 @@ export async function askWhichContinuation(
     principal: Principal;
     tenant: string;
     surface: string;
-    sessionId: string;
     session: SessionRef;
     text: string;
     replyTo?: Record<string, unknown>;
-    candidates: ContinuationCandidate[];
+    candidateIds: readonly string[];
   },
 ): Promise<TurnResult> {
   const now = deps.now ?? (() => new Date());
   const at = now();
-  const lines = opts.candidates.map(
-    (c, i) => `${i + 1}. turno ${c.id.slice(0, 12)} — ${c.summary}`,
+  const sessionId = opts.session.id;
+  const since = new Date(at.getTime() - CONTINUATION_TTL_MS).toISOString();
+  const eligible = new Set(
+    deps.turns.continuableFor(sessionId, opts.principal, since, opts.tenant).map((row) => row.id),
   );
-  const text =
-    `Ho trovato ${opts.candidates.length} lavori continuabili in questa conversazione — dimmi quale continuo:\n` +
-    lines.join('\n') +
-    `\nRispondi con il numero o con l'inizio dell'id. Oppure scrivi altro per cambiare argomento.`;
+  const candidateIds = opts.candidateIds.filter((candidate) => eligible.has(candidate));
   const id = opts.workId;
   const taint = tierOf(opts.principal);
+  const admission = privateHistoryAdmission(deps, opts);
+  const choices = candidateIds.map((candidate, i) => ({
+    id: candidate,
+    label: `${i + 1}. turno ${candidate.slice(0, 12)}`,
+  }));
+  const durableText = renderContinuationQuestion(choices.map(({ label }) => label));
+  const text =
+    typeof admission === 'string'
+      ? renderContinuationQuestion(
+          choices.map(({ id, label }) => {
+            const source = deps.turns.get(id);
+            if (
+              source?.status !== 'continuable' ||
+              source.projectSelection !== undefined ||
+              !Array.isArray(source.providerLease.checkpoint) ||
+              openingPrivateHistoryAdmission(providerMessages(source)) !== admission
+            )
+              return label;
+            return `${label} — ${describeCandidate(source.continuableReason, source.updatedAt, source.inputText)}`;
+          }),
+        )
+      : durableText;
+  const opening: Message = {
+    role: 'user',
+    content: [{ type: 'text', text: opts.text }],
+    ...(admission === undefined ? {} : { privateHistoryAdmission: admission }),
+  };
   const record = deps.turns.create(
     {
       id,
       principal: opts.principal,
       tenant: opts.tenant,
       surface: opts.surface,
-      sessionId: opts.sessionId,
+      sessionId,
       inputText: opts.text,
       providerLease: {
         model: deps.model,
-        checkpoint: [{ role: 'user', content: [{ type: 'text', text: opts.text }] }],
+        checkpoint: [opening],
       },
       taint,
       counters: {
@@ -381,7 +399,7 @@ export async function askWhichContinuation(
   // Freeze the ordered candidates on the question row itself, in the same home
   // the answer will be read from. Durable so the numeric answer resolves after
   // a restart; a newer question shadows this one by `created_at`.
-  deps.turns.setContinuationCandidates(record.id, opts.candidates);
+  deps.turns.setContinuationCandidates(record.id, candidateIds);
   try {
     deps.sessions.append(opts.session, {
       role: 'user',
@@ -390,10 +408,11 @@ export async function askWhichContinuation(
       createdAt: at.toISOString(),
       traceId: id,
       tier: taint,
+      ...(admission === undefined ? {} : { privateHistoryScope: admission }),
     });
     deps.sessions.append(opts.session, {
       role: 'assistant',
-      content: text,
+      content: durableText,
       surface: opts.surface,
       createdAt: at.toISOString(),
       traceId: id,
@@ -407,10 +426,7 @@ export async function askWhichContinuation(
     id,
     {
       outcome: 'answered',
-      messages: [
-        { role: 'user', content: [{ type: 'text', text: opts.text }] },
-        { role: 'assistant', content: [{ type: 'text', text }] },
-      ],
+      messages: [opening, { role: 'assistant', content: [{ type: 'text', text: durableText }] }],
       taint,
       counters: record.counters,
     },
