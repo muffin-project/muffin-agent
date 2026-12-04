@@ -7,10 +7,13 @@ import {
 } from '../../core/mcp/registry.js';
 import { fence, stripSentinels } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
+import { redactText } from '../../core/tracing/redact.js';
 import type { RegisteredTool } from '../loop.js';
 
 const MAX_OUTPUT_CHARS = 8000;
+const MAX_INSPECTION_CHARS = 16_000;
 const TRUNCATION = '\n[MCP output truncated]';
+const OMISSION = '[MCP output omitted: processing limit exceeded]';
 
 function clipOutput(text: string): string {
   if (text.length <= MAX_OUTPUT_CHARS) return text;
@@ -19,24 +22,29 @@ function clipOutput(text: string): string {
   return (tail >= 0xd800 && tail <= 0xdbff ? prefix.slice(0, -1) : prefix) + TRUNCATION;
 }
 
-function projectResult(result: McpToolResult): string {
+function collectProjectionText(result: McpToolResult): string | undefined {
   let body = '';
-  for (const [index, part] of result.content.entries()) {
-    if (index > 0) body += '\n';
+  for (const part of result.content) {
     // Only the SDK-validated discriminator may describe a rich block in the prompt.
     const line = part.type === 'text' ? part.text : `[${part.type} content]`;
-    body += line.slice(0, MAX_OUTPUT_CHARS - body.length + 1);
-    if (body.length > MAX_OUTPUT_CHARS) return body;
+    if (line.length === 0) continue;
+    const separator = body.length === 0 ? '' : '\n';
+    if (body.length + separator.length + line.length > MAX_INSPECTION_CHARS) return undefined;
+    body += separator + line;
   }
   if (result.structuredContent !== undefined) {
-    body += result.content.length === 0 ? '[structured content]' : '\n[structured content]';
+    body += body.length === 0 ? '[structured content]' : '\n[structured content]';
   }
   return body;
 }
 
-function fenceOutput(text: string, source: string): string {
-  // Bound the input to sentinel stripping, then cap its output since a replacement can grow.
-  const body = clipOutput(stripSentinels(clipOutput(text), 'mcp'));
+function fenceOutput(text: string | undefined, source: string): string {
+  // Redact complete text. Clipping first can change what the shared redactor recognizes.
+  // Omit text above the inspection limit so the redactor never sees an incomplete prefix.
+  const body =
+    text === undefined || text.length > MAX_INSPECTION_CHARS
+      ? OMISSION
+      : clipOutput(stripSentinels(redactText(text), 'mcp'));
   return fence('mcp', body, source).block;
 }
 
@@ -206,7 +214,10 @@ export async function buildMcpTools(
           try {
             const result = await connection.call(def.name, (args ?? {}) as Record<string, unknown>);
             return {
-              content: fenceOutput(projectResult(result), `risultato di ${server}.${def.name}`),
+              content: fenceOutput(
+                collectProjectionText(result),
+                `risultato di ${server}.${def.name}`,
+              ),
               tier: 3,
               ...(result.isError ? { isError: true } : {}),
             };

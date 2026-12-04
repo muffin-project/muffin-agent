@@ -404,6 +404,62 @@ describe('against a real stdio server', () => {
     }
   }, 20_000);
 
+  it.each(['success', 'tool error', 'connection error'])(
+    'redacts and bounds %s text',
+    async (mode) => {
+      const tool = { name: 'echo', description: 'Fixture output', inputSchema: { type: 'object' } };
+      const registry = {
+        schemaVersion: 1 as const,
+        servers: { fixture: { ...fixtureEntry(), tools: pinTools([tool]) } },
+      };
+      const sample = [
+        `${'a'.repeat(7940)}\n"secret":`,
+        `"fixture-only-marker-${'b'.repeat(80)}"\n${'c'.repeat(200)}`,
+      ];
+      const fullText = 'local sample '.padEnd(8000, 'x');
+      const text = (value: string) => ({ type: 'text' as const, text: value });
+      const attachment = await buildMcpTools(registry, {
+        connectFn: async () => ({
+          tools: [tool],
+          call: async (_name, args) => {
+            const blocks = args.test === 'omitted' ? ['m'.repeat(8000), 'm'.repeat(8000)] : sample;
+            if (mode === 'connection error') throw new Error(blocks.join('\n'));
+            return {
+              content:
+                args.test === 'empty blocks'
+                  ? [text(''), text(fullText), text('')]
+                  : blocks.map(text),
+              isError: mode === 'tool error',
+            };
+          },
+          close: async () => {},
+        }),
+      });
+      try {
+        const handler = attachment.tools[0]?.handler;
+        expect(handler).toBeDefined();
+        if (handler === undefined) throw new Error('Fixture tool unavailable');
+        const body = (fenced: string) => fenced.split('\n').slice(1, -1).join('\n');
+        const output = await handler({}, toolContext());
+        expect(output.tier).toBe(3);
+        expect(output.isError).toBe(mode === 'success' ? undefined : true);
+        expect(body(output.content)).toContain('«redacted:');
+        expect(body(output.content)).not.toContain('fixture-only-marker');
+        expect(body(output.content)).toContain('[MCP output truncated]');
+        expect(body(output.content).length).toBeLessThanOrEqual(8000);
+
+        const omitted = await handler({ test: 'omitted' }, toolContext());
+        expect(body(omitted.content)).toBe('[MCP output omitted: processing limit exceeded]');
+        if (mode !== 'connection error') {
+          const complete = await handler({ test: 'empty blocks' }, toolContext());
+          expect(body(complete.content) === fullText).toBe(true);
+        }
+      } finally {
+        await attachment.close();
+      }
+    },
+  );
+
   /**
    * Judge round-1 on PR #28: `connection.call` → `client.callTool` lets a
    * JSON-RPC-level error through UNCAUGHT, and its `message` is the third
