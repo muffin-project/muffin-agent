@@ -137,6 +137,11 @@ Il calcolo dei segnali per le routine private e le fixture di salienza di
 #1060 sono su `dev`. Restano la baseline complessiva di C1 (#1089) e la
 calibrazione per famiglia di C2 (#1157). La routine al risveglio segue il
 supporto ai trigger a evento ([#1183](https://github.com/muffin-project/muffin-agent/issues/1183)).
+Il seguito D4 [#1160](https://github.com/muffin-project/muffin-agent/issues/1160)
+usa la data di creazione e le parole verificate del turno di origine per le
+routine private. La fixture L1 `evals/salience/routine-creation.test.ts` controlla
+il contesto ricevuto dal modello, la separazione tra destinatari e il ripiego
+per le righe senza testo verificabile.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 
@@ -154,6 +159,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F0 | ADR «Muffin vive nel computer» con threat model | — | su dev | #1064 |
 | F1 | Progetti e grant, diagnosi delle concessioni indisponibili (#1188) | F0 | su dev | #1065 |
 | F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
+| F2 follow-up | [Costo dei checkpoint su workspace sintetici](../evidence/checkpoint-cost-1122.md) | F2 | misurato su Cloud, L3 aperto | [#1122](https://github.com/muffin-project/muffin-agent/issues/1122) |
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
@@ -165,6 +171,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
+| F2, seguito | [Copertura dei repository Git annidati](../architecture/MUFFIN-HOME.md#h-effect-recovery--undo). La verifica con fixture sintetica controlla il gitlink, l'omissione e il ripristino dei soli percorsi dichiarati. L3 resta da verificare | F2 | aperto | #1121 |
 
 Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → F9 → F8 → F4
 → F10 → F11 → F12 → F13. F2, F5, F6 e F9 sono indipendenti fra loro dopo F1 e
@@ -223,6 +230,8 @@ Le scelte di deployment, integrazione e autorizzazione della voce sono in
    conserva l'esito durante il riavvio del gateway. I gruppi e gli altri
    utenti restano fuori da questa autorità. Il deployment Docker segue il
    contratto di [#765](https://github.com/muffin-project/muffin-agent/issues/765).
+   Dopo S1, il [fixture S2 di identità e ripristino](../evidence/docker-s2-image-activation-2026-12-04.md)
+   è ripetibile offline. Attivazione e rollback su Docker restano `NOT_RUN`.
 2. [#602](https://github.com/muffin-project/muffin-agent/issues/602) usa il
    percorso degli eventi di [#605](https://github.com/muffin-project/muffin-agent/issues/605).
    Dopo il primo avvio verificato della nuova versione, Muffin invia un breve
