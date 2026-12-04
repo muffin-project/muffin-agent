@@ -33,7 +33,7 @@ evidence. -->
 
 ## Issue and plan
 
-<!-- `Closes #N` or `Refs #N`. Closing keywords only fire on the default branch, so after merging into `dev` close the issue by hand. If this lands a slice, update its row in docs/development/PLAN.md in this PR. -->
+<!-- Use `Closes #N` or `Refs #N` according to docs/development/MAINTAINING.md#issues-and-prs. If this lands a slice, update its row in docs/development/PLAN.md in this PR. -->
 
 ## Decisions made here
 
