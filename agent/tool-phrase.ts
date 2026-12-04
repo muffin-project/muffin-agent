@@ -53,6 +53,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   vault_save: 'salvo nel vault della stanza',
   document_read: 'leggo un documento',
   http_get: 'apro una pagina',
+  github_read: 'leggo su GitHub',
   web_search: 'cerco sul web',
   shell_run: 'guardo con un comando',
   shell_run_write: 'eseguo un comando',

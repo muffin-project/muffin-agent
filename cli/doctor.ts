@@ -54,6 +54,7 @@ import {
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
+import { githubReadStatus } from '../core/github/read.js';
 import {
   futureLockCheckName,
   futureLockClaims,
@@ -353,6 +354,9 @@ export async function runDoctor(
     return report(checks);
   }
   ok('home', p.home);
+  const github = githubReadStatus(home);
+  if (github.blocked) warn('GitHub read', github.detail, 'run muffin github --help');
+  else ok('GitHub read', github.detail);
 
   let config: Config;
   const configNotes: string[] = [];

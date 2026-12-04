@@ -171,6 +171,10 @@ Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → 
 possono andare in parallelo. Le dipendenze oltre F1 sono l'ordine consigliato,
 non vincoli verificati: chi prende una slice le riconferma sul codice.
 
+La lettura GitHub di #665 ha un grant di repository e una credenziale dedicati.
+La pubblicazione resta nella slice F10. La prova di autorizzazione reale resta
+aperta dopo l'accettazione con fixture.
+
 ## Workstream U — Stato dell'attività (ADR-0118)
 
 Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da

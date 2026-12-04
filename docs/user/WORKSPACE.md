@@ -49,3 +49,41 @@ Writing and editing files are reversible and do not prompt. Running a command
 with `shell_run` is high-risk and irreversible, so every command asks for
 approval (ADR-0091). `muffin run` has no terminal to ask in and exits with code
 3; use the REPL or Telegram to approve. This is deliberate, not a bug.
+
+## GitHub reads
+
+A GitHub repository grant is separate from local project access and the
+account used for Git operations. In GitHub, select and verify a dedicated
+fine-grained credential for the one repository you will grant to Muffin. Give
+it read-only repository permissions for Issues, Pull requests and Commit
+statuses. For private check runs, GitHub documents a fine-grained GitHub App
+token with Checks read access. Use an installation token restricted to the
+same repository if you need those checks. GitHub may also allow credentials
+to read public resources. [GitHub token settings](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token) · [Check run permissions](https://docs.github.com/en/rest/checks/runs?apiVersion=2022-11-28#list-check-runs-for-a-git-reference)
+
+Allow `api.github.com` in the Home's existing `rot/egress.json` policy.
+
+```sh
+muffin secret set github_read_token
+muffin github connect OWNER/REPO
+muffin github status --verify
+```
+
+Enter the credential at the masked prompt or supply it via stdin. Ask Muffin
+to read a numbered issue or the state and checks of a numbered pull request
+in that repository. The PR response includes its head commit, up to 20 recent
+check runs and commit statuses for that SHA, and a separate diagnostic for an
+unavailable check or status read. A head with zero status contexts has no
+combined status to report. These reads only establish evidence for that SHA.
+Overall PR CI, including workflows on the test-merge commit, is outside their
+scope. `muffin github status` and `muffin doctor` inspect local
+setup offline. `status --verify` checks repository metadata. The grant in
+Muffin limits which repository the connector can read. Verify the separate
+credential's repository selection and permissions in GitHub. GitHub checks
+each read permission at use. Its REST reads address the repository by owner
+and name. Muffin checks its saved repository ID before fetching and before
+showing the result.
+
+`muffin github disconnect` removes this Home's grant immediately. Revoke the
+credential separately in GitHub. Browser account linking and automatic
+credential renewal require a supported owner authorization flow.

@@ -49,6 +49,7 @@ import {
   cmdGatewayUnlock,
   GATEWAY_USAGE,
 } from './gateway.js';
+import { cmdGithub, GITHUB_USAGE } from './github.js';
 import {
   defaultModels,
   type InitStep,
@@ -238,6 +239,7 @@ Per un riassunto di poche righe: muffin status`,
   memory: MEMORY_USAGE,
   vault: VAULT_USAGE,
   mcp: MCP_USAGE,
+  github: GITHUB_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
   observe: OBSERVE_USAGE,
@@ -391,6 +393,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdSurface(rest);
     case 'mcp':
       return cmdMcp(rest);
+    case 'github':
+      return cmdGithub(paths().home, rest);
     case 'jobs':
       return cmdJobs(rest);
     case 'gateway':

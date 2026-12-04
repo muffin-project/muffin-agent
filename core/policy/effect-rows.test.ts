@@ -7,6 +7,7 @@ import { sendFileCapability } from '../../agent/tools/deliver.js';
 import { documentCapability } from '../../agent/tools/document.js';
 import { effectsCapability } from '../../agent/tools/effects.js';
 import { fsCapabilities } from '../../agent/tools/fs.js';
+import { githubReadCapability } from '../../agent/tools/github-read.js';
 import { httpCapability } from '../../agent/tools/http.js';
 import { inspectCapability } from '../../agent/tools/inspect.js';
 import { mcpCapabilityFor } from '../../agent/tools/mcp.js';
@@ -66,6 +67,7 @@ const ALL: readonly CapabilityDecl[] = [
   sendFileCapability,
   capabilityDiscoveryCapability,
   httpCapability,
+  githubReadCapability,
   searchCapability,
   memoryCapability,
   memoryForgetCapability,
@@ -80,7 +82,11 @@ const ALL: readonly CapabilityDecl[] = [
   waitCapability,
   scheduleCapability,
   vaultWriteCapability,
-  mcpCapabilityFor('esempio', { name: 'scrivi', description: 'd', inputSchema: { type: 'object' } }),
+  mcpCapabilityFor('esempio', {
+    name: 'scrivi',
+    description: 'd',
+    inputSchema: { type: 'object' },
+  }),
   // Il gemello read-only (ADR-0074 punto 5): stessa riga `external`, altro
   // `reversible` — l'oracolo sopra lo vuole `allow` sotto il soffitto, e così
   // la cella della riga resta provata in entrambe le direzioni.
@@ -318,6 +324,7 @@ describe('la matrice normativa è eseguibile', () => {
         'document.ts:documentCapability',
         'effects.ts:effectsCapability',
         'fs.ts:fsCapabilities',
+        'github-read.ts:githubReadCapability',
         'http.ts:httpCapability',
         'inspect.ts:inspectCapability',
         'mcp.ts:mcpCapabilityFor',
