@@ -1659,6 +1659,7 @@ export function buildRuntime(
       model: config.models.main,
       workMessageOwner: () =>
         telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram),
+      jobs,
       tools,
       decide,
       // The declarations, so the loop derives the policy resource from
