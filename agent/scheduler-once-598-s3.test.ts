@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { ApprovalStore } from '../core/approvals/store.js';
+import { APPROVAL_WINDOW_MS, ApprovalStore } from '../core/approvals/store.js';
 import { runStatus } from '../core/autonomy/run-status.js';
 import { createDecide } from '../core/policy/decide.js';
 import { POLICY_FLOOR } from '../core/policy/matrix.js';
@@ -15,7 +15,7 @@ import { SessionStore } from '../core/session/store.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import { TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
-import type { LoopDeps, RegisteredTool } from './loop.js';
+import { type LoopDeps, type RegisteredTool, resumeTurn } from './loop.js';
 import { CONSERVATIVE } from './profiles/profile.js';
 import type { ChatResult, Provider } from './providers/types.js';
 import { makeJobRunner } from './scheduler-run.js';
@@ -73,7 +73,7 @@ const readDecl: CapabilityDecl = {
   hostOnly: false,
 };
 
-function world(script: ChatResult[], conChiusa = false) {
+function world(script: ChatResult[], conChiusa = false, boundApproval = false) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-598-s3-'));
   const db = new DatabaseCtor(':memory:');
   const turns = new TurnStore(db);
@@ -97,6 +97,7 @@ function world(script: ChatResult[], conChiusa = false) {
         return { content: 'fatto', tier: 0 as const };
       },
       throwTier: 0,
+      ...(boundApproval ? { approvalScope: () => 'synthetic scope' } : {}),
     },
   ];
   if (conChiusa) {
@@ -233,5 +234,69 @@ describe('#598 S3 · deterministic denials', () => {
     // Nessuna domanda registrata per un deny: il kernel non ha mai chiesto.
     const righe = w.db.prepare(`SELECT count(*) AS n FROM approvals`).get() as { n: number };
     expect(righe.n).toBe(0);
+  });
+});
+
+describe.each([false, true])('scheduled approval resume (bound=%s)', (bound) => {
+  it.each([
+    'delegation',
+    'unrecorded',
+    'owner',
+    'late',
+    'denied',
+    'hard-denied',
+    'stored-mode',
+  ] as const)('checks %s before running the synthetic handler', async (source) => {
+    const first = call('probe_act', 'first', { command: 'fixture-counter' });
+    const retry = call('probe_act', 'retry', { command: 'fixture-counter' });
+    const w = world(
+      bound ? [first, answer('observed')] : [first, retry, answer('observed')],
+      false,
+      bound,
+    );
+    try {
+      w.deps.approve = async () => 'asked';
+      const job = w.jobs.addOnce({ channel: 'cli', goal: 'check the fixture counter' });
+      const pending = await makeJobRunner(w.deps, w.fires, null, null, w.budget)(job, undefined);
+      expect(pending).toMatchObject({ stopped: 'suspended' });
+      if (!('turnId' in pending)) throw new Error('missing scheduled turn');
+      const id = must(pending.turnId);
+      const row = must(w.approvals.open(id));
+      expect(row.invocation !== null).toBe(bound);
+      const at = new Date(
+        Date.parse(row.askedAt) + (source === 'late' ? APPROVAL_WINDOW_MS + 1 : 0),
+      );
+      w.deps.now = () => new Date(at.getTime() + 1);
+      expect(
+        w.approvals.decide(
+          row.id,
+          source === 'denied' ? 'deny' : 'allow',
+          at,
+          source === 'delegation' || source === 'stored-mode' ? 'delegation' : 'owner',
+        ),
+      ).toBe('ok');
+      if (source === 'unrecorded') {
+        w.db.prepare('UPDATE approvals SET decided_by = NULL WHERE id = ?').run(row.id);
+      }
+      if (source === 'stored-mode') {
+        w.delega.metti(id, 'yolo', 'owner', at);
+      }
+      if (source === 'hard-denied') {
+        const decide = w.deps.decide;
+        w.deps.decide = (request) =>
+          request.capability === probeDecl.id
+            ? { effect: 'deny', code: 'principal_forbidden', detail: 'fixture policy denial' }
+            : decide(request);
+      }
+      expect(w.deps.turns.wake(id, at)).toBe(true);
+      const resumed = await resumeTurn(w.deps, id);
+      expect('why' in resumed, source).toBe(false);
+      expect(w.eseguiti.probe, source).toBe(source === 'owner' ? 1 : 0);
+      const prior = must(w.approvals.get(row.id));
+      expect(prior.decision).toBe(source === 'denied' ? 'deny' : 'allow');
+      expect(prior.consumedAt !== null, source).toBe(source === 'owner' || source === 'denied');
+    } finally {
+      w.db.close();
+    }
   });
 });

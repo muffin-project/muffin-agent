@@ -564,10 +564,12 @@ export async function runTool(
        * su questa risorsa. Senza, si richiederebbe la stessa cosa all'infinito
        * e il sì dell'owner non arriverebbe mai a valere.
        */
+      const scheduled = ctx.jobId !== undefined;
       const gia = deps.approvals?.take(
         {
           turnId: ctx.turnId,
           capability,
+          ...(scheduled ? { requireExplicitOwner: true } : {}),
           ...(request.resource === undefined ? {} : { resource: request.resource }),
         },
         (deps.now ?? (() => new Date()))(),
@@ -593,7 +595,7 @@ export async function runTool(
        * Senza registro non si consuma: una domanda senza traccia è la forma che
        * questa repo rifiuta dal giorno in cui esiste la coda.
        */
-      const delega = deps.delega?.modo(ctx.turnId) ?? 'manual';
+      const delega = scheduled ? 'manual' : (deps.delega?.modo(ctx.turnId) ?? 'manual');
       const adesso = (deps.now ?? (() => new Date()))();
       if (delega === 'yolo' && gia !== 'allow' && deps.approvals !== undefined) {
         const consumato = deps.approvals.ask(
