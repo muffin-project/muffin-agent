@@ -137,6 +137,11 @@ Il calcolo dei segnali per le routine private e le fixture di salienza di
 #1060 sono su `dev`. Restano la baseline complessiva di C1 (#1089) e la
 calibrazione per famiglia di C2 (#1157). La routine al risveglio segue il
 supporto ai trigger a evento ([#1183](https://github.com/muffin-project/muffin-agent/issues/1183)).
+Il seguito D4 [#1160](https://github.com/muffin-project/muffin-agent/issues/1160)
+usa la data di creazione e le parole verificate del turno di origine per le
+routine private. La fixture L1 `evals/salience/routine-creation.test.ts` controlla
+il contesto ricevuto dal modello, la separazione tra destinatari e il ripiego
+per le righe senza testo verificabile.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 

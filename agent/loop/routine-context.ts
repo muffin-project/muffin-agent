@@ -1,6 +1,10 @@
 import { recentSignificantEvents, renderRecentEvents } from '../../core/memory/recent-events.js';
+import { fence } from '../../core/memory/spotlight.js';
+import { redactText } from '../../core/tracing/redact.js';
+import type { TurnRecord } from '../../core/turns/store.js';
 import { tenantClass } from '../context/assemble.js';
 import type { ContentBlock } from '../providers/types.js';
+import { providerMessages } from './provider-checkpoint.js';
 import type { LoopDeps, TurnInput } from './types.js';
 
 /**
@@ -72,6 +76,103 @@ const isOwnerRoutine = (input: Pick<TurnInput, 'principal' | 'jobId'>): boolean 
   input.jobId !== undefined &&
   input.principal.kind === 'system' &&
   input.principal.source === 'scheduler';
+
+type RoutineCreation = { createdAt: string; excerpt: string | null };
+const MAX_CREATION_TEXT = 500;
+
+function positiveId(id: number | undefined): id is number {
+  return id !== undefined && Number.isSafeInteger(id) && id > 0;
+}
+
+function isPrivateOrigin(source: TurnRecord, owner: ReturnType<typeof readOwner>): boolean {
+  const { principal, replyTo, surface } = source;
+  if (source.tenant !== 'host' || principal.kind !== 'owner') return false;
+  if (surface === 'cli') return principal.connector === 'cli' && principal.externalId === 'local';
+  const userId = owner?.userId;
+  return (
+    surface === 'telegram' &&
+    principal.connector === 'telegram' &&
+    positiveId(userId) &&
+    principal.externalId === String(userId) &&
+    replyTo?.chatId === userId &&
+    replyTo.channel === `telegram:${userId}` &&
+    replyTo.threadId === undefined
+  );
+}
+
+function creationExcerpt(
+  deps: LoopDeps,
+  turnId: string | null,
+  createdAt: string,
+  owner: ReturnType<typeof readOwner>,
+): string | null {
+  if (turnId === null) return null;
+  try {
+    const source = deps.turns.get(turnId);
+    if (source === null || !isPrivateOrigin(source, owner) || source.createdAt > createdAt)
+      return null;
+    const ingress = providerMessages(source).find(
+      (message) =>
+        message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
+    );
+    if (ingress?.origin !== 'owner' || ingress.hasVerifiedInputText !== true) return null;
+    if (typeof ingress.authoredText !== 'string') return null;
+    const text = redactText(ingress.authoredText).trim();
+    if (text.length <= MAX_CREATION_TEXT) return text || null;
+    return `${text.slice(0, MAX_CREATION_TEXT - 1).replace(/[\uD800-\uDBFF]$/u, '')}…`;
+  } catch {
+    return null;
+  }
+}
+
+function routineCreation(
+  deps: LoopDeps,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+): RoutineCreation | null {
+  if (!isOwnerRoutine(input) || input.tenant !== 'host' || input.jobId === undefined) return null;
+  try {
+    const job = deps.jobs?.get(input.jobId);
+    if (
+      job?.kind !== 'goal' ||
+      job.once ||
+      job.origin.tenant !== input.tenant ||
+      job.origin.principal !== 'owner' ||
+      job.channel !== input.surface ||
+      job.channel !== input.replyTo?.channel
+    )
+      return null;
+    const owner = readOwner(deps);
+    if (job.channel !== 'cli' && !positiveId(owner?.chatId ?? owner?.userId)) return null;
+    if (routineDestination(job.channel, owner) !== 'owner') return null;
+
+    const createdAt = job.createdAt.toISOString();
+    return { createdAt, excerpt: creationExcerpt(deps, job.origin.turnId, createdAt, owner) };
+  } catch {
+    // Context is optional. An unavailable job row must never stop the fire.
+    return null;
+  }
+}
+
+/** Historical context for D4. The job still owns the task, authority and delivery. */
+export function routineCreationBlock(
+  deps: LoopDeps,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+): ContentBlock | null {
+  const creation = routineCreation(deps, input);
+  if (creation === null) return null;
+  const date = `Routine created: ${creation.createdAt}`;
+  const body =
+    creation.excerpt === null
+      ? date
+      : `${date}\nVerified opening text of the creation turn:\n${creation.excerpt}`;
+  const note =
+    creation.excerpt === null
+      ? 'Historical context. Use the scheduled task as written.'
+      : 'Use this historical evidence to interpret the scheduled task, within its existing permissions and delivery policy. ' +
+        'Deliver explicit reminders even when recent events affect the tone. An optional ritual may adapt or stay silent. ' +
+        'If the intent is unclear, carry out the scheduled task.';
+  return { type: 'text', text: fence('ROUTINE-CREATION', body, note).block };
+}
 
 /**
  * Il recall automatico può portare la memoria dell'owner in questo turno? No se
