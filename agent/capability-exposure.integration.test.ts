@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
@@ -16,6 +16,7 @@ import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import type { Span } from '../core/tracing/types.js';
 import { TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
+import { annulla } from '../core/undo/annulla.js';
 import { CAPABILITY_DISCOVERY_GUIDANCE } from './capability-exposure.js';
 import { type LoopDeps, type RegisteredTool, resumeTurn, runTurn } from './loop.js';
 import { CONSERVATIVE } from './profiles/profile.js';
@@ -123,6 +124,102 @@ class SchemaDriven implements Provider {
 }
 
 describe('#469 production-path capability discovery', () => {
+  it('offers the checkpointed single-file editor on a tainted conversational turn', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-edit-capability-'));
+    const workspace = mkdtempSync(join(tmpdir(), 'muffin-edit-capability-ws-'));
+    const file = join(workspace, 'nota.txt');
+    writeFileSync(file, 'refsoo\n');
+    runInit({ home, apiKey: 'sk-never-called' });
+    const runtime = buildRuntime(home, workspace);
+    try {
+      const session = runtime.deps.sessions.open('local-edit');
+      runtime.deps.sessions.append(session, {
+        role: 'assistant',
+        content: 'Qui c’è un estratto web sintetico.',
+        surface: 'cli',
+        createdAt: new Date().toISOString(),
+        tier: 3,
+      });
+      const edit = toolCall('edit', 'fs_edit', {
+        path: 'nota.txt',
+        oldText: 'refsoo',
+        newText: 'refuso',
+      });
+      let firstCall: ChatCall | undefined;
+      const provider: Provider = {
+        kind: 'openai-compat',
+        async chat(request) {
+          if (firstCall !== undefined) return answer('Ho corretto il refuso.');
+          firstCall = request;
+          return request.tools?.some(({ name }) => name === 'fs_edit')
+            ? edit
+            : answer('Non vedo lo strumento adatto alla modifica.');
+        },
+      };
+      const approve = vi.fn(async () => 'deny' as const);
+      const result = await runTurn(
+        { ...runtime.deps, provider, approve, prepareTurn: undefined, memory: undefined },
+        {
+          principal: owner,
+          tenant: 'host',
+          surface: 'cli',
+          session,
+          text: 'Correggi quel refuso.',
+        },
+      );
+
+      expect(firstCall?.tools?.map(({ name }) => name)).toEqual(
+        expect.arrayContaining(['capability_search', 'fs_edit']),
+      );
+      expect(result).toMatchObject({ stopped: 'answered', taint: 3 });
+      expect(approve).not.toHaveBeenCalled();
+      expect(readFileSync(file, 'utf8')).toBe('refuso\n');
+      expect((await annulla(home, { turnId: result.turnId, yes: true })).code).toBe(0);
+      expect(readFileSync(file, 'utf8')).toBe('refsoo\n');
+    } finally {
+      runtime.close();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { source: 'external input', inputOrigin: 'external', authoredText: 'Correggi quel refuso.' },
+    { source: 'a bare forward', inputOrigin: 'owner', authoredText: '' },
+  ] as const)(
+    'leaves the fixed menu unchanged for $source',
+    async ({ inputOrigin, authoredText }) => {
+      const home = mkdtempSync(join(tmpdir(), 'muffin-edit-capability-'));
+      const workspace = mkdtempSync(join(tmpdir(), 'muffin-edit-capability-ws-'));
+      runInit({ home, apiKey: 'sk-never-called' });
+      const runtime = buildRuntime(home, workspace);
+      const provider = new Scripted([answer('Va bene.')]);
+      try {
+        await runTurn(
+          { ...runtime.deps, provider, prepareTurn: undefined, memory: undefined },
+          {
+            principal: owner,
+            tenant: 'host',
+            surface: 'cli',
+            session: runtime.deps.sessions.open('observed-text'),
+            text: 'Correggi quel refuso.',
+            contentTaint: 3,
+            inputOrigin,
+            authoredText,
+          },
+        );
+
+        const offered = provider.seen[0]?.tools?.map(({ name }) => name);
+        expect(offered).toContain('capability_search');
+        expect(offered).not.toContain('fs_edit');
+      } finally {
+        runtime.close();
+        rmSync(home, { recursive: true, force: true });
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+  );
+
   it('discovers a hidden effect after a visible tool covers only part of the requested task', async () => {
     const home = mkdtempSync(join(tmpdir(), 'muffin-capability-discovery-'));
     const db = new DatabaseCtor(':memory:');
