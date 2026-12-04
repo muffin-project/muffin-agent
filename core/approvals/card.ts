@@ -38,6 +38,23 @@ export type ApprovalCard = {
 
 const DENY_LABEL = 'Rifiuta' as const;
 
+const NONPRINTING = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u030a\u0333\u033f]/gu;
+
+function visibleCodeUnit(character: string): string {
+  return character
+    .split('')
+    .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
+    .join('');
+}
+
+/** Present unusual characters reversibly. Normal multiline approvals stay readable. */
+export function visibleApprovalText(text: string): string {
+  const unusual = Array.from(text.matchAll(NONPRINTING)).some(([character]) => character !== '\n');
+  return unusual
+    ? `Testo con caratteri speciali (JSON): ${JSON.stringify(text).replace(NONPRINTING, visibleCodeUnit)}`
+    : text;
+}
+
 export function actionKindOf(capability: string): ApprovalActionKind {
   if (capability === 'sys.http') return 'read';
   if (
@@ -104,20 +121,24 @@ function isIrreversible(prompt: string, kind: ApprovalActionKind): boolean {
 export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
   const kind = actionKindOf(input.capability);
   const object =
-    input.resource !== undefined && input.resource.trim() !== '' ? input.resource : null;
+    input.resource !== undefined && input.resource.trim() !== ''
+      ? visibleApprovalText(input.resource)
+      : null;
   const description =
     input.description !== undefined && input.description.trim() !== ''
-      ? input.description.trim()
+      ? visibleApprovalText(input.description.trim())
       : null;
 
   let what: string;
   if (kind === 'read') {
-    const url = urlFrom(input.resource);
+    const rawUrl = urlFrom(input.resource);
+    const url = rawUrl === undefined ? undefined : visibleApprovalText(rawUrl);
     what = url === undefined ? 'Vuoi che legga questo indirizzo?' : `Vuoi che legga ${url}?`;
   } else if (kind === 'command') {
     what = 'Vuoi che esegua questo comando?';
   } else if (kind === 'send') {
-    const to = recipientFrom(input.resource);
+    const rawRecipient = recipientFrom(input.resource);
+    const to = rawRecipient === undefined ? undefined : visibleApprovalText(rawRecipient);
     what =
       to === undefined
         ? 'Vuoi che invii questo messaggio?'
@@ -146,7 +167,12 @@ export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
     what,
     why,
     description,
-    details: input.details ?? null,
+    // The runtime quotes path values as JSON already. Keep its line layout
+    // and make any remaining nonprinting code units inside those values visible.
+    details:
+      input.details?.replace(NONPRINTING, (character) =>
+        character === '\n' ? character : visibleCodeUnit(character),
+      ) ?? null,
     object,
     allowLabel: allowLabelFor(input.capability),
     denyLabel: DENY_LABEL,

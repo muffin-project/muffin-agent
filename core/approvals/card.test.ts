@@ -80,6 +80,21 @@ describe('formatApprovalCard', () => {
     expect(plain).toContain(`Vuoi che legga ${url}?`);
   });
 
+  it('keeps control and format characters visible and recoverable in an approval', () => {
+    const resource = `command: fixture \\r${String.fromCharCode(13, 0x202e)}  fine`;
+    const card = formatApprovalCard({
+      ...shellAsk,
+      resource,
+      details: `Cartella: "/fixture${String.fromCharCode(0x202e)}"\nTempo massimo: 120 s`,
+    });
+    const prefix = 'Testo con caratteri speciali (JSON): ';
+    expect(card.object?.startsWith(prefix)).toBe(true);
+    expect(JSON.parse(card.object!.slice(prefix.length))).toBe(resource);
+    expect(card.object).not.toContain(String.fromCharCode(13));
+    expect(card.object).not.toContain(String.fromCharCode(0x202e));
+    expect(card.details).toBe('Cartella: "/fixture\\u202e"\nTempo massimo: 120 s');
+  });
+
   it('labels a send, and falls back to a generic allow for other capabilities', () => {
     expect(allowLabelFor('outward.send')).toBe("Consenti l'invio");
     expect(allowLabelFor('fs.write')).toBe('Consenti');

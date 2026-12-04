@@ -20,7 +20,14 @@ import { LANE_JOBS, LANE_TURNS, ModelLane } from '../core/turns/model-lane.js';
 import { startFakeProvider } from '../evals/acceptance/provider.js';
 import { capability, withReason } from '../test-support/requires.js';
 import { runInit } from './init.js';
-import { closingLine, formatProgressLine, makeReplCliWrite, runRepl, statusFor } from './repl.js';
+import {
+  closingLine,
+  formatProgressLine,
+  makeReplCliWrite,
+  runRepl,
+  statusFor,
+  terminalApprovalPrompt,
+} from './repl.js';
 import { applica } from './schermo.js';
 
 /**
@@ -643,6 +650,8 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
           `Comando eseguito da: ${JSON.stringify(cwd)}`,
           'Tempo massimo: 120 s',
           'node_modules',
+          '5 MiB',
+          '100000 file o 1 GiB',
           command,
         ]) {
           expect(terminalWrites.slice(0, question)).toContain(line);
@@ -657,6 +666,23 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
       }
     },
   );
+
+  it('presents an escaped, recoverable approval before the terminal question', () => {
+    const sep = String.fromCharCode(13, 0x202e);
+    const resource = `command: fixture \\r${sep} fine`;
+    const { lines, question } = terminalApprovalPrompt({
+      capability: 'sys.shell.write',
+      prompt: 'non si può annullare',
+      details: 'Cartella di lavoro: "/fixture"\nTempo massimo: 120 s',
+      resource,
+      taint: 0,
+    });
+    const prefix = '     Testo con caratteri speciali (JSON): ';
+    const objectLine = lines.find((line) => line.startsWith(prefix));
+    expect(JSON.parse(objectLine!.slice(prefix.length))).toBe(resource);
+    expect(lines.join('\n')).not.toContain(sep);
+    expect(question).toBe('Consenti il comando? [s/N] ');
+  });
 
   itWithShell(
     'rifiutata: il verdetto dice «rifiutato» nello stesso vocabolario, e il tool non gira mai',

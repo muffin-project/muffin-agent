@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { visibleApprovalText } from '../../core/approvals/card.js';
 import {
   APPROVAL_WINDOW_MS,
   type ApprovalInvocation,
@@ -258,10 +259,12 @@ export async function runTool(
   }
 
   let args = (call.args ?? {}) as Record<string, unknown>;
+  let displayArgs = args;
   if (tool.approvalScope !== undefined) {
     const subject = summarizeCallArgs(args) ?? '';
+    const description = descriptionOf(args) ?? '';
     const serialized = JSON.stringify(args);
-    if (redactText(subject) !== subject || redactText(serialized) !== serialized) {
+    if ([subject, description, serialized].some((text) => redactText(text) !== text)) {
       span.end({ status: 'error', error: 'approval_contains_secret' });
       return {
         type: 'tool_result',
@@ -270,6 +273,12 @@ export async function runTool(
         isError: true,
       };
     }
+    displayArgs = Object.fromEntries(
+      Object.entries(args).map(([key, value]) => [
+        key,
+        typeof value === 'string' ? visibleApprovalText(value) : value,
+      ]),
+    );
   }
   const isWorkMessage = call.name === WORK_MESSAGE_TOOL_NAME;
   const capability = tool.capability;
@@ -285,7 +294,7 @@ export async function runTool(
   // `span`'s clock back to its caller, so `ms` below is measured at the same
   // call site that reports the start it is measuring from, not guessed at.
   const toolCallStartedAt = Date.now();
-  const progressArgs = isWorkMessage ? {} : { args };
+  const progressArgs = isWorkMessage ? {} : { args: displayArgs };
   input.onProgress?.({
     type: 'tool_start',
     name: call.name,

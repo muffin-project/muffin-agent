@@ -5,8 +5,8 @@ import {
   renderApprovalCardPlain,
 } from '../../core/approvals/card.js';
 import { type InlineButton, type TelegramApi, type TelegramApiLike, TelegramError } from './api.js';
-import { present, presentationOfHtml } from './present.js';
-import { escapeHtml } from './render.js';
+import { present, type Presentation, presentationOfHtml } from './present.js';
+import { escapeHtml, TELEGRAM_MAX } from './render.js';
 
 /**
  * La domanda di approvazione su Telegram: un solo vocabolario per due strade.
@@ -71,6 +71,31 @@ export function askHtml(request: ApprovalRequest): string {
 /** La stessa domanda senza markup, per il rendering a blocchi del rich. */
 export function askPlain(request: ApprovalRequest): string {
   return renderApprovalCardPlain(request);
+}
+
+function approvalPresentation(request: ApprovalRequest): Presentation {
+  const html = askHtml(request);
+  if (html.length <= TELEGRAM_MAX) return presentationOfHtml(html);
+
+  // Ordinary Telegram pages trim whitespace between pieces. An approval can
+  // contain significant spaces. The visible brackets mark each fragment and
+  // keep even its edge whitespace inside the message text.
+  const open = '<pre><code>⟦';
+  const close = '⟧</code></pre>';
+  const budget = TELEGRAM_MAX - open.length - close.length;
+  const fallback: string[] = [];
+  let piece = '';
+  for (const character of askPlain(request)) {
+    const escaped = escapeHtml(character);
+    if (piece.length + escaped.length > budget) {
+      fallback.push(`${open}${piece}${close}`);
+      piece = '';
+    }
+    piece += escaped;
+  }
+  if (piece !== '') fallback.push(`${open}${piece}${close}`);
+  const { rich } = presentationOfHtml(html);
+  return { rich, fallback };
 }
 
 /** I due pulsanti della domanda, con l'id già scritto nel registro. */
@@ -145,7 +170,7 @@ export function approvatoreTelegram(
             return receipt;
           },
         },
-        presentationOfHtml(askHtml(request)),
+        approvalPresentation(request),
       );
       if (outcome === 'deferred') return 'unavailable';
     } catch (error) {

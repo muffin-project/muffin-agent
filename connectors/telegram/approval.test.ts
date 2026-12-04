@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ApprovalRequest, ApprovalWhere } from '../../agent/loop.js';
 import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram, askHtml, askKeyboard, askPlain } from './approval.js';
+import { escapeHtml, TELEGRAM_MAX } from './render.js';
 
 /**
  * Il vocabolario della domanda, e la strada di ripiego.
@@ -256,17 +257,25 @@ it('sends escaped runtime details and the whole object before the fallback butto
   const { api, calls } = recordingApi(true);
   const details =
     'Cartella di lavoro: /fixture/<workspace>&safe\nTempo massimo: 120 s\nIl checkpoint non copre node_modules.';
-  const resource = `command: printf '${'x'.repeat(6500)}' # END-FIXTURE-COMMAND`;
-  await expect(approvatoreTelegram(api)({ ...request, details, resource }, where)).resolves.toBe(
-    'asked',
-  );
+  const resource = `command: printf '${'contenuto <&>  '.repeat(460)}\n\n  END-FIXTURE-COMMAND'`;
+  const richRequest = { ...request, details, resource };
+  await expect(approvatoreTelegram(api)(richRequest, where)).resolves.toBe('asked');
   const pieces = calls.filter((call) => call.method === 'sendMessage');
   expect(pieces.length).toBeGreaterThan(1);
   const html = pieces.map((call) => call.text).join('');
   expect(html).toContain('/fixture/&lt;workspace&gt;&amp;safe');
   expect(html).toContain('Tempo massimo: 120 s');
   expect(html).toContain('Il checkpoint non copre node_modules.');
-  expect(html.split('x').length - 1).toBeGreaterThanOrEqual(6500);
   expect(html).toContain('END-FIXTURE-COMMAND');
+  const open = '<pre><code>⟦';
+  const close = '⟧</code></pre>';
+  for (const { text } of pieces) {
+    expect(text.length).toBeLessThanOrEqual(TELEGRAM_MAX);
+    expect(text.startsWith(open)).toBe(true);
+    expect(text.endsWith(close)).toBe(true);
+  }
+  expect(pieces.map(({ text }) => text.slice(open.length, -close.length)).join('')).toBe(
+    escapeHtml(askPlain(richRequest)),
+  );
   expect(pieces.filter((call) => call.keyboard !== undefined)).toEqual([pieces.at(-1)]);
 });
