@@ -1,8 +1,10 @@
-import type { CapabilityDecl } from '../../core/policy/types.js';
+import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import { formatEffects, localDay } from '../../core/turns/effects.js';
 import type { TurnStore } from '../../core/turns/store.js';
-import type { RegisteredTool } from '../loop.js';
+import type { RegisteredTool, ToolContext, ToolOutcome } from '../loop/types.js';
 import type { ToolSpec } from '../providers/types.js';
+import { artifactWorkspacePath, DISK_TIER, type FsScope, fenceDisk } from './fs.js';
+import { ARTIFACTS_UNAVAILABLE, privateTerminalWork } from './work-artifacts.js';
 
 /**
  * `sys_effects` — la porta **conversazionale** sul registro degli effetti
@@ -95,14 +97,57 @@ const effectsSpec: ToolSpec = {
     properties: {
       scope: {
         type: 'string',
-        enum: ['turn', 'today'],
+        enum: ['turn', 'today', 'artifacts'],
         description:
-          "'turn' = solo questo turno. 'today' = tutta la giornata locale. Default: 'today'.",
+          "'turn' = solo questo turno. 'today' = tutta la giornata locale (default). " +
+          "'artifacts' = list declared file output receipts in the same private terminal conversation.",
+      },
+      work_id: {
+        type: 'string',
+        maxLength: 128,
+        description:
+          'Exact Work ID for artifacts scope. Omit to list receipts for the current Work.',
       },
     },
     required: [],
   },
 };
+
+function listWorkArtifacts(
+  turns: Pick<TurnStore, 'get' | 'workArtifacts'>,
+  scope: FsScope | undefined,
+  ctx: ToolContext,
+  workId: unknown,
+): ToolOutcome {
+  const unavailable = { content: ARTIFACTS_UNAVAILABLE, tier: 0, isError: true } as const;
+  if (scope === undefined) return unavailable;
+  const current = privateTerminalWork(turns.get(ctx.turnId), ctx);
+  if (current === null) return unavailable;
+  if (
+    workId !== undefined &&
+    (typeof workId !== 'string' || workId.length === 0 || workId.length > 128)
+  )
+    return unavailable;
+  const source =
+    workId === undefined || workId === current.id
+      ? current
+      : privateTerminalWork(turns.get(workId), ctx);
+  if (source === null) return unavailable;
+
+  const lines = turns.workArtifacts(source.id).flatMap((receipt) => {
+    const target = artifactWorkspacePath(scope, receipt.path, false);
+    if (target?.workspace !== receipt.workspace || target.path !== receipt.path) return [];
+    return [`${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}`];
+  });
+  if (lines.length === 0) return { content: 'No visible Work artifact receipts.', tier: 0 };
+  return {
+    content: fenceDisk(
+      lines.join('\n'),
+      'Recent file receipts for this Work. Digests describe the bytes at write time',
+    ),
+    tier: Math.max(source.taint, DISK_TIER) as TrustTier,
+  };
+}
 
 /**
  * Il tool, sopra l'unico meccanismo che sa leggere il registro.
@@ -113,7 +158,7 @@ const effectsSpec: ToolSpec = {
  * sarebbero due risposte alla stessa domanda.
  */
 export function makeEffectsTool(
-  turns: Pick<TurnStore, 'effects'>,
+  turns: Pick<TurnStore, 'effects' | 'get' | 'workArtifacts'>,
   /**
    * Il fuso **dell'owner**, dal root of trust sigillato — mai quello del
    * processo.
@@ -133,6 +178,7 @@ export function makeEffectsTool(
    */
   timeZone = 'UTC',
   now: () => Date = () => new Date(),
+  artifactScope?: FsScope,
 ): RegisteredTool {
   return {
     capability: effectsCapability.id,
@@ -152,7 +198,8 @@ export function makeEffectsTool(
      */
     keepResult: true,
     handler: (args, ctx) => {
-      const a = (args ?? {}) as { scope?: unknown };
+      const a = (args ?? {}) as { scope?: unknown; work_id?: unknown };
+      if (a.scope === 'artifacts') return listWorkArtifacts(turns, artifactScope, ctx, a.work_id);
       const scope = a.scope === 'turn' ? 'turn' : 'today';
       const report =
         scope === 'turn'

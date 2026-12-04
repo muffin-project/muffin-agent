@@ -160,7 +160,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
 | F7 | Git host e worktree. I Work conversazionali rifiutano la scelta dei depositi Git bare riconoscibili. La CLI indica come scegliere un checkout già esistente. La creazione di un worktree per Work resta aperta | F1 | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
-| F9 | Artefatti | F1 | proposta | — |
+| F9 | Ricevute di output dichiarati nel workspace del Work privato da terminale. I digest descrivono la scrittura registrata. Restano aperti Work su progetto e consegna | F1 | candidato, L3 aperto | #1104, #674 |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |

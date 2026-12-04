@@ -889,7 +889,7 @@ export function buildRuntime(
    */
   const capabilityGaps: CapabilityGap[] = [];
   const tools: RegisteredTool[] = [
-    ...makeFsTools(scope),
+    ...makeFsTools(scope, { artifactTurns: turns }),
     {
       capability: memoryCapability.id,
       spec: memorySearchSpec,
@@ -1119,7 +1119,7 @@ export function buildRuntime(
   tools.push(
     makeWaitTool(turns),
     makeTodoTool(todos),
-    makeEffectsTool(turns, budgets.quietHours.timezone),
+    makeEffectsTool(turns, budgets.quietHours.timezone, undefined, scope),
     makeScheduleTool(scheduleToolDeps),
     makeScheduleTool(scheduleToolDeps, 'once'),
   );

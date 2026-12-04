@@ -22,6 +22,7 @@ import {
 } from './effects.js';
 import { TURN_STORE_SCHEMA } from './schema.js';
 import { decodeWaitFor, OWNER_REPLY_PREFIX } from './wait.js';
+import { readWorkArtifacts, type WorkArtifactReceipt } from './work-artifacts.js';
 
 /**
  * Durable turn lifecycle, authority snapshot, and tool-effect journal.
@@ -2288,6 +2289,10 @@ export class TurnStore {
    */
   effects(filter: EffectsFilter): EffectsReport {
     return readEffects(this.db, filter);
+  }
+
+  workArtifacts(turnId: string): WorkArtifactReceipt[] {
+    return readWorkArtifacts(this.db, turnId);
   }
 
   /**

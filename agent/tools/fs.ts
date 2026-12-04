@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -23,11 +24,15 @@ import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import type { ScopeRoot } from '../../core/projects/registry.js';
 import { isSensitivePath } from '../../core/projects/sensitive.js';
-import type { RegisteredTool } from '../loop.js';
+import { redactText } from '../../core/tracing/redact.js';
+import type { TurnStore } from '../../core/turns/store.js';
+import { encodeWorkArtifact } from '../../core/turns/work-artifacts.js';
+import type { RegisteredTool, ToolContext } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
 import { applyHunks, PatchError, type PatchOp, parsePatch, suppliedLines } from './fs-patch.js';
 import { findRipgrep, ripgrepSearch } from './fs-ripgrep.js';
+import { ARTIFACTS_UNAVAILABLE, privateTerminalWork } from './work-artifacts.js';
 
 /**
  * The three filesystem primitives of M1.
@@ -419,6 +424,11 @@ export const fsToolSpecs: ToolSpec[] = [
       properties: {
         path: { type: 'string', description: 'Path relative to the working directory' },
         content: { type: 'string' },
+        artifact: {
+          type: 'boolean',
+          description:
+            'Record this explicit Work output for the same private terminal conversation. Supported for files in the workspace outside granted projects.',
+        },
       },
       required: ['path', 'content'],
     },
@@ -1615,6 +1625,29 @@ export function resolveInScope(scope: FsScope, requested: string, forWrite: bool
   return target;
 }
 
+export function artifactWorkspacePath(scope: FsScope, requested: string, forWrite: boolean) {
+  try {
+    const root = realpathSync(scope.root);
+    const full = resolveInScope({ ...scope, root, roots: [] }, requested, forWrite);
+    const path = relative(root, full);
+    if (
+      path === '' ||
+      path.length > 1024 ||
+      full !== resolve(root, requested) ||
+      redactText(path) !== path ||
+      grantedRootOf(scope, full) !== undefined
+    )
+      return null;
+    const { dev, ino } = statSync(root, { bigint: true });
+    const workspace = createHash('sha256')
+      .update(JSON.stringify([root, dev.toString(), ino.toString()]))
+      .digest('hex');
+    return { full, path, workspace };
+  } catch {
+    return null;
+  }
+}
+
 export function fsRead(
   scope: FsScope,
   path: string,
@@ -2478,7 +2511,11 @@ const editArgs = z
     return { path: a.path, blocks: [{ oldText: a.oldText, newText: a.newText }] };
   });
 const patchArgs = z.object({ patch: z.string().min(1) });
-const writeArgs = z.object({ path: z.string().min(1), content: z.string() });
+const writeArgs = z.object({
+  path: z.string().min(1),
+  content: z.string(),
+  artifact: z.boolean().optional(),
+});
 /**
  * Tutto opzionale, e il rifiuto di «né l'uno né l'altro» sta dentro `fsSearch`
  * con la frase che dice cosa scegliere: uno zod che pretende un `anyOf`
@@ -2537,8 +2574,17 @@ export function makeFsTools(
     /** `null` forza il camminatore letterale (test); assente = cerca `rg` nel PATH. */ ripgrep?:
       | string
       | null;
+    artifactTurns?: Pick<TurnStore, 'get'>;
   } = {},
 ): RegisteredTool[] {
+  const resolveArtifactTarget = (path: string, ctx: ToolContext) => {
+    if (privateTerminalWork(opts.artifactTurns?.get(ctx.turnId) ?? null, ctx) !== null) {
+      const target = artifactWorkspacePath(scope, path, true);
+      if (target !== null && (ctx.effectPath === undefined || ctx.effectPath === target.full))
+        return target;
+    }
+    throw new PathDenied(ARTIFACTS_UNAVAILABLE);
+  };
   return [
     {
       capability: 'fs.read',
@@ -2653,9 +2699,26 @@ export function makeFsTools(
       // scrittura devono parlare dello stesso file, o l'undo ripristina
       // qualcos'altro. Lancia `PathDenied` sugli stessi casi su cui lancerebbe
       // la scrittura, e il loop legge il lancio come «non eseguire».
-      resolveEffectPath: (args) => resolveInScope(scope, writeArgs.parse(args).path, true),
+      resolveEffectPath: (args, ctx) => {
+        const a = writeArgs.parse(args);
+        return a.artifact === true
+          ? resolveArtifactTarget(a.path, ctx).full
+          : resolveInScope(scope, a.path, true);
+      },
       handler: (args, ctx) => {
         const a = writeArgs.parse(args);
+        if (a.artifact === true) {
+          const target = resolveArtifactTarget(a.path, ctx);
+          const receipt = encodeWorkArtifact({
+            workspace: target.workspace,
+            path: target.path,
+            sha256: createHash('sha256').update(a.content).digest('hex'),
+            bytes: Buffer.byteLength(a.content),
+          });
+          if (redactText(receipt) !== receipt) throw new PathDenied(ARTIFACTS_UNAVAILABLE);
+          fsWrite(scope, a.path, a.content, target.full);
+          return { content: receipt, tier: 0 };
+        }
         // `ctx.effectPath` c'è solo quando il ramo `draft` del loop ha appena
         // fotografato quel file: riusarlo è ciò che rende copia e scrittura lo
         // stesso file per costruzione invece che per coincidenza.
