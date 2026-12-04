@@ -223,6 +223,8 @@ Le scelte di deployment, integrazione e autorizzazione della voce sono in
    conserva l'esito durante il riavvio del gateway. I gruppi e gli altri
    utenti restano fuori da questa autorità. Il deployment Docker segue il
    contratto di [#765](https://github.com/muffin-project/muffin-agent/issues/765).
+   Dopo S1, il [fixture S2 di identità e ripristino](../evidence/docker-s2-image-activation-2026-12-04.md)
+   è ripetibile offline. Attivazione e rollback su Docker restano `NOT_RUN`.
 2. [#602](https://github.com/muffin-project/muffin-agent/issues/602) usa il
    percorso degli eventi di [#605](https://github.com/muffin-project/muffin-agent/issues/605).
    Dopo il primo avvio verificato della nuova versione, Muffin invia un breve
