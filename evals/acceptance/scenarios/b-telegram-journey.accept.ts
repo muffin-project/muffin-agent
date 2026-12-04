@@ -1,6 +1,7 @@
 import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
+import { parseHTML } from 'linkedom';
 import { describe, expect, it } from 'vitest';
 import { MemoryStore } from '../../../core/memory/store.js';
 import { type Install, install, until } from '../harness.js';
@@ -481,11 +482,10 @@ describe('acceptance · B14 · un allegato reale su Telegram', () => {
 });
 
 describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata', () => {
-  function decodeCardText(html: string): string {
-    return html.replace(/&(amp|lt|gt);/g, (_entity, name: string) => {
-      if (name === 'amp') return '&';
-      return name === 'lt' ? '<' : '>';
-    });
+  function readCardText(html: string): string {
+    // Read the captured Bot API markup as an inert DOM. Preformatted text
+    // retains its newlines and whitespace, including between fragments.
+    return parseHTML(`<html><body>${html}</body></html>`).document.body.textContent ?? '';
   }
 
   function checkShellCard(
@@ -577,7 +577,7 @@ describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata
           const html =
             (askCall.payload['rich_message'] as { html?: string } | undefined)?.html ??
             String(askCall.payload['text'] ?? '');
-          const visible = decodeCardText(html.replace(/<br\s*\/?>/g, '\n').replace(/<[^>]*>/g, ''));
+          const visible = readCardText(html);
           checkShellCard(visible, { command: 'echo ciao', workspace, cwd, seconds: 120 });
           expect(visible).toContain("questo turno c'è contenuto preso dal web o da un gruppo");
           // 03/09: the model's own account of the command, above it — and
@@ -887,7 +887,7 @@ describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata
           .map((piece) => {
             const html = String(piece.payload['text']);
             expect(html.endsWith(suffix)).toBe(true);
-            return decodeCardText(html.slice(prefix.length, -suffix.length));
+            return readCardText(html).slice(1, -1);
           })
           .join('');
         checkShellCard(reconstructed, { command, workspace, cwd, seconds: 20 });
