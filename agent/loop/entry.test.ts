@@ -21,6 +21,7 @@ import {
   type Message,
   type Provider,
   ProviderError,
+  ProviderStreamError,
 } from '../providers/types.js';
 import { recoveredText } from '../recovered-text.js';
 import { providerMessages } from './provider-checkpoint.js';
@@ -295,6 +296,174 @@ describe('unattested owner history admission', () => {
       w.db.prepare('SELECT continuation_candidates FROM turns WHERE id = ?').get(question.turnId),
     ).toEqual({ continuation_candidates: legacy });
   });
+
+  it.each(['cli', 'telegram'])(
+    'projects a saved description safely when %s resumes a Work',
+    async (surface) => {
+      const legacyExcerpt = 'the old amber bicycle itinerary';
+      const legacyControlExcerpt = 'a descriptive copy of the earlier itinerary';
+      const legacyQuestion =
+        'Ho trovato 2 lavori continuabili in questa conversazione — dimmi quale continuo:\n' +
+        `1. turno aaaaab012345 — turno provider_empty — «${legacyExcerpt}» (2026-09-05 08:30)\n` +
+        '2. turno bbbbbc012345 — turno interrotto (2026-09-05 08:20)\n' +
+        "Rispondi con il numero o con l'inizio dell'id. Oppure scrivi altro per cambiare argomento.";
+      const ordinaryHistory = 'we counted two bicycles yesterday';
+      const scopedHistory = 'the verified station address';
+      const ownRequest = 'finish the station notes';
+      const controlTail =
+        'Continua il lavoro di questo turno con le correzioni successive dell’owner, ' +
+        'usando gli effetti già registrati. Il piano e la storia della conversazione sono contesto, non un altro lavoro da avviare.';
+      const id = 'cccccd0123456789';
+      let checkpointAtCall: string | undefined;
+      const w = world([answer('new answer'), answer('same Work finished')], (call) => {
+        if (call === 2)
+          checkpointAtCall = (
+            w.db.prepare('SELECT messages FROM turns WHERE id = ?').get(id) as { messages: string }
+          ).messages;
+      });
+      let binding = 4242;
+      w.deps.workMessageOwner = () => ({ userId: binding, chatId: binding });
+      const model = w.deps.provider as Scripted;
+      const streamRequests: ChatCall[] = [];
+      if (surface === 'telegram') {
+        w.deps.provider = {
+          kind: model.kind,
+          chat: model.chat.bind(model),
+          async *chatStream(call) {
+            streamRequests.push(call);
+            yield { type: 'text_delta', text: 'counting' };
+            binding = 4343;
+            throw new ProviderStreamError('synthetic interrupted stream', true);
+          },
+        };
+      }
+      const session = w.sessions.open('owner');
+      const previousSurface = surface === 'cli' ? 'telegram' : 'cli';
+      for (const content of [ordinaryHistory, legacyQuestion]) {
+        w.sessions.append(session, {
+          role: 'assistant',
+          content,
+          surface: previousSurface,
+          createdAt: NOW().toISOString(),
+          tier: 0,
+        });
+      }
+      const transcript = readFileSync(session.file);
+      const surfaceInput = {
+        principal: surface === 'cli' ? owner : principal,
+        ...(surface === 'telegram' ? { replyTo } : {}),
+        surface,
+        session,
+        tenant: 'host',
+      };
+      await barrel.runTurn(w.deps, { ...surfaceInput, text: 'a new follow-up' });
+
+      barrel.enqueueTurn(w.deps, { ...surfaceInput, id, text: ownRequest });
+      const running = w.turns.claim(id, process.pid, NOW());
+      if (running === null) throw new Error('fixture Work was not claimed');
+      const saved: Message[] = [
+        {
+          role: 'assistant',
+          content: [{ type: 'text', text: `[${previousSurface}] ${ordinaryHistory}` }],
+        },
+        {
+          role: 'assistant',
+          privateHistoryScope: 'telegram:4242',
+          content: [{ type: 'text', text: `[${previousSurface}] ${legacyQuestion}` }],
+        },
+        {
+          role: 'assistant',
+          privateHistoryScope: 'telegram:4242',
+          content: [{ type: 'text', text: scopedHistory }],
+        },
+        ...providerMessages(running),
+        {
+          role: 'assistant',
+          content: [
+            {
+              type: 'tool_use',
+              id: 'read-notes',
+              name: 'memory_search',
+              input: { query: 'station' },
+            },
+          ],
+        },
+        {
+          role: 'user',
+          origin: 'tool',
+          content: [
+            {
+              type: 'tool_result',
+              toolCallId: 'read-notes',
+              content: 'two station notes already read',
+            },
+          ],
+        },
+        {
+          role: 'user',
+          origin: 'harness',
+          content: [
+            {
+              type: 'text',
+              text: `Ripresa del turno ${id}. La richiesta iniziale di questo lavoro è: ${JSON.stringify(legacyControlExcerpt)}. ${controlTail}`,
+            },
+          ],
+        },
+        {
+          role: 'user',
+          origin: 'owner',
+          content: [{ type: 'text', text: 'include just the titles' }],
+        },
+      ];
+      expect(
+        w.turns.suspend(
+          id,
+          {
+            messages: saved,
+            taint: running.taint,
+            counters: { ...running.counters, contextBuilt: true },
+            wakeAt: new Date(NOW().getTime() - 1000).toISOString(),
+            waitFor: null,
+          },
+          running.claimToken,
+        ),
+      ).toBe(true);
+      const savedBytes = (
+        w.db.prepare('SELECT messages FROM turns WHERE id = ?').get(id) as { messages: string }
+      ).messages;
+      const result = await barrel.resumeTurn(
+        w.deps,
+        id,
+        surface === 'telegram' ? { onDelta: () => {} } : undefined,
+      );
+      expect(result).toMatchObject({ turnId: id, stopped: 'answered', text: 'same Work finished' });
+      // Resuming appends a wake control through the normal checkpoint path.
+      expect(checkpointAtCall?.startsWith(savedBytes.slice(0, -1))).toBe(true);
+      expect(providerMessages(w.turns.get(id)).slice(0, saved.length)).toEqual(saved);
+      expect(readFileSync(session.file).subarray(0, transcript.length)).toEqual(transcript);
+
+      const calls = model.seen;
+      expect(calls).toHaveLength(2);
+      for (const call of [...calls, ...streamRequests]) {
+        const context = JSON.stringify(call.messages);
+        expect(context).not.toContain(legacyExcerpt);
+        expect(context).not.toContain(legacyControlExcerpt);
+        expect(context).toContain(ordinaryHistory);
+      }
+      const resumed = JSON.stringify(calls[1]?.messages);
+      expect(resumed).toContain(`Ripresa del turno ${id}. ${controlTail}`);
+      expect(resumed).toContain(ownRequest);
+      expect(resumed).toContain('include just the titles');
+      expect(resumed).toContain('two station notes already read');
+      if (surface === 'telegram') {
+        expect(streamRequests).toHaveLength(1);
+        expect(JSON.stringify(streamRequests[0]?.messages)).toContain(scopedHistory);
+        expect(resumed).not.toContain(scopedHistory);
+      } else {
+        expect(resumed).toContain(scopedHistory);
+      }
+    },
+  );
 
   it.each([false, true])(
     'keeps a new admission out of shared history (queued = %s)',

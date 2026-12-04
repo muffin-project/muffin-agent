@@ -3,6 +3,7 @@ import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import { tierOf } from '../../core/surface/types.js';
 import type { TurnCounters, TurnRecord, TurnStore } from '../../core/turns/store.js';
 import type { Message } from '../providers/types.js';
+import { renderContinuationQuestion } from './continuation-descriptions.js';
 import { harnessMessage, splitWorkEvidence } from './message-origin.js';
 import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
@@ -286,15 +287,6 @@ export class ContinuationGone extends Error {
     super(`continuation target gone for ${workId}`);
     this.name = 'ContinuationGone';
   }
-}
-
-function renderContinuationQuestion(lines: readonly string[]): string {
-  if (lines.length === 0) return 'Non ho trovato lavori continuabili in questa conversazione.';
-  return (
-    `Ho trovato ${lines.length} lavori continuabili in questa conversazione — dimmi quale continuo:\n` +
-    lines.join('\n') +
-    `\nRispondi con il numero o con l'inizio dell'id. Oppure scrivi altro per cambiare argomento.`
-  );
 }
 
 /**

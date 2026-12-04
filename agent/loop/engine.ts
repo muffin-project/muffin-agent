@@ -36,6 +36,7 @@ import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, userAudios, userImages } from './context.js';
+import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
 import {
   announceEnd,
   checkpoint,
@@ -687,7 +688,10 @@ async function runClaimedTurn(
       ),
     );
     spoken.kept = spoken.kept.filter(
-      (message) => message.role !== 'assistant' || !legacyQuestions.has(message.traceId ?? ''),
+      (message) =>
+        message.role !== 'assistant' ||
+        (!legacyQuestions.has(message.traceId ?? '') &&
+          !hasLegacyContinuationDescriptions(message.content)),
     );
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.

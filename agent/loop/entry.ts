@@ -14,6 +14,7 @@ import { decodeWaitFor, encodeWaitFor, type WaitSpec } from '../../core/turns/wa
 import type { Message } from '../providers/types.js';
 import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
+import { continuationTargetMessage } from './continuation-descriptions.js';
 import { closeRow } from './durability.js';
 import { type DriveOptions, guidaIlTurno } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
@@ -827,22 +828,11 @@ export async function continueTurn(
       ? privateHistoryAdmission(deps, { ...opts.viewer, session })
       : undefined;
   const request =
-    typeof viewerScope === 'string' && openingPrivateHistoryAdmission(messages) === viewerScope
-      ? existing.inputText
+    existing.inputText !== null &&
+    typeof viewerScope === 'string' &&
+    openingPrivateHistoryAdmission(messages) === viewerScope
+      ? { text: existing.inputText, scope: viewerScope }
       : null;
-  const target = harnessMessage('user', [
-    {
-      type: 'text',
-      text:
-        `Ripresa del turno ${existing.id}. ` +
-        (request === null
-          ? ''
-          : `La richiesta iniziale di questo lavoro è: ${JSON.stringify(request)}. `) +
-        'Continua il lavoro di questo turno con le correzioni successive dell’owner, ' +
-        'usando gli effetti già registrati. Il piano e la storia della conversazione sono contesto, non un altro lavoro da avviare.',
-    },
-  ]);
-  if (request !== null && typeof viewerScope === 'string') target.privateHistoryScope = viewerScope;
   const granted = deps.turns.grantContinuation(
     turnId,
     {
@@ -851,7 +841,7 @@ export async function continueTurn(
         // The grant targets this durable Turn, not whichever session plan is
         // most salient. This reference is derived control, never owner input;
         // opening request and subsequent corrections remain in the retained evidence.
-        target,
+        continuationTargetMessage(existing.id, request),
         opts.message,
       ],
       taint: existing.taint,

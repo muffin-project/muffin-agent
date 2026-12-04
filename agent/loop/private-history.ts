@@ -1,6 +1,7 @@
 import type { SessionMessage } from '../../core/session/store.js';
 import { OWNER_SESSION_KEY } from '../../core/surface/types.js';
 import type { Message } from '../providers/types.js';
+import { projectContinuationDescription } from './continuation-descriptions.js';
 import type { LoopDeps, TurnInput } from './types.js';
 
 type HistoryInput = Pick<
@@ -129,8 +130,8 @@ export function sessionHistoryForOwner(history: SessionMessage[], current?: stri
   return { visible, scopes, hasForeignBinding };
 }
 
-/** Check the live identity before each model call, including after a checkpoint resumes. */
-export function visibleCheckpointHistory(
+/** Apply the same provider-only history projection to fresh and restored messages. */
+export function projectHistoryForModel(
   messages: Message[],
   deps: LoopDeps,
   input: TurnInput,
@@ -138,9 +139,14 @@ export function visibleCheckpointHistory(
 ): Message[] {
   const scopedHistory = (message: Message) =>
     message.origin !== 'owner' && message.privateHistoryScope !== undefined;
-  if (!messages.some(scopedHistory)) return messages;
-  const current = visiblePrivateHistoryScope(deps, input, source);
-  return messages.filter(
-    (message) => !scopedHistory(message) || message.privateHistoryScope === current,
-  );
+  const current = messages.some(scopedHistory)
+    ? visiblePrivateHistoryScope(deps, input, source)
+    : undefined;
+  const visible: Message[] = [];
+  for (const message of messages) {
+    const verified = current !== undefined && message.privateHistoryScope === current;
+    const projected = projectContinuationDescription(message, verified);
+    if (projected !== null && (!scopedHistory(projected) || verified)) visible.push(projected);
+  }
+  return visible;
 }
