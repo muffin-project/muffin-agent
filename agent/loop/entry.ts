@@ -300,6 +300,7 @@ function messaggiMaiVisti(messages: Message[]): string[] {
   const fuori: string[] = [];
   for (const m of messages.slice(ultimoAssistente + 1)) {
     if (m.role !== 'user') continue;
+    if (m.origin === 'history-time') continue;
     if (m.privateHistoryScope !== undefined && m.origin !== 'owner') continue;
     // Un messaggio di risultati di tool è la risposta del turno a sé stesso,
     // non parole di nessuno: il loop li spinge come **un** messaggio a parte.

@@ -162,6 +162,8 @@ export type MessageOrigin =
   | 'memory'
   /** A dated outcome from the durable lifecycle in a private history projection. */
   | 'history-outcome'
+  /** A calendar boundary derived from a retained history row. */
+  | 'history-time'
   /** Per-turn runtime facts (clock, surface, model, instance). */
   | 'runtime'
   /** Open work/plan state reinjected for the turn. */
