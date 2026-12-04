@@ -7,15 +7,17 @@ or started for you.
 
 ## Connect a local server
 
-1. **Choose a chat model.** Start your server with a chat model available,
-   then run `muffin init` in a terminal. Setup offers a model from the server
-   it finds on loopback (Ollama 11434, LM Studio 1234, llama.cpp 8080, vLLM
-   8000). Set `MUFFIN_LOCAL_RUNTIME_URL` to look only at your server's API
-   base URL.
+1. **Choose a chat model that supports tool calls.** Start your server with
+   that model available, then run `muffin init` in a terminal. Setup offers
+   a model from the server it finds on loopback (Ollama 11434, LM Studio 1234,
+   llama.cpp 8080, vLLM 8000). Set `MUFFIN_LOCAL_RUNTIME_URL` to look only at
+   your server's API base URL.
 2. **Finish setup on the same Muffin home.** The model list shows what the
-   server advertises. Setup checks inference separately. If that check fails,
-   make sure the model can answer and retry `muffin init`. If you skipped
-   provider setup or need to change the saved endpoint, use `muffin model`.
+   server advertises. Setup verifies the route with a tool call. If the
+   inference check fails after saving the route, fix the model or server and
+   run `muffin doctor --online` on the same Muffin home to check it again.
+   If you skipped provider setup or need to change the saved endpoint, use
+   `muffin model`.
    For a server without authentication, use the explicit form below and
    replace the example URL and model ID with yours.
 3. **Check the first reply.** With the gateway running, try
