@@ -5,12 +5,14 @@ import {
   type EventActivation,
   type PortableAgentTool,
 } from 'mcp-event-intelligence/embedded';
+import { diagnoseUnsupportedLegacyStartup } from 'mcp-event-intelligence/host/recovery';
 import type { EventIntelligenceObservabilitySink } from 'mcp-event-intelligence/observability';
-import { dispatchRuntimeEvent, type RuntimeEvent } from './automation.js';
 import { fence } from '../core/memory/spotlight.js';
 import type { CapabilityDecl, Principal } from '../core/policy/types.js';
 import type { SessionRef } from '../core/session/store.js';
 import type { TurnRecord } from '../core/turns/store.js';
+import { dispatchRuntimeEvent, type RuntimeEvent } from './automation.js';
+import { EventIntelligenceLegacyStartupRefused } from './event-intelligence-startup.js';
 import {
   enqueueTurn,
   type LoopDeps,
@@ -91,7 +93,8 @@ export type EventWakePort = {
   source(turnId: string): EventWakeSource | null;
   has(workId: string): boolean;
   openSession(sessionId: string): SessionRef;
-  enqueue(input: TurnInput): string;
+  // Optional host-visible EI wake identity; do not confuse it with the Turn receipt ID.
+  enqueue(input: TurnInput, wakeId?: string): string;
 };
 
 function renderWakeText(activation: EventActivation): string {
@@ -189,19 +192,22 @@ function activationDelivery(port: EventWakePort, wakeOwners: WakeOwnerBindings) 
       dispatchRuntimeEvent(activationEvent(activation, receiptId), [], {
         mode: 'agent',
         run: () => {
-          const runtimeReceiptId = port.enqueue({
-            id: receiptId,
-            // A matched trigger is autonomous system work, never owner speech
-            // and never owner authority. The normal kernel rechecks every tool.
-            principal: { kind: 'system', source: 'automation' },
-            tenant: target.tenant,
-            surface: target.surface,
-            session: port.openSession(target.sessionId),
-            text: renderWakeText(activation),
-            contentTaint: EXTERNAL,
-            inputOrigin: 'external',
-            ...(target.replyTo === null ? {} : { replyTo: target.replyTo }),
-          });
+          const runtimeReceiptId = port.enqueue(
+            {
+              id: receiptId,
+              // A matched trigger is autonomous system work, never owner speech
+              // and never owner authority. The normal kernel rechecks every tool.
+              principal: { kind: 'system', source: 'automation' },
+              tenant: target.tenant,
+              surface: target.surface,
+              session: port.openSession(target.sessionId),
+              text: renderWakeText(activation),
+              contentTaint: EXTERNAL,
+              inputOrigin: 'external',
+              ...(target.replyTo === null ? {} : { replyTo: target.replyTo }),
+            },
+            activation.wake.wakeId,
+          );
           // Preserve only explanatory read scope for the wake. Mutations below
           // still require the real owner principal.
           wakeOwners.remember(runtimeReceiptId, triggerOwner(target.principal, target.tenant));
@@ -374,12 +380,59 @@ function runtimeWakePort(runtime: RuntimePort): EventWakePort {
   };
 }
 
+function signatureIncompatible(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false;
+  return (
+    Object.getOwnPropertyDescriptor(error, 'code')?.value ===
+    'EVENT_INTELLIGENCE_PATTERN_V2_SIGNATURE_INCOMPATIBLE'
+  );
+}
+
+/**
+ * Read-only diagnosis after the real store open has already refused.
+ * Does not stage a replacement directory, pause a watch, or authorize resume.
+ */
+export async function refuseLegacyEventIntelligenceStartup(
+  home: string,
+  cause: unknown,
+): Promise<never> {
+  const dataDir = join(home, 'event-intelligence');
+  let sourceMutatedByDiagnosis = false;
+  let summary = 'Populated 0.11 state is not a supported startup target.';
+  try {
+    const disposition = await diagnoseUnsupportedLegacyStartup({
+      dataDir,
+      declaredVersion: '0.11.0',
+    });
+    sourceMutatedByDiagnosis = disposition.sourceMutatedByThisCall !== false;
+    summary =
+      disposition.action === 'ABORT_AND_KEEP_OLD_RUNTIME' &&
+      disposition.safeToResumeOrDeploy === false
+        ? disposition.summary
+        : 'Legacy diagnosis did not confirm a safe refusal. Startup stays refused.';
+  } catch {
+    // The observed store-open error remains authoritative if diagnosis fails.
+  }
+  throw new EventIntelligenceLegacyStartupRefused(
+    `Event Intelligence startup refused (${summary}) Action ABORT_AND_KEEP_OLD_RUNTIME. ` +
+      'Keep the previous SDK and the unaltered Home. No watch was paused, resumed, activated, or replaced. ' +
+      'safeToResumeOrDeploy is false. This is not a live migration.',
+    { cause, sourceMutatedByDiagnosis },
+  );
+}
+
 export async function attachEventIntelligence(
   runtime: RuntimePort,
   connections: readonly McpEventConnection[],
   home: string,
 ): Promise<string[]> {
-  const embedded = await createMuffinEventIntelligence(connections, home, runtimeWakePort(runtime));
+  let embedded: AttachedEventIntelligence;
+  try {
+    embedded = await createMuffinEventIntelligence(connections, home, runtimeWakePort(runtime));
+  } catch (error) {
+    if (!signatureIncompatible(error)) throw error;
+    return refuseLegacyEventIntelligenceStartup(home, error);
+  }
 
   embedded.bind({
     adapt: adaptPortableTool,

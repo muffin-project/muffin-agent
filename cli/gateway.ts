@@ -7,7 +7,7 @@ import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
 import { makeCommitmentLane } from '../agent/commitment-run.js';
 import { runTurn } from '../agent/loop.js';
-import { attachMcp, buildRuntime } from '../agent/runtime.js';
+import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import {
   deliverSoftwareUpdateSummary,
@@ -1303,6 +1303,25 @@ export async function cmdGatewayRun(
     );
   }
 
+  // No ingress (including the forwarding socket) may accept work before EI
+  // has opened its store. Keep the claim while checking, so a second gateway
+  // cannot race the same startup. An incompatible Home needs operator action.
+  const mcpStartup = await readMcpStartup(runtime, home);
+  if (!mcpStartup.ok) {
+    process.stderr.write(`${mcpStartup.refusal.message}\n`);
+    try {
+      lock.completeDrain(
+        process.pid,
+        new Date().toISOString(),
+        'event-intelligence-legacy-startup',
+      );
+    } finally {
+      runtime.close();
+    }
+    return EXIT_PERMANENT;
+  }
+  const mcpLines = mcpStartup.lines;
+
   /**
    * Il socket di controllo, aperto **dopo** il claim e prima delle surface.
    *
@@ -1440,14 +1459,8 @@ export async function cmdGatewayRun(
       ? forward.deliverFile(channel, file)
       : surfaces.registry.deliverFile(channel, file),
   );
-  let mcpLines: string[] = [];
-  try {
-    mcpLines = await attachMcp(runtime, home);
-  } catch (error) {
-    mcpLines = [`mcp: ${error instanceof Error ? error.message : String(error)}`];
-  }
   // `runtime.bootLines` below was rendered inside `buildRuntime`, before
-  // `attachSendFile`/`attachMcp` just above registered anything — the tool
+  // `readMcpStartup`/`attachSendFile` registered anything — the tool
   // most at risk of a silent cut (`send_file`, DAY-1 B14) is exactly the one
   // that could never appear in that frozen array. `recomputeExposure` redoes
   // `profile.maxToolsExposed`'s cut against what is registered *now* and

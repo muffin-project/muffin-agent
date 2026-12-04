@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { loadImage } from '../agent/images.js';
 import { runTurn, type TurnResult } from '../agent/loop.js';
-import { attachMcp, buildRuntime } from '../agent/runtime.js';
+import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
 import { paths } from '../core/config/config.js';
 import { mintExecutionId, runViaGateway, UnknownOutcomeError } from '../core/gateway/forward.js';
 import {
@@ -55,11 +55,13 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     for (const line of runtime.bootLines) process.stderr.write(`${line}\n`);
     // Same MCP surface as the REPL: headless work has the same hands, and a
     // suspended server is reported on stderr where the script's operator looks.
-    try {
-      for (const line of await attachMcp(runtime, home)) process.stderr.write(`${line}\n`);
-    } catch (error) {
-      process.stderr.write(`mcp: ${error instanceof Error ? error.message : String(error)}\n`);
+    const mcpStartup = await readMcpStartup(runtime, home);
+    if (!mcpStartup.ok) {
+      process.stderr.write(`${mcpStartup.refusal.message}\n`);
+      runtime.close();
+      return 1;
     }
+    for (const line of mcpStartup.lines) process.stderr.write(`${line}\n`);
     // `bootLines` above was rendered before `attachMcp` registered anything —
     // `recomputeExposure` redoes the `maxToolsExposed` cut against what is
     // actually registered now, so an MCP tool that tips a small profile over
