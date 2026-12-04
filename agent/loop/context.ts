@@ -297,7 +297,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     hour: '2-digit',
     minute: '2-digit',
   });
-  let datedDay: string | undefined;
+  const datedDays = new Set<string>();
   for (const m of kept) {
     const privateHistoryScope =
       m.traceId === undefined ? undefined : args.privateHistory?.scopes.get(m.traceId);
@@ -311,7 +311,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
       const timestamp = new Date(m.createdAt);
       if (Number.isFinite(timestamp.getTime())) {
         const day = dayFormat.format(timestamp);
-        if (day !== datedDay) {
+        if (!datedDays.has(day)) {
           history.push({
             ...provenanceMessage('user', 'history-time', [
               {
@@ -321,7 +321,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
             ]),
             ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
           });
-          datedDay = day;
+          datedDays.add(day);
         }
       }
     }
