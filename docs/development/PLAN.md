@@ -166,6 +166,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
+| F2, seguito | [Copertura dei repository Git annidati](../architecture/MUFFIN-HOME.md#h-effect-recovery--undo). La verifica con fixture sintetica controlla il gitlink, l'omissione e il ripristino dei soli percorsi dichiarati. L3 resta da verificare | F2 | aperto | #1121 |
 
 Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → F9 → F8 → F4
 → F10 → F11 → F12 → F13. F2, F5, F6 e F9 sono indipendenti fra loro dopo F1 e
