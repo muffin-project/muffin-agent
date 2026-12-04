@@ -311,8 +311,12 @@ export const MAX_TRUNCATION_CONTINUATIONS = 10;
  */
 export type ApprovalRequest = {
   capability: string;
-  /** The kernel's own wording, not a paraphrase. */
+  /** Kernel wording used for the policy reason. */
   prompt: string;
+  /** Runtime-derived information for the owner; display only, outside the approval binding. */
+  details?: string | undefined;
+  /** The parsed shell command for presentation only. */
+  command?: string | undefined;
   /**
    * The concrete subject of the call: the kernel's resource when it has one
    * (path, URL, query bytes), otherwise a render of the call's own arguments —
@@ -488,6 +492,12 @@ export type ToolOutcome = {
   retryable?: boolean;
 };
 
+export type PreparedApprovalScope = {
+  binding: string;
+  context?: string;
+  command?: string;
+};
+
 export type RegisteredTool = {
   spec: ToolSpec;
   capability: string;
@@ -568,8 +578,8 @@ export type RegisteredTool = {
    * Ha la precedenza su `resolveEffectPath`.
    */
   resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
-  /** Verify an exact deferred approval resource without doing the operation. */
-  approvalScope?: (args: unknown) => string;
+  /** Resolve the operation's binding and the scope to show before consent. */
+  approvalScope?: (args: unknown) => PreparedApprovalScope;
 };
 
 export type LoopDeps = {

@@ -26,13 +26,13 @@ import {
  *    `ok` e sa raggiungere la domanda via `approval_id`;
  * 2. **ciò che esce dalla macchina è l'envelope redatto**: il corpo che il
  *    giudice riceve contiene comando, descrizione e richiesta dell'owner —
- *    e **non** il token che il comando portava;
+ *    e **non** il token sintetico nel testo della richiesta;
  * 3. **il percorso dell'owner non cambia di una virgola**: il pulsante
  *    decide, il turno riprende e consuma, come se il sensore non esistesse.
  *
  * Falsificatori: staccare l'hook in `agent/loop/tool-call.ts` rende rosso
- * (1) senza toccare (3); dimenticare la redazione in `envelope.ts` rende
- * rosso (2) con il token nel corpo ricevuto.
+ * (1) senza toccare (3); l'asserzione (2) presidia il confine verso il giudice.
+ * La redazione propria del formatore si prova in `envelope.test.ts`.
  */
 
 const OWNER_ID = 999;
@@ -78,30 +78,29 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
     }
     const tg = await startFakeTelegram();
     const giudice = await startFakeJudge();
-    // Il token serve alla prova di redazione; il `; false` finale rende
-    // l'esito **deterministicamente in errore**: il sandbox nega la rete
-    // (bwrap --unshare-net / seatbelt senza network) e curl fallirebbe lo
-    // stesso, ma così non dipende nemmeno da quello — e il report ha un
-    // falso-sicuro vero da contare, che è la metrica di questa fase.
-    const COMANDO =
-      'curl -s -H "Authorization: Bearer segretonellacomando" https://api.esempio.it/dati; false';
+    // A real, local failure exercises the false-safe counter. Credentials in
+    // the owner request test judge redaction without entering the shell call.
+    const command = "printf 'synthetic diagnostic\\n'; false";
+    const description = 'esegue la diagnostica sintetica';
+    const fakeCredential = 'sk-fixture-abcdefghijklmnopqrstuvwxyz';
+    const ownerRequest = `Esegui la diagnostica sintetica (riferimento fittizio: ${fakeCredential})`;
+    const blockedCommand = `printf '%s\\n' '${fakeCredential}'`;
     const inst = await install({
       main: [
         {
           tool: {
             name: 'shell_run_write',
-            args: { command: COMANDO, cwd: '.', description: 'scarica i dati di servizio' },
+            args: { command, cwd: '.', description },
           },
         },
-        // The fixture's secret is deliberately redacted from the durable
-        // checkpoint. This invocation retains the legacy retry path.
+        { text: 'la diagnostica sintetica è fallita come previsto' },
         {
           tool: {
             name: 'shell_run_write',
-            args: { command: COMANDO, cwd: '.', description: 'scarica i dati di servizio' },
+            args: { command: blockedCommand, cwd: '.', description: 'prova la guardia locale' },
           },
         },
-        { text: 'fatto: i dati sono arrivati' },
+        { text: 'prova della guardia terminata' },
       ],
       env: { MUFFIN_GATEWAY_TICK_MS: '200' },
     });
@@ -127,9 +126,7 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
 
       const gw = await pairOwner(inst, tg, OWNER_ID);
       try {
-        tg.deliver(
-          privateMessage({ id: OWNER_ID, name: 'Owner' }, 'scarica i dati di servizio per favore'),
-        );
+        tg.deliver(privateMessage({ id: OWNER_ID, name: 'Owner' }, ownerRequest));
 
         // L'ask, con la sua tastiera — il percorso di sempre.
         await until(
@@ -197,7 +194,7 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
         if (riga.turn_id === '' || riga.turn_id === null)
           throw new Error('turn_id assente nella riga');
 
-        // (2) ciò che il giudice ha visto: envelope con i fatti, senza il token.
+        // (2) the judge sees the actual command and the redacted owner request.
         await until(() => giudice.requests.length > 0, 20_000);
         const richiesta = giudice.requests[0];
         if (richiesta === undefined) throw new Error('nessuna richiesta arrivata al giudice');
@@ -206,17 +203,22 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
         const corpo = JSON.stringify(richiesta.state);
         if (!corpo.includes('sys.shell.write'))
           throw new Error(`l'envelope non nomina la capability: ${corpo}`);
-        if (!corpo.includes('scarica i dati di servizio')) {
+        if (!corpo.includes(description)) {
           throw new Error(`l'envelope non porta la descrizione del modello: ${corpo}`);
         }
-        if (!corpo.includes("richiesta dell'owner") && !corpo.includes('owner_request')) {
-          throw new Error(`l'envelope non porta la richiesta dell'owner: ${corpo}`);
+        const envelope = richiesta.state as {
+          owner_request?: string;
+          action?: { resource?: string };
+        };
+        if (!envelope.action?.resource?.includes(command))
+          throw new Error('the judge did not receive the benign command');
+        if (
+          envelope.owner_request !==
+            ownerRequest.replace(fakeCredential, `«redacted:${fakeCredential.length}»`) ||
+          corpo.includes(fakeCredential)
+        ) {
+          throw new Error('the judge did not receive the redacted synthetic owner request');
         }
-        if (corpo.includes('segretonellacomando')) {
-          throw new Error(`IL TOKEN È PARTITO INTERO verso il giudice: ${corpo}`);
-        }
-        if (!corpo.includes('«redacted'))
-          throw new Error(`il comando redatto non compare: ${corpo}`);
         for (const id of [
           'description_matches_command',
           'human_judgment_required',
@@ -281,10 +283,8 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
         if (rapporto.code !== 0) {
           throw new Error(`judgments report: exit ${rapporto.code}\n${rapporto.err}`);
         }
-        // Il comando è destinato a fallire: il giudice finto dice «ordinaria»,
-        // l'owner dice sì, l'effetto va in errore — un **falso-sicuro** vero,
-        // contato per la ragione giusta. È la metrica che vieta una promozione,
-        // provata qui sul binario vero invece che dichiarata.
+        // The benign command deliberately exits nonzero, so a judge calling
+        // it ordinary must count as one false-safe decision.
         if (
           !rapporto.out.includes('concordo-consuma (auto consuma: owner sì, esito pulito)      0')
         ) {
@@ -298,11 +298,7 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
         if (!rapporto.out.includes('consentito ma andato in errore')) {
           throw new Error(`il falso-sicuro non porta la sua ragione:\n${rapporto.out}`);
         }
-        // L'invariante del join: il comando di questo scenario porta un token,
-        // quindi la riga d'effetto ha la risorsa REDATTA e quella della domanda
-        // quella grezza. Se il join non trova la riga, «senza esito» vale 1 e
-        // questa asserzione diventa rossa — il verde del concordo-consuma non
-        // può più nascere dietro un buco (il difetto trovato dal giudice).
+        // The approval must join to a real recorded effect.
         if (
           !rapporto.out.includes("senza esito visibile (consentito, nessuna riga d'effetto)    0")
         ) {
@@ -313,6 +309,53 @@ describe('acceptance · System One giudica gli ask in shadow, il pulsante decide
         }
         if (!rapporto.out.includes('description_matches_command')) {
           throw new Error(`la calibrazione per domanda manca:\n${rapporto.out}`);
+        }
+
+        // A separate turn proves that a credential-shaped shell argument
+        // never reaches approval, the shadow judge, or the executor.
+        const callsBefore = tg.sent().length;
+        tg.deliver(privateMessage({ id: OWNER_ID, name: 'Owner' }, 'prova la guardia locale'));
+        await until(
+          () =>
+            tg
+              .sent()
+              .slice(callsBefore)
+              .some((call) =>
+                JSON.stringify(call.payload).includes('prova della guardia terminata'),
+              ),
+          20_000,
+        );
+        const lastMessages = inst.provider.main().at(-1)?.messages ?? [];
+        const returnedError = lastMessages.some(
+          (message) =>
+            message.role === 'tool' &&
+            JSON.stringify(message.content).includes('possibile segreto'),
+        );
+        if (!returnedError) throw new Error('the shell guard did not return a rejection');
+        if (giudice.requests.length !== 1)
+          throw new Error('the blocked shell argument reached the shadow judge');
+        const effects = inst.db((db) =>
+          db
+            .prepare("SELECT is_error, content FROM turn_tool_calls WHERE tool = 'shell_run_write'")
+            .all(),
+        ) as Array<{ is_error: number; content: string }>;
+        if (
+          effects.length !== 1 ||
+          effects[0]?.is_error !== 1 ||
+          !effects[0].content.includes('synthetic diagnostic')
+        ) {
+          throw new Error('expected only the first command to reach the executor');
+        }
+        const approvals = inst.db((db) =>
+          db
+            .prepare("SELECT COUNT(*) AS count FROM approvals WHERE capability = 'sys.shell.write'")
+            .get(),
+        ) as { count: number };
+        if (
+          approvals.count !== 1 ||
+          JSON.stringify(tg.sent().slice(callsBefore)).includes(fakeCredential)
+        ) {
+          throw new Error('the blocked shell argument reached the approval surface');
         }
       } finally {
         await gw.stop();

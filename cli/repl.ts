@@ -426,6 +426,16 @@ export function surfaceStandDown(
   });
 }
 
+export function terminalApprovalPrompt(request: ApprovalRequest): {
+  lines: string[];
+  question: string;
+} {
+  const lines = renderApprovalCardPlain(request)
+    .split('\n')
+    .map((line, i) => (i === 0 ? `  ⏸ ${line.replace(/^⚠\s*/, '')}` : `     ${line}`));
+  return { lines, question: `${allowLabelFor(request.capability)}? [s/N] ` };
+}
+
 export async function runRepl(
   home = paths().home,
   opts: {
@@ -775,16 +785,11 @@ export async function runRepl(
     // c'è una ragione vera) e l'oggetto intero. Il gergo del kernel non finisce
     // sul terminale. ADR-0074 punto 2 resta: l'ASK dice se il comando non si
     // può annullare, non «approvi sys.shell?».
-    const card = renderApprovalCardPlain(request);
-    for (const [i, line] of card
-      .split('\n')
-      .filter((riga) => riga !== '')
-      .entries()) {
-      status.line(i === 0 ? `  ⏸ ${line.replace(/^⚠\s*/, '')}` : `     ${line}`);
-    }
+    const { lines, question } = terminalApprovalPrompt(request);
+    for (const line of lines) status.line(line);
     // B11: la stessa riga di prompt, ma su stderr (`TextzoneDeps.promptOutput`)
     // — mai su stdout, che qui porterebbe solo i byte della risposta del turno.
-    const risposta = await textzone.readLine(`${allowLabelFor(request.capability)}? [s/N] `);
+    const risposta = await textzone.readLine(question);
     // Ctrl+C qui è un no, non un'attesa. Prima non lo era: il gestore SIGINT
     // annullava il turno e questa domanda restava appesa, quindi il terminale
     // continuava a chiedere l'approvazione di una cosa già annullata.
