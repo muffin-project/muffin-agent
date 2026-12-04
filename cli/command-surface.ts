@@ -160,6 +160,12 @@ export const COMMANDS: readonly CommandSpec[] = [
     subcommands: ['select', 'connect', 'status', 'disconnect'],
   },
   {
+    name: 'gmail',
+    summary: 'account Gmail per la lettura dei metadati',
+    audience: 'operator',
+    subcommands: ['select', 'status', 'disconnect'],
+  },
+  {
     name: 'mcp',
     summary: 'gestione operator di server MCP',
     audience: 'operator',

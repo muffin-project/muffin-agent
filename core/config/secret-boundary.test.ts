@@ -70,6 +70,8 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
     'reads owner-provisioned Google Desktop client configuration only for the fixed OAuth token endpoint',
   'core/calendar/agenda.ts':
     'reads the dedicated Google Calendar credential at dispatch to the single fixed-origin events-list endpoint, with redirects disabled',
+  'core/gmail/metadata.ts':
+    'passes the Gmail metadata credential only to fixed-origin, non-redirecting Google API GETs after local grant and egress validation',
   'core/mcp/connect.ts':
     "resolves a server's `secret://` env refs at spawn time — the value goes into the child's environment (never argv, never the registry on disk) and no intermediate structure holds it",
   /**

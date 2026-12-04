@@ -56,6 +56,7 @@ import {
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
 import { githubReadStatus } from '../core/github/read.js';
+import { gmailMetadataStatus } from '../core/gmail/metadata.js';
 import {
   futureLockCheckName,
   futureLockClaims,
@@ -361,6 +362,9 @@ export async function runDoctor(
   const calendar = calendarAgendaStatus(home);
   if (calendar.blocked) warn('Calendar agenda', calendar.detail, 'run muffin calendar --help');
   else ok('Calendar agenda', calendar.detail);
+  const gmail = gmailMetadataStatus(home);
+  if (gmail.blocked) warn('Gmail metadata', gmail.detail, 'run muffin gmail --help');
+  else ok('Gmail metadata', gmail.detail);
 
   let config: Config;
   const configNotes: string[] = [];

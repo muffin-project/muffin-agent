@@ -52,6 +52,7 @@ import {
   GATEWAY_USAGE,
 } from './gateway.js';
 import { cmdGithub, GITHUB_USAGE } from './github.js';
+import { cmdGmail, GMAIL_USAGE } from './gmail.js';
 import {
   defaultModels,
   type InitStep,
@@ -243,6 +244,7 @@ Per un riassunto di poche righe: muffin status`,
   mcp: MCP_USAGE,
   github: GITHUB_USAGE,
   calendar: CALENDAR_USAGE,
+  gmail: GMAIL_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
   observe: OBSERVE_USAGE,
@@ -396,6 +398,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdSurface(rest);
     case 'calendar':
       return cmdCalendar(paths().home, rest);
+    case 'gmail':
+      return cmdGmail(paths().home, rest);
     case 'mcp':
       return cmdMcp(rest);
     case 'github':

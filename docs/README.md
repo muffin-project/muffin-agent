@@ -59,6 +59,7 @@ unused manifest would be another source of drift.
 | What security boundary does Muffin claim now? | `docs/architecture/SECURITY.md` |
 | How should design choices be made? | `docs/architecture/DESIGN-PRINCIPLES.md` |
 | How is Muffin installed, updated and rolled back on a real machine? | `install.sh`, with `docs/user/INSTALL.md` for what it does and why |
+| How do I select a Gmail mailbox for a metadata sample? | [Gmail metadata](user/GMAIL.md) |
 | How should installable capability grow around the core? | `docs/architecture/EXTENSIONS.md` |
 | How should the owner-run project become public/community-maintained? | `docs/project/OPEN-SOURCE-STRATEGY.md` |
 | How do public/current/historical claims stay honest outside this repo? | `docs/project/PUBLIC-NARRATIVE.md` |
