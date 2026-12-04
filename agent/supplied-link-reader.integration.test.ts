@@ -125,6 +125,7 @@ it.each([
         session: runtime.deps.sessions.open('supplied-link'),
         text: scene.text,
         inputOrigin: 'external' in scene ? 'external' : 'owner',
+        hasVerifiedInputText: !('external' in scene),
         contentTaint: 'quoted' in scene ? 2 : 0,
       },
     );
