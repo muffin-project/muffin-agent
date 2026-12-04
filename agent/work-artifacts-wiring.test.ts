@@ -3,22 +3,25 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
+import { cmdEffects } from '../cli/effects.js';
 import { runInit } from '../cli/init.js';
 import { paths } from '../core/config/config.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
-import { toolContext } from './fixtures/tool-context.js';
 import { runTurn } from './loop.js';
-import type { ChatResult, Provider } from './providers/types.js';
+import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
 
 const owner = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
 const sessionId = 'artifact-fixture';
 const usage = { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
-function scripted(...toolCalls: ChatResult['toolCalls'][]): Provider {
+function scripted(...toolCalls: ChatResult['toolCalls'][]): Provider & { seen: ChatCall[] } {
+  const seen: ChatCall[] = [];
   return {
     kind: 'openai-compat',
-    async chat() {
+    seen,
+    async chat(call) {
+      seen.push(call);
       const calls = toolCalls.shift();
       return calls === undefined
         ? { text: 'Done.', toolCalls: [], stopReason: 'end', usage, model: 'fixture' }
@@ -39,12 +42,23 @@ it('records declared files for the same private Work origin across runtime resta
   config.embedder = { kind: 'ollama', enabled: false };
   writeFileSync(configPath, JSON.stringify(config));
   const projects = ProjectRegistry.forHome(home);
-  const grant = projects.add({ path: project, name: 'fixture-project', access: 'write' });
-  const projectSelection = projects.select(grant.id);
-  if (projectSelection === undefined) throw new Error('Fixture project could not be selected');
+  projects.add({ path: project, name: 'fixture-project', access: 'write' });
   const fetch = vi
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(new Error('Fixture network disabled'));
+  vi.stubEnv('MUFFIN_HOME', home);
+  vi.stubEnv('MUFFIN_WORKSPACE', workspace);
+  const render = (id: string, session: string) => {
+    const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const code = cmdEffects(['--artifacts', '--turn', id, '--session', session]);
+      return { code, out: out.mock.calls.map(([data]) => data).join('') };
+    } finally {
+      out.mockRestore();
+      err.mockRestore();
+    }
+  };
   let runtime: ReturnType<typeof buildRuntime> | undefined;
   try {
     runtime = buildRuntime(home, workspace);
@@ -86,28 +100,32 @@ it('records declared files for the same private Work origin across runtime resta
     expect(existsSync(join(workspace, 'scratch.txt'))).toBe(true);
     expect(existsSync(join(project, 'elsewhere.txt'))).toBe(false);
     expect(existsSync(join(workspace, secretPath))).toBe(false);
+    const digest = createHash('sha256').update(text).digest('hex');
+    const receiptBytes = `${Buffer.byteLength(text)} bytes`;
+    const output = runtime.deps.turns.recordedOutcomes(source.turnId).get('declared');
+    expect(output?.content).toContain('File written and private receipt recorded.');
+    const journal = runtime.deps.turns.effects({ turnId: source.turnId }).calls;
+    expect(journal.find((call) => call.callId === 'declared')?.resource).toBeNull();
+    expect(journal.find((call) => call.callId === 'scratch')?.resource).toContain('scratch.txt');
+
+    const shared = JSON.stringify({
+      session: deps.sessions.read(deps.sessions.open(sessionId)),
+      checkpoint: deps.turns.get(source.turnId)?.providerLease.checkpoint,
+      calls: provider.seen,
+    });
+    expect(shared).not.toContain(digest);
+    expect(shared).not.toContain(receiptBytes);
+    expect(shared).not.toContain('Work artifact receipt v1');
     runtime.close();
     runtime = undefined;
 
     writeFileSync(join(workspace, artifact), 'Later replacement');
     runtime = buildRuntime(home, workspace);
-    const args = { scope: 'artifacts', work_id: source.turnId };
-    const nextDeps = {
-      ...runtime.deps,
-      provider: scripted([{ id: 'list-receipts', name: 'sys_effects', args }]),
-    };
-    const current = await runTurn(nextDeps, {
-      ...input,
-      session: nextDeps.sessions.open(sessionId),
-    });
-    const ctx = toolContext({ turnId: current.turnId, sessionId });
-    const receipt = runtime.deps.turns.recordedOutcomes(current.turnId).get('list-receipts');
-    if (receipt === undefined) throw new Error('The live loop did not record the artifact listing');
-    expect(receipt.isError).toBe(false);
-    expect(receipt.tier).toBe(3);
-    expect(receipt.content).toContain(artifact);
-    expect(receipt.content).toContain(createHash('sha256').update(text).digest('hex'));
-    expect(receipt.content).toContain(`${Buffer.byteLength(text)} bytes`);
+    const receipt = render(source.turnId, sessionId);
+    expect(receipt.code).toBe(0);
+    expect(receipt.out).toContain(artifact);
+    expect(receipt.out).toContain(digest);
+    expect(receipt.out).toContain(receiptBytes);
     for (const hidden of [
       text,
       'Later replacement',
@@ -115,42 +133,36 @@ it('records declared files for the same private Work origin across runtime resta
       'scratch.txt',
       'elsewhere.txt',
       secretPath,
-    ]) {
-      expect(receipt.content).not.toContain(hidden);
-    }
+    ])
+      expect(receipt.out).not.toContain(hidden);
 
-    const otherDeps = { ...runtime.deps, provider: scripted() };
-    const otherWork = await runTurn(otherDeps, {
-      ...input,
-      session: otherDeps.sessions.open('different-session'),
-    });
-    const projectWork = await runTurn(otherDeps, {
-      ...input,
-      session: otherDeps.sessions.open(sessionId),
-      projectSelection,
-    });
-    const effects = runtime.deps.tools.find((tool) => tool.spec.name === 'sys_effects');
-    if (effects === undefined) throw new Error('sys_effects is missing from the runtime');
-    const otherPrincipal = toolContext({ ...ctx, principal: { ...owner, externalId: 'other' } });
-    const otherSession = toolContext({ turnId: otherWork.turnId, sessionId: 'different-session' });
-    const projectRequester = toolContext({ turnId: projectWork.turnId, sessionId });
-    for (const requester of [otherPrincipal, otherSession, projectRequester]) {
-      const result = await effects.handler(args, requester);
-      expect(result.isError).toBe(true);
-      expect(result.content).not.toContain(artifact);
+    const report = [{ id: 'report-effects', name: 'sys_effects', args: { scope: 'today' } }];
+    for (const origin of [
+      { principal: owner, surface: 'cli' },
+      { principal: { ...owner, connector: 'telegram', externalId: '123' }, surface: 'telegram' },
+    ]) {
+      const nextProvider = scripted(report);
+      const nextDeps = { ...runtime.deps, provider: nextProvider };
+      const next = await runTurn(nextDeps, {
+        ...input,
+        ...origin,
+        session: nextDeps.sessions.open('other-work'),
+      });
+      const returned = nextDeps.turns.recordedOutcomes(next.turnId).get('report-effects');
+      expect(returned?.isError).toBe(false);
+      const projected = JSON.stringify({ returned, calls: nextProvider.seen });
+      for (const field of [artifact, digest, receiptBytes]) expect(projected).not.toContain(field);
+      expect(render(next.turnId, sessionId)).toEqual({ code: 1, out: '' });
     }
-    const noReceipt = await effects.handler({ scope: 'artifacts' }, ctx);
-    expect(noReceipt.content).not.toContain(artifact);
-    const projectSource = await effects.handler({ ...args, work_id: projectWork.turnId }, ctx);
-    expect(projectSource.isError).toBe(true);
+    expect(render(source.turnId, 'other-work')).toEqual({ code: 1, out: '' });
 
     runtime.deps.turns.markUndone(source.turnId, ['declared']);
-    const undone = await effects.handler(args, ctx);
-    expect(undone.content).toBe('No visible Work artifact receipts.');
+    expect(render(source.turnId, sessionId)).toEqual({ code: 1, out: '' });
     expect(fetch).not.toHaveBeenCalled();
   } finally {
     runtime?.close();
     fetch.mockRestore();
+    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }
 }, 30_000);

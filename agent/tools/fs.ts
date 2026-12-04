@@ -26,13 +26,13 @@ import type { ScopeRoot } from '../../core/projects/registry.js';
 import { isSensitivePath } from '../../core/projects/sensitive.js';
 import { redactText } from '../../core/tracing/redact.js';
 import type { TurnStore } from '../../core/turns/store.js';
-import { encodeWorkArtifact } from '../../core/turns/work-artifacts.js';
+import { ARTIFACTS_UNAVAILABLE, writeWorkArtifact } from '../../core/turns/work-artifacts.js';
 import type { RegisteredTool, ToolContext } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
 import { applyHunks, PatchError, type PatchOp, parsePatch, suppliedLines } from './fs-patch.js';
 import { findRipgrep, ripgrepSearch } from './fs-ripgrep.js';
-import { ARTIFACTS_UNAVAILABLE, privateTerminalWork } from './work-artifacts.js';
+import { privateTerminalWork } from './work-artifacts.js';
 
 /**
  * The three filesystem primitives of M1.
@@ -427,7 +427,7 @@ export const fsToolSpecs: ToolSpec[] = [
         artifact: {
           type: 'boolean',
           description:
-            'Record this explicit Work output for the same private terminal conversation. Supported for files in the workspace outside granted projects.',
+            'Record this explicit Work output for the local owner to inspect from the original terminal session. Supported for files in the workspace outside granted projects.',
         },
       },
       required: ['path', 'content'],
@@ -2574,11 +2574,11 @@ export function makeFsTools(
     /** `null` forza il camminatore letterale (test); assente = cerca `rg` nel PATH. */ ripgrep?:
       | string
       | null;
-    artifactTurns?: Pick<TurnStore, 'get'>;
+    artifacts?: { home: string; turns: Pick<TurnStore, 'get'> };
   } = {},
 ): RegisteredTool[] {
   const resolveArtifactTarget = (path: string, ctx: ToolContext) => {
-    if (privateTerminalWork(opts.artifactTurns?.get(ctx.turnId) ?? null, ctx) !== null) {
+    if (privateTerminalWork(opts.artifacts?.turns.get(ctx.turnId) ?? null, ctx)) {
       const target = artifactWorkspacePath(scope, path, true);
       if (target !== null && (ctx.effectPath === undefined || ctx.effectPath === target.full))
         return target;
@@ -2708,16 +2708,25 @@ export function makeFsTools(
       handler: (args, ctx) => {
         const a = writeArgs.parse(args);
         if (a.artifact === true) {
+          if (opts.artifacts === undefined || ctx.toolCallId === undefined)
+            throw new PathDenied(ARTIFACTS_UNAVAILABLE);
           const target = resolveArtifactTarget(a.path, ctx);
-          const receipt = encodeWorkArtifact({
-            workspace: target.workspace,
-            path: target.path,
-            sha256: createHash('sha256').update(a.content).digest('hex'),
-            bytes: Buffer.byteLength(a.content),
-          });
-          if (redactText(receipt) !== receipt) throw new PathDenied(ARTIFACTS_UNAVAILABLE);
           fsWrite(scope, a.path, a.content, target.full);
-          return { content: receipt, tier: 0 };
+          try {
+            writeWorkArtifact(opts.artifacts.home, ctx.turnId, ctx.toolCallId, {
+              workspace: target.workspace,
+              path: target.path,
+              sha256: createHash('sha256').update(a.content).digest('hex'),
+              bytes: Buffer.byteLength(a.content),
+            });
+          } catch {
+            return {
+              content: 'File written. The private receipt could not be saved.',
+              isError: true,
+              tier: 0,
+            };
+          }
+          return { content: 'File written and private receipt recorded.', tier: 0 };
         }
         // `ctx.effectPath` c'è solo quando il ramo `draft` del loop ha appena
         // fotografato quel file: riusarlo è ciò che rende copia e scrittura lo

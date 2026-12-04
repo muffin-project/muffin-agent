@@ -259,6 +259,8 @@ export async function runTool(
   const args = (call.args ?? {}) as Record<string, unknown>;
   const isWorkMessage = call.name === WORK_MESSAGE_TOOL_NAME;
   const capability = tool.capability;
+  const isWorkArtifact =
+    capability === 'fs.write' && call.name === 'fs_write' && args.artifact === true;
   const applyTaint = (tier: TrustTier, origin: string): void => {
     if (hooks?.captureTaint) hooks.captureTaint(tier, origin);
     else snapshot.raiseTaint(tier, origin);
@@ -868,9 +870,12 @@ export async function runTool(
   const effect: EffectMetadata = {
     row: decl?.effect ?? null,
     reversible: decl?.reversible ?? null,
-    resource: isWorkMessage
-      ? null
-      : effectResource(risolto ?? risoltiMolti?.join(', '), resource, call.args),
+    // The audit reports are model-visible across Work. Keep the declared
+    // artifact path in its private receipt while preserving the normal policy resource.
+    resource:
+      isWorkMessage || isWorkArtifact
+        ? null
+        : effectResource(risolto ?? risoltiMolti?.join(', '), resource, call.args),
     decision: decision.effect as EffectDecision,
   };
   const invocation = {
@@ -1004,6 +1009,7 @@ export async function runTool(
       {
         ...ctx,
         ...workContext,
+        toolCallId: call.id,
         signal: input.signal,
         ...(risolto === undefined ? {} : { effectPath: risolto }),
         ...(risoltiMolti === undefined ? {} : { effectPaths: risoltiMolti }),

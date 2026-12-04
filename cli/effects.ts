@@ -1,9 +1,18 @@
 import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
-import { paths } from '../core/config/config.js';
+import { artifactWorkspacePath, type FsScope } from '../agent/tools/fs.js';
+import { loadConfig, paths } from '../core/config/config.js';
+import { isSameOrNestedPath, requestedWorkspace } from '../core/config/workspace.js';
+import { isSafeControlToken } from '../core/gateway/control-socket.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
+import { mandatoryGuards } from '../core/rot/guards.js';
 import { type EffectsFilter, formatEffects, localDay, readEffects } from '../core/turns/effects.js';
+import {
+  ARTIFACTS_UNAVAILABLE,
+  readPrivateTerminalWorkArtifacts,
+} from '../core/turns/work-artifacts.js';
 
 /**
  * `muffin effects` — il registro degli effetti (D15) da terminale.
@@ -24,18 +33,63 @@ import { type EffectsFilter, formatEffects, localDay, readEffects } from '../cor
  * esiste per misurare *un* database e il suo mandato vietava di toccare la
  * home dell'owner, mentre questo risponde «cosa ho fatto **io**», e l'io è
  * l'installazione da cui lo lanci. Aperto in sola lettura comunque.
+ * La modalità ricevute usa solo l'installazione locale e scrive solo sul terminale.
  */
 export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM-DD | --today] [--db <path>]
+       muffin effects --artifacts --turn <id> --session <id>
   cosa e' passato senza domanda, per turno o per giornata: capability, risorsa,
   riga della matrice che l'ha ammesso, classe di reversibilita'.
   --turn  un turno preciso (l'id che il turno stampa alla fine)
   --day   una giornata locale (default: oggi)
   --today esplicito, equivale a nessun filtro
   --db    un database diverso da quello dell'installazione, in sola lettura
+  --artifacts  ricevute private del Work indicato, nella sua sessione da terminale
 `;
 
+function showPrivateWorkArtifacts(home: string, turnId: string, sessionId: string): number {
+  let lines: string[];
+  try {
+    const workspace = requestedWorkspace(home, undefined, loadConfig(home).workspace);
+    if (isSameOrNestedPath(workspace, home)) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const projects = ProjectRegistry.forHome(home);
+    const scope: FsScope = {
+      ...mandatoryGuards(home, workspace),
+      root: workspace,
+      roots: projects.scopeRoots(),
+      rootsDeny: projects.hardDeny(),
+    };
+    const db = new DatabaseCtor(paths(home).db, { readonly: true, fileMustExist: true });
+    try {
+      lines = readPrivateTerminalWorkArtifacts(db, home, turnId, sessionId).flatMap((receipt) => {
+        const target = artifactWorkspacePath(scope, receipt.path, false);
+        if (target?.workspace !== receipt.workspace || target.path !== receipt.path) return [];
+        return [
+          `${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}`,
+        ];
+      });
+    } finally {
+      db.close();
+    }
+  } catch {
+    lines = [];
+  }
+  if (lines.length === 0) {
+    process.stderr.write(`${ARTIFACTS_UNAVAILABLE}\n`);
+    return 1;
+  }
+  process.stdout.write(`Private Work receipts (digests at write time)\n${lines.join('\n')}\n`);
+  return 0;
+}
+
 export function cmdEffects(argv: string[], now: () => Date = () => new Date()): number {
-  let values: { turn?: string; day?: string; today?: boolean; db?: string };
+  let values: {
+    turn?: string;
+    day?: string;
+    today?: boolean;
+    db?: string;
+    artifacts?: boolean;
+    session?: string;
+  };
   try {
     ({ values } = parseArgs({
       args: argv,
@@ -44,6 +98,8 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
         day: { type: 'string' },
         today: { type: 'boolean' },
         db: { type: 'string' },
+        artifacts: { type: 'boolean' },
+        session: { type: 'string' },
       },
       allowPositionals: false,
     }) as { values: typeof values });
@@ -52,6 +108,22 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
       `${error instanceof Error ? error.message : String(error)}\n${EFFECTS_USAGE}`,
     );
     return 78;
+  }
+
+  if (values.artifacts || values.session !== undefined) {
+    const { artifacts, turn, session, db, day, today } = values;
+    if (
+      artifacts !== true ||
+      !isSafeControlToken(turn) ||
+      !isSafeControlToken(session) ||
+      db !== undefined ||
+      day !== undefined ||
+      today !== undefined
+    ) {
+      process.stderr.write(EFFECTS_USAGE);
+      return 78;
+    }
+    return showPrivateWorkArtifacts(paths().home, turn, session);
   }
 
   if (values.turn !== undefined && values.day !== undefined) {
