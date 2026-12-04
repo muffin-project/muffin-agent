@@ -1,8 +1,8 @@
-import { mkdtempSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { createDecide } from '../core/policy/decide.js';
 import { POLICY_FLOOR } from '../core/policy/matrix.js';
@@ -156,9 +156,11 @@ const SPEC = {
   channel: 'cli',
 };
 
-function fixture(script: ChatResult[]) {
-  const home = mkdtempSync(join(tmpdir(), 'muffin-scheduler-run-'));
-  const db = new DatabaseCtor(':memory:');
+function fixture(
+  script: ChatResult[],
+  home = mkdtempSync(join(tmpdir(), 'muffin-scheduler-run-')),
+  db = new DatabaseCtor(':memory:'),
+) {
   const turns = new TurnStore(db);
   const todos = new TodoStore(db);
   const jobs = new JobStore(db);
@@ -470,17 +472,74 @@ describe('makeJobRunner — uno script non gira due volte', () => {
     expect(provider.calls).toBe(0);
   });
 
-  it('senza sandbox non esegue, e lo dice', async () => {
-    const { deps, jobs, fires, provider } = fixture([]);
-    const job = jobs.add(SCRIPT_SPEC);
+  it('persists the sandbox refusal and recovers it without running the script or model', async ({
+    onTestFinished,
+  }) => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-blocked-script-'));
+    const dbPath = join(home, 'muffin.db');
+    const cwd = join(home, 'checkout');
+    const marker = join(cwd, 'fixture-result.txt');
+    mkdirSync(cwd);
+    const db = new DatabaseCtor(dbPath);
+    onTestFinished(() => {
+      if (db.open) db.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    const { deps, jobs, fires, provider } = fixture([], home, db);
+    const job = jobs.add({ ...SCRIPT_SPEC, script: 'printf fixture > fixture-result.txt' });
 
-    const outcome = await makeJobRunner(deps, fires, null, { cwd: '/tmp' })(job, undefined);
+    const outcome = await makeJobRunner(deps, fires, null, { cwd })(job, undefined);
 
-    if (!('stopped' in outcome))
+    if (!('stopped' in outcome) || outcome.turnId === null)
       throw new Error(`atteso un JobOutcome, ricevuto ${JSON.stringify(outcome)}`);
     expect(outcome.stopped).toBe('error');
-    expect(outcome.text).toContain('sandbox');
+    expect(outcome.text).toContain('non eseguito: la sandbox non è disponibile');
     expect(provider.calls).toBe(0);
+    expect(existsSync(marker)).toBe(false);
+    db.close();
+
+    const reopenedDb = new DatabaseCtor(dbPath);
+    try {
+      const restarted = fixture([], home, reopenedDb);
+      const storedJob = restarted.jobs.get(job.id);
+      if (!storedJob) throw new Error('Missing persisted job');
+      expect(restarted.fires.get(job.id, job.nextFireAt.toISOString())?.turnId).toBe(
+        outcome.turnId,
+      );
+      const storedTurn = restarted.deps.turns.get(outcome.turnId);
+      expect(storedTurn).toMatchObject({
+        status: 'done',
+        outcome: 'error',
+        jobId: job.id,
+        providerLease: { model: SCRIPT_MODEL },
+        counters: { iterations: 0, toolCallsMade: 0, spentUsd: 0, usage: counters().usage },
+      });
+      expect(providerMessages(storedTurn)).toContainEqual({
+        role: 'assistant',
+        content: [{ type: 'text', text: outcome.text }],
+      });
+
+      const run = vi.fn(async () => {
+        throw new Error('A refused occurrence must not execute during recovery');
+      });
+      const recovered = await makeJobRunner(
+        restarted.deps,
+        restarted.fires,
+        { run },
+        { cwd },
+      )(storedJob, undefined);
+      expect(recovered).toMatchObject({
+        stopped: 'error',
+        turnId: outcome.turnId,
+        recovered: true,
+      });
+      expect(run).not.toHaveBeenCalled();
+      expect(restarted.provider.calls).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(reopenedDb.prepare('SELECT count(*) AS n FROM turns').get()).toEqual({ n: 1 });
+    } finally {
+      reopenedDb.close();
+    }
   });
 
   it('un turno script interrotto non si riprende col modello, e lo script non viene rifatto', async () => {
