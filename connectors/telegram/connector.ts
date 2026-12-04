@@ -5,6 +5,7 @@ import type {
   CallbackQuery,
   ChatMemberUpdated,
   Message,
+  MessageEntity,
   MessageOrigin,
   Update,
 } from '@grammyjs/types';
@@ -363,6 +364,8 @@ export type Incoming = {
   forwarded?: { origin: ForwardedOrigin; content: string };
   /** The attachment's caption on a message that was **not** forwarded — kept apart from `text` so it is never read as the sender's own separate line. */
   caption?: string;
+  /** Telegram entities for the original, unmodified text or caption. */
+  entities?: readonly MessageEntity[] | undefined;
   /**
    * Il messaggio a cui questo risponde, quando ce n'è uno.
    *
@@ -467,12 +470,44 @@ const CONTROLLO: ReadonlySet<string> = new Set(['stop', 'steer', 'pause', 'resum
  */
 const PASSIVE_GROUP_OBSERVATION_ENABLED = false;
 
-function mentionsTelegramBot(text: string, username: string | undefined): boolean {
-  return (
-    username !== undefined &&
-    username !== '' &&
-    new RegExp(`(^|[^A-Za-z0-9_])@${username}(?![A-Za-z0-9_])`, 'i').test(text)
-  );
+function mentionsTelegramBot(
+  text: string,
+  username: string | undefined,
+  entities: readonly MessageEntity[] | undefined,
+): boolean {
+  if (!username) return false;
+  const name = username.toLowerCase();
+  if (entities !== undefined) {
+    // Telegram offsets are UTF-16 code units, as are JavaScript slice indices.
+    return (
+      Array.isArray(entities) &&
+      entities.some((entity: MessageEntity) => {
+        if (entity?.type !== 'mention' || !Number.isSafeInteger(entity.offset) || entity.offset < 0)
+          return false;
+        const end = entity.offset + entity.length;
+        if (
+          entity.length !== name.length + 1 ||
+          text.slice(entity.offset, end).toLowerCase() !== `@${name}`
+        )
+          return false;
+        return !entities.some(
+          (other: MessageEntity) =>
+            other?.type === 'email' &&
+            other.offset < end &&
+            other.offset + other.length > entity.offset,
+        );
+      })
+    );
+  }
+
+  // Without entity metadata, require clear separators. In particular, an
+  // email local part can end in '+' or '-', and a dot can continue a domain.
+  const standalone =
+    /(?:^|[\s(\[<,;:])@([A-Za-z0-9_]+)(?=$|[\s)\]>,;:!?]|\.(?![\p{L}\p{N}\p{M}_-]))/gu;
+  for (const match of text.matchAll(standalone)) {
+    if (match[1]?.toLowerCase() === name) return true;
+  }
+  return false;
 }
 
 /**
@@ -508,6 +543,7 @@ export function apreUnTurno(i: {
   readonly testo: string | undefined;
   readonly citato?: { readonly da: 'muffin' | 'chi-scrive' | 'altri' } | undefined;
   readonly meUsername?: string | undefined;
+  readonly entities?: readonly MessageEntity[] | undefined;
   /**
    * L'update porta un allegato (documento, media, posizione). Fatto del filo,
    * conservato per il futuro disegno del contesto passivo di stanza — per il
@@ -535,11 +571,8 @@ export function apreUnTurno(i: {
   //    calcola `da: 'muffin'` per etichettare la citazione, e la stessa
   //    condizione risponde a «stanno parlando con me».
   if (i.citato?.da === 'muffin') return true;
-  // 3. Una menzione del bot. Confronto letterale sullo username, senza
-  //    distinzione di maiuscole: Telegram garantisce che lo username sia
-  //    unico e stabile. I confini escludono sia `@muffinbot2` sia una
-  //    sottostringa come `support@muffinbot.example`.
-  return mentionsTelegramBot(testo, i.meUsername);
+  // 3. Una menzione del bot nel testo o nella didascalia.
+  return mentionsTelegramBot(testo, i.meUsername, i.entities);
 }
 
 /**
@@ -640,12 +673,12 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
     };
   }
   if (typeof rawCaption === 'string' && rawCaption !== '') {
-    return { ...base, text: '', caption: rawCaption };
+    return { ...base, text: '', caption: rawCaption, entities: message.caption_entities };
   }
   if (testoRicco !== undefined) {
     return { ...base, text: testoRicco };
   }
-  return { ...base, text: typeof rawText === 'string' ? rawText : '' };
+  return { ...base, text: typeof rawText === 'string' ? rawText : '', entities: message.entities };
 }
 
 /**
@@ -2945,7 +2978,11 @@ export class TelegramConnector {
       },
       addressing: {
         direct: incoming.isPrivate,
-        mentionsBot: mentionsTelegramBot(incoming.text, this.meUsername),
+        mentionsBot: mentionsTelegramBot(
+          incoming.text || incoming.caption || '',
+          this.meUsername,
+          incoming.entities,
+        ),
         repliesToBot: incoming.citato?.da === 'muffin',
       },
       parts: partsFromIncoming(incoming),
@@ -2985,6 +3022,7 @@ export class TelegramConnector {
           // consegna, non indirizzo — ADR-0046 §2), che resta in
           // `incoming.forwarded` e non arriva mai a questa domanda.
           testo: incoming.text !== '' ? incoming.text : incoming.caption,
+          entities: incoming.entities,
           citato: incoming.citato,
           haAllegato: 'attachment' in incoming || 'posizione' in incoming,
           meUsername: this.meUsername,

@@ -31,6 +31,7 @@ import { startFakeTelegram } from '../telegram.js';
  */
 
 const RISPOSTA_MENZIONE = 'eccomi, ho sentito la menzione';
+const BOT_MENTION = '@muffin_test_bot';
 
 describe('acceptance · F1 · gate di gruppo: nessuna menzione, nessun turno', () => {
   /**
@@ -65,38 +66,53 @@ describe('acceptance · F1 · gate di gruppo: nessuna menzione, nessun turno', (
         const gw = await inst.gateway();
         await gw.waitFor(/muffin gateway/, 20_000);
         try {
-          tg.deliver({
-            message: {
-              message_id: 6001,
-              date: Math.floor(Date.now() / 1000),
-              chat: { id: GROUP, type: 'supergroup', title: 'gruppo f1' },
-              from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },
-              text: 'che tempo fa oggi in centro?',
+          const groupMessage = {
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: GROUP, type: 'supergroup', title: 'gruppo f1' },
+            from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },
+          };
+          const email = `support-${BOT_MENTION}.example`;
+          const ignored = [
+            { text: 'che tempo fa oggi in centro?' },
+            { text: `Scrivetemi a support${BOT_MENTION}.example` },
+            { text: `Scrivetemi a support+${BOT_MENTION}.example` },
+            { text: email },
+            { text: email, entities: [{ type: 'email', offset: 0, length: email.length }] },
+            {
+              caption: email,
+              caption_entities: [{ type: 'email', offset: 0, length: email.length }],
+              document: {
+                file_id: 'f1-unused',
+                file_unique_id: 'f1-unused',
+                file_name: 'notes.txt',
+              },
             },
-          });
-          tg.deliver({
-            message: {
-              message_id: 6002,
-              date: Math.floor(Date.now() / 1000),
-              chat: { id: GROUP, type: 'supergroup', title: 'gruppo f1' },
-              from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },
-              text: 'Scrivetemi a support@muffin_test_bot.example',
+            {
+              text: BOT_MENTION,
+              entities: [{ type: 'code', offset: 0, length: BOT_MENTION.length }],
             },
-          });
-
-          // Negativo, e a budget per costruzione: se il gate fosse rotto (cioè
-          // aprisse un turno per ogni riga) il tick da 200ms basterebbe a
-          // farlo vedere ben prima di questo tetto. Un'attesa senza scadenza
-          // non proverebbe niente; una che scade sempre nemmeno — qui la
-          // scadenza È l'esito atteso, e `until` che la rispetta è il segnale.
-          let apertoSenzaMenzione = false;
-          try {
-            await until(() => inst.provider.main().length > 0, 4_000, 100);
-            apertoSenzaMenzione = true;
-          } catch {
-            // atteso: nessuna chiamata al provider entro il tetto.
+          ];
+          for (const [index, content] of ignored.entries()) {
+            tg.deliver({ message: { ...groupMessage, message_id: 6001 + index, ...content } });
           }
-          if (apertoSenzaMenzione) {
+
+          // Wait until all the synthetic updates are discarded, or a regression reaches the model.
+          await until(
+            () =>
+              inst.provider.main().length > 0 ||
+              inst.db(
+                (db) =>
+                  (
+                    db
+                      .prepare(
+                        `SELECT COUNT(*) AS n FROM telegram_updates WHERE settled_at IS NOT NULL AND payload LIKE '%"scrubbed":true%'`,
+                      )
+                      .get() as { n: number }
+                  ).n === ignored.length,
+              ),
+            20_000,
+          );
+          if (inst.provider.main().length !== 0) {
             throw new Error(
               'un messaggio senza menzione ha aperto un turno: il provider è stato chiamato',
             );
@@ -106,14 +122,16 @@ describe('acceptance · F1 · gate di gruppo: nessuna menzione, nessun turno', (
               `un messaggio senza menzione ha prodotto una risposta: ${JSON.stringify(tg.messages())}`,
             );
           }
+          if (tg.sent().some((call) => call.method === 'getFile'))
+            throw new Error('un allegato non indirizzato è stato richiesto');
 
+          const prefix = '🔎 Caffè, ';
           tg.deliver({
             message: {
-              message_id: 6003,
-              date: Math.floor(Date.now() / 1000),
-              chat: { id: GROUP, type: 'supergroup', title: 'gruppo f1' },
-              from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },
-              text: '@muffin_test_bot che tempo fa oggi in centro?',
+              ...groupMessage,
+              message_id: 6010,
+              text: `${prefix}${BOT_MENTION.toUpperCase()} che tempo fa oggi in centro?`,
+              entities: [{ type: 'mention', offset: prefix.length, length: BOT_MENTION.length }],
             },
           });
           await until(() => tg.messages().some((m) => m.text.includes(RISPOSTA_MENZIONE)), 30_000);
@@ -180,6 +198,9 @@ describe('acceptance · F3 · topic di forum: due sotto-conversazioni, non un in
         const gw = await inst.gateway();
         await gw.waitFor(/muffin gateway/, 20_000);
         try {
+          const notes = Buffer.from('synthetic bug notes');
+          const prefix = '🐞';
+          tg.plantFile('f3-notes', 'documents/f3.txt', notes);
           tg.deliver({
             message: {
               message_id: 7101,
@@ -188,7 +209,17 @@ describe('acceptance · F3 · topic di forum: due sotto-conversazioni, non un in
               from: { id: MEMBER, is_bot: false, first_name: 'Membro' },
               message_thread_id: TOPIC_BUG,
               is_topic_message: true,
-              text: '@muffin_test_bot che succede col bug?',
+              caption: `${prefix}${BOT_MENTION} che succede col bug?`,
+              caption_entities: [
+                { type: 'mention', offset: prefix.length, length: BOT_MENTION.length },
+              ],
+              document: {
+                file_id: 'f3-notes',
+                file_unique_id: 'f3-notes',
+                file_name: 'notes.txt',
+                mime_type: 'text/plain',
+                file_size: notes.length,
+              },
             },
           });
           await until(() => tg.messages().some((m) => m.text.includes(RISPOSTA_BUG)), 30_000);
