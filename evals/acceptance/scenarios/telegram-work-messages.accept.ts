@@ -4,6 +4,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { TELEGRAM_MAX } from '../../../connectors/telegram/render.js';
 import { EXIT_STOPPED } from '../../../core/gateway/service.js';
 import { seal } from '../../../core/rot/verify.js';
 import { decodeWaitFor } from '../../../core/turns/wait.js';
@@ -178,6 +179,34 @@ function sentPart(key: string, messageId: number | undefined) {
 }
 
 describe('acceptance · Telegram messages during work', () => {
+  it('delivers a complete long final when Telegram rejects the rich message', async () => {
+    const final = `${'A'.repeat(TELEGRAM_MAX - 2)}&${'🙂'.repeat(4095)}END`;
+    await withTelegram([{ text: final }], async (inst, telegram) => {
+      await withGateway(inst, async () => {
+        telegram.guasta('sendMessage', 400, 'RICH_MESSAGE_INVALID');
+        telegram.deliver(dm(101, OWNER, 101, 'Give me the full test output.'));
+        await until(
+          () => turns(inst)[0]?.status === 'done' && turns(inst)[0]?.delivery !== 'pending',
+        );
+        expect(turns(inst)[0]?.delivery).toBe('sent');
+        const sends = telegram.sent().filter(({ method }) => method === 'sendMessage');
+        expect(sends.filter(({ payload }) => payload.rich_message !== undefined)).toHaveLength(1);
+        const legacy = sends.filter(({ payload }) => payload.parse_mode === 'HTML');
+        expect(legacy.length).toBeGreaterThan(1);
+        expect(legacy[0]?.payload.reply_parameters).toEqual({ message_id: 101 });
+        const delivered = legacy.map(({ payload }) => {
+          expect(payload.chat_id).toBe(OWNER);
+          const html = String(payload.text);
+          expect(html.length).toBeLessThanOrEqual(TELEGRAM_MAX);
+          expect(html.replaceAll('&amp;', '')).not.toMatch(/[&\uD800-\uDFFF]/u);
+          return html.replaceAll('&amp;', '&');
+        });
+        expect(delivered.join('')).toBe(final);
+        expect(inst.provider.main()).toHaveLength(1);
+      });
+    });
+  }, 60_000);
+
   it('stops owner-chat writes after an interim update when the binding is revoked', async () => {
     const note = 'I have compared the two shipping quotes.';
     const final = 'The final comparison is ready.';

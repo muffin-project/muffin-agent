@@ -54,9 +54,13 @@ export function toTelegramHtml(markdown: string): string {
 
   // Fenced code first, then inline: otherwise the inline rule eats the fences.
   text = text.replace(/```(\w*)\n?([\s\S]*?)```/g, (_m, lang: string, body: string) =>
-    park(`<pre><code${lang ? ` class="language-${escapeHtml(lang)}"` : ''}>${escapeHtml(body.replace(/\n$/, ''))}</code></pre>`),
+    park(
+      `<pre><code${lang ? ` class="language-${escapeHtml(lang)}"` : ''}>${escapeHtml(body.replace(/\n$/, ''))}</code></pre>`,
+    ),
   );
-  text = text.replace(/`([^`\n]+)`/g, (_m, body: string) => park(`<code>${escapeHtml(body)}</code>`));
+  text = text.replace(/`([^`\n]+)`/g, (_m, body: string) =>
+    park(`<code>${escapeHtml(body)}</code>`),
+  );
 
   text = escapeHtml(text);
 
@@ -163,14 +167,15 @@ export function splitHtml(html: string, max = TELEGRAM_MAX): string[] {
       // close the tags here and reopen them on the other side: the reader gets
       // several readable blocks instead of one broken one, and every message is
       // well-formed on its own.
-      const cut = lastLineBefore(rest, budget - aperto.close.length) ?? budget - aperto.close.length;
+      const contentBudget = budget - aperto.close.length;
+      const cut = textBoundary(rest, lastLineBefore(rest, contentBudget) ?? contentBudget);
       out.push(`${carry?.open ?? ''}${rest.slice(0, cut).trimEnd()}${aperto.close}`);
       carry = aperto;
       rest = rest.slice(cut).replace(/^\n/, '');
       continue;
     }
 
-    const cut = safeCut(rest, budget);
+    const cut = textBoundary(rest, safeCut(rest, budget));
     out.push(`${carry?.open ?? ''}${rest.slice(0, cut).trimEnd()}`);
     carry = null;
     rest = rest.slice(cut).trimStart();
@@ -234,6 +239,23 @@ function safeCut(html: string, max: number): number {
   const openTag = window.lastIndexOf('<');
   const closeTag = window.lastIndexOf('>');
   return openTag > closeTag ? openTag : max;
+}
+
+/** The fallback is sent one message at a time, so each entity and code point must fit whole. */
+function textBoundary(html: string, cut: number): number {
+  const ampersand = html.lastIndexOf('&', cut - 1);
+  const entity =
+    ampersand < 0 ? null : /^&(?:amp|lt|gt|quot|#\d+|#x[0-9a-f]+);/i.exec(html.slice(ampersand));
+  const before = html.charCodeAt(cut - 1);
+  const after = html.charCodeAt(cut);
+  let end = cut;
+  if (entity !== null && ampersand + entity[0].length > cut) {
+    end = ampersand;
+  } else if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) {
+    end = cut - 1;
+  }
+  if (end <= 0) throw new RangeError('Telegram chunk budget cannot fit the next HTML token');
+  return end;
 }
 
 /** Convert and split in one step: the two are never useful apart. */
