@@ -64,6 +64,8 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
    */
   'cli/model.ts':
     "probes the configured embedder to MEASURE its dimension instead of asking the owner to guess it — the key goes straight into makeEmbedder's constructor and onto the wire; the model catalogue path resolves nothing on OpenRouter (catalogueNeedsKey: false)",
+  'core/github/read.ts':
+    'resolves the dedicated credential inside the GitHub adapter and sends it only to the fixed API origin, with redirects disabled',
   'core/calendar/oauth.ts':
     'reads owner-provisioned Google Desktop client configuration only for the fixed OAuth token endpoint',
   'core/calendar/agenda.ts':

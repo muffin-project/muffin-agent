@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -21,6 +21,19 @@ function fixture() {
 }
 
 describe('il registro dei progetti concessi', () => {
+  it('keeps a non-Git directory selectable when its file names resemble Git metadata', ({
+    onTestFinished,
+  }) => {
+    const { registry, code, base } = fixture();
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    writeFileSync(join(code, 'HEAD'), 'Catalog header\n');
+    writeFileSync(join(code, 'config'), 'Catalog settings\n');
+    mkdirSync(join(code, 'objects'));
+    mkdirSync(join(code, 'refs'));
+    const grant = registry.add({ path: code, access: 'read' });
+    expect(registry.select(grant.id)).toMatchObject({ id: grant.id, path: code });
+  });
+
   it('concede, rilegge dal disco e revoca', () => {
     const { registry, code, muffinHome, userHome } = fixture();
     const p = registry.add({ path: code, access: 'write' });

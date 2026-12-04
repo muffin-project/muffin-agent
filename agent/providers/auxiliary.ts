@@ -90,5 +90,6 @@ export function buildAuxiliaryReranker(
     deps.health,
     resolution.budgetMs,
     (reason) => DEFAULT_COOLDOWN_MS[reason],
+    config.auxiliary?.rerankCooldownMs,
   );
 }

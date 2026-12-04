@@ -48,7 +48,7 @@ type IdentifyAnswer = { protocol?: unknown; pid?: unknown };
 
 export async function resolveExecutionOwner(
   home: string,
-  db: Database.Database,
+  db?: Database.Database,
 ): Promise<ExecutionOwner> {
   const identify = (await askRaw(home, { verb: 'identify' })) as IdentifyAnswer | null;
   if (identify !== null) {
@@ -72,7 +72,8 @@ export async function resolveExecutionOwner(
     };
   }
 
-  const claim = readGateway(db);
+  // A forwarding-only caller never opens the Home database. No socket means no execution.
+  const claim = db === undefined ? null : readGateway(db);
   if (claim !== null) {
     return {
       kind: 'conflict',

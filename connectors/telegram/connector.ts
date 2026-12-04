@@ -5,11 +5,12 @@ import type {
   CallbackQuery,
   ChatMemberUpdated,
   Message,
+  MessageEntity,
   MessageOrigin,
   Update,
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
-import { COMANDI, type Controlli } from '../../agent/comandi.js';
+import { COMANDI } from '../../agent/comandi.js';
 import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
 import type {
   ApprovalRequest,
@@ -29,6 +30,7 @@ import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import type { TrustTier } from '../../core/policy/types.js';
+import { ProjectIdSchema, projectSelectionNotice } from '../../core/projects/registry.js';
 import { levaDelega } from '../../core/runtime/delega.js';
 import type { SessionStore } from '../../core/session/store.js';
 import {
@@ -46,6 +48,7 @@ import { composeTurnText as sharedComposeTurnText } from '../shared/ingress/comp
 import { type Arrival, ingestAttachment } from '../shared/ingress/ingest.js';
 import {
   controlliPerCorsia,
+  type EseguiComando,
   LaneRegistry,
   laneKey,
   QueueNotices,
@@ -55,6 +58,7 @@ import { tryPair as sharedTryPair } from '../shared/ingress/pair.js';
 import { rememberWithoutReplying } from '../shared/ingress/remember.js';
 import {
   type IngressHooks,
+  type Ingressing,
   type LiveWork,
   type RecoverHooks,
   receive,
@@ -82,6 +86,7 @@ import {
   formatoSticker,
   type MediaSpec,
   safeVaultName,
+  sendDocument,
 } from './media.js';
 import { telegramPort } from './surface.js';
 
@@ -135,7 +140,7 @@ import { startTranscript, type Transcript } from './transcript.js';
  */
 const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
 
-import { present, presentationOf, presentationOfHtml } from './present.js';
+import { present, presentationOf, presentationOfHtml, presentationOfPlainText } from './present.js';
 import { escapeHtml, splitHtml, toTelegramHtml } from './render.js';
 import {
   normalizeInboundRich,
@@ -272,11 +277,7 @@ export type ConnectorDeps = {
    * `/spend` esiste due volte, una per superficie, e che la seconda diverge
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
-  comandi?: (
-    riga: string,
-    sessionId: string,
-    controlli: Controlli,
-  ) => Promise<{ testo: string } | null>;
+  comandi?: EseguiComando;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.
@@ -363,6 +364,8 @@ export type Incoming = {
   forwarded?: { origin: ForwardedOrigin; content: string };
   /** The attachment's caption on a message that was **not** forwarded — kept apart from `text` so it is never read as the sender's own separate line. */
   caption?: string;
+  /** Telegram entities for the original, unmodified text or caption. */
+  entities?: readonly MessageEntity[] | undefined;
   /**
    * Il messaggio a cui questo risponde, quando ce n'è uno.
    *
@@ -467,6 +470,46 @@ const CONTROLLO: ReadonlySet<string> = new Set(['stop', 'steer', 'pause', 'resum
  */
 const PASSIVE_GROUP_OBSERVATION_ENABLED = false;
 
+function mentionsTelegramBot(
+  text: string,
+  username: string | undefined,
+  entities: readonly MessageEntity[] | undefined,
+): boolean {
+  if (!username) return false;
+  const name = username.toLowerCase();
+  if (entities !== undefined) {
+    // Telegram offsets are UTF-16 code units, as are JavaScript slice indices.
+    return (
+      Array.isArray(entities) &&
+      entities.some((entity: MessageEntity) => {
+        if (entity?.type !== 'mention' || !Number.isSafeInteger(entity.offset) || entity.offset < 0)
+          return false;
+        const end = entity.offset + entity.length;
+        if (
+          entity.length !== name.length + 1 ||
+          text.slice(entity.offset, end).toLowerCase() !== `@${name}`
+        )
+          return false;
+        return !entities.some(
+          (other: MessageEntity) =>
+            other?.type === 'email' &&
+            other.offset < end &&
+            other.offset + other.length > entity.offset,
+        );
+      })
+    );
+  }
+
+  // Without entity metadata, require clear separators. In particular, an
+  // email local part can end in '+' or '-', and a dot can continue a domain.
+  const standalone =
+    /(?:^|[\s(\[<,;:])@([A-Za-z0-9_]+)(?=$|[\s)\]>,;:!?]|\.(?![\p{L}\p{N}\p{M}_-]))/gu;
+  for (const match of text.matchAll(standalone)) {
+    if (match[1]?.toLowerCase() === name) return true;
+  }
+  return false;
+}
+
 /**
  * Un update di gruppo apre un turno, oppure no.
  *
@@ -500,6 +543,7 @@ export function apreUnTurno(i: {
   readonly testo: string | undefined;
   readonly citato?: { readonly da: 'muffin' | 'chi-scrive' | 'altri' } | undefined;
   readonly meUsername?: string | undefined;
+  readonly entities?: readonly MessageEntity[] | undefined;
   /**
    * L'update porta un allegato (documento, media, posizione). Fatto del filo,
    * conservato per il futuro disegno del contesto passivo di stanza — per il
@@ -527,14 +571,8 @@ export function apreUnTurno(i: {
   //    calcola `da: 'muffin'` per etichettare la citazione, e la stessa
   //    condizione risponde a «stanno parlando con me».
   if (i.citato?.da === 'muffin') return true;
-  // 3. Una menzione del bot. Confronto letterale sullo username, senza
-  //    distinzione di maiuscole: Telegram garantisce che lo username sia
-  //    unico e stabile, quindi non serve altro. Il confine di parola evita
-  //    che `@muffinbot2` risvegli `@muffinbot`.
-  const u = i.meUsername;
-  if (u !== undefined && u !== '' && new RegExp(`@${u}(?![A-Za-z0-9_])`, 'i').test(testo))
-    return true;
-  return false;
+  // 3. Una menzione del bot nel testo o nella didascalia.
+  return mentionsTelegramBot(testo, i.meUsername, i.entities);
 }
 
 /**
@@ -635,12 +673,12 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
     };
   }
   if (typeof rawCaption === 'string' && rawCaption !== '') {
-    return { ...base, text: '', caption: rawCaption };
+    return { ...base, text: '', caption: rawCaption, entities: message.caption_entities };
   }
   if (testoRicco !== undefined) {
     return { ...base, text: testoRicco };
   }
-  return { ...base, text: typeof rawText === 'string' ? rawText : '' };
+  return { ...base, text: typeof rawText === 'string' ? rawText : '', entities: message.entities };
 }
 
 /**
@@ -948,6 +986,30 @@ function partsFromIncoming(incoming: Incoming, arrival: string | null = null): I
   }
   if (incoming.text !== '') parts.push({ source: 'author', tier: 0, text: incoming.text });
   return parts;
+}
+
+// Read the original authored part, never the text composed for the model.
+function authoredProjectRequest(ctx: Ingressing): { id: string; goal: string } | null | undefined {
+  const { principal, tenant } = ctx.identity;
+  const [part] = ctx.event.parts;
+  if (
+    principal.kind !== 'owner' ||
+    principal.connector !== 'telegram' ||
+    tenant !== 'host' ||
+    !ctx.event.identity.direct ||
+    ctx.event.address.channel !== `telegram:${principal.externalId}` ||
+    ctx.event.parts.length !== 1 ||
+    part?.source !== 'author' ||
+    part.tier !== 0 ||
+    part.attachment !== undefined
+  )
+    return undefined;
+  const text = part.text.trim();
+  if (!/^\/progetto(?:\s|$)/.test(text)) return undefined;
+  const parsed = /^\/progetto\s+(\S+)\s+([\s\S]+)$/.exec(text);
+  if (parsed?.[1] === undefined || parsed[2] === undefined) return null;
+  const id = ProjectIdSchema.safeParse(parsed[1]);
+  return id.success ? { id: id.data, goal: parsed[2] } : null;
 }
 
 /**
@@ -1869,20 +1931,24 @@ export class TelegramConnector {
       const receipt = this.deps.delivery.recordedOutcome(turnId, record.leaseIndex);
       if (receipt !== undefined) return receipt;
     }
-    const checkAuthority = record?.ownerQuestionFinal
-      ? (destination: number): true => {
-          const current = this.deps.loop.turns.get(turnId);
-          if (
-            destination !== chatId ||
-            !current?.ownerQuestionFinal ||
-            current.leaseIndex !== record.leaseIndex ||
-            !this.canSendWork(current, chatId)
-          ) {
-            throw new Error('Work reply is no longer authorized for this chat');
+    const checkAuthority =
+      record?.ownerQuestionFinal || record?.projectSelection !== undefined
+        ? (destination: number): true => {
+            const current = this.deps.loop.turns.get(turnId);
+            if (
+              destination !== chatId ||
+              current === null ||
+              (record.ownerQuestionFinal === true && current.ownerQuestionFinal !== true) ||
+              (record.projectSelection !== undefined &&
+                current.projectSelection?.version !== record.projectSelection.version) ||
+              current.leaseIndex !== record.leaseIndex ||
+              !this.canSendWork(current, chatId)
+            ) {
+              throw new Error('Work reply is no longer authorized for this chat');
+            }
+            return true;
           }
-          return true;
-        }
-      : undefined;
+        : undefined;
     checkAuthority?.(chatId);
     // #784 — il turno è terminale (la risposta che stiamo per consegnare lo
     // dice): le domande ritirate non hanno più nessuno che le decida, e le
@@ -1917,9 +1983,13 @@ export class TelegramConnector {
     // i blocchi, e il finale la ripete — mai il vecchio cambio forma.
     const isPrivate = isDirectChat(chatId);
 
+    const answerText =
+      record?.projectSelection === undefined
+        ? text
+        : `${projectSelectionNotice(record.projectSelection)}\n\n${text}`;
     // The unsplit HTML both lanes start from: `splitHtml` is the legacy plan
     // (and the rich fallback); the rich lane carries `combined` whole.
-    const answer = toTelegramHtml(text);
+    const answer = toTelegramHtml(answerText);
     const combined = handoff ? `${answer}\n\n<b>Approvazioni</b>\n${handoff.approvalHtml}` : answer;
     const parts = splitHtml(combined);
 
@@ -1953,13 +2023,13 @@ export class TelegramConnector {
     // In DMs, the answer uses the same blocks as the draft. A hosted approval
     // adds its receipt beneath the answer and reuses the message ID.
     if (isPrivate) {
-      const turn = turnRichMessage(text, handoff?.approvals);
+      const turn = turnRichMessage(answerText, handoff?.approvals);
       const first = legacy[0];
       if (turn !== null && first !== undefined && richFitsHard(turn) === null) {
         plan = [{ ...first, kind: 'rich', rich: turn, fallback: legacy }];
       }
     } else {
-      plan = this.maybeRich(text, combined, legacy);
+      plan = this.maybeRich(answerText, combined, legacy);
     }
     try {
       return await send(plan);
@@ -2827,6 +2897,12 @@ export class TelegramConnector {
       return;
     }
 
+    if (this.deps.delivery.parts(`project-reply:${stored.updateId}`, 0).length > 0) {
+      await this.deliverProjectReply(stored, incoming);
+      this.finish(stored.updateId, this.now());
+      return;
+    }
+
     let esito =
       stored.turnId !== null
         ? await recover(this.port, riga, stored.turnId, evento, ganci)
@@ -2902,11 +2978,11 @@ export class TelegramConnector {
       },
       addressing: {
         direct: incoming.isPrivate,
-        mentionsBot:
-          this.meUsername !== undefined &&
-          new RegExp(`(^|[^A-Za-z0-9_])@${this.meUsername}([^A-Za-z0-9_]|$)`, 'i').test(
-            incoming.text,
-          ),
+        mentionsBot: mentionsTelegramBot(
+          incoming.text || incoming.caption || '',
+          this.meUsername,
+          incoming.entities,
+        ),
         repliesToBot: incoming.citato?.da === 'muffin',
       },
       parts: partsFromIncoming(incoming),
@@ -2946,6 +3022,7 @@ export class TelegramConnector {
           // consegna, non indirizzo — ADR-0046 §2), che resta in
           // `incoming.forwarded` e non arriva mai a questa domanda.
           testo: incoming.text !== '' ? incoming.text : incoming.caption,
+          entities: incoming.entities,
           citato: incoming.citato,
           haAllegato: 'attachment' in incoming || 'posizione' in incoming,
           meUsername: this.meUsername,
@@ -2966,6 +3043,11 @@ export class TelegramConnector {
       }),
       notices: this.avvisi,
       say: (_ctx, testo) => this.dilloA(incoming, testo),
+      project: {
+        authoredRequest: authoredProjectRequest,
+        reply: (text) => this.deliverProjectReply(stored, incoming, text),
+        isOriginalReply: (address) => address?.messageId === incoming.messageId,
+      },
       ...(spec === undefined
         ? {}
         : {
@@ -2986,14 +3068,17 @@ export class TelegramConnector {
         // instead of minting a competing identity. The resolver is shared
         // (`agent/loop/continuation.ts`) — this only invokes it, and `runWork`
         // re-verifies before executing anything.
-        const target = routeContinuationTarget({
-          turns: this.deps.loop.turns,
-          principal: ctx.identity.principal,
-          sessionId: ctx.identity.sessionKey,
-          text: ctx.text ?? '',
-          hasAttachment: ctx.arrival !== null,
-          nowMs: Date.parse(this.now()),
-        });
+        const target =
+          ctx.projectSelection === undefined
+            ? routeContinuationTarget({
+                turns: this.deps.loop.turns,
+                principal: ctx.identity.principal,
+                sessionId: ctx.identity.sessionKey,
+                text: ctx.text ?? '',
+                hasAttachment: ctx.arrival !== null,
+                nowMs: Date.parse(this.now()),
+              })
+            : null;
         const minted = target ?? randomBytes(16).toString('hex');
         const winner = this.deps.inbox.bind(stored.updateId, minted);
         // Fault point 2, made observable: a real crash here lands after `bind`
@@ -3037,6 +3122,43 @@ export class TelegramConnector {
         this.deps.delivery.parts(id).some((part) => part.status === 'possibly_sent'),
       redeliver: (id, replyTo, text) => this.deliverTo(id, replyTo, text),
     };
+  }
+
+  private async deliverProjectReply(
+    stored: StoredUpdate,
+    incoming: Incoming,
+    text?: string,
+  ): Promise<void> {
+    const deliveryId = `project-reply:${stored.updateId}`;
+    const existing = this.deps.delivery.parts(deliveryId, 0)[0];
+    const html = text === undefined ? existing?.html : escapeHtml(text);
+    if (html === undefined) throw new Error('Missing project reply');
+    const outcome = await deliverTelegram(
+      this.deps.delivery,
+      this.deps.api,
+      deliveryId,
+      [
+        {
+          operation: 'send',
+          chatId: incoming.chatId,
+          threadId: null,
+          replyTo: incoming.messageId,
+          editMessageId: null,
+          html,
+        },
+      ],
+      () => this.now(),
+      0,
+      (part) =>
+        !this.stopping &&
+        incoming.isPrivate &&
+        incoming.threadId === undefined &&
+        incoming.fromId === incoming.chatId &&
+        part.chatId === incoming.chatId &&
+        this.currentOwnerChat() === incoming.chatId,
+      this.quiet(),
+    );
+    if (outcome === 'deferred') throw new Error('Project reply is still pending');
   }
 
   /** Una frase sola, non richiesta, nella stanza da cui è arrivato questo update. */
@@ -3445,7 +3567,8 @@ export class TelegramConnector {
    * modello come una frase qualunque, che è quello che è.
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
-    if (!this.deps.comandi || comandoPerNoi(incoming.text, this.meUsername) === '') return false;
+    const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 
     // Stessa chiave del turno qui sopra, e dalla stessa funzione: `/new` deve
@@ -3479,21 +3602,49 @@ export class TelegramConnector {
         delega,
       ),
       esegui: this.deps.comandi,
+      ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
       // Il dialetto resta qui. La politica di presentazione (rich-first, con
       // il ripiego legacy a pezzi sotto il limite) è di `present`: `/model
       // --list` supera i 4096 caratteri con una manciata di modelli, e la
       // citazione sta sul primo pezzo — è lì che si vede a quale messaggio si
       // sta rispondendo.
       rispondi: async (testo) => {
-        await present(
-          this.deps.api,
-          {
-            chatId: incoming.chatId,
-            ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
-            replyTo: incoming.messageId,
-          },
-          presentationOf(testo),
-        );
+        const { chatId, fromId, threadId, messageId: replyTo } = incoming;
+        const target = { chatId, replyTo, ...(threadId === undefined ? {} : { threadId }) };
+        if (command !== 'stato') {
+          await present(this.deps.api, target, presentationOf(testo));
+          return;
+        }
+        const canAttempt = () => fromId === chatId && this.currentOwnerChat() === chatId;
+        if (!canAttempt()) return;
+        const presentation = presentationOfPlainText(testo);
+        if (presentation !== null) {
+          await present(this.deps.api, { ...target, canAttempt }, presentation);
+          return;
+        }
+        try {
+          await sendDocument(
+            this.deps.api,
+            chatId,
+            new Blob([testo], { type: 'text/plain;charset=utf-8' }),
+            {
+              ...target,
+              filename: 'stato.txt',
+              caption: 'Testo completo di /stato.',
+            },
+          );
+        } catch {
+          if (canAttempt()) {
+            await this.deps.api.sendMessage(
+              chatId,
+              'Invio del testo completo di /stato non confermato.',
+              {
+                ...target,
+                singleAttempt: true,
+              },
+            );
+          }
+        }
       },
     });
   }

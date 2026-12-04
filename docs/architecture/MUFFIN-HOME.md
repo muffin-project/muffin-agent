@@ -65,6 +65,7 @@ The current code maps these major classes under the home:
 ├── models/                     replaceable local model assets (for example Whisper)
 ├── calendar-agenda.json        selected Google Calendar ID and IANA time zone
 ├── projects.json               folders the owner granted Muffin; written only by `muffin progetto`
+├── github-read.json            single GitHub repository grant; credentials stay in the secret store
 ├── vault/                      private owner data/files managed by Muffin
 ├── traces/                     retained execution/diagnostic traces
 ├── sessions/                   session-local/durable session material

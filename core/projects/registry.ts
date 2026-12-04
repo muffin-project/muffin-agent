@@ -1,8 +1,15 @@
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   statSync,
   writeFileSync,
@@ -30,10 +37,15 @@ import { isSameOrNestedPath, realishPath } from '../config/workspace.js';
  */
 
 export const PROJECTS_FILE = 'projects.json';
+const PROJECT_ID_MAX_LENGTH = 41;
+export const ProjectIdSchema = z
+  .string()
+  .max(PROJECT_ID_MAX_LENGTH)
+  .regex(/^[a-z0-9][a-z0-9-]*$/);
 
 const ProjectSchema = z
   .object({
-    id: z.string().regex(/^[a-z0-9][a-z0-9-]{0,40}$/),
+    id: ProjectIdSchema,
     /** Cartella reale (symlink risolti) al momento della concessione. */
     path: z.string().min(1),
     access: z.enum(['read', 'write']),
@@ -49,6 +61,28 @@ const ProjectSchema = z
 const FileSchema = z
   .object({ schemaVersion: z.literal(1), projects: z.array(ProjectSchema) })
   .strict();
+
+export const ProjectSelectionSchema = z
+  .object({
+    id: ProjectIdSchema,
+    path: z.string(),
+    version: z.string(),
+  })
+  .strict();
+export type ProjectSelection = z.infer<typeof ProjectSelectionSchema>;
+
+export const PROJECT_UNAVAILABLE =
+  'Il progetto scelto non è più disponibile. Apri un nuovo lavoro con un grant attivo.';
+
+export class ProjectUnavailableError extends Error {
+  constructor() {
+    super(PROJECT_UNAVAILABLE);
+  }
+}
+
+export function projectSelectionNotice(selection: ProjectSelection): string {
+  return `Progetto associato: ${selection.id} (${JSON.stringify(selection.path)}) — turno senza strumenti.`;
+}
 
 export type Project = z.infer<typeof ProjectSchema>;
 export type ProjectInput = {
@@ -104,6 +138,45 @@ function slug(name: string): string {
   return s === '' ? 'progetto' : s;
 }
 
+const GIT_HEAD = /^(?:ref: refs\/[^\0\r\n]+|[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\r?\n?$/;
+
+/** Detect recognizable standalone Git metadata without inspecting checkout markers or config. */
+export function isStandaloneGitDirectory(path: string): boolean {
+  const entry = (name: string) => lstatSync(join(path, name), { throwIfNoEntry: false });
+  try {
+    const directory = lstatSync(path, { throwIfNoEntry: false });
+    if (!directory?.isDirectory() || entry('.git') !== undefined) return false;
+    const head = entry('HEAD');
+    if (!head?.isFile() || head.size > 1024) return false;
+    if (
+      !entry('refs')?.isDirectory() &&
+      !entry('reftable')?.isDirectory() &&
+      !entry('packed-refs')?.isFile()
+    )
+      return false;
+
+    const fd = openSync(
+      join(path, 'HEAD'),
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile() || file.dev !== head.dev || file.ino !== head.ino || file.size > 1024)
+        return false;
+      const current = lstatSync(path, { throwIfNoEntry: false });
+      if (!current?.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino)
+        return false;
+      const bytes = Buffer.alloc(1025);
+      const count = readSync(fd, bytes, 0, bytes.length, 0);
+      return count === file.size && GIT_HEAD.test(bytes.toString('utf8', 0, count));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
 export class ProjectRegistry {
   private cache: { key: string; projects: Project[] } | undefined;
 
@@ -125,7 +198,7 @@ export class ProjectRegistry {
     let key: string;
     try {
       const st = statSync(this.file);
-      key = `${st.mtimeMs}:${st.size}`;
+      key = `${st.dev}:${st.ino}:${st.ctimeMs}:${st.mtimeMs}:${st.size}`;
     } catch {
       return [];
     }
@@ -161,6 +234,31 @@ export class ProjectRegistry {
       out.push({ path: p.path, access: p.access, id: p.id });
     }
     return out;
+  }
+
+  /** An explicit selector is a grant ID. The caller supplies no path or permissions. */
+  select(id: string): ProjectSelection | undefined {
+    const grant = this.active().find((project) => project.id === id);
+    if (
+      grant === undefined ||
+      !this.scopeRoots().some((root) => root.id === id && root.path === grant.path)
+    )
+      return undefined;
+    try {
+      const stat = statSync(grant.path, { bigint: true });
+      if (
+        !stat.isDirectory() ||
+        realishPath(grant.path) !== grant.path ||
+        isStandaloneGitDirectory(grant.path)
+      )
+        return undefined;
+      const version = createHash('sha256')
+        .update(JSON.stringify([grant, stat.dev.toString(), stat.ino.toString()]))
+        .digest('hex');
+      return { id, path: grant.path, version };
+    } catch {
+      return undefined;
+    }
   }
 
   /** Cartelle da non leggere mai attraverso un grant: la casa di Muffin. */
@@ -217,10 +315,17 @@ export class ProjectRegistry {
 
     const existing = this.all();
     const vivo = existing.find((p) => p.revokedAt === undefined && p.path === path);
-    const now = new Date().toISOString();
+    const previous = vivo === undefined ? Number.NaN : Date.parse(vivo.grantedAt);
+    // An explicit replacement gets a new revision even in the same millisecond.
+    const now = new Date(
+      Number.isFinite(previous) ? Math.max(Date.now(), previous + 1) : Date.now(),
+    ).toISOString();
     const base = slug(input.name ?? (isHome ? 'home' : basename(path)));
     let id = base;
-    for (let n = 2; existing.some((p) => p.id === id); n++) id = `${base}-${n}`;
+    for (let n = 2; existing.some((p) => p.id === id); n++) {
+      const suffix = `-${n}`;
+      id = `${base.slice(0, PROJECT_ID_MAX_LENGTH - suffix.length)}${suffix}`;
+    }
     const project: Project = {
       id: vivo?.id ?? id,
       path,

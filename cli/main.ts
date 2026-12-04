@@ -51,6 +51,7 @@ import {
   cmdGatewayUnlock,
   GATEWAY_USAGE,
 } from './gateway.js';
+import { cmdGithub, GITHUB_USAGE } from './github.js';
 import {
   defaultModels,
   type InitStep,
@@ -221,8 +222,9 @@ La chiave si incolla al prompt nascosto o arriva da stdin, mai da un argomento.`
   muffin search                 com'è configurata la ricerca web
   muffin search <motore>        la accende (chatgpt, tavily, keenable); la chiave si chiede al terminale
   muffin search off             la spegne`,
-  run: `uso: muffin run [--session ID] [--json] [--timeout SECONDI] [--image FILE]... <obiettivo>
-Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va dopo «--».`,
+  run: `uso: muffin run [--session ID] [--project ID] [--json] [--timeout SECONDI] [--image FILE]... <obiettivo>
+Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va dopo «--».
+--project usa un ID da \`muffin progetto lista\` e avvia un turno senza strumenti sul gateway.`,
   update: UPDATE_USAGE,
   migrate: MIGRATION_PLAN_USAGE,
   status: STATUS_USAGE,
@@ -239,6 +241,7 @@ Per un riassunto di poche righe: muffin status`,
   memory: MEMORY_USAGE,
   vault: VAULT_USAGE,
   mcp: MCP_USAGE,
+  github: GITHUB_USAGE,
   calendar: CALENDAR_USAGE,
   jobs: JOBS_USAGE,
   gateway: GATEWAY_USAGE,
@@ -395,6 +398,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdCalendar(paths().home, rest);
     case 'mcp':
       return cmdMcp(rest);
+    case 'github':
+      return cmdGithub(paths().home, rest);
     case 'jobs':
       return cmdJobs(rest);
     case 'gateway':
@@ -1596,6 +1601,7 @@ async function cmdRun(argv: string[]): Promise<number> {
     options: {
       json: { type: 'boolean' },
       session: { type: 'string' },
+      project: { type: 'string' },
       timeout: { type: 'string' },
       // Ripetibile: piu' immagini nello stesso turno sono un caso normale
       // («cosa e' cambiato fra queste due?») ed entrambe le API lo prevedono.
@@ -1614,6 +1620,7 @@ async function cmdRun(argv: string[]): Promise<number> {
   }
   return runHeadless({
     goal,
+    ...(values.project === undefined ? {} : { project: values.project }),
     ...(values.json ? { json: true } : {}),
     ...(values.session ? { sessionId: values.session } : {}),
     ...(values.timeout ? { timeoutSeconds: Number(values.timeout) } : {}),

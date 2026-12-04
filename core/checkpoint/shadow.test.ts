@@ -367,6 +367,25 @@ describe('git ombra', () => {
     expect(readFileSync(excluded, 'utf8')).toBe(oversized);
   });
 
+  it('refuses to delete a file that was excluded from the initial checkpoint', async ({
+    onTestFinished,
+  }) => {
+    const { base, work, store } = setup({ limits: { maxFileBytes: 16 } });
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    const file = join(work, 'sample.txt');
+    writeFileSync(file, 'original contents\n'.repeat(8));
+    expect(
+      await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true }),
+    ).toMatchObject({ ok: true, skipped: ['sample.txt'] });
+    writeFileSync(file, 'shorter\n');
+
+    const blocked = { ok: false, detail: expect.stringContaining('sample.txt') };
+    expect(await store.preview('t')).toMatchObject(blocked);
+    expect(await store.restore('t', 'annulla-t')).toMatchObject(blocked);
+    expect(readFileSync(file, 'utf8')).toBe('shorter\n');
+    expect(store.has('annulla-t')).toBe(false);
+  });
+
   it('retention: i turni oltre i giorni o oltre il tetto vengono dimenticati', async () => {
     let now = new Date('2026-01-01T00:00:00Z');
     const { work, store } = setup({ now: () => now, limits: { retentionDays: 30, maxTurns: 2 } });

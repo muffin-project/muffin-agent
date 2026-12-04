@@ -348,7 +348,7 @@ export const RECALL_BUDGET_MS = 3_000;
 /** Abort waiting I/O and check the clock before starting or accepting further work. */
 async function withinBudget<T>(
   deadline: number,
-  work: (budget: EmbeddingBudget) => Promise<T>,
+  work: (budget: EmbeddingBudget, deadlineExpired: () => boolean) => Promise<T>,
 ): Promise<{ ok: true; value: T } | { ok: false }> {
   const remainingMs = deadline - performance.now();
   const exhausted = { ok: false } as const;
@@ -366,13 +366,16 @@ async function withinBudget<T>(
   const timer = setTimeout(expire, Math.ceil(remainingMs));
   timer.unref?.();
   try {
-    const running = work({
-      signal,
-      checkDeadline: () => {
-        isExpired();
-        signal.throwIfAborted();
+    const running = work(
+      {
+        signal,
+        checkDeadline: () => {
+          isExpired();
+          signal.throwIfAborted();
+        },
       },
-    }).then(
+      isExpired,
+    ).then(
       (value) => (isExpired() ? exhausted : { ok: true as const, value }),
       (error: unknown) => {
         if (isExpired()) return exhausted;
@@ -967,8 +970,8 @@ export async function recall(
         why: `budget di ${budgetMs}ms già esaurito`,
       };
     } else {
-      const bounded = await withinBudget(deadline, ({ signal }) =>
-        reranker.rerank(query, candidates, limit, options.jobId, signal),
+      const bounded = await withinBudget(deadline, ({ signal }, deadlineExpired) =>
+        reranker.rerank(query, candidates, limit, options.jobId, signal, deadlineExpired),
       );
       outcome = bounded.ok
         ? bounded.value

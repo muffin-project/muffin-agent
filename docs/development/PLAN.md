@@ -158,7 +158,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
-| F7 | Git host e worktree | F1 | deciso | — |
+| F7 | Git host e worktree. I Work conversazionali rifiutano la scelta dei depositi Git bare riconoscibili. La CLI indica come scegliere un checkout già esistente. La creazione di un worktree per Work resta aperta | F1 | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
@@ -170,6 +170,10 @@ Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → 
 → F10 → F11 → F12 → F13. F2, F5, F6 e F9 sono indipendenti fra loro dopo F1 e
 possono andare in parallelo. Le dipendenze oltre F1 sono l'ordine consigliato,
 non vincoli verificati: chi prende una slice le riconferma sul codice.
+
+La lettura GitHub di #665 ha un grant di repository e una credenziale dedicati.
+La pubblicazione resta nella slice F10. La prova di autorizzazione reale resta
+aperta dopo l'accettazione con fixture.
 
 ## Workstream U — Stato dell'attività (ADR-0118)
 

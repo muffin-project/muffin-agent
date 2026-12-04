@@ -6,7 +6,10 @@ import { applica } from './schermo.js';
 /** A writable/readable pair that claims to be a TTY, so the prompts engage. */
 function fakeTty(): { input: NodeJS.ReadStream; output: NodeJS.WriteStream } {
   const input = Object.assign(new PassThrough(), { isTTY: true }) as unknown as NodeJS.ReadStream;
-  const output = Object.assign(new PassThrough(), { isTTY: true, columns: 80 }) as unknown as NodeJS.WriteStream;
+  const output = Object.assign(new PassThrough(), {
+    isTTY: true,
+    columns: 80,
+  }) as unknown as NodeJS.WriteStream;
   return { input, output };
 }
 
@@ -14,7 +17,11 @@ function fakeTty(): { input: NodeJS.ReadStream; output: NodeJS.WriteStream } {
  * Come `fakeTty`, ma l'output ricorda ogni byte: `applica` (cli/schermo.ts) li
  * rende in griglia, ed è l'unica cosa che risponde a «cosa vede l'owner».
  */
-function fakeTtyRegistrato(): { input: NodeJS.ReadStream; output: NodeJS.WriteStream; scritture: string[] } {
+function fakeTtyRegistrato(): {
+  input: NodeJS.ReadStream;
+  output: NodeJS.WriteStream;
+  scritture: string[];
+} {
   const scritture: string[] = [];
   const input = Object.assign(new PassThrough(), { isTTY: true }) as unknown as NodeJS.ReadStream;
   const output = Object.assign(new PassThrough(), {
@@ -63,15 +70,16 @@ describe('terminal prompts read the typed line', () => {
     await expect(pending).resolves.toBeUndefined();
   });
 
-  it('promptSecret keeps asking when the empty line is not confirmed', async () => {
-    const { input, output } = fakeTty();
+  it('promptSecret keeps both the confirmation and retry masked', async () => {
+    const { input, output, scritture } = fakeTtyRegistrato();
     const pending = promptSecret('key: ', input, output);
     input.write('\n');
     await respiro();
-    input.write('n\n');
+    input.write('fixture-retry-answer\n');
     await respiro();
-    input.write('sk-or-v1-after-empty\n');
-    await expect(pending).resolves.toBe('sk-or-v1-after-empty');
+    input.write('fixture-value\n');
+    await expect(pending).resolves.toBe('fixture-value');
+    expect(scritture.join('')).toBe('key: \nInvio vuoto: saltare davvero? [y/N] \nkey: \n');
   });
 
   it('promptLine reads and trims a line', async () => {
@@ -231,8 +239,14 @@ describe('resolveSecretInput — TTY prompt vs piped stdin (P0 2026-09-18)', () 
     const out = await resolveSecretInput({
       stdinIsTTY: true,
       name: 'k',
-      readPiped: () => { pipedCalled = true; return 'mai'; },
-      prompt: async (q) => { prompted = q; return 'sk-dal-terminale'; },
+      readPiped: () => {
+        pipedCalled = true;
+        return 'mai';
+      },
+      prompt: async (q) => {
+        prompted = q;
+        return 'sk-dal-terminale';
+      },
     });
     expect(out).toEqual({ ok: true, value: 'sk-dal-terminale' });
     expect(prompted).toMatch(/nascosto/i);
@@ -243,7 +257,9 @@ describe('resolveSecretInput — TTY prompt vs piped stdin (P0 2026-09-18)', () 
     const out = await resolveSecretInput({
       stdinIsTTY: true,
       name: 'k',
-      readPiped: () => { throw new Error('must not read stdin on a TTY'); },
+      readPiped: () => {
+        throw new Error('must not read stdin on a TTY');
+      },
       prompt: async () => '',
     });
     expect(out.ok).toBe(false);
@@ -254,7 +270,9 @@ describe('resolveSecretInput — TTY prompt vs piped stdin (P0 2026-09-18)', () 
     const out = await resolveSecretInput({
       stdinIsTTY: true,
       name: 'k',
-      readPiped: () => { throw new Error('must not read stdin on a TTY'); },
+      readPiped: () => {
+        throw new Error('must not read stdin on a TTY');
+      },
       prompt: async () => undefined,
     });
     expect(out.ok).toBe(false);
@@ -266,7 +284,10 @@ describe('resolveSecretInput — TTY prompt vs piped stdin (P0 2026-09-18)', () 
       stdinIsTTY: false,
       name: 'k',
       readPiped: () => '  sk-dalla-pipe  \n',
-      prompt: async () => { prompted = true; return 'mai'; },
+      prompt: async () => {
+        prompted = true;
+        return 'mai';
+      },
     });
     expect(out).toEqual({ ok: true, value: 'sk-dalla-pipe' });
     expect(prompted).toBe(false);
@@ -287,7 +308,9 @@ describe('resolveSecretInput — TTY prompt vs piped stdin (P0 2026-09-18)', () 
     const out = await resolveSecretInput({
       stdinIsTTY: false,
       name: 'k',
-      readPiped: () => { throw new Error('stdin non ha prodotto niente entro 3s'); },
+      readPiped: () => {
+        throw new Error('stdin non ha prodotto niente entro 3s');
+      },
       prompt: async () => 'mai',
     });
     expect(out.ok).toBe(false);
@@ -308,6 +331,8 @@ describe('secretStoreHint — one instruction for storing a secret', () => {
 
   it('differs only by the secret name', () => {
     const strip = (hint: string, name: string) => hint.split(name).join('NAME');
-    expect(strip(secretStoreHint('alpha_key'), 'alpha_key')).toBe(strip(secretStoreHint('beta_key'), 'beta_key'));
+    expect(strip(secretStoreHint('alpha_key'), 'alpha_key')).toBe(
+      strip(secretStoreHint('beta_key'), 'beta_key'),
+    );
   });
 });
