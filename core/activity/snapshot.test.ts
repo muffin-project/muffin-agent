@@ -1,9 +1,16 @@
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
-import { ApprovalStore } from '../approvals/store.js';
+import { APPROVAL_WINDOW_MS, ApprovalStore } from '../approvals/store.js';
 import type { Principal } from '../policy/types.js';
 import { JobStore } from '../scheduler/jobs.js';
-import { type NewTurn, type TurnCounters, TurnStore } from '../turns/store.js';
+import { newActivityAllowance } from '../turns/activity-allowance.js';
+import {
+  MAX_AUTONOMOUS_LEASES,
+  type NewTurn,
+  type TurnCounters,
+  TurnStore,
+} from '../turns/store.js';
+import { encodeWaitFor } from '../turns/wait.js';
 import {
   type ActivityState,
   activityLine,
@@ -80,9 +87,15 @@ describe('stateOfTurn: la mappa fatti → stato', () => {
     expect(stateOfTurn(row('running'), none)).toBe('thinking');
     expect(stateOfTurn(row('running'), { ...none, openCall: true })).toBe('tool');
     expect(stateOfTurn(row('running'), { ...none, openQuestion: true })).toBe('waiting_approval');
-    for (const s of ['waiting', 'continuable', 'interrupted']) {
+    for (const s of ['waiting', 'interrupted']) {
       expect(stateOfTurn(row(s), none)).toBe('background');
     }
+    expect(stateOfTurn(row('continuable'), { ...none, openQuestion: true })).toBe(
+      'manual_continuation',
+    );
+    expect(stateOfTurn(row('continuable'), { ...none, automaticContinuation: true })).toBe(
+      'background',
+    );
     expect(stateOfTurn(row('done', 'answered', 'sent'), none)).toBe('done');
     for (const o of ['error', 'cap', 'budget', 'aborted']) {
       expect(stateOfTurn(row('done', o, 'sent'), none)).toBe('failed');
@@ -155,9 +168,145 @@ describe('collectActivity su righe vere', () => {
     expect(text).toContain('sto usando uno strumento (shell_run)');
     expect(text).toContain('aspetto te — «Posso eseguire npm test?»');
     expect(text).toContain('in sfondo');
-    expect(text).toContain('Per sbloccare');
+    expect(text).not.toContain('usa i pulsanti');
     expect(activityLine(collectActivity(h.db, NOW))).toBe('5 in corso · 1 aspetta te → /stato');
     expect(footerCounter(collectActivity(h.db, NOW))).toBe('5 in corso · 1 aspetta te');
+  });
+
+  it('separates manual continuations from work eligible for the gateway lane', () => {
+    const h = harness();
+    const allowance = newActivityAllowance({
+      maxModelCalls: 2,
+      maxToolCalls: 2,
+      maxAutomaticContinuations: 1,
+    });
+    const release = (id: string, over: Partial<NewTurn> = {}) => {
+      const turn = h.turns.create(
+        spec(id, { counters: { ...counters(), contextBuilt: true }, ...over }),
+      );
+      expect(
+        h.turns.releaseContinuable(
+          id,
+          {
+            messages: [],
+            counters: turn.counters,
+            taint: 0,
+            reason: { class: 'provider_empty', lease: 0, at: NOW.toISOString() },
+          },
+          turn.claimToken,
+        ),
+      ).toBe(true);
+    };
+    release('legacy');
+    release('automatic-owner', {
+      counters: { ...counters(), contextBuilt: true, activityAllowance: allowance },
+    });
+    release('allowance-spent', {
+      counters: {
+        ...counters(),
+        contextBuilt: true,
+        activityAllowance: {
+          ...allowance,
+          automaticContinuationsUsed: allowance.maxAutomaticContinuations,
+        },
+      },
+    });
+    const job = { principal: { kind: 'system', source: 'scheduler' } as const, jobId: 'job' };
+    release('automatic-job', job);
+    release('job-cap', job);
+    h.db
+      .prepare('UPDATE turns SET lease_index = ? WHERE id = ?')
+      .run(MAX_AUTONOMOUS_LEASES, 'job-cap');
+
+    expect(
+      h.turns
+        .due(NOW)
+        .map(({ id }) => id)
+        .sort(),
+    ).toEqual(['automatic-job', 'automatic-owner']);
+    expect(states(h.db)).toEqual({
+      legacy: 'manual_continuation',
+      'automatic-owner': 'background',
+      'allowance-spent': 'manual_continuation',
+      'automatic-job': 'background',
+      'job-cap': 'manual_continuation',
+    });
+    const snapshot = collectActivity(h.db, NOW);
+    expect(activityLine(snapshot)).toBe('2 in corso → /stato');
+    expect(footerCounter(snapshot)).toBe('2 in corso');
+    expect(formatActivity(snapshot, NOW)).toContain('ripresa su richiesta (3):');
+  });
+
+  it('prompts only for a live approval and distinguishes an unverified Telegram message', () => {
+    const h = harness();
+    const audience = { sessionId: 's1', owner };
+    const expired = new Date(NOW.getTime() - APPROVAL_WINDOW_MS - 1);
+    const future = new Date(NOW.getTime() + APPROVAL_WINDOW_MS).toISOString();
+    const add = (
+      id: string,
+      asked: Date,
+      options: {
+        bound?: boolean;
+        deadline?: string;
+        shown?: boolean;
+        unrelatedWait?: boolean;
+      } = {},
+    ) => {
+      const turn = h.turns.create(spec(id, { replyTo: { chatId: 1 } }));
+      const q = h.approvals.ask(
+        {
+          turnId: id,
+          capability: 'sys.shell',
+          prompt: 'INTERNAL QUESTION',
+          taint: 0,
+          ...(options.bound ? { invocation: { callId: 'call', digest: 'fixture' } } : {}),
+        },
+        asked,
+      );
+      if (options.shown) h.approvals.noteQuestionMessage(q, 7);
+      if (options.deadline !== undefined) {
+        expect(
+          h.turns.suspend(
+            id,
+            {
+              messages: [],
+              counters: turn.counters,
+              taint: 0,
+              wakeAt: options.deadline,
+              waitFor: options.unrelatedWait ? null : encodeWaitFor({ kind: 'approval', id: q }),
+            },
+            turn.claimToken,
+          ),
+        ).toBe(true);
+      }
+      return q;
+    };
+    add('expired-bound', expired, { bound: true, deadline: future, shown: true });
+    add('elapsed-legacy-wait', expired, { deadline: NOW.toISOString(), shown: true });
+    const legacy = add('still-open-legacy', expired, { deadline: future });
+    add('unrelated-wait', NOW, { deadline: future, unrelatedWait: true, shown: true });
+    const valid = add('valid-bound', NOW, { bound: true, deadline: future, shown: true });
+    const decided = add('decided', NOW, { deadline: future, shown: true });
+    const withdrawn = add('withdrawn', NOW, { deadline: future, shown: true });
+    h.approvals.decide(decided, 'deny', NOW);
+    expect(h.approvals.withdrawForTurn('withdrawn', NOW)).toBe(1);
+
+    const snapshot = collectActivity(h.db, NOW, 'host', audience);
+    expect(snapshot.items.filter((i) => i.needsOwner).map((i) => i.turnId)).toEqual([
+      'still-open-legacy',
+      'valid-bound',
+    ]);
+    expect(snapshot.items.filter((i) => i.telegramQuestionRecorded).map((i) => i.turnId)).toEqual([
+      'valid-bound',
+    ]);
+    const reply = formatActivity(snapshot, NOW);
+    expect(reply).toContain('attesa terminata');
+    expect(reply).toContain('invio della conferma non verificato');
+    expect(reply).toContain('usa i pulsanti nel messaggio di conferma');
+    expect(reply).not.toContain('INTERNAL');
+    expect(h.approvals.get(legacy)?.decision).toBeNull();
+    expect(h.approvals.get(valid)?.decision).toBeNull();
+    expect(h.approvals.get(withdrawn)?.withdrawnAt).toBe(NOW.toISOString());
   });
 
   it("un turno chiuso bene sparisce, uno chiuso male resta per un'ora e poi sparisce", () => {
