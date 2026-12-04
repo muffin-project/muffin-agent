@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -237,19 +237,57 @@ describe('undo with shadow Git and the per-file journal', () => {
   it('refuses a combined restore when a journal path moved into shadow coverage', async ({
     onTestFinished,
   }) => {
-    const { home, workspace, journal, store } = setup(onTestFinished);
+    const { base, home, workspace, journal, store } = setup(onTestFinished);
+    const alias = join(base, 'workspace-alias');
+    symlinkSync(workspace, alias, 'dir');
     const file = join(workspace, 'sample.txt');
     writeFileSync(file, 'original\n'.repeat(8));
     expect(
       (await store.before({ turnId: 't', callId: 'file', cause: 'pre-turn', mayStartTurn: true }))
         .ok,
     ).toBe(true);
-    journal.take('t', { callId: 'file', capability: 'fs.write', path: file });
+    journal.take('t', { callId: 'file', capability: 'fs.write', path: join(alias, 'sample.txt') });
     writeFileSync(file, 'changed');
     expect((await annulla(home, { turnId: 't', yes: true })).code).toBe(1);
     expect(readFileSync(file, 'utf8')).toBe('changed');
     expect(store.has('t')).toBe(true);
     expect(journal.read('t')).not.toBeNull();
     expect(store.has('annulla-t')).toBe(false);
+  });
+
+  it('refuses a path that entered through a workspace alias before leaving it', async ({
+    onTestFinished,
+  }) => {
+    const { base, home, workspace, journal, store } = setup(onTestFinished);
+    const alias = join(base, 'workspace-alias');
+    const folder = join(workspace, 'nested');
+    const external = join(base, 'outside');
+    symlinkSync(workspace, alias, 'dir');
+    mkdirSync(folder);
+    mkdirSync(external);
+    writeFileSync(join(folder, 'sample.txt'), 'original');
+    writeFileSync(join(external, 'sample.txt'), 'outside');
+    expect(
+      await store.before({
+        turnId: 'mixed',
+        callId: 'file',
+        cause: 'pre-turn',
+        mayStartTurn: true,
+      }),
+    ).toMatchObject({ ok: true });
+    journal.take('mixed', {
+      callId: 'file',
+      capability: 'fs.write',
+      path: join(alias, 'nested', 'sample.txt'),
+    });
+    rmSync(folder, { recursive: true });
+    symlinkSync(external, folder, 'dir');
+
+    const undo = await annulla(home, { turnId: 'mixed', yes: true });
+    expect(undo.code).toBe(1);
+    expect(undo.lines.some((line) => line.text.includes('ora esce dal workspace'))).toBe(true);
+    expect(readFileSync(join(external, 'sample.txt'), 'utf8')).toBe('outside');
+    expect(store.has('mixed')).toBe(true);
+    expect(store.has('annulla-mixed')).toBe(false);
   });
 });
