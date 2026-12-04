@@ -89,16 +89,15 @@ per gruppo (`core.telegram.org/bots/faq`).
 
 Il punto 3 prescriveva di leggere `message.entities` di tipo `mention` e
 confrontare per `offset`/`length`. L'implementazione confronta invece lo
-username sul testo, con un confine di parola
-(`@nome(?![A-Za-z0-9_])`, case-insensitive).
+username sul testo, con un confine su entrambi i lati
+(`(^|[^A-Za-z0-9_])@nome(?![A-Za-z0-9_])`, case-insensitive).
 
 La ragione è che `Incoming` non porta le entities, e portarle solo per questo
 avrebbe allargato la fetta. La differenza pratica: un `@nomebot` dentro un
 blocco di codice apre un turno, dove le entities non lo farebbero. È un falso
 positivo che costa un turno in più, non un falso negativo che perde un
-messaggio — la direzione accettabile fra le due. Il confine di parola copre il
-caso che conta davvero, `@nomebot2` che non deve risvegliare `@nomebot`, ed è
-provato.
+messaggio — la direzione accettabile fra le due. I confini escludono
+`@nomebot2` e `support@nomebot.example` quando il bot è `@nomebot`.
 
 Se un giorno le entities entrano in `Incoming` per un'altra ragione, questo
 confronto va sostituito: è la forma che la fonte primaria rende esatta.

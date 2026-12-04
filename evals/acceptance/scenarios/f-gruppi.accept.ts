@@ -74,6 +74,15 @@ describe('acceptance · F1 · gate di gruppo: nessuna menzione, nessun turno', (
               text: 'che tempo fa oggi in centro?',
             },
           });
+          tg.deliver({
+            message: {
+              message_id: 6002,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: GROUP, type: 'supergroup', title: 'gruppo f1' },
+              from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },
+              text: 'Scrivetemi a support@muffin_test_bot.example',
+            },
+          });
 
           // Negativo, e a budget per costruzione: se il gate fosse rotto (cioè
           // aprisse un turno per ogni riga) il tick da 200ms basterebbe a
@@ -100,7 +109,7 @@ describe('acceptance · F1 · gate di gruppo: nessuna menzione, nessun turno', (
 
           tg.deliver({
             message: {
-              message_id: 6002,
+              message_id: 6003,
               date: Math.floor(Date.now() / 1000),
               chat: { id: GROUP, type: 'supergroup', title: 'gruppo f1' },
               from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },

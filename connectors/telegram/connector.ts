@@ -467,6 +467,14 @@ const CONTROLLO: ReadonlySet<string> = new Set(['stop', 'steer', 'pause', 'resum
  */
 const PASSIVE_GROUP_OBSERVATION_ENABLED = false;
 
+function mentionsTelegramBot(text: string, username: string | undefined): boolean {
+  return (
+    username !== undefined &&
+    username !== '' &&
+    new RegExp(`(^|[^A-Za-z0-9_])@${username}(?![A-Za-z0-9_])`, 'i').test(text)
+  );
+}
+
 /**
  * Un update di gruppo apre un turno, oppure no.
  *
@@ -529,12 +537,9 @@ export function apreUnTurno(i: {
   if (i.citato?.da === 'muffin') return true;
   // 3. Una menzione del bot. Confronto letterale sullo username, senza
   //    distinzione di maiuscole: Telegram garantisce che lo username sia
-  //    unico e stabile, quindi non serve altro. Il confine di parola evita
-  //    che `@muffinbot2` risvegli `@muffinbot`.
-  const u = i.meUsername;
-  if (u !== undefined && u !== '' && new RegExp(`@${u}(?![A-Za-z0-9_])`, 'i').test(testo))
-    return true;
-  return false;
+  //    unico e stabile. I confini escludono sia `@muffinbot2` sia una
+  //    sottostringa come `support@muffinbot.example`.
+  return mentionsTelegramBot(testo, i.meUsername);
 }
 
 /**
@@ -2940,11 +2945,7 @@ export class TelegramConnector {
       },
       addressing: {
         direct: incoming.isPrivate,
-        mentionsBot:
-          this.meUsername !== undefined &&
-          new RegExp(`(^|[^A-Za-z0-9_])@${this.meUsername}([^A-Za-z0-9_]|$)`, 'i').test(
-            incoming.text,
-          ),
+        mentionsBot: mentionsTelegramBot(incoming.text, this.meUsername),
         repliesToBot: incoming.citato?.da === 'muffin',
       },
       parts: partsFromIncoming(incoming),
