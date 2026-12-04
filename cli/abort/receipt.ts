@@ -1,4 +1,4 @@
-import type { TurnResult } from '../agent/loop.js';
+import type { TurnResult } from '../../agent/loop.js';
 
 /**
  * Come si dice un turno annullato, senza mentire su cosa potrebbe aver fatto.
