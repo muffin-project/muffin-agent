@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
+import { isAbsolute, resolve } from 'node:path';
 import { LAUNCHD_LABEL, planUnit, SERVICE_NAME } from './unit.js';
 
 /**
@@ -30,6 +31,8 @@ import { LAUNCHD_LABEL, planUnit, SERVICE_NAME } from './unit.js';
 export type SupervisorProbes = {
   /** Is the unit/plist file where `planUnit` would write it? */
   unitFileExists: (path: string) => boolean;
+  /** Linux doctor: read back the Home binding from the manager's loaded unit. */
+  systemdHome?: (home: string) => { directory: string; matches: boolean } | undefined;
   /** Linux: `systemctl --user is-enabled <service>` exited 0. */
   systemdEnabled?: () => boolean;
   /**
@@ -104,6 +107,19 @@ export function checkSupervisor(
     };
   }
 
+  if (probes.systemdHome !== undefined) {
+    const binding = probes.systemdHome(home);
+    if (!binding?.matches) {
+      return {
+        engaged: false,
+        detail: binding
+          ? `${SERVICE_NAME}.service ha WorkingDirectory=${binding.directory}, diversa dalla Home ${home}`
+          : `WorkingDirectory di ${SERVICE_NAME}.service non verificabile per la Home ${home}`,
+        remedy: `verifica con systemctl --user show --property=WorkingDirectory ${SERVICE_NAME}.service`,
+      };
+    }
+  }
+
   if (!(probes.systemdEnabled?.() ?? false)) {
     return {
       engaged: false,
@@ -133,6 +149,23 @@ export function checkSupervisor(
   return { engaged: true, detail: `${plan.path} — enabled, linger attivo` };
 }
 
+/** The generated Linux unit sets WorkingDirectory to its data Home. */
+export function readSystemdHome(home: string): { directory: string; matches: boolean } | undefined {
+  const result = spawnSync(
+    'systemctl',
+    ['--user', 'show', '--property=WorkingDirectory', '--value', `${SERVICE_NAME}.service`],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+  );
+  if (result.error || result.status !== 0) return undefined;
+  const directory = result.stdout.replace(/\r?\n$/, '');
+  if (!isAbsolute(directory) || /[\r\n]/.test(directory)) return undefined;
+  try {
+    return { directory, matches: realpathSync(directory) === realpathSync(home) };
+  } catch {
+    return { directory, matches: resolve(directory) === resolve(home) };
+  }
+}
+
 /**
  * What `doctor` actually asks the OS. Never a hard failure of its own: every
  * probe is wrapped so a missing binary, a non-zero exit or a hang (`timeout`,
@@ -153,12 +186,14 @@ export function realSupervisorProbes(): SupervisorProbes {
   };
   return {
     unitFileExists: (path) => existsSync(path),
-    systemdEnabled: () => ok('systemctl', ['--user', 'is-enabled', '--quiet', `${SERVICE_NAME}.service`]),
+    systemdEnabled: () =>
+      ok('systemctl', ['--user', 'is-enabled', '--quiet', `${SERVICE_NAME}.service`]),
     // Polarità invertita rispetto a tutte le altre sonde: `is-failed` esce 0
     // **quando è fallito**. Quindi qui `ok(...) === true` significa "rotto", e
     // il collasso a `false` di una sonda che non parte resta la lettura
     // prudente giusta — non confermato, non "sicuramente sano".
-    systemdFailed: () => ok('systemctl', ['--user', 'is-failed', '--quiet', `${SERVICE_NAME}.service`]),
+    systemdFailed: () =>
+      ok('systemctl', ['--user', 'is-failed', '--quiet', `${SERVICE_NAME}.service`]),
     lingerEnabled: () => {
       try {
         // `userInfo().username` e non `process.env['USER']`: sotto il gestore
@@ -167,14 +202,23 @@ export function realSupervisorProbes(): SupervisorProbes {
         // che questa sonda leggeva come "linger assente". Cioè `doctor`
         // lanciato da un job diceva all'owner di abilitare il linger su una
         // macchina dove era già attivo.
-        const result = spawnSync('loginctl', ['show-user', process.env['USER'] || userInfo().username, '-p', 'Linger'], {
-          timeout: 2000,
-        });
-        return result.error === undefined && result.status === 0 && /Linger=yes/.test(result.stdout?.toString() ?? '');
+        const result = spawnSync(
+          'loginctl',
+          ['show-user', process.env['USER'] || userInfo().username, '-p', 'Linger'],
+          {
+            timeout: 2000,
+          },
+        );
+        return (
+          result.error === undefined &&
+          result.status === 0 &&
+          /Linger=yes/.test(result.stdout?.toString() ?? '')
+        );
       } catch {
         return false;
       }
     },
-    launchdLoaded: () => ok('launchctl', ['print', `gui/${process.getuid?.() ?? ''}/${LAUNCHD_LABEL}`]),
+    launchdLoaded: () =>
+      ok('launchctl', ['print', `gui/${process.getuid?.() ?? ''}/${LAUNCHD_LABEL}`]),
   };
 }

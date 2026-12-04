@@ -1,0 +1,83 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { expect, it } from 'vitest';
+import { type Install, install } from '../harness.js';
+
+it.runIf(process.platform === 'linux')(
+  'doctor only credits the systemd gateway unit to its configured Home',
+  async () => {
+    const bin = mkdtempSync(join(tmpdir(), 'muffin-fake-systemd-'));
+    const workingDirectory = join(bin, 'working-directory');
+    writeFileSync(
+      join(bin, 'systemctl'),
+      `#!/bin/sh
+case "$*" in
+  '--user show --property=WorkingDirectory --value muffin-gateway.service')
+    cat "$FIXTURE_SYSTEMD_WORKING_DIRECTORY" ;;
+  '--user is-enabled --quiet muffin-gateway.service') exit 0 ;;
+  *) exit 1 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+    writeFileSync(join(bin, 'loginctl'), '#!/bin/sh\nprintf "Linger=yes\\n"\n', { mode: 0o700 });
+
+    let inst: Install | undefined;
+    try {
+      inst = await install({
+        compiled: true,
+        env: {
+          MUFFIN_EXEC_LOCAL: '',
+          PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+          FIXTURE_SYSTEMD_WORKING_DIRECTORY: workingDirectory,
+        },
+        main: [],
+      });
+      const secondHome = join(inst.workspace, 'second-home');
+      const init = await inst.muffinAt(
+        secondHome,
+        ['init', '--provider', 'openai-compat', '--base-url', inst.provider.baseUrl],
+        'sk-acceptance-fake-key',
+      );
+      expect(init.code, init.err).toBe(0);
+      const unit = await inst.muffin(['gateway', 'install', '--write']);
+      // A source checkout can warn about its direct launcher after writing the unit.
+      expect([0, 1], unit.err).toContain(unit.code);
+      const installed = readFileSync(join(inst.xdg, 'systemd/user/muffin-gateway.service'), 'utf8');
+      const configuredDirectory = /^WorkingDirectory=(.+)$/m.exec(installed)?.[1];
+      expect(configuredDirectory).toBe(inst.home);
+
+      const doctor = ['doctor', '--json'];
+      const supervisor = (out: string) =>
+        (
+          JSON.parse(out) as { checks: { name: string; level: string; detail: string }[] }
+        ).checks.find((check) => check.name === 'supervisore');
+      writeFileSync(workingDirectory, `${configuredDirectory}\n`);
+      const first = await inst.muffin(doctor);
+      const second = await inst.muffinAt(secondHome, doctor);
+      expect(supervisor(first.out)).toMatchObject({ level: 'ok' });
+      expect(supervisor(second.out)).toMatchObject({
+        level: 'warn',
+        detail: `muffin-gateway.service ha WorkingDirectory=${inst.home}, diversa dalla Home ${secondHome}`,
+      });
+
+      writeFileSync(workingDirectory, '');
+      const unknown = await inst.muffin(doctor);
+      expect(supervisor(unknown.out)).toMatchObject({
+        level: 'warn',
+        detail: expect.stringContaining(
+          'WorkingDirectory di muffin-gateway.service non verificabile',
+        ),
+      });
+      expect(inst.provider.main()).toHaveLength(0);
+    } finally {
+      try {
+        await inst?.cleanup();
+      } finally {
+        rmSync(bin, { recursive: true, force: true });
+      }
+    }
+  },
+  60_000,
+);
