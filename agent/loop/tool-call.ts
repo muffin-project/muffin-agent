@@ -276,7 +276,7 @@ export async function runTool(
     displayArgs = Object.fromEntries(
       Object.entries(args).map(([key, value]) => [
         key,
-        typeof value === 'string' ? visibleApprovalText(value) : value,
+        typeof value === 'string' ? visibleApprovalText(value, false) : value,
       ]),
     );
   }
@@ -528,6 +528,9 @@ export async function runTool(
         capability,
         prompt: policyPrompt,
         ...(preparedScope?.context === undefined ? {} : { details: preparedScope.context }),
+        ...(preparedScope?.displayObject === undefined
+          ? {}
+          : { displayObject: preparedScope.displayObject }),
         // `path` carried this alone; `url` and `query` joined it (mandato inv.
         // 7, egress-params) so approving a params-gated fetch or search shows
         // the exact bytes, not just the kernel's prose — the gap ADR-0044

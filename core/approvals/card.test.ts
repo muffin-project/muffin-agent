@@ -96,6 +96,24 @@ describe('formatApprovalCard', () => {
     expect(card.details).toBe('Cartella: "/fixture\\u202e"\nTempo massimo: 120 s');
   });
 
+  it('renders the exact shell command separately from the legacy argument summary', () => {
+    const resource = "command: printf 'nota' · cwd: .";
+    const details = 'Comando eseguito da: "/fixture"';
+    const first = renderApprovalCardPlain({
+      ...shellAsk,
+      resource,
+      details,
+      displayObject: "Comando:\nprintf 'nota' · cwd: .",
+    });
+    const second = renderApprovalCardPlain({
+      ...shellAsk,
+      resource,
+      details,
+      displayObject: "Comando:\nprintf 'nota'",
+    });
+    expect(first.endsWith("Comando:\nprintf 'nota' · cwd: .")).toBe(true);
+    expect(second.endsWith("Comando:\nprintf 'nota'")).toBe(true);
+  });
   it('labels a send, and falls back to a generic allow for other capabilities', () => {
     expect(allowLabelFor('outward.send')).toBe("Consenti l'invio");
     expect(allowLabelFor('fs.write')).toBe('Consenti');

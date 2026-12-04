@@ -651,7 +651,7 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
           'Tempo massimo: 120 s',
           'node_modules',
           '5 MiB',
-          '100000 file o 1 GiB',
+          '100000 file rilevati o 1 GiB',
           command,
         ]) {
           expect(terminalWrites.slice(0, question)).toContain(line);

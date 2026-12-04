@@ -503,6 +503,7 @@ describe('interactive workspace shell consent', () => {
       });
       h.deps.approve = async (request) => {
         expect(request.resource).toContain(command);
+        expect(request.displayObject).toBe(`Comando:\n${command}`);
         expect(request.details).toContain(JSON.stringify(workspace));
         expect(request.details).toContain(JSON.stringify(cwd));
         expect(request.details).toContain('Tempo massimo: 5 s');

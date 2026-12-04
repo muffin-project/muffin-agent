@@ -338,10 +338,14 @@ function makeLane(
         context.push(
           'Il checkpoint, se disponibile, copre solo i file inclusi della cartella di lavoro. ' +
             `.git, node_modules, repository annidati e file oltre ${DEFAULT_LIMITS.maxFileBytes / 1024 ** 2} MiB restano esclusi da /annulla.`,
-          `Oltre ${DEFAULT_LIMITS.maxFiles} file o ${DEFAULT_LIMITS.maxTotalBytes / 1024 ** 3} GiB di file inclusi, il checkpoint non viene creato.`,
+          `Oltre ${DEFAULT_LIMITS.maxFiles} file rilevati o ${DEFAULT_LIMITS.maxTotalBytes / 1024 ** 3} GiB di file inclusi, il checkpoint non viene creato.`,
         );
       }
-      return { binding: invocation.scope, context: context.join('\n') };
+      return {
+        binding: invocation.scope,
+        context: context.join('\n'),
+        displayObject: `Comando:\n${invocation.command}`,
+      };
     },
     handler: async (args, ctx) => {
       let invocation: ReturnType<typeof shellInvocation>;

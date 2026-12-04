@@ -14,6 +14,7 @@ export type ApprovalCardInput = {
   capability: string;
   prompt: string;
   details?: string | undefined;
+  displayObject?: string | undefined;
   resource?: string | undefined;
   description?: string | undefined;
   taint: TrustTier;
@@ -48,11 +49,12 @@ function visibleCodeUnit(character: string): string {
 }
 
 /** Present unusual characters reversibly. Normal multiline approvals stay readable. */
-export function visibleApprovalText(text: string): string {
-  const unusual = Array.from(text.matchAll(NONPRINTING)).some(([character]) => character !== '\n');
-  return unusual
-    ? `Testo con caratteri speciali (JSON): ${JSON.stringify(text).replace(NONPRINTING, visibleCodeUnit)}`
-    : text;
+export function visibleApprovalText(text: string, multiline = true): string {
+  for (const [character] of text.matchAll(NONPRINTING)) {
+    if (character === '\n' && multiline) continue;
+    return `Testo con caratteri speciali (JSON): ${JSON.stringify(text).replace(NONPRINTING, visibleCodeUnit)}`;
+  }
+  return text;
 }
 
 export function actionKindOf(capability: string): ApprovalActionKind {
@@ -120,13 +122,14 @@ function isIrreversible(prompt: string, kind: ApprovalActionKind): boolean {
  */
 export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
   const kind = actionKindOf(input.capability);
+  const subject = input.displayObject ?? input.resource;
   const object =
-    input.resource !== undefined && input.resource.trim() !== ''
-      ? visibleApprovalText(input.resource)
-      : null;
+    subject !== undefined && subject.trim() !== '' ? visibleApprovalText(subject) : null;
   const description =
     input.description !== undefined && input.description.trim() !== ''
-      ? visibleApprovalText(input.description.trim())
+      ? input.displayObject === undefined
+        ? visibleApprovalText(input.description.trim())
+        : `Descrizione del modello: ${visibleApprovalText(input.description.trim(), false)}`
       : null;
 
   let what: string;
@@ -153,7 +156,10 @@ export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
     why =
       "Te lo chiedo perché in questo turno c'è contenuto preso dal web o da un gruppo, e l'indirizzo l'ho composto io.";
   } else if (irreversible) {
-    why = 'Questo comando non si può annullare.';
+    why =
+      input.capability === 'sys.shell.write' && input.details !== undefined
+        ? 'Il comando può avere effetti che /annulla non copre.'
+        : 'Questo comando non si può annullare.';
     if (input.taint >= 2) {
       why +=
         " Te lo chiedo anche perché in questo turno c'è contenuto preso dal web o da un gruppo.";
