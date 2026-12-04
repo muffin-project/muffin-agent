@@ -32,10 +32,14 @@ export function inputMessage(
   content: ContentBlock[],
   origin: 'owner' | 'external' = 'owner',
   authoredText?: string,
+  hasVerifiedInputText = false,
 ): Message {
   const message = provenanceMessage('user', origin, content);
   if (origin === 'owner' && authoredText !== undefined) {
     message.authoredText = redactText(authoredText);
+  }
+  if (origin === 'owner' && hasVerifiedInputText) {
+    message.hasVerifiedInputText = true;
   }
   return message;
 }

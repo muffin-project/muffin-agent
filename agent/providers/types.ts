@@ -197,6 +197,8 @@ export type Message = {
   origin?: MessageOrigin;
   /** Redacted sender-authored input for permission checks. Kept in the checkpoint and omitted from provider requests. */
   authoredText?: string;
+  /** Durable evidence for initial menu selection; omitted from provider requests. */
+  hasVerifiedInputText?: true;
 };
 
 export type ToolSpec = {

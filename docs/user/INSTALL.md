@@ -60,6 +60,10 @@ pipe-to-controlling-TTY handoff; `install.sh` checks the privilege boundary and
 selects the personal or root-managed path. This page says what the command is
 for, what it will do to your machine, and how to undo it.
 
+For your first conversation with a model on your own machine, follow
+[Connect a local server](LOCAL-INFERENCE.md#connect-a-local-server).
+For hosted providers, see [Provider and model selection](PROVIDERS.md).
+
 ## Install modes: personal (default) and checkout
 
 `install.sh` never guesses the mode from where the script happens to sit.

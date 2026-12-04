@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -80,6 +80,19 @@ describe('install-git-hooks end to end', () => {
       expect(run(dir, { MUFFIN_SKIP_GIT_HOOKS: '1' })).toBe('');
       expect(run(dir)).toBe('.githooks');
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('installs when the checkout is reached through a temporary-directory alias', () => {
+    const dir = fixture();
+    const aliasDir = mkdtempSync(join(tmpdir(), 'hooks-alias-'));
+    const alias = join(aliasDir, 'checkout');
+    try {
+      symlinkSync(dir, alias, 'dir');
+      expect(run(alias)).toBe('.githooks');
+    } finally {
+      rmSync(aliasDir, { recursive: true, force: true });
       rmSync(dir, { recursive: true, force: true });
     }
   });

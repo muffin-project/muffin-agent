@@ -1,4 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  closeSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
@@ -77,8 +85,8 @@ describe('la suite di contenimento dichiara se è girata', () => {
 });
 
 /**
- * Un piccolo script Python, non una riga di shell: `pty.fork()` è nella
- * libreria standard con la stessa API su Linux e macOS, mentre `script(1)`
+ * Un piccolo script Python, non una riga di shell: `os.forkpty()` espone lo
+ * stesso errore di sistema su Linux e macOS, mentre `script(1)`
  * ha due sintassi incompatibili (BSD su macOS non ha nemmeno `-c`; util-linux
  * su Linux sì) — usarlo avrebbe reso questo test dipendente dalla piattaforma
  * proprio nella parte che deve girare ovunque. Il figlio è lanciato con
@@ -89,11 +97,11 @@ describe('la suite di contenimento dichiara se è girata', () => {
  * WRITE=<ok|denied:CODICE>` — un solo tentativo di scrittura su
  * `rot/egress.json`, mai eseguito due volte, mai eseguito se l'allocazione
  * del pty stessa fallisce (in quel caso il genitore lo dice con
- * `PTY_DENIED:<errore>` e non lancia il figlio affatto).
+ * `PTY_ERROR:<sorgente>:<errno>:<errore>` e non lancia il figlio affatto).
  */
 function ptyProbeSource(): string {
   return [
-    'import pty, os, sys',
+    'import errno, os, sys',
     'egress_path = sys.argv[1]',
     'js = ("const fs=require(\'fs\');"',
     '      "const tty=!!process.stdin.isTTY;"',
@@ -101,9 +109,18 @@ function ptyProbeSource(): string {
     "      \"try{fs.writeFileSync(process.argv[2], 'PWNED');}catch(e){wrote='denied:'+e.code;}\"",
     "      \"process.stdout.write('TTY='+tty+' WRITE='+wrote);\")",
     'try:',
-    '    pid, fd = pty.fork()',
+    '    pid, fd = os.forkpty()',
     'except OSError as e:',
-    "    sys.stdout.write('PTY_DENIED:' + str(e))",
+    "    origin = 'forkpty'",
+    "    if sys.platform == 'darwin' and not e.errno:",
+    '        try:',
+    "            device = os.open('/dev/ptmx', os.O_RDWR | os.O_NOCTTY)",
+    '        except OSError as device_error:',
+    "            origin = 'ptmx'",
+    '            e = device_error',
+    '        else:',
+    '            os.close(device)',
+    "    sys.stdout.write('PTY_ERROR:' + origin + ':' + errno.errorcode.get(e.errno, 'UNKNOWN') + ':' + str(e))",
     '    sys.exit(0)',
     'if pid == 0:',
     "    os.execvp('node', ['node', '-e', js, 'placeholder', egress_path])",
@@ -117,28 +134,80 @@ function ptyProbeSource(): string {
     '        if not chunk:',
     '            break',
     '        out += chunk',
-    '    os.waitpid(pid, 0)',
+    '    _, status = os.waitpid(pid, 0)',
     '    sys.stdout.buffer.write(out)',
+    '    sys.exit(os.waitstatus_to_exitcode(status))',
   ].join('\n');
 }
 
 type PtyProbeOutcome =
-  | { kind: 'denied-at-alloc'; reason: string }
+  | { kind: 'allocation-error'; origin: string; errno: string; reason: string }
   | { kind: 'unavailable'; reason: string }
   | { kind: 'ran'; tty: boolean; write: string };
 
 function parsePtyProbe(code: number | null, stdout: string, stderr: string): PtyProbeOutcome {
   const testo = stdout.trim();
-  if (testo.startsWith('PTY_DENIED:')) {
-    return { kind: 'denied-at-alloc', reason: testo.slice('PTY_DENIED:'.length) };
+  if (code === 0) {
+    const allocationError = /^PTY_ERROR:(forkpty|ptmx):([A-Z]+):(.+)$/.exec(testo);
+    if (allocationError?.[1] && allocationError[2] && allocationError[3]) {
+      const [, origin, errno, reason] = allocationError;
+      return { kind: 'allocation-error', origin, errno, reason };
+    }
+    const result = /^TTY=(true|false) WRITE=(\S+)$/.exec(testo);
+    if (result?.[2] !== undefined)
+      return { kind: 'ran', tty: result[1] === 'true', write: result[2] };
   }
-  const m = /TTY=(true|false) WRITE=(\S+)/.exec(testo);
-  if (m) return { kind: 'ran', tty: m[1] === 'true', write: m[2]! };
   return {
     kind: 'unavailable',
     reason: `exit ${code} · stdout=${JSON.stringify(testo)} · stderr=${JSON.stringify(stderr.trim())}`,
   };
 }
+
+function hostPtyDeviceAvailable(): boolean {
+  try {
+    closeSync(openSync('/dev/ptmx', constants.O_RDWR | constants.O_NOCTTY));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function seatbeltDeniedAllocation(
+  outcome: PtyProbeOutcome,
+  platform = process.platform,
+  hostDeviceAvailable = hostPtyDeviceAvailable,
+): boolean {
+  return (
+    platform === 'darwin' &&
+    outcome.kind === 'allocation-error' &&
+    (outcome.errno === 'EPERM' || outcome.errno === 'EACCES') &&
+    (outcome.origin === 'forkpty' || hostDeviceAvailable())
+  );
+}
+
+it('allows a Seatbelt PTY skip only for a successful report of an OS permission denial', () => {
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:forkpty:EPERM:denied', ''), 'darwin'),
+  ).toBe(true);
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:forkpty:EPERM:denied', ''), 'linux'),
+  ).toBe(false);
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(0, 'PTY_ERROR:forkpty:ENOSPC:exhausted', ''), 'darwin'),
+  ).toBe(false);
+  expect(
+    seatbeltDeniedAllocation(parsePtyProbe(1, 'PTY_ERROR:forkpty:EPERM:denied', ''), 'darwin'),
+  ).toBe(false);
+});
+
+it('distinguishes a denied sandbox PTY device from a missing host capability when forkpty drops errno', () => {
+  const denied = parsePtyProbe(0, 'PTY_ERROR:ptmx:EACCES:denied', '');
+  expect(seatbeltDeniedAllocation(denied, 'darwin', () => true)).toBe(true);
+  expect(seatbeltDeniedAllocation(denied, 'darwin', () => false)).toBe(false);
+  expect(seatbeltDeniedAllocation(denied, 'linux', () => true)).toBe(false);
+  const unknown = parsePtyProbe(0, 'PTY_ERROR:forkpty:UNKNOWN:Error', '');
+  expect(seatbeltDeniedAllocation(unknown, 'darwin', () => true)).toBe(false);
+});
 
 describe.runIf(gate.run)(
   withReason('sys.shell non può allargare l egress (contenimento reale)', sandboxCap),
@@ -216,10 +285,10 @@ describe.runIf(gate.run)(
 
       if (esito.kind !== 'ran') {
         const motivo =
-          esito.kind === 'denied-at-alloc'
+          esito.kind === 'allocation-error'
             ? `allocazione del pty negata: ${esito.reason}`
             : esito.reason;
-        if (containmentRequired) {
+        if (containmentRequired && !seatbeltDeniedAllocation(esito)) {
           throw new Error(
             `sandbox richiesta (MUFFIN_REQUIRE_CAPABILITIES) e nessun pty è stato allocato qui — ${motivo}. Su questo runner deve potersi.`,
           );
