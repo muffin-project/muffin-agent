@@ -21,6 +21,28 @@ function fixture() {
 }
 
 describe('il registro dei progetti concessi', () => {
+  it('refuses a .git directory with an unrecognized HEAD even when metadata entries exist', ({
+    onTestFinished,
+  }) => {
+    const { registry, code, base } = fixture();
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    mkdirSync(join(code, '.git', 'refs'), { recursive: true });
+    writeFileSync(join(code, '.git', 'HEAD'), 'fixture note\n');
+    const grant = registry.add({ path: code, access: 'read' });
+    expect(registry.select(grant.id)).toBeUndefined();
+  });
+
+  it('keeps a grant active while refusing an unrecognized .git marker for a Work', ({
+    onTestFinished,
+  }) => {
+    const { registry, code, base } = fixture();
+    onTestFinished(() => rmSync(base, { recursive: true, force: true }));
+    writeFileSync(join(code, '.git'), 'fixture note\n');
+    const grant = registry.add({ path: code, access: 'read' });
+    expect(registry.select(grant.id)).toBeUndefined();
+    expect(registry.scopeRoots()).toEqual([{ id: grant.id, path: code, access: 'read' }]);
+  });
+
   it('keeps a non-Git directory selectable when its file names resemble Git metadata', ({
     onTestFinished,
   }) => {

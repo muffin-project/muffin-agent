@@ -1,5 +1,5 @@
 import {
-  looksLikeGitAdministrationDirectory,
+  classifyProjectWorkDirectory,
   type Project,
   ProjectError,
   ProjectRegistry,
@@ -24,9 +24,9 @@ export type ProgettoDeps = { out: (line: string) => void; err: (line: string) =>
 /** Cosa del grant oggi si applica davvero. Una riga onesta, non una promessa. */
 export function applicazione(p: Project): string[] {
   const note: string[] = [];
-  if (looksLikeGitAdministrationDirectory(p.path)) {
+  if (classifyProjectWorkDirectory(p.path) === 'blocked') {
     note.push(
-      'metadati Git. Esegui `git worktree list` da questa directory. Indica la cartella di un checkout con `muffin progetto aggiungi` per usarla in un Work.',
+      'metadati Git o checkout non verificabile. Usa `git worktree list` da un repository valido. Indica la cartella di un checkout con `muffin progetto aggiungi` per usarla in un Work.',
     );
   }
   if (p.exec !== 'none') note.push('comandi: registrati, non ancora applicati (F3)');

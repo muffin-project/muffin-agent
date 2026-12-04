@@ -11,6 +11,7 @@ import {
   readFileSync,
   readSync,
   renameSync,
+  type Stats,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -138,41 +139,71 @@ function slug(name: string): string {
   return s === '' ? 'progetto' : s;
 }
 
-/** Recognize a standalone Git metadata directory without invoking Git or following .git. */
-export function looksLikeGitAdministrationDirectory(path: string): boolean {
-  const entry = (name: string) => lstatSync(join(path, name), { throwIfNoEntry: false });
-  try {
-    const head = entry('HEAD');
-    // Git can store objects elsewhere via GIT_OBJECT_DIRECTORY.
-    if (
-      entry('.git') !== undefined ||
-      !head?.isFile() ||
-      entry('config')?.isFile() !== true ||
-      (entry('refs')?.isDirectory() !== true && entry('reftable')?.isDirectory() !== true)
-    )
-      return false;
+const GIT_HEAD = /^(?:ref: refs\/[^\0\r\n]+|[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\r?\n?$/;
+const GIT_FILE = /^gitdir: [^\0\r\n]+\r?\n?$/;
+const GIT_METADATA_ENTRIES = ['objects', 'refs', 'reftable', 'packed-refs', 'commondir'];
 
-    const fd = openSync(
-      join(path, 'HEAD'),
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const file = fstatSync(fd);
-      if (!file.isFile() || file.dev !== head.dev || file.ino !== head.ino || file.size > 1024)
-        return false;
-      const bytes = Buffer.alloc(1025);
-      const count = readSync(fd, bytes, 0, bytes.length, 0);
-      return (
-        count === file.size &&
-        /^(?:ref: refs\/[^\0\r\n]+|[a-fA-F0-9]{40}|[a-fA-F0-9]{64})\r?\n?$/.test(
-          bytes.toString('utf8', 0, count),
-        )
-      );
-    } finally {
-      closeSync(fd);
+function workDirectoryEntry(directory: string, name: string): Stats | undefined {
+  return lstatSync(join(directory, name), { throwIfNoEntry: false });
+}
+
+function hasGitMetadata(directory: string): boolean {
+  return GIT_METADATA_ENTRIES.some((name) => workDirectoryEntry(directory, name) !== undefined);
+}
+
+function readWorkDirectoryMarker(
+  directory: string,
+  name: string,
+  entry: Stats,
+  parent: Stats,
+): string | undefined {
+  if (!entry.isFile() || entry.size > 1024) return undefined;
+  const fd = openSync(
+    join(directory, name),
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const file = fstatSync(fd);
+    if (!file.isFile() || file.dev !== entry.dev || file.ino !== entry.ino || file.size > 1024)
+      return undefined;
+    const current = lstatSync(directory, { throwIfNoEntry: false });
+    if (!current?.isDirectory() || current.dev !== parent.dev || current.ino !== parent.ino)
+      return undefined;
+    const bytes = Buffer.alloc(1025);
+    const count = readSync(fd, bytes, 0, bytes.length, 0);
+    return count === file.size ? bytes.toString('utf8', 0, count) : undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/** Classify local checkout markers. This does not resolve a gitfile or read repository config. */
+export function classifyProjectWorkDirectory(path: string): 'directory' | 'checkout' | 'blocked' {
+  try {
+    const directory = lstatSync(path, { throwIfNoEntry: false });
+    if (!directory?.isDirectory()) return 'blocked';
+    const head = workDirectoryEntry(path, 'HEAD');
+    if (head !== undefined && hasGitMetadata(path)) {
+      const text = readWorkDirectoryMarker(path, 'HEAD', head, directory);
+      // An unreadable marker with Git metadata is ambiguous, even if a .git
+      // entry also exists. Ordinary catalog files can have the same names.
+      if (text === undefined || GIT_HEAD.test(text)) return 'blocked';
     }
+
+    const dotGit = workDirectoryEntry(path, '.git');
+    if (dotGit === undefined) return 'directory';
+    if (dotGit.isDirectory()) {
+      const gitPath = join(path, '.git');
+      const checkoutHead = workDirectoryEntry(gitPath, 'HEAD');
+      if (checkoutHead === undefined || !hasGitMetadata(gitPath)) return 'blocked';
+      const text = readWorkDirectoryMarker(gitPath, 'HEAD', checkoutHead, dotGit);
+      return text !== undefined && GIT_HEAD.test(text) ? 'checkout' : 'blocked';
+    }
+
+    const gitfile = readWorkDirectoryMarker(path, '.git', dotGit, directory);
+    return gitfile !== undefined && GIT_FILE.test(gitfile) ? 'checkout' : 'blocked';
   } catch {
-    return false;
+    return 'blocked';
   }
 }
 
@@ -248,7 +279,7 @@ export class ProjectRegistry {
       if (
         !stat.isDirectory() ||
         realishPath(grant.path) !== grant.path ||
-        looksLikeGitAdministrationDirectory(grant.path)
+        classifyProjectWorkDirectory(grant.path) === 'blocked'
       )
         return undefined;
       const version = createHash('sha256')
