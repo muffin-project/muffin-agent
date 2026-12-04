@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { describe, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { install } from '../harness.js';
 import { HEADLESS_TURN_TIMEOUT_SECONDS, headlessTestTimeoutMs } from '../turn-budget.js';
 
@@ -17,57 +17,49 @@ import { HEADLESS_TURN_TIMEOUT_SECONDS, headlessTestTimeoutMs } from '../turn-bu
  */
 describe('acceptance · fs_edit chirurgico', () => {
   it(
-    'una chiamata scriptata a fs_edit cambia un blocco solo, senza riscrivere il file',
+    'a short owner follow-up offers a reversible edit on the first round',
     async () => {
+      const filename = 'bersaglio.txt';
+      const before = 'alfa\nBETA\nomega\n';
       const inst = await install({
-        main: [
-          {
-            tool: {
-              name: 'capability_search',
-              args: { query: 'edit one exact block of text inside a file', max_results: 1 },
-            },
-          },
-          {
-            tool: {
-              name: 'fs_edit',
-              args: { path: 'bersaglio.txt', oldText: 'BETA', newText: 'beta' },
-            },
-          },
-          { text: 'sistemato' },
-        ],
+        main: (request) => {
+          if (request.messages.some((message) => message.role === 'tool')) {
+            return { text: 'sistemato' };
+          }
+          if (!request.tools.includes('fs_edit')) return { text: 'editor assente' };
+          return {
+            tool: { name: 'fs_edit', args: { path: filename, oldText: 'BETA', newText: 'beta' } },
+          };
+        },
       });
       try {
-        writeFileSync(join(inst.workspace, 'bersaglio.txt'), 'alfa\nBETA\nomega\n');
+        const file = join(inst.workspace, filename);
+        writeFileSync(file, before);
         const run = await inst.muffin([
           'run',
           '--timeout',
           String(HEADLESS_TURN_TIMEOUT_SECONDS),
-          'sistema la riga in maiuscolo in bersaglio.txt',
+          'Correggi quel refuso.',
         ]);
         if (run.code !== 0) throw new Error(`exit ${run.code} invece di 0:\n${run.err}`);
-        if (!run.out.includes('sistemato')) throw new Error(`risposta assente:\n${run.out}`);
-
-        // Chirurgico davvero: il resto del file è intatto.
-        const dopo = readFileSync(join(inst.workspace, 'bersaglio.txt'), 'utf8');
-        if (dopo !== 'alfa\nbeta\nomega\n') {
-          throw new Error(`il file non porta la modifica chirurgica: ${JSON.stringify(dopo)}`);
-        }
-
-        // Offerto al modello sul wire, non contrabbandato: la lista tool che
-        // la chiamata ha visto contiene sia il nuovo attrezzo che la lettura
-        // a finestre da cui doveva partire.
-        const [before, call] = inst.provider.main();
-        if (!before?.tools.includes('capability_search') || before.tools.includes('fs_edit')) {
-          throw new Error(
-            `expected file editing to be deferred initially: ${before?.tools.join(', ')}`,
-          );
-        }
-        if (!call) throw new Error('the model did not receive a tool list after discovery');
-        for (const atteso of ['fs_edit', 'fs_read']) {
-          if (!call.tools.includes(atteso)) {
-            throw new Error(`${atteso} non era nella lista tool offerta: ${call.tools.join(', ')}`);
-          }
-        }
+        expect(inst.provider.main()[0]?.tools).toEqual(
+          expect.arrayContaining(['fs_read', 'fs_edit']),
+        );
+        expect(run.out).toContain('sistemato');
+        expect(readFileSync(file, 'utf8')).toBe('alfa\nbeta\nomega\n');
+        const effect = inst.db(
+          (db) =>
+            db
+              .prepare(
+                "SELECT turn_id AS turnId, decision, is_error AS error FROM turn_tool_calls WHERE tool = 'fs_edit'",
+              )
+              .get() as { turnId: string; decision: string; error: number } | undefined,
+        );
+        expect(effect).toMatchObject({ decision: 'draft', error: 0 });
+        if (!effect) throw new Error('missing editor receipt');
+        const undo = await inst.muffin(['undo', effect.turnId, '--yes']);
+        expect(undo.code, undo.err).toBe(0);
+        expect(readFileSync(file, 'utf8')).toBe(before);
       } finally {
         await inst.cleanup();
       }
