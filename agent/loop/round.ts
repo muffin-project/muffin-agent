@@ -59,6 +59,7 @@ import {
   isPartialMessage,
   ownerMessage,
   partialMessage,
+  provenanceMessage,
   toolMessage,
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
@@ -175,6 +176,8 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
 export type RoundScope = TurnScope & {
   readonly execution: ExecutionBudget;
   readonly projectIsCurrent?: (() => boolean) | undefined;
+  /** Fenced reference text is request-local and never joins run.messages. */
+  readonly projectReference?: string | undefined;
   /**
    * The pre-loop's own bindings that the round reads. Not state — `run` is the
    * state (`agent/loop/run-state.ts`) — but values resolved once, before
@@ -630,7 +633,12 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // never more than four. Copies: the session transcript is not a cache map.
     const placed = placeCacheBreakpoints(
       [{ type: 'text', text: systemText + jobContext }],
-      messages,
+      scope.projectReference === undefined
+        ? messages
+        : [
+            provenanceMessage('user', 'work', [{ type: 'text', text: scope.projectReference }]),
+            ...messages,
+          ],
     );
     const call: ChatCall = {
       model: deps.model,
@@ -1461,6 +1469,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
             return releaseContinuable(scope, 'plan_open', 0, { openRows: owned });
         }
       }
+      if (projectWork)
+        run.messages.push(provenanceMessage('assistant', 'work', [{ type: 'text', text }]));
       return finish(scope, 'answered', text);
     }
 

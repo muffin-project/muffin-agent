@@ -24,6 +24,7 @@ import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import type { ProjectSelection, ScopeRoot } from '../../core/projects/registry.js';
 import { isSensitivePath } from '../../core/projects/sensitive.js';
+import { looksLikeSecretValue } from '../../core/tracing/redact.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
@@ -2572,6 +2573,7 @@ function readProjectReference(
       if (
         !entry.isFile() ||
         entry.nlink !== 1n ||
+        entry.size > BigInt(PROJECT_REFERENCE_BYTES) ||
         !allowed(path) ||
         isSensitivePath(path, sensitiveOpts(scope)) ||
         resolveInScope(scope, path, false) !== path
@@ -2584,7 +2586,13 @@ function readProjectReference(
       );
       try {
         const file = fstatSync(fd, { bigint: true });
-        if (!file.isFile() || file.nlink !== 1n || file.dev !== entry.dev || file.ino !== entry.ino)
+        if (
+          !file.isFile() ||
+          file.nlink !== 1n ||
+          file.dev !== entry.dev ||
+          file.ino !== entry.ino ||
+          file.size > BigInt(PROJECT_REFERENCE_BYTES)
+        )
           return undefined;
         const bytes = Buffer.alloc(PROJECT_REFERENCE_BYTES);
         let count = 0;
@@ -2601,18 +2609,18 @@ function readProjectReference(
           currentDirectory.ino !== directory.ino ||
           currentFile.dev !== file.dev ||
           currentFile.ino !== file.ino ||
-          currentFile.nlink !== 1n
+          currentFile.nlink !== 1n ||
+          currentFile.size !== BigInt(count) ||
+          currentFile.mtimeNs !== file.mtimeNs ||
+          currentFile.ctimeNs !== file.ctimeNs
         )
           return undefined;
-        const truncated = count === bytes.length && currentFile.size > BigInt(count);
-        const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, count), {
-          stream: truncated,
-        });
-        if (body.trim() === '' || body.includes('\0')) return undefined;
-        return fenceDisk(
-          body + (truncated ? '\n[Project reference truncated at 32 KiB.]' : ''),
-          `Project reference ${name}, for the current task only`,
-        );
+        const body = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, count));
+        // Omit the whole optional file if it contains a recognized shape. A
+        // match can mark the start of a multi-line value or one prefix of it.
+        if (body.trim() === '' || body.includes('\0') || looksLikeSecretValue(body))
+          return undefined;
+        return fenceDisk(body, `Project reference ${name}, for the current task only`);
       } finally {
         closeSync(fd);
       }

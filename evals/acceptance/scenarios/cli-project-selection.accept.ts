@@ -55,6 +55,9 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   );
   const plain = join(fixtureRoot, 'plain');
   mkdirSync(plain);
+  const omittedReference =
+    'This optional project reference contains a fixture token=placeholder-value';
+  writeFileSync(join(plain, 'AGENTS.md'), `${omittedReference}\n`);
   const selectedFile = join(project, 'note.txt');
   const extraFile = join(project, 'created.txt');
   const dotGit = join(project, '.git');
@@ -170,6 +173,11 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   const [first] = work();
   if (!first) throw new Error('project selection was not persisted');
   expect(first.taint).toBe(2);
+  const stored = inst.db((db) =>
+    db.prepare('SELECT messages FROM turns WHERE id = ?').get(first.id),
+  );
+  expect(stored).toEqual({ messages: expect.any(String) });
+  expect(JSON.stringify(stored)).not.toContain(reference);
   expect(JSON.parse(first.project_selection)).toMatchObject({
     id,
     path: project,
@@ -226,6 +234,9 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
       expect.objectContaining({ id: name, path }),
     );
   }
+  expect(
+    inst.provider.main().every((request) => !request.transcript.includes(omittedReference)),
+  ).toBe(true);
 }, 90_000);
 
 it('declines an older gateway from the compiled CLI without opening or migrating its schema', async ({

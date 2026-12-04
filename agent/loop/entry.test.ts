@@ -21,6 +21,7 @@ import {
   type Provider,
   ProviderError,
 } from '../providers/types.js';
+import { recoveredText } from '../recovered-text.js';
 import { providerMessages } from './provider-checkpoint.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -1136,6 +1137,9 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   expect(continued).toMatchObject({ stopped: 'answered' });
   expect(JSON.stringify(provider.seen[0]?.messages)).toContain(followUp);
   expect(w.sessions.read(session)).toEqual([]);
+  const settled = w.turns.get(first.turnId);
+  if (settled === null || 'why' in continued) throw new Error('fixture Work did not settle');
+  expect(recoveredText(w.sessions, settled)).toBe(continued.text);
 });
 
 it.each(['resume', 'continue'] as const)(

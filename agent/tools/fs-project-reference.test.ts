@@ -63,19 +63,35 @@ it('picks only a root reference, respects the read guard, and skips links', ({
   expect(f.read(f.selection, () => true)).toBeUndefined();
 });
 
-it('bounds UTF-8 reference reads and excludes a grant on the user home', ({ onTestFinished }) => {
+it('omits oversized files and references with a recognized credential shape', ({
+  onTestFinished,
+}) => {
   const f = fixture(onTestFinished);
   const text = 'è'.repeat(16_384);
-  writeFileSync(join(f.root, 'AGENTS.md'), `${text}outside the byte limit`);
-  const projected = f.read(f.selection, () => true);
-  expect(projected).toContain(`\n${text}\n[Project reference truncated at 32 KiB.]`);
-  expect(projected).not.toContain('outside the byte limit');
+  const guide = join(f.root, 'AGENTS.md');
+  writeFileSync(guide, text);
+  expect(f.read(f.selection, () => true)).toContain(`\n${text}\n`);
+  writeFileSync(guide, `${text}outside the byte limit`);
+  expect(f.read(f.selection, () => true)).toBeUndefined();
+  writeFileSync(join(f.root, 'CLAUDE.md'), 'fallback fixture marker');
+  for (const placeholder of [
+    'token=fixture-placeholder',
+    '-----BEGIN PRIVATE KEY-----\nfixture payload',
+  ]) {
+    writeFileSync(guide, `fixture guide\n${placeholder}`);
+    expect(f.read(f.selection, () => true)).toBeUndefined();
+  }
+});
 
+it('excludes a grant on the user home and stops reading after revocation', ({ onTestFinished }) => {
+  const f = fixture(onTestFinished);
   const homeGrant = f.registry.add({ path: f.userHome, access: 'read' });
   const home = f.registry.select(homeGrant.id);
   if (home === undefined) throw new Error('missing fixture home grant');
   writeFileSync(join(f.userHome, 'AGENTS.md'), 'private home fixture marker');
   expect(f.read(home, () => true)).toBeUndefined();
+  writeFileSync(join(f.root, 'AGENTS.md'), 'authorized fixture marker');
+  expect(f.read(f.selection, () => true)).toContain('authorized fixture marker');
   f.registry.revoke(f.selection.id);
   expect(f.read(f.selection, () => true)).toBeUndefined();
 });

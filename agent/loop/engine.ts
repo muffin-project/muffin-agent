@@ -69,8 +69,7 @@ import {
 } from './types.js';
 import { workMessagesAvailable } from './work-message.js';
 
-export const PROJECT_CONTEXT_NOTE =
-  'This project Work uses context isolated from other conversations.';
+export const PROJECT_CONTEXT_NOTE = 'This project Work uses an isolated task checkpoint.';
 
 /**
  * The engine of a turn: the deterministic pre-loop, and the round loop it hands
@@ -627,6 +626,9 @@ async function runClaimedTurn(
    * risposta che il giro chiede e la riga che `finish` scrive non possono
    * guardare due copie diverse dello stesso turno.
    */
+  const projectReference = options.project?.readReference(
+    (path) => door('fs.read', { kind: 'path', value: path }).effect === 'allow',
+  );
   const scope: RoundScope = {
     deps,
     record,
@@ -647,22 +649,19 @@ async function runClaimedTurn(
     execution,
     toolMenu,
     projectIsCurrent: options.project?.isCurrent,
+    projectReference,
   };
 
+  if (options.project?.isCurrent() === false)
+    return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
+  if (projectReference !== undefined)
+    snapshot.raiseTaint(DISK_TIER, 'un riferimento letto dal progetto');
+
   if (!run.contextBuilt && options.project !== undefined) {
-    const reference = options.project.readReference(
-      (path) => door('fs.read', { kind: 'path', value: path }).effect === 'allow',
-    );
-    if (!options.project.isCurrent())
-      return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
     run.messages.length = 0;
     run.messages.push(
       provenanceMessage('user', 'work', [{ type: 'text', text: PROJECT_CONTEXT_NOTE }]),
     );
-    if (reference !== undefined) {
-      snapshot.raiseTaint(DISK_TIER, 'un riferimento letto dal progetto');
-      run.messages.push(provenanceMessage('user', 'work', [{ type: 'text', text: reference }]));
-    }
     run.messages.push(
       inputMessage(
         primoMessaggio(input),
