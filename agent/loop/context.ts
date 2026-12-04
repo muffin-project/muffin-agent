@@ -1,5 +1,6 @@
 import { ambienteSection, type IstanzaFacts, tenantClass } from '../context/assemble.js';
 import type { ReinjectedHistory } from '../context/history-taint.js';
+import { historyDayFormatter } from '../context/history-time.js';
 import type {
   AudioBlock,
   ContentBlock,
@@ -264,7 +265,21 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
    * current owner input — which is exactly what a replayed line is.
    */
   const history: Message[] = [];
+  const classe = tenantClass(input.principal, input.tenant);
+  const formatDay = kept.length > 1 ? historyDayFormatter(classe, timeZone) : undefined;
+  let lastRequestDate: string | undefined;
   for (const m of kept) {
+    if (m.role === 'user' && typeof m.createdAt === 'string') {
+      const day = formatDay?.(m.createdAt);
+      if (day !== undefined) {
+        if (lastRequestDate !== undefined && day !== lastRequestDate) {
+          history.push(
+            harnessMessage('user', [{ type: 'text', text: `[Data della conversazione: ${day}.]` }]),
+          );
+        }
+        lastRequestDate = day;
+      }
+    }
     const altrove = m.surface !== undefined && m.surface !== '' && m.surface !== input.surface;
     const testo = altrove ? `[${m.surface}] ${m.content}` : m.content;
     /**
@@ -298,7 +313,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   const ambiente = ambienteSection({
     adesso,
     surface: input.surface,
-    classe: tenantClass(input.principal, input.tenant),
+    classe,
     tenant: input.tenant,
     model: modello,
     profilo,

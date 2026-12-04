@@ -79,18 +79,22 @@ describe('reinjectedHistory — the same cut buildContext renders, single source
     expect(dropped).toBe(0);
   });
 
-  it('keeps only the most recent maxTurns, and reports how many were cut', () => {
+  it('keeps a bounded window starting at the next user message', () => {
     const history: SessionMessage[] = Array.from({ length: 45 }, (_, i) =>
       msg({ role: i % 2 === 0 ? 'user' : 'assistant', content: `messaggio ${i}` }),
     );
     const { kept, dropped } = reinjectedHistory(history, 40);
-    expect(kept).toHaveLength(40);
-    expect(dropped).toBe(5);
-    // Oldest-first, and the cut is at the front — the same order buildContext
-    // renders in, and the same five the "compattazione" test in
-    // session-history-taint.test.ts relies on being gone.
-    expect(kept[0]?.content).toBe('messaggio 5');
+    expect(kept).toHaveLength(39);
+    expect(dropped).toBe(6);
+    expect(kept[0]?.content).toBe('messaggio 6');
     expect(kept.at(-1)?.content).toBe('messaggio 44');
+  });
+
+  it('leaves a short legacy assistant-only history intact and can trim an overflowing one', () => {
+    const history = Array.from({ length: 41 }, () => msg({ role: 'assistant' }));
+    const short = history.slice(0, 3);
+    expect(reinjectedHistory(short, 40, 20)).toEqual({ kept: short, dropped: 0 });
+    expect(reinjectedHistory(history, 40, 20)).toEqual({ kept: [], dropped: 41 });
   });
 
   it('a message cut from kept cannot taint historyTaint — the property is on what is reinjected', () => {
@@ -141,8 +145,8 @@ describe('reinjectedHistory — stepped cut keeps the first kept message still b
     }
   });
 
-  it('a step larger than the window degrades to the window, and step 1 is the sliding window', () => {
+  it('clamps large steps and aligns a step of 1 to a user message', () => {
     expect(reinjectedHistory(make(45), 10, 99).kept.length).toBeGreaterThanOrEqual(1);
-    expect(reinjectedHistory(make(45), 40, 1).dropped).toBe(5);
+    expect(reinjectedHistory(make(45), 40, 1).dropped).toBe(6);
   });
 });

@@ -210,10 +210,9 @@ export const MAX_HISTORY_TURNS = 40;
  * full no turn can reuse anything past the system prompt (measured: fixture
  * C of the 2026-12-01 live eval, prefix 73% → only tools+system).
  *
- * Past `MAX_HISTORY_TURNS` the oldest `HISTORY_CUT_STEP` messages go at once,
- * then nothing moves for `HISTORY_CUT_STEP` more messages. The window therefore
- * holds between `MAX_HISTORY_TURNS - HISTORY_CUT_STEP + 1` and
- * `MAX_HISTORY_TURNS` messages; recall covers what fell off, as before.
+ * Past `MAX_HISTORY_TURNS` the cutoff advances by `HISTORY_CUT_STEP` at once.
+ * The retained window starts at the first user message at or after that point,
+ * so it can hold fewer messages than the nominal step leaves behind.
  */
 export const HISTORY_CUT_STEP = 20;
 

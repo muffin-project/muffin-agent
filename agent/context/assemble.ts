@@ -90,6 +90,13 @@ export function tenantClass(principal: Principal, tenant: TenantId): TenantClass
   return 'owner';
 }
 
+/** A shared prompt must not expose the owner's local calendar or time zone. */
+export function conversationTimeZone(classe: TenantClass, ownerTimeZone?: string): string {
+  return classe === 'owner'
+    ? (ownerTimeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+    : 'UTC';
+}
+
 /**
  * The tools this principal is allowed to see, before the profile's cap and
  * before the model.
@@ -339,8 +346,7 @@ export function ambienteSection(a: {
 }): string {
   // Solo il prompt di classe owner usa il fuso dell'installazione: in un
   // gruppo o con un ospite il fuso locale direbbe dove vive l'owner.
-  const timeZone =
-    a.classe === 'owner' ? (a.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone) : 'UTC';
+  const timeZone = conversationTimeZone(a.classe, a.timeZone);
   // Locale esplicito: quello di sistema qui è `en-US` (misurato), e un agente
   // che parla italiano non deve leggere «Friday» per sapere che giorno è.
   const quando = new Intl.DateTimeFormat('it-IT', {

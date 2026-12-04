@@ -89,15 +89,15 @@ export type ReinjectedHistory = {
  * separately, and silently able to disagree the day one of them changes.
  *
  * Tool-role rows are excluded (`buildContext` never shows a raw tool result as
- * history — only `user`/`assistant` text), and the cut keeps only the most
- * recent `maxTurns` of what remains: a message old enough to be cut is not
+ * history — only `user`/`assistant` text). After an overflow, the cut keeps
+ * at most `maxMessages` and starts at a user message. A row cut here is not
  * physically in the request, so `historyTaint` over `kept` must not see it
  * either (the invariant is scoped to what is reinjected, not to the
  * session's whole past).
  */
 export function reinjectedHistory(
   history: readonly SessionMessage[],
-  maxTurns: number,
+  maxMessages: number,
   /**
    * How many of the oldest messages go at once when the window overflows.
    * 1 is the sliding window; the loop passes `HISTORY_CUT_STEP` so the cut
@@ -107,8 +107,11 @@ export function reinjectedHistory(
   step = 1,
 ): ReinjectedHistory {
   const spoken = history.filter((m) => m.role === 'user' || m.role === 'assistant');
-  const over = spoken.length - maxTurns;
-  const stride = Math.max(1, Math.min(step, maxTurns));
-  const dropped = over <= 0 ? 0 : Math.ceil(over / stride) * stride;
+  const over = spoken.length - maxMessages;
+  if (over <= 0) return { kept: spoken, dropped: 0 };
+
+  const stride = Math.max(1, Math.min(step, maxMessages));
+  let dropped = Math.ceil(over / stride) * stride;
+  while (dropped < spoken.length && spoken[dropped]?.role !== 'user') dropped += 1;
   return { kept: spoken.slice(dropped), dropped };
 }

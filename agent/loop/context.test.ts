@@ -369,6 +369,48 @@ describe('P0 provenance · current owner input is isolated', () => {
 });
 
 describe('P0 provenance · semantic sections are observable without raw text', () => {
+  it('dates retained requests at a local day change only in the owner conversation', () => {
+    const spoken = {
+      kept: [
+        sessionMessage({ content: 'prima domanda', createdAt: '2026-12-01T22:30:00Z' }),
+        sessionMessage({ content: 'data sconosciuta', createdAt: 'legacy' }),
+        sessionMessage({ content: 'dopo mezzanotte a Roma', createdAt: '2026-12-01T23:05:00Z' }),
+      ],
+      dropped: 0,
+    };
+    const args = {
+      input: baseInput(),
+      recalled: [],
+      spoken,
+      adesso: new Date('2026-12-03T12:00:00Z'),
+      modello: 'm',
+      profilo: 'p',
+      istanza: undefined,
+      timeZone: 'Europe/Rome',
+      undoneTraceIds: new Set<string>(),
+    };
+    const privateHistory = assembleSemantic(args).history;
+    expect(privateHistory.map((message) => textOf(message.content))).toEqual([
+      'prima domanda',
+      'data sconosciuta',
+      '[Data della conversazione: 2 dicembre 2026.]',
+      'dopo mezzanotte a Roma',
+    ]);
+    expect(privateHistory[2]?.origin).toBe('harness');
+    expect(assembleSemantic({ ...args, adesso: new Date('2026-12-10T15:00:00Z') }).history).toEqual(
+      privateHistory,
+    );
+
+    const tenant = 'group:telegram:-123';
+    const input = baseInput({
+      tenant,
+      principal: { kind: 'member', connector: 'telegram', externalId: 'test', tenantId: tenant },
+    });
+    expect(
+      assembleSemantic({ ...args, input }).history.map((message) => textOf(message.content)),
+    ).toEqual(['prima domanda', 'data sconosciuta', 'dopo mezzanotte a Roma']);
+  });
+
   it('describeAssembly reports source, reason, size and stability per section', () => {
     const ctx = assembleSemantic({
       input: baseInput({ text: 'DOMANDA-OWNER' }),
