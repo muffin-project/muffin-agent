@@ -1,9 +1,10 @@
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { MemoryStore } from '../../../core/memory/store.js';
 import { type Install, install, until } from '../harness.js';
+import { annunciaSalto } from '../non-provabile.js';
 import { shellNonDisponibileQui } from '../sandbox-host.js';
 import { scenario } from '../scenario.js';
 import {
@@ -480,16 +481,44 @@ describe('acceptance · B14 · un allegato reale su Telegram', () => {
 });
 
 describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata', () => {
+  function decodeCardText(html: string): string {
+    return html.replace(/&(amp|lt|gt);/g, (_entity, name: string) => {
+      if (name === 'amp') return '&';
+      return name === 'lt' ? '<' : '>';
+    });
+  }
+
+  function checkShellCard(
+    text: string,
+    expected: {
+      command: string;
+      workspace: string;
+      cwd: string;
+      seconds: number;
+    },
+  ): void {
+    const label = 'Comando (JSON):\n';
+    const start = text.indexOf(label);
+    expect(start, 'the card labels the exact command as JSON').toBeGreaterThanOrEqual(0);
+    expect(JSON.parse(text.slice(start + label.length))).toBe(expected.command);
+    const beforeCommand = text.slice(0, start);
+    for (const line of [
+      'Vuoi che esegua questo comando?',
+      `Cartella di lavoro: ${JSON.stringify(expected.workspace)}`,
+      `Comando eseguito da: ${JSON.stringify(expected.cwd)}`,
+      `Tempo massimo: ${expected.seconds} s`,
+      'Il checkpoint, se disponibile, copre solo i file inclusi della cartella di lavoro.',
+      '.git, node_modules, repository annidati e file oltre 5 MiB restano esclusi da /annulla.',
+      'Oltre 100000 file rilevati o 1 GiB di file inclusi, il checkpoint non viene creato.',
+    ]) {
+      expect(beforeCommand).toContain(line);
+    }
+  }
+
   /**
-   * Falsifier: in `agent/loop.ts`'s `ask` branch, change `summarizeCallArgs`
-   * to be called only for a `path`/`url`/`query` resource (i.e. never for
-   * `resourceKind: 'none'`) and the "shows command+cwd" assertion breaks —
-   * that is exactly the D12-min gap RETURN S3 closed. Change
-   * `core/approvals/store.ts#take`'s `WHERE … AND consumed_at IS NULL` to
-   * drop the `consumed_at IS NULL` guard and the "consumed exactly once"
-   * assertion would still pass today (nothing here re-consumes it twice on
-   * purpose) — the real falsifier for that half is a second `decide()`/`take()`
-   * on the same id, checked directly below via the impostor's click.
+   * The card must present the parsed command and its canonical runtime context
+   * before consent. The impostor cannot decide; the owner resumes exactly one
+   * real tool execution and the same transcript receives the receipt.
    */
   scenario(
     'D12',
@@ -501,7 +530,7 @@ describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata
           {
             tool: {
               name: 'shell_run_write',
-              args: { command: 'echo ciao', cwd: '.', description: 'stampa la parola ciao' },
+              args: { command: 'echo ciao', cwd: 'notes', description: 'stampa la parola ciao' },
             },
           },
           // The runtime applies the saved command on consent. The model can
@@ -516,6 +545,9 @@ describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata
         // enough to make the ASK show a taint reason without tripping
         // `taint_exceeded` into an outright deny.
         plantTier2Episode(inst.home, 'fixture-d12');
+        const workspace = realpathSync(inst.workspace);
+        const cwd = join(workspace, 'notes');
+        mkdirSync(cwd);
 
         const gw = await pairOwner(inst, tg, OWNER_ID);
         try {
@@ -542,11 +574,12 @@ describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata
             .find((c) => c.method === 'sendMessage' && c.payload['reply_markup'] !== undefined);
           if (!askCall) throw new Error('nessun messaggio ASK con tastiera trovato');
           const askText = testoDi(askCall);
-          if (!askText.includes('Vuoi che esegua questo comando?'))
-            throw new Error(`l'ASK non chiede di eseguire il comando:\n${askText}`);
-          if (!askText.includes('command: echo ciao') || !askText.includes('cwd: .')) {
-            throw new Error(`l'ASK non mostra comando e cwd insieme:\n${askText}`);
-          }
+          const html =
+            (askCall.payload['rich_message'] as { html?: string } | undefined)?.html ??
+            String(askCall.payload['text'] ?? '');
+          const visible = decodeCardText(html.replace(/<br\s*\/?>/g, '\n').replace(/<[^>]*>/g, ''));
+          checkShellCard(visible, { command: 'echo ciao', workspace, cwd, seconds: 120 });
+          expect(visible).toContain("questo turno c'è contenuto preso dal web o da un gruppo");
           // 03/09: the model's own account of the command, above it — and
           // never *inside* the argument line, where it would read as a
           // parameter of the command rather than a sentence about it.
@@ -805,6 +838,101 @@ describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata
     90_000,
     shellNonDisponibileQui,
   );
+
+  it('preserves every part of a long shell approval and the approved result', async (ctx) => {
+    const unavailable = shellNonDisponibileQui();
+    if (unavailable !== null) {
+      annunciaSalto('D12 long shell approval', unavailable, (reason) =>
+        process.stderr.write(reason),
+      );
+      ctx.skip();
+      return;
+    }
+    const output = `${'fixture <&>  '.repeat(700)}FINE-NOTA`;
+    const command = `printf '%s\\n' '${output}'`;
+    const tg = await startFakeTelegram();
+    const inst = await install({
+      main: [
+        { tool: { name: 'shell_run_write', args: { command, cwd: 'notes', timeout_ms: 20_000 } } },
+        { text: 'risultato sintetico lungo ricevuto' },
+      ],
+      env: { MUFFIN_GATEWAY_TICK_MS: '200' },
+    });
+    try {
+      const workspace = realpathSync(inst.workspace);
+      const cwd = join(workspace, 'notes');
+      mkdirSync(cwd);
+      const gw = await pairOwner(inst, tg, OWNER_ID);
+      try {
+        const prefix = '<pre><code>⟦';
+        const suffix = '⟧</code></pre>';
+        const fragments = () =>
+          tg
+            .sent()
+            .filter(
+              (call) =>
+                call.method === 'sendMessage' &&
+                String(call.payload['text'] ?? '').startsWith(prefix),
+            );
+        tg.deliver(
+          privateMessage({ id: OWNER_ID, name: 'Owner' }, 'stampa la nota sintetica lunga'),
+        );
+        await until(
+          () => fragments().some((call) => call.payload['reply_markup'] !== undefined),
+          20_000,
+        );
+        const pieces = fragments();
+        expect(pieces.length).toBeGreaterThan(1);
+        const reconstructed = pieces
+          .map((piece) => {
+            const html = String(piece.payload['text']);
+            expect(html.endsWith(suffix)).toBe(true);
+            return decodeCardText(html.slice(prefix.length, -suffix.length));
+          })
+          .join('');
+        checkShellCard(reconstructed, { command, workspace, cwd, seconds: 20 });
+        const last = pieces.at(-1);
+        expect(pieces.filter((piece) => piece.payload['reply_markup'] !== undefined)).toEqual([
+          last,
+        ]);
+        const keyboard = last?.payload['reply_markup'] as
+          | {
+              inline_keyboard?: Array<Array<{ callback_data: string }>>;
+            }
+          | undefined;
+        const approval = keyboard?.inline_keyboard
+          ?.flat()
+          .find((button) => button.callback_data.startsWith('ok:'));
+        if (approval === undefined || last?.messageId === undefined)
+          throw new Error('long approval is missing its final consent button');
+        tg.deliver(
+          callbackQuery({ id: OWNER_ID, name: 'Owner' }, approval.callback_data, {
+            messageId: last.messageId,
+            chatId: OWNER_ID,
+            text: String(last.payload['text']),
+          }),
+        );
+        await until(
+          () =>
+            tg.sent().some((call) => testoDi(call).includes('risultato sintetico lungo ricevuto')),
+          30_000,
+        );
+        const results = inst.db((db) =>
+          db
+            .prepare("SELECT is_error, content FROM turn_tool_calls WHERE tool = 'shell_run_write'")
+            .all(),
+        ) as Array<{ is_error: number; content: string }>;
+        expect(results).toHaveLength(1);
+        expect(results[0]?.is_error).toBe(0);
+        expect(results[0]?.content.split('\n')).toContain(output);
+      } finally {
+        await gw.stop();
+      }
+    } finally {
+      await inst.cleanup();
+      await tg.close();
+    }
+  }, 90_000);
 });
 
 describe('acceptance · #746 · una seconda approvazione in un turno ripreso resta azionabile', () => {
