@@ -32,6 +32,8 @@ export type SessionMessage = {
   createdAt: string;
   /** Ties the message to the span that produced it — "why did it do that" is a join. */
   traceId?: string;
+  /** Owner-private admission binding. Null withholds new unattested rows. Absent preserves legacy replay. */
+  privateHistoryScope?: string | null;
   /**
    * Set when this row is a mid-turn conversational interim that was actually
    * delivered (ADR-0111 amendment 2026-11-26). The final answer of the same
@@ -429,7 +431,8 @@ export class SessionStore {
       if (
         redactText(prior.content) !== redactText(message.content) ||
         prior.surface !== message.surface ||
-        prior.tier !== message.tier
+        prior.tier !== message.tier ||
+        prior.privateHistoryScope !== message.privateHistoryScope
       ) {
         throw new Error(
           `session ${session.id}: conflicting ingress projection for turn ${message.traceId}`,

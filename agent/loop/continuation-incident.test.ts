@@ -180,12 +180,17 @@ describe('Incident A · useful work then provider stalls', () => {
       role: 'user' as const,
       content: [{ type: 'text' as const, text: 'Instead list only two items. Still read only.' }],
     };
-    const second = await continueTurn(w.deps, first.turnId, { message: correction, session });
+    const viewer = { principal: owner, tenant: 'host', surface: 'cli' };
+    const second = await continueTurn(w.deps, first.turnId, {
+      message: correction,
+      session,
+      viewer,
+    });
     if ('why' in second) throw new Error(second.why);
     expect(second.turnId).toBe(first.turnId);
     expect(second.stopped).toBe('continuable');
     const grant = { role: 'user' as const, content: [{ type: 'text' as const, text: 'riprendi' }] };
-    const third = await continueTurn(w.deps, first.turnId, { message: grant, session });
+    const third = await continueTurn(w.deps, first.turnId, { message: grant, session, viewer });
     if ('why' in third) throw new Error(third.why);
     expect(third.turnId).toBe(first.turnId);
     const messages = w.provider.seen.at(-1)!.messages;
@@ -289,6 +294,7 @@ describe('Incident A · useful work then provider stalls', () => {
     const match = resolveContinuation({
       turns: w.turns,
       principal: owner,
+      tenant: 'host',
       sessionId: 'owner',
       text: 'Riprendi senza ripetere le cose due volte',
       hasAttachment: false,

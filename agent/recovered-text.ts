@@ -24,6 +24,9 @@ export function recoveredText(
   record: TurnRecord,
   options?: { preserveEmptyAnswer: true },
 ): string {
+  if (record.continuationQuestion === 'legacy') {
+    return 'Scrivi «riprendi» per rivedere i lavori continuabili in questa conversazione.';
+  }
   if (record.outcome === 'answered') {
     const answer = sessions
       .read(sessions.open(record.sessionId))

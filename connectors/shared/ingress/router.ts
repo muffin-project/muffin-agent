@@ -654,7 +654,7 @@ export type RecoverHooks = {
     workId: string,
     replyTo: Record<string, unknown>,
     text: string,
-  ) => Promise<'sent' | 'possibly_sent' | 'deferred'>;
+  ) => Promise<'sent' | 'possibly_sent' | 'deferred' | 'undeliverable'>;
   /**
    * This process's clock, for the one decision `recover` makes on time:
    * whether a yielded lease is older than the invitation TTL. Optional so
@@ -808,10 +808,10 @@ export async function recover(
   try {
     const outcome = await hooks.redeliver(workId, existing.replyTo, text);
     if (outcome === 'deferred') return { kind: 'deferred', workId, why: 'delivery-deferred' };
-    if (outcome === 'possibly_sent') {
+    if (outcome === 'possibly_sent' || outcome === 'undeliverable') {
       hooks.finish(ctx);
-      hooks.recordDelivery(workId, 'possibly_sent');
-      return { kind: 'recovered', workId, delivery: 'possibly_sent' };
+      hooks.recordDelivery(workId, outcome);
+      return { kind: 'recovered', workId, delivery: outcome };
     }
   } catch (error) {
     hooks.recordDelivery(

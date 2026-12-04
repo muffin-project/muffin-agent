@@ -1,3 +1,4 @@
+import type { HistoryTurnStop } from '../../core/turns/store.js';
 import { ambienteSection, type IstanzaFacts, tenantClass } from '../context/assemble.js';
 import type { ReinjectedHistory } from '../context/history-taint.js';
 import type {
@@ -115,7 +116,19 @@ export type SemanticArgs = {
   timeZone: string | undefined;
   undoneTraceIds: ReadonlySet<string>;
   firstEncounter?: boolean;
+  privateHistory?: {
+    stops: ReadonlyMap<string, HistoryTurnStop>;
+    scopes: ReadonlyMap<string, string>;
+    sourceScope?: string | null | undefined;
+  };
 };
+
+const HISTORY_STOP_LABELS: Record<HistoryTurnStop, string> = {
+  error: 'errore',
+  aborted: 'annullato',
+  interrupted: 'interrotto',
+};
+
 export function buildContext(
   input: TurnInput,
   recalled: ContentBlock[],
@@ -166,6 +179,7 @@ export function buildContext(
    */
   undoneTraceIds: ReadonlySet<string>,
   firstEncounter = false,
+  privateHistory?: SemanticArgs['privateHistory'],
 ): Message[] {
   return flattenSemantic(
     assembleSemantic({
@@ -179,6 +193,7 @@ export function buildContext(
       timeZone,
       undoneTraceIds,
       firstEncounter,
+      ...(privateHistory === undefined ? {} : { privateHistory }),
     }),
   );
 }
@@ -265,6 +280,8 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
    */
   const history: Message[] = [];
   for (const m of kept) {
+    const privateHistoryScope =
+      m.traceId === undefined ? undefined : args.privateHistory?.scopes.get(m.traceId);
     const altrove = m.surface !== undefined && m.surface !== '' && m.surface !== input.surface;
     const testo = altrove ? `[${m.surface}] ${m.content}` : m.content;
     /**
@@ -278,6 +295,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
       m.role === 'assistant' && m.traceId !== undefined && undoneTraceIds.has(m.traceId);
     history.push({
       role: m.role as 'user' | 'assistant',
+      ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
       ...(m.role === 'assistant' && m.providerMetadata?.reasoning !== undefined
         ? { providerMetadata: m.providerMetadata }
         : {}),
@@ -290,6 +308,25 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
         },
       ],
     });
+    // The durable lifecycle supplies a fixed label. Provider diagnostics and
+    // tool results have separate recovery records and stay out of this notice.
+    const stop =
+      m.role === 'user' && m.traceId !== undefined && typeof m.privateHistoryScope === 'string'
+        ? args.privateHistory?.stops.get(m.traceId)
+        : undefined;
+    if (stop !== undefined && privateHistoryScope !== undefined) {
+      const timestamp = new Date(m.createdAt);
+      const when = Number.isFinite(timestamp.getTime()) ? ` (${timestamp.toISOString()})` : '';
+      history.push({
+        ...provenanceMessage('user', 'history-outcome', [
+          {
+            type: 'text',
+            text: `[Esito del turno${when}: ${HISTORY_STOP_LABELS[stop]}.]`,
+          },
+        ]),
+        privateHistoryScope,
+      });
+    }
   }
   /**
    * Che momento è, e dove stai parlando. Vedi `ambienteSection`: senza,
@@ -314,6 +351,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   // fencing structural instead of prose the model must notice.
   const memory: Message | null =
     recalled.length > 0 ? provenanceMessage('user', 'memory', [...recalled]) : null;
+  if (memory !== null && typeof args.privateHistory?.sourceScope === 'string') {
+    memory.privateHistoryScope = args.privateHistory.sourceScope;
+  }
 
   const runtime = provenanceMessage('user', 'runtime', [{ type: 'text' as const, text: ambiente }]);
 
@@ -339,6 +379,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     input.authoredText,
     input.hasVerifiedInputText,
   );
+  if (args.privateHistory?.sourceScope !== undefined) {
+    owner.privateHistoryAdmission = args.privateHistory.sourceScope;
+  }
 
   return { announcement, history, memory, runtime, owner };
 }

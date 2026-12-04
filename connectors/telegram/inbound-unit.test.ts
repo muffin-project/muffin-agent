@@ -1,24 +1,24 @@
-import DatabaseCtor from 'better-sqlite3';
-import type { Update } from '@grammyjs/types';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
+import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
+import type { LoopDeps } from '../../agent/loop.js';
+import { CONSERVATIVE } from '../../agent/profiles/profile.js';
+import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
 import { createDecide } from '../../core/policy/decide.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
 import { SessionStore } from '../../core/session/store.js';
 import { JsonlExporter, SimpleTracer } from '../../core/tracing/tracer.js';
-import { TodoStore } from '../../core/turns/todo.js';
-import { TurnStore } from '../../core/turns/store.js';
-import type { LoopDeps } from '../../agent/loop.js';
-import { CONSERVATIVE } from '../../agent/profiles/profile.js';
-import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
-import { parseUpdate, TelegramConnector, type Incoming, type TelegramConfig } from './connector.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
-import { TelegramError, type TelegramApiLike } from './api.js';
+import { TurnStore } from '../../core/turns/store.js';
+import { TodoStore } from '../../core/turns/todo.js';
+import { type TelegramApiLike, TelegramError } from './api.js';
+import { type Incoming, parseUpdate, type TelegramConfig, TelegramConnector } from './connector.js';
 import { TelegramDeliveryStore } from './delivery.js';
-import { UpdateInbox, type StoredUpdate } from './updates.js';
-import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
+import { type StoredUpdate, UpdateInbox } from './updates.js';
 
 /**
  * `slice/inbound-unit` — the fault matrix the owner named, verbatim: *"Ogni
@@ -49,10 +49,13 @@ const OWNER = 4242;
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
   calls = 0;
+  readonly requests: ChatCall[] = [];
   constructor(private readonly script: ChatResult[]) {}
-  async chat(_call?: ChatCall): Promise<ChatResult> {
+  async chat(call: ChatCall): Promise<ChatResult> {
+    this.requests.push(call);
     const next = this.script[this.calls++];
-    if (!next) throw new Error('lo script è finito — il modello non doveva essere richiamato di nuovo');
+    if (!next)
+      throw new Error('lo script è finito — il modello non doveva essere richiamato di nuovo');
     return next;
   }
 }
@@ -116,7 +119,12 @@ function fixture(script: ChatResult[] = []) {
     profile: CONSERVATIVE,
     model: 'test-model',
     tools: [],
-    decide: createDecide({ matrix: POLICY_FLOOR, capabilities: new Map(), budgetExhausted: () => false, hardened: true }),
+    decide: createDecide({
+      matrix: POLICY_FLOOR,
+      capabilities: new Map(),
+      budgetExhausted: () => false,
+      hardened: true,
+    }),
     capabilities: new Map(),
     tracer: new SimpleTracer(new JsonlExporter(home)),
     sessions: new SessionStore(home),
@@ -145,23 +153,25 @@ function fixture(script: ChatResult[] = []) {
   // Rich delegates to the legacy spies, so every existing assertion on
   // `sendMessage`/`editMessageText` keeps observing the same effect.
 
-/** Il testo visibile di un payload rich, letto dai blocchi (il finale in DM è a blocchi). */
-function richTesto(rich: { html?: string; blocks?: unknown[] }): string {
-  const blockText = (b: unknown): string => {
-    if (b === null || typeof b !== 'object') return '';
-    const o = b as { text?: unknown; summary?: unknown; blocks?: unknown[] };
-    const parts: string[] = [];
-    if (typeof o.summary === 'string') parts.push(o.summary);
-    if (typeof o.text === 'string') parts.push(o.text);
-    else if (Array.isArray(o.text)) parts.push(JSON.stringify(o.text));
-    if (Array.isArray(o.blocks)) parts.push(o.blocks.map(blockText).join('\n'));
-    return parts.join('\n');
-  };
-  if (typeof rich.html === 'string') return rich.html;
-  return Array.isArray(rich.blocks) ? rich.blocks.map(blockText).join('\n') : '';
-}
+  /** Il testo visibile di un payload rich, letto dai blocchi (il finale in DM è a blocchi). */
+  function richTesto(rich: { html?: string; blocks?: unknown[] }): string {
+    const blockText = (b: unknown): string => {
+      if (b === null || typeof b !== 'object') return '';
+      const o = b as { text?: unknown; summary?: unknown; blocks?: unknown[] };
+      const parts: string[] = [];
+      if (typeof o.summary === 'string') parts.push(o.summary);
+      if (typeof o.text === 'string') parts.push(o.text);
+      else if (Array.isArray(o.text)) parts.push(JSON.stringify(o.text));
+      if (Array.isArray(o.blocks)) parts.push(o.blocks.map(blockText).join('\n'));
+      return parts.join('\n');
+    };
+    if (typeof rich.html === 'string') return rich.html;
+    return Array.isArray(rich.blocks) ? rich.blocks.map(blockText).join('\n') : '';
+  }
 
-  const sendRichMessage = vi.fn((chatId: number, rich: { html?: string; blocks?: unknown[] }) => sendMessage(chatId, richTesto(rich)));
+  const sendRichMessage = vi.fn((chatId: number, rich: { html?: string; blocks?: unknown[] }) =>
+    sendMessage(chatId, richTesto(rich)),
+  );
   const editMessageRichText = vi.fn((_chatId: number, _id: number, rich: { html?: string }) =>
     editMessageText(_chatId, _id, richTesto(rich)),
   );
@@ -191,20 +201,111 @@ function richTesto(rich: { html?: string; blocks?: unknown[] }): string {
     log: (l) => logged.push(l),
   });
 
-  return { connector, db, inbox, provider, turns, sent, sendMessage, editMessageText, sendMessageDraft, logged };
+  return {
+    connector,
+    db,
+    delivery,
+    inbox,
+    loop,
+    provider,
+    turns,
+    sent,
+    sendMessage,
+    sendRichMessage,
+    editMessageText,
+    sendMessageDraft,
+    logged,
+  };
 }
 
-function acceptOne(h: ReturnType<typeof fixture>, update: Update, now = '2026-08-18T09:00:00Z'): { stored: StoredUpdate; incoming: Incoming } {
+function acceptOne(
+  h: ReturnType<typeof fixture>,
+  update: Update,
+  now = '2026-08-18T09:00:00Z',
+): { stored: StoredUpdate; incoming: Incoming } {
   h.inbox.accept([update as unknown as { update_id: number }], now);
   return { stored: h.inbox.get(update.update_id)!, incoming: parseUpdate(update)! };
 }
 
 /** `resolve` is private — the same entry point `drain()` calls per pending row. */
-function resolveOnce(h: ReturnType<typeof fixture>, stored: StoredUpdate, incoming: Incoming): Promise<void> {
-  return (h.connector as unknown as { resolve: (s: StoredUpdate, i: Incoming) => Promise<void> }).resolve(stored, incoming);
+function resolveOnce(
+  h: ReturnType<typeof fixture>,
+  stored: StoredUpdate,
+  incoming: Incoming,
+): Promise<void> {
+  return (
+    h.connector as unknown as { resolve: (s: StoredUpdate, i: Incoming) => Promise<void> }
+  ).resolve(stored, incoming);
 }
 
 describe('resolve — a fresh update binds and runs exactly one turn', () => {
+  it('delivers an attested description and offers an identifier for an unattested work', async () => {
+    const h = fixture([answer('ripresa completata')]);
+    h.loop.workMessageOwner = () => ({ userId: OWNER, chatId: OWNER });
+    const principal = { kind: 'owner', connector: 'telegram', externalId: String(OWNER) } as const;
+    for (const [id, text, admission, ageHours] of [
+      ['aaaaaa012345', 'itinerario della bicicletta', `telegram:${OWNER}`, 3],
+      ['bbbbbb012345', 'elenco delle stazioni', null, 4],
+    ] as const) {
+      const record = h.turns.create({
+        id,
+        inputText: text,
+        principal,
+        tenant: 'host',
+        surface: 'telegram',
+        sessionId: 'owner',
+        model: h.loop.model,
+        taint: 0,
+        counters: { ...counters(), contextBuilt: true },
+        messages: [
+          {
+            role: 'user',
+            origin: 'owner',
+            privateHistoryAdmission: admission,
+            content: [{ type: 'text', text }],
+          },
+        ],
+        replyTo: { chatId: OWNER, messageId: 9, channel: `telegram:${OWNER}` },
+      });
+      h.turns.releaseContinuable(
+        id,
+        {
+          messages: providerMessages(record),
+          taint: 0,
+          counters: record.counters,
+          reason: { class: 'provider_empty', lease: 0, at: new Date().toISOString() },
+        },
+        record.claimToken,
+      );
+      h.db
+        .prepare('UPDATE turns SET updated_at = ? WHERE id = ?')
+        .run(new Date(Date.now() - ageHours * 60 * 60 * 1000).toISOString(), id);
+    }
+    const ask = acceptOne(h, privateMsg(1, 'riprendi'));
+    await resolveOnce(h, ask.stored, ask.incoming);
+    expect(h.provider.calls).toBe(0);
+    const wire = JSON.stringify(h.sendRichMessage.mock.calls);
+    expect(wire).toContain('itinerario della bicicletta');
+    expect(wire).toContain('turno bbbbbb012345');
+    expect(wire).not.toContain('elenco delle stazioni');
+    const durable = h.loop.sessions.read(h.loop.sessions.open('owner'));
+    expect(JSON.stringify(durable)).not.toContain('itinerario della bicicletta');
+    expect(JSON.stringify(durable)).not.toContain('elenco delle stazioni');
+
+    const choose = acceptOne(h, privateMsg(2, '2'));
+    await resolveOnce(h, choose.stored, choose.incoming);
+    expect(h.inbox.get(2)?.turnId).toBe('bbbbbb012345');
+    expect(h.turns.get('bbbbbb012345')?.outcome).toBe('answered');
+    expect(h.provider.calls).toBe(1);
+    expect(h.sent.join('\n')).toContain('ripresa completata');
+    const request = h.provider.requests[0]?.messages ?? [];
+    expect(JSON.stringify(request.filter((message) => message.origin === 'owner'))).toContain(
+      'elenco delle stazioni',
+    );
+    const control = JSON.stringify(request.filter((message) => message.origin === 'harness'));
+    expect(control).toContain('bbbbbb012345');
+    expect(control).not.toContain('elenco delle stazioni');
+  });
   it('retires the raw body once settled: downstream evidence first, stub second', async () => {
     const h = fixture([answer('ciao a te')]);
     const { stored, incoming } = acceptOne(h, privateMsg(1));
@@ -241,29 +342,32 @@ describe('resolve — a fresh update binds and runs exactly one turn', () => {
 });
 
 describe('resolve — a private Telegram chat is owner-only', () => {
-  it.each(['ciao', '/pause'])('silently consumes a non-owner DM (%s) before memory, commands, or the model', async (text) => {
-    const h = fixture([answer('questa risposta non deve partire')]);
-    const { stored, incoming } = acceptOne(h, privateMsgFrom(2, OWNER + 1, text));
-    const remember = vi.spyOn(
-      h.connector as unknown as {
-        ricordaSenzaRispondere: (incoming: Incoming, log: (line: string) => void) => void;
-      },
-      'ricordaSenzaRispondere',
-    );
+  it.each(['ciao', '/pause'])(
+    'silently consumes a non-owner DM (%s) before memory, commands, or the model',
+    async (text) => {
+      const h = fixture([answer('questa risposta non deve partire')]);
+      const { stored, incoming } = acceptOne(h, privateMsgFrom(2, OWNER + 1, text));
+      const remember = vi.spyOn(
+        h.connector as unknown as {
+          ricordaSenzaRispondere: (incoming: Incoming, log: (line: string) => void) => void;
+        },
+        'ricordaSenzaRispondere',
+      );
 
-    await resolveOnce(h, stored, incoming);
+      await resolveOnce(h, stored, incoming);
 
-    expect(h.provider.calls).toBe(0);
-    expect(remember).not.toHaveBeenCalled();
-    expect(h.sent).toEqual([]);
-    expect(h.sendMessage).not.toHaveBeenCalled();
-    expect(h.editMessageText).not.toHaveBeenCalled();
-    expect(h.sendMessageDraft).not.toHaveBeenCalled();
-    expect((h.db.prepare(`SELECT count(*) AS n FROM turns`).get() as { n: number }).n).toBe(0);
-    expect(h.inbox.get(2)?.turnId).toBeNull();
-    expect(h.inbox.pending()).toHaveLength(0);
-    expect(h.inbox.get(2)?.payload).toBe('{}');
-  });
+      expect(h.provider.calls).toBe(0);
+      expect(remember).not.toHaveBeenCalled();
+      expect(h.sent).toEqual([]);
+      expect(h.sendMessage).not.toHaveBeenCalled();
+      expect(h.editMessageText).not.toHaveBeenCalled();
+      expect(h.sendMessageDraft).not.toHaveBeenCalled();
+      expect((h.db.prepare(`SELECT count(*) AS n FROM turns`).get() as { n: number }).n).toBe(0);
+      expect(h.inbox.get(2)?.turnId).toBeNull();
+      expect(h.inbox.pending()).toHaveLength(0);
+      expect(h.inbox.get(2)?.payload).toBe('{}');
+    },
+  );
 
   it('does not recover or redeliver a non-owner DM already bound by an older run', async () => {
     const h = fixture([answer('una vecchia risposta non va ripresa')]);
@@ -304,7 +408,8 @@ describe('resolveBound — fault points 3/4: a turn still in flight defers, neve
         },
         99999,
       );
-      if (status !== 'running') h.db.prepare(`UPDATE turns SET status = ? WHERE id = ?`).run(status, turnId);
+      if (status !== 'running')
+        h.db.prepare(`UPDATE turns SET status = ? WHERE id = ?`).run(status, turnId);
 
       await resolveOnce(h, h.inbox.get(1)!, incoming);
 
@@ -400,7 +505,11 @@ describe('resolveBound — fault points 5/7: a turn already delivered settles wi
       },
       99999,
     );
-    h.turns.finish(rec.id, { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters }, rec.claimToken);
+    h.turns.finish(
+      rec.id,
+      { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters },
+      rec.claimToken,
+    );
     h.turns.delivered(rec.id, 'sent'); // some other pass already delivered it
 
     await resolveOnce(h, h.inbox.get(1)!, incoming);
@@ -430,7 +539,11 @@ describe('resolveBound — fault points 5/7: a turn already delivered settles wi
       },
       99999,
     );
-    h.turns.finish(rec.id, { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters }, rec.claimToken);
+    h.turns.finish(
+      rec.id,
+      { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters },
+      rec.claimToken,
+    );
     h.turns.delivered(rec.id, 'undeliverable');
 
     await resolveOnce(h, h.inbox.get(1)!, incoming);
@@ -448,7 +561,8 @@ describe('resolveBound — fault points 5/7: a turn already delivered settles wi
     // The session file `drive` (`agent/loop.ts`) would have appended to, had
     // the turn actually run to completion in this process — written directly
     // here since this test constructs the "already done" state by hand.
-    const connectorSessions = (h.connector as unknown as { deps: { sessions: SessionStore } }).deps.sessions;
+    const connectorSessions = (h.connector as unknown as { deps: { sessions: SessionStore } }).deps
+      .sessions;
     const sess = connectorSessions.open(`telegram:${OWNER}`);
     connectorSessions.append(sess, {
       role: 'assistant',
@@ -472,7 +586,11 @@ describe('resolveBound — fault points 5/7: a turn already delivered settles wi
       },
       99999,
     );
-    h.turns.finish(rec.id, { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters }, rec.claimToken);
+    h.turns.finish(
+      rec.id,
+      { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters },
+      rec.claimToken,
+    );
     // delivery is still 'pending' — nothing has told the channel yet.
 
     await resolveOnce(h, h.inbox.get(1)!, incoming);
@@ -483,6 +601,73 @@ describe('resolveBound — fault points 5/7: a turn already delivered settles wi
     expect(h.turns.get(turnId)?.delivery).toBe('sent');
     expect(h.inbox.pending()).toHaveLength(0);
   });
+
+  it.each([true, false])(
+    'leaves an unauthorized frozen ambiguity reply in storage (legacy = %s)',
+    async (legacy) => {
+      const h = fixture();
+      if (!legacy) h.loop.workMessageOwner = () => ({ userId: OWNER + 1, chatId: OWNER + 1 });
+      const { incoming } = acceptOne(h, privateMsg(1));
+      const id = h.inbox.bind(1, 'legacy-question-delivery');
+      const archived = 'appunti sul percorso in bicicletta';
+      const rec = h.turns.create({
+        id,
+        principal: { kind: 'owner', connector: 'telegram', externalId: String(OWNER) },
+        tenant: 'host',
+        surface: 'telegram',
+        sessionId: 'owner',
+        model: h.loop.model,
+        messages: [
+          {
+            role: 'user',
+            origin: 'owner',
+            ...(legacy ? {} : { privateHistoryAdmission: `telegram:${OWNER}` }),
+            content: [{ type: 'text', text: 'riprendi' }],
+          },
+        ],
+        taint: 0,
+        counters: counters(),
+        replyTo: { chatId: OWNER, messageId: 10, channel: `telegram:${OWNER}` },
+      });
+      h.turns.finish(
+        id,
+        { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters },
+        rec.claimToken,
+      );
+      const candidates = JSON.stringify(
+        legacy ? [{ id: 'aaaaaa012345', summary: archived }] : { ids: ['aaaaaa012345'] },
+      );
+      h.db.prepare('UPDATE turns SET continuation_candidates = ? WHERE id = ?').run(candidates, id);
+      const plan = h.delivery.plan(
+        id,
+        [
+          {
+            operation: 'send',
+            chatId: OWNER,
+            threadId: null,
+            replyTo: 10,
+            editMessageId: null,
+            html: archived,
+          },
+        ],
+        new Date().toISOString(),
+        0,
+      );
+
+      await resolveOnce(h, h.inbox.get(1)!, incoming);
+
+      expect(h.provider.calls).toBe(0);
+      expect(h.sendMessage).not.toHaveBeenCalled();
+      expect(h.turns.get(id)?.delivery).toBe('undeliverable');
+      expect(h.inbox.pending()).toHaveLength(0);
+      expect(h.delivery.parts(id, 0)).toEqual(plan);
+      expect(
+        h.db.prepare('SELECT continuation_candidates FROM turns WHERE id = ?').get(id),
+      ).toEqual({
+        continuation_candidates: candidates,
+      });
+    },
+  );
 
   it("delivery still `pending` but this update's own settle marker is already set does NOT resend — the residual `runFresh` names", async () => {
     // Simulates the exact crash window fault point 5 is hardest about:
@@ -506,7 +691,11 @@ describe('resolveBound — fault points 5/7: a turn already delivered settles wi
       },
       99999,
     );
-    h.turns.finish(rec.id, { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters }, rec.claimToken);
+    h.turns.finish(
+      rec.id,
+      { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters },
+      rec.claimToken,
+    );
     h.inbox.settle(1, '2026-08-18T09:05:00Z'); // the send already happened; only the bookkeeping did not land
     // delivery is still 'pending' on the turns row — that is the whole point.
 
@@ -736,7 +925,11 @@ describe('resolve — "riprendi" continua la riga continuabile, non ne apre una'
     // One model call (the continuation itself), answer delivered, settled.
     expect(h.provider.calls).toBe(1);
     expect(h.sent).toEqual(['send:continuo da dove ero rimasto']);
-    expect(h.turns.get('vecchia-lease')).toMatchObject({ status: 'done', outcome: 'answered', leaseIndex: 1 });
+    expect(h.turns.get('vecchia-lease')).toMatchObject({
+      status: 'done',
+      outcome: 'answered',
+      leaseIndex: 1,
+    });
     expect(h.inbox.pending()).toHaveLength(0);
   });
 });
