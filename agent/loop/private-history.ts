@@ -72,13 +72,26 @@ export function privateHistoryAdmission(
   return privateHistoryScope(deps, input) ?? null;
 }
 
-export function readPrivateHistoryAdmission(
-  message: Message | undefined,
-): string | null | undefined {
+function readPrivateHistoryAdmission(message: Message | undefined): string | null | undefined {
   // Checkpoints from the first scope writer used the history field for the opening request.
   return message?.privateHistoryAdmission === undefined
     ? message?.privateHistoryScope
     : message.privateHistoryAdmission;
+}
+
+export function openingPrivateHistoryAdmission(
+  messages: readonly Message[],
+): string | null | undefined {
+  const opening = messages.find(
+    (message) =>
+      message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
+  );
+  return readPrivateHistoryAdmission(
+    opening ??
+      messages.find(
+        (message) => message.role === 'user' && message.privateHistoryAdmission !== undefined,
+      ),
+  );
 }
 
 export function visiblePrivateHistoryScope(

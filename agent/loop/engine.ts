@@ -48,7 +48,7 @@ import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import {
-  readPrivateHistoryAdmission,
+  openingPrivateHistoryAdmission,
   sessionHistoryForOwner,
   visiblePrivateHistoryScope,
 } from './private-history.js';
@@ -257,9 +257,7 @@ async function runClaimedTurn(
     (message) =>
       message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
   );
-  const sourceHistoryScope = readPrivateHistoryAdmission(
-    persistedInput ?? messages.find((message) => message.privateHistoryAdmission !== undefined),
-  );
+  const sourceHistoryScope = openingPrivateHistoryAdmission(messages);
   const input: TurnInput = {
     principal: record.principal,
     tenant: record.tenant,
@@ -680,6 +678,16 @@ async function runClaimedTurn(
       sourceHistoryScope === null ? [] : privateHistory.visible,
       MAX_HISTORY_TURNS,
       HISTORY_CUT_STEP,
+    );
+    const legacyQuestions = deps.turns.legacyContinuationQuestionIds(
+      input.tenant,
+      input.session.id,
+      spoken.kept.flatMap((message) =>
+        message.role === 'assistant' && message.traceId !== undefined ? [message.traceId] : [],
+      ),
+    );
+    spoken.kept = spoken.kept.filter(
+      (message) => message.role !== 'assistant' || !legacyQuestions.has(message.traceId ?? ''),
     );
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.

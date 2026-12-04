@@ -173,6 +173,14 @@ async function runAgentWork(
   const hasVerifiedInputText = authoredParts.some(
     (part) => part.verifiedSenderText === true && part.text.trim() !== '',
   );
+  const selection = {
+    turns: deps.loop.turns,
+    principal: req.identity.principal,
+    tenant: req.identity.tenant,
+    sessionId: req.identity.sessionKey,
+    text: req.text,
+    hasAttachment: req.images !== undefined || req.audios !== undefined,
+  };
   /**
    * L'accodamento va deciso **prima** di aspettare la corsia, o non è un
    * accodamento: la corsia occupata è proprio la condizione che qui non deve
@@ -181,20 +189,14 @@ async function runAgentWork(
    * a non accodare un messaggio che appartiene a un turno già aperto.
    */
   if (req.enqueueNow === true) {
+    const selectionAt = { ...selection, nowMs: Date.now() };
     const match =
       req.projectSelection !== undefined
         ? { kind: 'none' as const }
-        : resolveContinuation({
-            turns: deps.loop.turns,
-            principal: req.identity.principal,
-            sessionId: req.identity.sessionKey,
-            text: req.text,
-            hasAttachment: req.images !== undefined || req.audios !== undefined,
-            nowMs: Date.now(),
-          });
+        : resolveContinuation(selectionAt);
     const follow =
       req.projectSelection === undefined && match.kind === 'none'
-        ? resolveFollowup(deps.loop.turns, req.identity.sessionKey, req.text, Date.now())
+        ? resolveFollowup(selectionAt)
         : null;
     if (match.kind === 'none' && follow === null && deps.loop.turns.get(req.workId) === null) {
       const session = deps.sessions.open(req.identity.sessionKey);
@@ -237,18 +239,11 @@ async function runAgentWork(
     // either way the decision is re-derived here from the shared resolver —
     // the bind is an identity, never an execution order.
     const session = deps.sessions.open(req.identity.sessionKey);
-    const hasAttachment = req.images !== undefined || req.audios !== undefined;
+    const selectionAt = { ...selection, nowMs: Date.now() };
     const match =
       req.projectSelection !== undefined
         ? { kind: 'none' as const }
-        : resolveContinuation({
-            turns: deps.loop.turns,
-            principal: req.identity.principal,
-            sessionId: req.identity.sessionKey,
-            text: req.text,
-            hasAttachment,
-            nowMs: Date.now(),
-          });
+        : resolveContinuation(selectionAt);
     if (match.kind === 'ambiguous') {
       return askWhichContinuation(
         {
@@ -265,17 +260,16 @@ async function runAgentWork(
           principal: req.identity.principal,
           tenant: req.identity.tenant,
           surface: port.surface.id,
-          sessionId: req.identity.sessionKey,
           session,
           text: req.text,
           replyTo: req.replyTo,
-          candidates: match.candidates,
+          candidateIds: match.candidateIds,
         },
       );
     }
     const follow =
       req.projectSelection === undefined && match.kind === 'none'
-        ? resolveFollowup(deps.loop.turns, req.identity.sessionKey, req.text, Date.now())
+        ? resolveFollowup(selectionAt)
         : null;
     const target = match.kind === 'single' ? match.turnId : follow?.turnId;
     if (target !== undefined) {
@@ -287,6 +281,12 @@ async function runAgentWork(
       const continued = await continueTurn(deps.loop, target, {
         message: { role: 'user', content: [{ type: 'text', text: req.text }] },
         session,
+        viewer: {
+          principal: req.identity.principal,
+          tenant: req.identity.tenant,
+          surface: port.surface.id,
+          replyTo: req.replyTo,
+        },
         signal: req.signal,
         steer: req.steer,
         replyChannel: event.address.channel,

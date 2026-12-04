@@ -22,6 +22,7 @@ import {
   type Provider,
   ProviderError,
 } from '../providers/types.js';
+import { recoveredText } from '../recovered-text.js';
 import { providerMessages } from './provider-checkpoint.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -107,7 +108,7 @@ function world(script: (ChatResult | Error)[], durante: (n: number) => void = ()
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite.' },
     now: NOW,
   };
-  return { deps, turns, sessions, approvals, home };
+  return { deps, turns, sessions, approvals, home, db };
 }
 
 /** Quante volte esattamente quel testo compare, come stringa JSON esatta. */
@@ -115,27 +116,172 @@ const quante = (haystack: unknown, testo: string): number =>
   JSON.stringify(haystack).split(JSON.stringify(testo)).length - 1;
 
 describe('unattested owner history admission', () => {
-  it('withholds a deterministic continuation question from shared history', async () => {
-    const w = world([answer('owner follow-up reply')]);
+  const principal: Principal = { kind: 'owner', connector: 'telegram', externalId: '4242' };
+  const replyTo = { chatId: 4242, channel: 'telegram:4242', messageId: 11 };
+
+  function yieldWork(
+    w: ReturnType<typeof world>,
+    id: string,
+    text: string,
+    verified: boolean,
+    surface = 'telegram',
+  ) {
+    barrel.enqueueTurn(w.deps, {
+      id,
+      principal: surface === 'cli' ? owner : principal,
+      replyTo: verified && surface === 'telegram' ? replyTo : undefined,
+      tenant: 'host',
+      surface,
+      session: w.sessions.open('owner'),
+      text,
+    });
+    const row = w.turns.claim(id)!;
+    const messages = providerMessages(row);
+    const counters = { ...row.counters, contextBuilt: true };
+    expect(
+      w.turns.releaseContinuable(
+        id,
+        {
+          messages,
+          counters,
+          taint: 0,
+          reason: { class: 'provider_empty', lease: 0, at: NOW().toISOString() },
+        },
+        row.claimToken,
+      ),
+    ).toBe(true);
+  }
+
+  it.each([false, true])(
+    'scopes continuation descriptions and archives identifiers (attested question = %s)',
+    async (verified) => {
+      const w = world([answer('owner follow-up reply')]);
+      w.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+      const session = w.sessions.open('owner');
+      const text = 'continue synthetic work';
+      const attested = 'amber bicycle itinerary';
+      const unattested = 'stationarity notes';
+      yieldWork(w, 'aaaaaa012345', attested, true);
+      yieldWork(w, 'bbbbbb012345', unattested, false);
+      const result = await barrel.askWhichContinuation(w.deps, {
+        workId: 'synthetic-continuation-question',
+        principal,
+        tenant: 'host',
+        surface: 'telegram',
+        session,
+        text,
+        ...(verified ? { replyTo } : {}),
+        candidateIds: ['aaaaaa012345', 'bbbbbb012345', 'dddddd012345'],
+      });
+      if (verified) expect(result.text).toContain(attested);
+      else expect(result.text).not.toContain(attested);
+      expect(result.text).toContain('2. turno bbbbbb012345\n');
+      expect(result.text).not.toContain(unattested);
+      expect(result.text).not.toContain('dddddd');
+      const question = w.turns.get(result.turnId)!;
+      const questionRow = w.db
+        .prepare('SELECT continuation_candidates FROM turns WHERE id = ?')
+        .get(question.id);
+      expect(questionRow).toEqual({
+        continuation_candidates: JSON.stringify({ ids: ['aaaaaa012345', 'bbbbbb012345'] }),
+      });
+      for (const durable of [
+        providerMessages(question),
+        w.sessions.read(session),
+        recoveredText(w.sessions, question),
+      ]) {
+        expect(JSON.stringify(durable)).not.toContain(attested);
+        expect(JSON.stringify(durable)).not.toContain(unattested);
+      }
+      expect(w.turns.get('bbbbbb012345')?.inputText).toBe(unattested);
+      expect(w.sessions.read(session)[0]).toMatchObject({
+        content: text,
+        privateHistoryScope: verified ? 'telegram:4242' : null,
+      });
+      await barrel.runTurn(w.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: 'hello',
+      });
+      const context = JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages);
+      if (verified) expect(context).toContain(text);
+      else expect(context).not.toContain(text);
+      expect(context).not.toContain(attested);
+      expect(context).not.toContain(unattested);
+    },
+  );
+
+  it('uses an identifier for an eligible CLI work from a different pairing', async () => {
+    const w = world([]);
     const session = w.sessions.open('owner');
-    const text = 'continue synthetic work';
-    const earlierWork = 'amber bicycle itinerary';
+    const previous = 'notes on the old bicycle route';
+    const current = 'notes on the current bicycle route';
+    w.deps.workMessageOwner = () => ({ userId: 4343, chatId: 4343 });
+    yieldWork(w, 'aaaaaa012345', previous, true, 'cli');
+    w.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+    yieldWork(w, 'bbbbbb012345', current, true, 'cli');
     const result = await barrel.askWhichContinuation(w.deps, {
-      workId: 'synthetic-continuation-question',
-      principal: { kind: 'owner', connector: 'telegram', externalId: '4242' },
+      workId: 'new-cli-question',
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session,
+      text: 'riprendi',
+      candidateIds: ['aaaaaa012345', 'bbbbbb012345'],
+    });
+    expect(result.text).toContain('1. turno aaaaaa012345\n');
+    expect(result.text).not.toContain(previous);
+    expect(result.text).toContain(current);
+  });
+
+  it('keeps a legacy ambiguity answer in storage outside history and delivery projections', async () => {
+    const w = world([answer('new response')]);
+    w.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+    yieldWork(w, 'aaaaaa012345', 'station notes', true);
+    const session = w.sessions.open('owner');
+    const question = await barrel.askWhichContinuation(w.deps, {
+      workId: 'legacy-question',
+      principal,
       tenant: 'host',
       surface: 'telegram',
-      sessionId: session.id,
       session,
-      text,
-      candidates: [
-        { id: 'synthetic-work-one', updatedAt: NOW().toISOString(), summary: earlierWork },
-        { id: 'synthetic-work-two', updatedAt: NOW().toISOString(), summary: 'stationarity notes' },
-      ],
+      text: 'riprendi',
+      replyTo,
+      candidateIds: ['aaaaaa012345'],
     });
-    expect(result.text).toContain(earlierWork);
-    expect(w.sessions.read(session)[0]).toMatchObject({ content: text, privateHistoryScope: null });
-    w.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+    const archived = 'amber placeholder description from an older question';
+    const legacy = JSON.stringify([
+      { id: 'aaaaaa012345', updatedAt: NOW().toISOString(), summary: archived },
+    ]);
+    w.db
+      .prepare('UPDATE turns SET continuation_candidates = ? WHERE id = ?')
+      .run(legacy, question.turnId);
+    w.sessions.append(session, {
+      role: 'assistant',
+      content: archived,
+      surface: 'telegram',
+      createdAt: NOW().toISOString(),
+      traceId: question.turnId,
+    });
+    const before = readFileSync(session.file, 'utf8');
+    expect(recoveredText(w.sessions, w.turns.get(question.turnId)!)).not.toContain(archived);
+    const selection = {
+      turns: w.turns,
+      principal,
+      tenant: 'host',
+      sessionId: 'owner',
+      text: '1',
+      hasAttachment: false,
+      nowMs: NOW().getTime(),
+    };
+    expect(barrel.resolveFollowup(selection)).toEqual({ turnId: 'aaaaaa012345' });
+    expect(
+      barrel.resolveFollowup({ ...selection, principal: { ...principal, externalId: '4343' } }),
+    ).toBeNull();
+    expect(barrel.resolveFollowup({ ...selection, tenant: 'different-tenant' })).toBeNull();
+    expect(barrel.resolveFollowup({ ...selection, sessionId: 'different-group' })).toBeNull();
     await barrel.runTurn(w.deps, {
       principal: owner,
       tenant: 'host',
@@ -143,9 +289,11 @@ describe('unattested owner history admission', () => {
       session,
       text: 'hello',
     });
-    const context = JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages);
-    expect(context).not.toContain(text);
-    expect(context).not.toContain(earlierWork);
+    expect(JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages)).not.toContain(archived);
+    expect(readFileSync(session.file, 'utf8').startsWith(before)).toBe(true);
+    expect(
+      w.db.prepare('SELECT continuation_candidates FROM turns WHERE id = ?').get(question.turnId),
+    ).toEqual({ continuation_candidates: legacy });
   });
 
   it.each([false, true])(

@@ -1174,7 +1174,8 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
     s.create(spec({ id: 'a', sessionId: 'owner' }), 1);
     s.create(spec({ id: 'b', sessionId: 'owner' }), 1);
     s.create(spec({ id: 'other-session', sessionId: 'altra' }), 1);
-    for (const id of ['a', 'b', 'other-session']) {
+    s.create(spec({ id: 'other-tenant', sessionId: 'owner', tenant: 'different-tenant' }), 1);
+    for (const id of ['a', 'b', 'other-session', 'other-tenant']) {
       const rec = s.get(id);
       s.releaseContinuable(
         id,
@@ -1184,16 +1185,16 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
     }
     // Key order in stored JSON must never split one speaker in two.
     const shuffled: Principal = { externalId: 'local', connector: 'cli', kind: 'owner' };
-    const found = s.continuableFor('owner', shuffled, '2026-01-01T00:00:00.000Z');
+    const found = s.continuableFor('owner', shuffled, '2026-01-01T00:00:00.000Z', 'host');
     expect(found.map((r) => r.id).sort()).toEqual(['a', 'b']);
-    expect(s.continuableFor('owner', owner, '2999-01-01T00:00:00.000Z')).toEqual([]);
+    expect(s.continuableFor('owner', owner, '2999-01-01T00:00:00.000Z', 'host')).toEqual([]);
     const stranger: Principal = {
       kind: 'member',
       connector: 'cli',
       tenantId: 'x',
       externalId: 'local',
     };
-    expect(s.continuableFor('owner', stranger, '2026-01-01T00:00:00.000Z')).toEqual([]);
+    expect(s.continuableFor('owner', stranger, '2026-01-01T00:00:00.000Z', 'host')).toEqual([]);
   });
 
   it('a terminal finish closes the current lease audit in the same write', () => {
@@ -1438,9 +1439,9 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
       () => true,
     );
     expect(s2.get('turn-1')?.status).toBe('continuable');
-    expect(s2.continuableFor('s1', owner, '2026-01-01T00:00:00.000Z').map((r) => r.id)).toEqual([
-      'turn-1',
-    ]);
+    expect(
+      s2.continuableFor('s1', owner, '2026-01-01T00:00:00.000Z', 'host').map((r) => r.id),
+    ).toEqual(['turn-1']);
     const before = s2.get('turn-1');
     const granted = s2.grantContinuation(
       'turn-1',
