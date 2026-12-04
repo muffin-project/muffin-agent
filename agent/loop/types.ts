@@ -14,6 +14,7 @@ import type {
 } from '../../core/policy/types.js';
 import type { ProjectSelection } from '../../core/projects/registry.js';
 import type { Delega } from '../../core/runtime/delega.js';
+import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
 import type { TurnStopped, TurnStore } from '../../core/turns/store.js';
@@ -596,6 +597,8 @@ export type LoopDeps = {
     | undefined;
   /** Read the effective owner binding on demand, including a newly paired owner. */
   workMessageOwner?: (() => { userId?: number; chatId?: number }) | undefined;
+  /** Read the schedule that owns a fire when building its context. */
+  jobs?: Pick<JobStore, 'get'> | undefined;
   /** Refresh persisted main-model settings immediately before a turn enters execution. */
   prepareTurn?: (() => void) | undefined;
   /** The active runtime facts; entry points snapshot these before running. */
