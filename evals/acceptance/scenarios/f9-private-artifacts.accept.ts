@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { install } from '../harness.js';
@@ -34,6 +34,9 @@ it('renders a declared receipt only to its local owner after gateway restart', a
   const configPath = join(inst.home, 'config.json');
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
   config.embedder = { kind: 'ollama', enabled: false };
+  const configured = join(inst.workspace, 'gateway-workspace');
+  mkdirSync(configured);
+  config.workspace = configured;
   writeFileSync(configPath, JSON.stringify(config));
 
   let gateway = await inst.gateway();
@@ -47,7 +50,7 @@ it('renders a declared receipt only to its local owner after gateway restart', a
   ]);
   expect(wrote.code, wrote.err).toBe(0);
   expect(wrote.err).toContain('esecuzione sul gateway');
-  expect(readFileSync(join(inst.workspace, path), 'utf8')).toBe(text);
+  expect(readFileSync(join(configured, path), 'utf8')).toBe(text);
   const { turnId } = JSON.parse(wrote.out);
   const ownerRead = (id: string, originalSession: string) =>
     inst.muffin(['effects', '--artifacts', '--turn', id, '--session', originalSession]);

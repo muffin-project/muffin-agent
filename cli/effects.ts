@@ -3,7 +3,11 @@ import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
 import { artifactWorkspacePath, type FsScope } from '../agent/tools/fs.js';
 import { loadConfig, paths } from '../core/config/config.js';
-import { isSameOrNestedPath, requestedWorkspace } from '../core/config/workspace.js';
+import {
+  isSameOrNestedPath,
+  muffinWorkspace,
+  requestedWorkspace,
+} from '../core/config/workspace.js';
 import { isSafeControlToken } from '../core/gateway/control-socket.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
@@ -44,25 +48,41 @@ export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM
   --today esplicito, equivale a nessun filtro
   --db    un database diverso da quello dell'installazione, in sola lettura
   --artifacts  ricevute private del Work indicato, nella sua sessione da terminale
+               usa la directory del REPL o il workspace configurato per il gateway
 `;
 
 function showPrivateWorkArtifacts(home: string, turnId: string, sessionId: string): number {
   let lines: string[];
   try {
-    const workspace = requestedWorkspace(home, undefined, loadConfig(home).workspace);
-    if (isSameOrNestedPath(workspace, home)) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const configured = loadConfig(home).workspace;
+    const proposals = [
+      requestedWorkspace(home, process.cwd(), configured), // REPL
+      requestedWorkspace(home, undefined, configured), // gateway
+    ];
+    const roots = new Set(
+      proposals.map((dir) => (isSameOrNestedPath(dir, home) ? muffinWorkspace(home) : dir)),
+    );
     const projects = ProjectRegistry.forHome(home);
-    const scope: FsScope = {
-      ...mandatoryGuards(home, workspace),
-      root: workspace,
-      roots: projects.scopeRoots(),
-      rootsDeny: projects.hardDeny(),
-    };
+    const granted = projects.scopeRoots();
+    const scopes: FsScope[] = [...roots]
+      .filter((root) => !isSameOrNestedPath(root, home))
+      .map((root) => ({
+        ...mandatoryGuards(home, root),
+        root,
+        roots: granted,
+        rootsDeny: projects.hardDeny(),
+      }));
     const db = new DatabaseCtor(paths(home).db, { readonly: true, fileMustExist: true });
     try {
       lines = readPrivateTerminalWorkArtifacts(db, home, turnId, sessionId).flatMap((receipt) => {
-        const target = artifactWorkspacePath(scope, receipt.path, false);
-        if (target?.workspace !== receipt.workspace || target.path !== receipt.path) return [];
+        if (
+          !scopes.some(
+            (scope) =>
+              artifactWorkspacePath(scope, receipt.path, false, receipt.workspace)?.path ===
+              receipt.path,
+          )
+        )
+          return [];
         return [
           `${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}`,
         ];

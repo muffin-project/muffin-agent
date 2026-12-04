@@ -1625,9 +1625,24 @@ export function resolveInScope(scope: FsScope, requested: string, forWrite: bool
   return target;
 }
 
-export function artifactWorkspacePath(scope: FsScope, requested: string, forWrite: boolean) {
+function artifactWorkspaceIdentity(root: string): string {
+  const { dev, ino } = statSync(root, { bigint: true });
+  return createHash('sha256')
+    .update(JSON.stringify([root, dev.toString(), ino.toString()]))
+    .digest('hex');
+}
+
+export function artifactWorkspacePath(
+  scope: FsScope,
+  requested: string,
+  forWrite: boolean,
+  expectedWorkspace?: string,
+) {
   try {
     const root = realpathSync(scope.root);
+    // A receipt path is only interpreted inside its recorded workspace.
+    if (expectedWorkspace !== undefined && artifactWorkspaceIdentity(root) !== expectedWorkspace)
+      return null;
     const full = resolveInScope({ ...scope, root, roots: [] }, requested, forWrite);
     const path = relative(root, full);
     if (
@@ -1638,10 +1653,8 @@ export function artifactWorkspacePath(scope: FsScope, requested: string, forWrit
       grantedRootOf(scope, full) !== undefined
     )
       return null;
-    const { dev, ino } = statSync(root, { bigint: true });
-    const workspace = createHash('sha256')
-      .update(JSON.stringify([root, dev.toString(), ino.toString()]))
-      .digest('hex');
+    const workspace = artifactWorkspaceIdentity(root);
+    if (expectedWorkspace !== undefined && workspace !== expectedWorkspace) return null;
     return { full, path, workspace };
   } catch {
     return null;

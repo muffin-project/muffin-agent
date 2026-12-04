@@ -34,12 +34,16 @@ it('records declared files for the same private Work origin across runtime resta
   const root = mkdtempSync(join(tmpdir(), 'muffin-artifact-fixture-'));
   const home = join(root, '.muffin');
   const workspace = join(root, 'workspace');
+  const configured = join(root, 'configured-workspace');
   const project = join(workspace, 'project');
   mkdirSync(project, { recursive: true });
+  mkdirSync(join(configured, 'outputs'), { recursive: true });
+  writeFileSync(join(configured, 'outputs', 'report.txt'), 'Unrelated file with the same name.');
   runInit({ home, apiKey: 'sk-never-called' });
   const configPath = paths(home).config;
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
   config.embedder = { kind: 'ollama', enabled: false };
+  config.workspace = configured;
   writeFileSync(configPath, JSON.stringify(config));
   const projects = ProjectRegistry.forHome(home);
   projects.add({ path: project, name: 'fixture-project', access: 'write' });
@@ -47,8 +51,9 @@ it('records declared files for the same private Work origin across runtime resta
     .spyOn(globalThis, 'fetch')
     .mockRejectedValue(new Error('Fixture network disabled'));
   vi.stubEnv('MUFFIN_HOME', home);
-  vi.stubEnv('MUFFIN_WORKSPACE', workspace);
-  const render = (id: string, session: string) => {
+  vi.stubEnv('MUFFIN_WORKSPACE', '');
+  const render = (id: string, session: string, cwd = workspace) => {
+    const currentDirectory = vi.spyOn(process, 'cwd').mockReturnValue(cwd);
     const out = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     const err = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
@@ -57,6 +62,7 @@ it('records declared files for the same private Work origin across runtime resta
     } finally {
       out.mockRestore();
       err.mockRestore();
+      currentDirectory.mockRestore();
     }
   };
   let runtime: ReturnType<typeof buildRuntime> | undefined;
@@ -126,6 +132,7 @@ it('records declared files for the same private Work origin across runtime resta
     expect(receipt.out).toContain(artifact);
     expect(receipt.out).toContain(digest);
     expect(receipt.out).toContain(receiptBytes);
+    expect(render(source.turnId, sessionId, configured)).toEqual({ code: 1, out: '' });
     for (const hidden of [
       text,
       'Later replacement',
