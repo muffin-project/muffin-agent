@@ -798,6 +798,11 @@ async function runClaimedTurn(
      * §"Chiudere la compensazione, non solo il restore").
      */
     const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
+    const historyStops = deps.turns.historyStopsForIds(
+      input.tenant,
+      input.session.id,
+      traceIdsInWindow,
+    );
 
     run.messages.length = 0;
     const builtContext = buildContext(
@@ -814,6 +819,7 @@ async function runClaimedTurn(
         deps.memory !== undefined &&
         !deps.memory.store.hasActiveFacts(input.tenant) &&
         spoken.kept.length === 0,
+      historyStops,
     );
 
     if (initialProjection.pressured) {
@@ -952,22 +958,7 @@ async function runClaimedTurn(
       // restart can recover this exact notice without invoking the provider.
       const text = providerErrorReply(error);
       scope.run.messages.push(markProviderErrorReplyForRecovery(text));
-      const result = finish(scope, 'error', text, 'provider_error');
-      if (result.text !== '') {
-        try {
-          deps.sessions.append(input.session, {
-            role: 'assistant',
-            content: text,
-            surface: input.surface,
-            createdAt: (deps.now ?? (() => new Date()))().toISOString(),
-            traceId: record.id,
-            tier: snapshot.intrinsicTaint(),
-          });
-        } catch {
-          // The marked turn record is already durable and remains recoverable.
-        }
-      }
-      return result;
+      return finish(scope, 'error', text, 'provider_error');
     }
     // `drive` owns the last part of this failure path: it drains pending
     // `/steer` corrections and may add diagnostics to the turn span. End the

@@ -450,6 +450,59 @@ describe('taintForIds — the batch read agent/context/history-taint.ts needs', 
   });
 });
 
+describe('historyStopsForIds', () => {
+  it('returns only retained failures and interruptions for the exact tenant and session', () => {
+    const time = new Date('2026-12-04T12:00:00.000Z');
+    const s = store(
+      () => false,
+      () => time,
+    );
+    s.create(spec({ id: 'interrupted' }));
+    s.reclaim(new Date(time.getTime() + TURN_STALE_AFTER_MS * HARD_STALE_MULTIPLIER + 1));
+    s.create(spec({ id: 'running' }));
+
+    const finishes = [
+      { id: 'failed', outcome: 'error' },
+      { id: 'aborted', outcome: 'aborted' },
+      { id: 'answered', outcome: 'answered' },
+      { id: 'different-tenant', tenant: 'group:telegram:-5', outcome: 'error' },
+      { id: 'different-topic', sessionId: 's1#2', outcome: 'error' },
+      { id: 'outside-window', outcome: 'error' },
+    ] as const;
+    for (const { outcome, ...fields } of finishes) {
+      const turn = s.create(spec(fields));
+      expect(
+        s.finish(
+          turn.id,
+          { outcome, messages: [], taint: 0, counters: turn.counters },
+          turn.claimToken,
+        ),
+      ).toBe(true);
+    }
+
+    expect(
+      s.historyStopsForIds('host', 's1', [
+        'failed',
+        'failed',
+        'aborted',
+        'interrupted',
+        'running',
+        'answered',
+        'different-tenant',
+        'different-topic',
+        'missing',
+      ]),
+    ).toEqual(
+      new Map([
+        ['failed', 'error'],
+        ['aborted', 'aborted'],
+        ['interrupted', 'interrupted'],
+      ]),
+    );
+    expect(s.historyStopsForIds('host', 's1', [])).toEqual(new Map());
+  });
+});
+
 describe("markUndone / undoneTraceIds — D11, muffin undo's other half", () => {
   const conUnaChiamataFinita = (s: TurnStore, turnId: string, callId = 'w1') => {
     s.create(spec({ id: turnId }));

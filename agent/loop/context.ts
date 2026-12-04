@@ -1,3 +1,4 @@
+import type { HistoryTurnStop } from '../../core/turns/store.js';
 import { ambienteSection, type IstanzaFacts, tenantClass } from '../context/assemble.js';
 import type { ReinjectedHistory } from '../context/history-taint.js';
 import type {
@@ -115,7 +116,15 @@ export type SemanticArgs = {
   timeZone: string | undefined;
   undoneTraceIds: ReadonlySet<string>;
   firstEncounter?: boolean;
+  historyStops?: ReadonlyMap<string, HistoryTurnStop>;
 };
+
+const HISTORY_STOP_LABELS: Record<HistoryTurnStop, string> = {
+  error: 'errore',
+  aborted: 'annullato',
+  interrupted: 'interrotto',
+};
+
 export function buildContext(
   input: TurnInput,
   recalled: ContentBlock[],
@@ -166,6 +175,7 @@ export function buildContext(
    */
   undoneTraceIds: ReadonlySet<string>,
   firstEncounter = false,
+  historyStops?: ReadonlyMap<string, HistoryTurnStop>,
 ): Message[] {
   return flattenSemantic(
     assembleSemantic({
@@ -179,6 +189,7 @@ export function buildContext(
       timeZone,
       undoneTraceIds,
       firstEncounter,
+      ...(historyStops === undefined ? {} : { historyStops }),
     }),
   );
 }
@@ -290,6 +301,22 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
         },
       ],
     });
+    // The durable lifecycle supplies a fixed label. Provider diagnostics and
+    // tool results have separate recovery records and stay out of this notice.
+    const stop =
+      m.role === 'user' && m.traceId !== undefined ? args.historyStops?.get(m.traceId) : undefined;
+    if (stop !== undefined) {
+      const timestamp = new Date(m.createdAt);
+      const when = Number.isFinite(timestamp.getTime()) ? ` (${timestamp.toISOString()})` : '';
+      history.push(
+        harnessMessage('user', [
+          {
+            type: 'text',
+            text: `[Esito del turno${when}: ${HISTORY_STOP_LABELS[stop]}.]`,
+          },
+        ]),
+      );
+    }
   }
   /**
    * Che momento è, e dove stai parlando. Vedi `ambienteSection`: senza,

@@ -42,6 +42,8 @@ export type TurnStatus =
 /** How the turn itself ended. The `stopped` value of `TurnResult`, verbatim. */
 export type TurnOutcome = 'answered' | 'cap' | 'budget' | 'aborted' | 'error' | 'ask';
 
+export type HistoryTurnStop = 'error' | 'aborted' | 'interrupted';
+
 /**
  * How a *step* of a turn stopped — the outcomes above, plus the ones that are
  * not an ending at all.
@@ -2066,6 +2068,25 @@ export class TurnStore {
       .all(...unique) as { id: string; taint: number }[];
     for (const row of rows) out.set(row.id, row.taint as TrustTier);
     return out;
+  }
+
+  /** Resolve failures and interruptions only for the requests retained in this conversation. */
+  historyStopsForIds(
+    tenant: string,
+    sessionId: string,
+    ids: readonly string[],
+  ): Map<string, HistoryTurnStop> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return new Map();
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT id, CASE WHEN status = 'interrupted' THEN 'interrupted' ELSE turn_outcome END AS stop
+         FROM turns WHERE tenant = ? AND session_id = ? AND id IN (${placeholders})
+           AND (status = 'interrupted' OR (status = 'done' AND turn_outcome IN ('error', 'aborted')))`,
+      )
+      .all(tenant, sessionId, ...unique) as { id: string; stop: HistoryTurnStop }[];
+    return new Map(rows.map(({ id, stop }) => [id, stop]));
   }
 
   /** Reservations are fenced and persisted before a model request or tool starts. */
