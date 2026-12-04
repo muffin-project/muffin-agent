@@ -14,6 +14,7 @@ import {
   SCRIPT_MODEL,
   type TurnCounters,
   type TurnOutcome,
+  type TurnRecord,
 } from '../core/turns/store.js';
 import {
   type ActionRequest,
@@ -21,6 +22,7 @@ import {
   dispatchRuntimeEvent,
   type RuntimeEvent,
 } from './automation.js';
+import { providerMessages } from './loop/provider-checkpoint.js';
 import { type LoopDeps, runTurn, type TurnResult } from './loop.js';
 import { recoveredText } from './recovered-text.js';
 
@@ -339,6 +341,34 @@ async function runGoal(
   return jobOutcomeFromTurn(result);
 }
 
+const SCRIPT_ISOLATION_BLOCKED = 'bloccato: isolamento non disponibile';
+
+function blockedScriptReply(job: Job, record: TurnRecord): string | null {
+  if (
+    job.kind !== 'script' ||
+    record.jobId !== job.id ||
+    record.outcome !== 'error' ||
+    record.providerLease.model !== SCRIPT_MODEL ||
+    record.principal.kind !== 'system' ||
+    record.principal.source !== 'scheduler'
+  )
+    return null;
+
+  const last = providerMessages(record).at(-1);
+  if (last?.role !== 'assistant' || last.content.length !== 1) return null;
+  const [block] = last.content;
+  if (block?.type !== 'text') return null;
+
+  // Recognize the exact legacy receipt as well as the current phrase. Never
+  // forward text from a stored command, tool result, or another Work.
+  const legacy =
+    `Job "${job.id.slice(0, 8)}" non eseguito: la sandbox non è disponibile su questa macchina, ` +
+    `e uno script schedulato non gira senza contenimento. \`muffin doctor\` dice cosa manca.`;
+  return block.text === SCRIPT_ISOLATION_BLOCKED || block.text === legacy
+    ? SCRIPT_ISOLATION_BLOCKED
+    : null;
+}
+
 /**
  * Resolve a `turn_id` already bound to this occurrence — whether `job_fires`
  * has carried it since a previous tick, or this call just won the bind race a
@@ -383,7 +413,7 @@ async function resolveBound(
   // exactly as it would for a live run, never calling `runJob` a second time.
   return {
     stopped: existing.outcome ?? 'error',
-    text: recoveredText(deps.sessions, existing),
+    text: blockedScriptReply(job, existing) ?? recoveredText(deps.sessions, existing),
     turnId: existing.id,
     recovered: true,
   };
@@ -684,11 +714,7 @@ async function runScript(
   if (exec === null) {
     // Fail closed. Uno script gira senza nessuno che guardi: se il
     // contenimento non c'è, non è il momento di fare a meno del contenimento.
-    return chiudi(
-      'error',
-      `Job "${job.id.slice(0, 8)}" non eseguito: la sandbox non è disponibile su questa macchina, ` +
-        `e uno script schedulato non gira senza contenimento. \`muffin doctor\` dice cosa manca.`,
-    );
+    return chiudi('error', SCRIPT_ISOLATION_BLOCKED);
   }
 
   if (scope === null) {
