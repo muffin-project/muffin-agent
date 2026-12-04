@@ -158,7 +158,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
 | F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
-| F7 | Git host e worktree. I Work conversazionali rifiutano la scelta dei depositi Git bare riconoscibili. La CLI indica come scegliere un checkout già esistente. La creazione di un worktree per Work resta aperta | F1 | deciso | #1102 |
+| F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
