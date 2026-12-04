@@ -1079,3 +1079,61 @@ it('closes queued project Work when its grant is gone so the next tick can reach
   expect(w.turns.due(NOW(), 1).map(({ id }) => id)).toEqual([next]);
   expect((w.deps.provider as Scripted).seen).toEqual([]);
 });
+
+it('keeps project Work and the private conversation out of each other’s model context', async () => {
+  const w = world([
+    answer('first project-only answer'),
+    answer('ordinary reply'),
+    answer('second project reply'),
+  ]);
+  const first = { id: 'first', path: '/fixture-a', version: 'version-a' };
+  const second = { id: 'second', path: '/fixture-b', version: 'version-b' };
+  w.deps.resolveProjectSelection = (id) => [first, second].find((grant) => grant.id === id);
+  const session = w.sessions.open('private-conversation');
+  w.sessions.append(session, {
+    role: 'user',
+    content: 'private conversation fixture marker',
+    surface: 'cli',
+    createdAt: NOW().toISOString(),
+  });
+  const input = { principal: owner, tenant: 'host', surface: 'cli', session, text: 'fixture goal' };
+  await barrel.runTurn(w.deps, { ...input, projectSelection: first });
+  await barrel.runTurn(w.deps, input);
+  await barrel.runTurn(w.deps, { ...input, projectSelection: second });
+
+  const [firstCall, ordinaryCall, secondCall] = (w.deps.provider as Scripted).seen;
+  expect(JSON.stringify(firstCall?.messages)).not.toContain('private conversation fixture marker');
+  expect(JSON.stringify(ordinaryCall?.messages)).toContain('private conversation fixture marker');
+  expect(JSON.stringify(ordinaryCall?.messages)).not.toContain('first project-only answer');
+  expect(JSON.stringify(secondCall?.messages)).not.toContain('first project-only answer');
+  expect(JSON.stringify(secondCall?.messages)).not.toContain('private conversation fixture marker');
+});
+
+it.each(['revoked', 'mismatched'] as const)(
+  'denies project Work %s while a provider request is being prepared',
+  async (case_) => {
+    const w = world([answer('must not be called')]);
+    const selected = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+    let current: typeof selected | undefined = selected;
+    w.deps.resolveProjectSelection = () => current;
+    const provider = w.deps.provider;
+    provider.resolveReasoning = () => {
+      current = case_ === 'revoked' ? undefined : { ...selected, version: 'replaced' };
+      return undefined;
+    };
+
+    const result = await barrel.runTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session: w.sessions.open('project-request'),
+      text: 'fixture goal',
+      projectSelection: selected,
+    });
+    expect(result).toMatchObject({
+      stopped: 'error',
+      text: expect.stringContaining('non è più disponibile'),
+    });
+    expect((provider as Scripted).seen).toEqual([]);
+  },
+);

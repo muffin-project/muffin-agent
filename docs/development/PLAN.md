@@ -157,7 +157,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
-| F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
+| F6 | Riferimento di progetto `AGENTS.md` alla radice (`CLAUDE.md` se assente), isolato nel Work e verificato con una fixture del gateway. Appunti persistenti e modalità piano restano aperti | F1 | proposta | #1101 |
 | F7 | Git host e worktree. I Work conversazionali rifiutano la scelta dei depositi Git bare riconoscibili. La CLI indica come scegliere un checkout già esistente. La creazione di un worktree per Work resta aperta | F1 | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Artefatti | F1 | proposta | — |

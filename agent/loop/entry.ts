@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { APPROVAL_WINDOW_MS } from '../../core/approvals/store.js';
 import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
@@ -12,6 +12,7 @@ import type { TurnCounters, TurnRecord } from '../../core/turns/store.js';
 import { CAPPED_MODEL, SCRIPT_MODEL } from '../../core/turns/store.js';
 import { decodeWaitFor, encodeWaitFor, type WaitSpec } from '../../core/turns/wait.js';
 import type { Message } from '../providers/types.js';
+import { projectReferenceReader } from '../tools/fs.js';
 import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
 import { closeRow } from './durability.js';
@@ -139,13 +140,18 @@ function projectSelectionIsCurrent(
 ): boolean {
   if (selection === undefined) return true;
   const current = deps.resolveProjectSelection?.(selection.id);
-  return current?.path === selection.path && current.version === selection.version;
+  return (
+    current?.id === selection.id &&
+    current.path === selection.path &&
+    current.version === selection.version
+  );
 }
 
 function requireCurrentOwnerProject(deps: LoopDeps, input: TurnInput): void {
   if (input.projectSelection === undefined) return;
   const { principal, replyTo } = input;
-  if (principal.kind !== 'owner' || input.tenant !== 'host') throw new ProjectUnavailableError();
+  if (principal.kind !== 'owner' || input.tenant !== 'host' || input.inputOrigin === 'external')
+    throw new ProjectUnavailableError();
   const fromTerminal = input.surface === 'cli' && principal.connector === 'cli';
   const fromOwnerDm =
     input.surface === 'telegram' &&
@@ -995,7 +1001,13 @@ async function drive(
    * scrivere. Risolverla due volte (una qui e una dentro) vorrebbe dire due
    * `open` per lo stesso turno; risolverla qui e passarla giù ne lascia una.
    */
-  const session = options.session ?? deps.sessions.open(record.sessionId);
+  const selection = record.projectSelection;
+  // Use the Work ID for context while keeping the original session ID for
+  // routing. Project-derived replies must not become ordinary chat history.
+  const session =
+    selection === undefined
+      ? (options.session ?? deps.sessions.open(record.sessionId))
+      : deps.sessions.open(`project-work-${createHash('sha256').update(record.id).digest('hex')}`);
   /**
    * Le correzioni che il motore ha già tolto dalla porta ma non è riuscito a
    * mettere da nessuna parte — oggi solo il ramo che fallisce la scrittura di
@@ -1013,8 +1025,25 @@ async function drive(
    */
   const residue = (): string[] => [...recupero.splice(0), ...(options.steer?.() ?? [])];
 
-  // A project selector is a label for this Work, never a tool or filesystem grant.
-  if (record.projectSelection !== undefined) deps = { ...deps, tools: [] };
+  if (selection !== undefined) {
+    const readReference = projectReferenceReader(deps.tools);
+    const isCurrent = () => projectSelectionIsCurrent(deps, selection);
+    opzioni.project = {
+      isCurrent,
+      readReference: (allowed) => (isCurrent() ? readReference?.(selection, allowed) : undefined),
+    };
+    // The minimal code-owned prompt has no owner pact, profile or skills.
+    opzioni.promptMode = 'minimal';
+    const { minimalPrompt: _personalizedMinimalPrompt, ...isolated } = deps;
+    deps = {
+      ...isolated,
+      tools: [],
+      memory: undefined,
+      onTurnEnd: undefined,
+      istanza: undefined,
+      timeZone: undefined,
+    };
+  }
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);

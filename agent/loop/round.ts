@@ -10,6 +10,7 @@ import type {
   DecisionRequest,
   TrustTier,
 } from '../../core/policy/types.js';
+import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
 import { redactText, scrubResourceEchoes } from '../../core/tracing/redact.js';
 import { ATTR, type AttributeValue } from '../../core/tracing/types.js';
 import type { ContinuableClass } from '../../core/turns/store.js';
@@ -173,6 +174,7 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
  */
 export type RoundScope = TurnScope & {
   readonly execution: ExecutionBudget;
+  readonly projectIsCurrent?: (() => boolean) | undefined;
   /**
    * The pre-loop's own bindings that the round reads. Not state — `run` is the
    * state (`agent/loop/run-state.ts`) — but values resolved once, before
@@ -456,6 +458,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
   let previousToolSpecs: NonNullable<ChatCall['tools']> | undefined;
 
   while (true) {
+    if (scope.projectIsCurrent?.() === false) return finish(scope, 'error', PROJECT_UNAVAILABLE);
     // Suspension point 1 (design §T3): nothing is in flight, so everything
     // worth keeping is in the variables above. This is where a `wait` armed
     // during the previous batch is honoured — the state goes to disk, the
@@ -793,6 +796,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       });
       const callWithBudget: ChatCall = { ...call, stream, signal: lease.signal };
       try {
+        if (scope.projectIsCurrent?.() === false) throw new ProjectUnavailableError();
         if (reasoningResolution?.status === 'unsupported')
           throw new ReasoningConfigurationError(reasoningResolution);
         // A lease can be born already exhausted. Do not call the provider just
@@ -892,6 +896,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       // surface is not the answer, and saying so is cheaper than a surface
       // guessing from the silence that follows.
       closeLive('superseded');
+      if (error instanceof ProjectUnavailableError)
+        return finish(scope, 'error', PROJECT_UNAVAILABLE);
       // `/stop` (ADR-0054 §3) or Ctrl+C **during** the model call: the SDK
       // rejects the request with an `AbortError`, and until 03/09/2026 that
       // rejection fell through to `throw error` — the turn ended `error`

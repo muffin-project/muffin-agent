@@ -43,6 +43,13 @@ available again or you revoke the grant. After moving a project, grant its new
 path explicitly and revoke the old grant with `muffin progetto revoca <id>`.
 Grants and revocations apply from the next file tool call.
 
+For a conversation about one granted project, use `muffin run --project <id> <goal>`
+with the running gateway, or `/progetto <id> <goal>` in your private Telegram chat
+with Muffin. The Work can use up to 32 KiB of the project's root `AGENTS.md` as
+reference material. If that file is absent, it looks for `CLAUDE.md` in the same
+directory. The Work has its own conversation context and an empty tool menu.
+The existing grant must still match when the Work resumes.
+
 ## Shell commands still ask
 
 Writing and editing files are reversible and do not prompt. Running a command

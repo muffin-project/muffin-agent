@@ -4,6 +4,7 @@ import { recall, renderForPrompt } from '../../core/memory/recall.js';
 import { recallTaintOrigin, recallUntrustedTaint } from '../../core/memory/recall-taint.js';
 import { memoryWriteCapability, replyCapability } from '../../core/policy/doors.js';
 import type { CapabilityId, Decision, DecisionRequest } from '../../core/policy/types.js';
+import { PROJECT_UNAVAILABLE } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
@@ -34,6 +35,7 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
+import { DISK_TIER } from '../tools/fs.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, userAudios, userImages } from './context.js';
 import {
@@ -45,7 +47,7 @@ import {
   releaseContinuable,
 } from './durability.js';
 import { ExecutionBudget } from './execution-budget.js';
-import { harnessMessage } from './message-origin.js';
+import { harnessMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
@@ -95,6 +97,10 @@ import { workMessagesAvailable } from './work-message.js';
  */
 export type DriveOptions = {
   signal?: AbortSignal | undefined;
+  project?: {
+    isCurrent: () => boolean;
+    readReference: (allowed: (path: string) => boolean) => string | undefined;
+  };
   resumed?: boolean;
   wokenFromWait?: boolean;
   /**
@@ -637,6 +643,7 @@ async function runClaimedTurn(
     memoryDoorOpen,
     execution,
     toolMenu,
+    projectIsCurrent: options.project?.isCurrent,
   };
 
   if (!run.contextBuilt) {
@@ -815,6 +822,21 @@ async function runClaimedTurn(
         !deps.memory.store.hasActiveFacts(input.tenant) &&
         spoken.kept.length === 0,
     );
+
+    if (options.project !== undefined) {
+      const reference = options.project.readReference(
+        (path) => door('fs.read', { kind: 'path', value: path }).effect === 'allow',
+      );
+      if (!options.project.isCurrent()) return finish(scope, 'error', PROJECT_UNAVAILABLE);
+      if (reference !== undefined) {
+        snapshot.raiseTaint(DISK_TIER, 'un riferimento letto dal progetto');
+        builtContext.splice(
+          builtContext.length - 1,
+          0,
+          provenanceMessage('user', 'work', [{ type: 'text', text: reference }]),
+        );
+      }
+    }
 
     if (initialProjection.pressured) {
       // Local progressive discovery is not provider magic: the model must know

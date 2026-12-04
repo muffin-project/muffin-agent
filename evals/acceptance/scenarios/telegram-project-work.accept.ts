@@ -26,6 +26,8 @@ it('keeps an explicitly selected linked worktree on the same owner Work across a
     expect(r.code, r.err).toBe(0);
   };
   await cli('progetto', 'aggiungi', alias, '--scrittura', '--nome', 'fixture');
+  const fallback = 'the Telegram project fixture uses the green label';
+  writeFileSync(join(worktree, 'CLAUDE.md'), `${fallback}\n`);
   await cli('model', 'embed', 'off');
   mkdirSync(join(inst.home, 'models'), { recursive: true });
   writeFileSync(join(inst.home, 'models', 'ggml-base.bin'), 'unused text-only fixture');
@@ -123,6 +125,8 @@ Telegram: ${JSON.stringify(sent)}`,
   );
   await observed('Resumed Work receipt', () => count('Progetto associato: fixture') === 2);
   const calls = inst.provider.main().length;
+  expect(inst.provider.main()[0]?.transcript).toContain(fallback);
+  expect(inst.provider.main().at(-1)?.transcript).toContain(fallback);
   expect(work()).toHaveLength(1);
   const [resumed] = work();
   if (resumed === undefined) throw new Error('Missing resumed Work');
@@ -167,6 +171,7 @@ Telegram: ${JSON.stringify(sent)}`,
   expect(inst.provider.main()).toHaveLength(calls);
   expect(inst.db((db) => db.prepare('SELECT capability FROM turn_tool_calls').all())).toEqual([]);
   expect(readFileSync(join(worktree, 'note.txt'), 'utf8')).toBe('fixture original\n');
+  expect(readFileSync(join(worktree, 'CLAUDE.md'), 'utf8')).toBe(`${fallback}\n`);
   assertSharedUnchanged();
   await gateway.stop();
 }, 90_000);

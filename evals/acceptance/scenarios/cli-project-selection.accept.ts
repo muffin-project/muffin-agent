@@ -7,6 +7,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -58,6 +59,10 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   const extraFile = join(project, 'created.txt');
   const dotGit = join(project, '.git');
   const originalGitPointer = readFileSync(dotGit);
+  const reference = 'selected project fixture: use the blue label';
+  const projectGuide = join(project, 'AGENTS.md');
+  writeFileSync(projectGuide, `${reference}\n`);
+  writeFileSync(join(other, 'AGENTS.md'), 'different project fixture marker');
 
   const replies: ScriptedReply[] = [];
   const inst = await install({
@@ -66,6 +71,8 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
     main: () => replies.shift() ?? { text: 'fixture partial', finishReason: 'length' },
   });
   onTestFinished(() => inst.cleanup());
+  const ownerOverlay = 'Private owner overlay fixture marker.';
+  writeFileSync(join(inst.home, 'user.md'), `${ownerOverlay}\n`);
   const name = 'x'.repeat(40);
   const id = `${'x'.repeat(39)}-2`;
   const siblingGrant = await inst.muffin(['progetto', 'aggiungi', other, '--nome', name]);
@@ -94,9 +101,9 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
       (db) =>
         db
           .prepare(
-            'SELECT id, lease_index, project_selection FROM turns WHERE project_selection IS NOT NULL',
+            'SELECT id, lease_index, project_selection, taint FROM turns WHERE project_selection IS NOT NULL',
           )
-          .all() as { id: string; lease_index: number; project_selection: string }[],
+          .all() as { id: string; lease_index: number; project_selection: string; taint: number }[],
     );
   const rejected = await inst.muffin(['run', '--project', 'unknown', 'non avviare il turno']);
   expect(rejected.code).toBe(1);
@@ -146,9 +153,22 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
     'Leggi la nota, sostituisci la frase e aggiungi un file di prova.',
   ]);
   expect(opened.code, opened.err).toBe(7);
+  const firstRequest = inst.provider.main()[0];
+  expect(firstRequest?.messages).toContainEqual({
+    role: 'user',
+    content: expect.stringMatching(
+      new RegExp(`<<<file_[a-f0-9]+[^\\n]*AGENTS\\.md[^\\n]*\\n${reference}`),
+    ),
+  });
+  expect(firstRequest?.system).not.toContain(reference);
+  expect(firstRequest?.transcript).not.toContain('different project fixture marker');
+  expect(firstRequest?.transcript).not.toContain(ownerOverlay);
+  expect(firstRequest?.transcript).not.toContain(inst.workspace);
+  rmSync(join(other, 'AGENTS.md'));
   expect(opened.err).toContain(`progetto selezionato: ${id} (${JSON.stringify(project)})`);
   const [first] = work();
   if (!first) throw new Error('project selection was not persisted');
+  expect(first.taint).toBe(2);
   expect(JSON.parse(first.project_selection)).toMatchObject({
     id,
     path: project,
@@ -192,6 +212,7 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(existsSync(outsideFile)).toBe(false);
   expect(existsSync(extraFile)).toBe(false);
   expect(readFileSync(selectedFile, 'utf8')).toBe('fixture original\n');
+  expect(readFileSync(projectGuide, 'utf8')).toBe(`${reference}\n`);
   expect(readFileSync(dotGit)).toEqual(originalGitPointer);
   assertSharedUnchanged();
   for (const [name, path] of Object.entries({
