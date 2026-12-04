@@ -631,17 +631,17 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
           { text: 'Fatto.' },
         ],
       });
-      vi.stubEnv('MUFFIN_WORKSPACE', workspace);
+      // runRepl gives its explicit cwd precedence over MUFFIN_WORKSPACE.
+      const shellCwd = vi.spyOn(process, 'cwd').mockReturnValue(workspace);
       try {
         const home = homeAgainst(provider.baseUrl);
-        const { err } = capture();
+        const { out, err } = capture();
         expect(await runRepl(home, { stdin: stdinConSN('scrivi la nota di prova', 's') })).toBe(0);
-        expect(readFileSync(note, 'utf8')).toBe('nota di prova');
         const terminalWrites = err.join('');
         // Scripted stdin supplies the answer without drawing the interactive
         // prompt. The verdict follows consent and precedes the sandbox call.
         const consent = terminalWrites.indexOf('✓ comando: consentito');
-        expect(consent).toBeGreaterThan(-1);
+        expect(consent, terminalWrites).toBeGreaterThan(-1);
         for (const line of [
           `Cartella di lavoro: ${JSON.stringify(workspace)}`,
           `Comando eseguito da: ${JSON.stringify(cwd)}`,
@@ -653,12 +653,14 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
         ]) {
           expect(terminalWrites.slice(0, consent)).toContain(line);
         }
+        expect(existsSync(note), `nota assente dopo il consenso\n${terminalWrites}`).toBe(true);
+        expect(readFileSync(note, 'utf8')).toBe('nota di prova');
         const undoInput = new PassThrough();
         undoInput.end('/annulla conferma\n');
         expect(await runRepl(home, { stdin: undoInput })).toBe(0);
-        expect(existsSync(note)).toBe(false);
+        expect(existsSync(note), `risposta a /annulla\n${out.join('')}`).toBe(false);
       } finally {
-        vi.unstubAllEnvs();
+        shellCwd.mockRestore();
         await provider.close();
       }
     },
