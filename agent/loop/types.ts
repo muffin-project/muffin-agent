@@ -310,7 +310,7 @@ export const MAX_TRUNCATION_CONTINUATIONS = 10;
  */
 export type ApprovalRequest = {
   capability: string;
-  /** The kernel's own wording, not a paraphrase. */
+  /** The kernel's wording with any trusted tool context for the owner. */
   prompt: string;
   /**
    * The concrete subject of the call: the kernel's resource when it has one
@@ -487,6 +487,11 @@ export type ToolOutcome = {
   retryable?: boolean;
 };
 
+export type PreparedApprovalScope = {
+  binding: string;
+  context?: string;
+};
+
 export type RegisteredTool = {
   spec: ToolSpec;
   capability: string;
@@ -567,8 +572,8 @@ export type RegisteredTool = {
    * Ha la precedenza su `resolveEffectPath`.
    */
   resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
-  /** Verify an exact deferred approval resource without doing the operation. */
-  approvalScope?: (args: unknown) => string;
+  /** Resolve the operation's binding and the scope to show before consent. */
+  approvalScope?: (args: unknown) => PreparedApprovalScope;
 };
 
 export type LoopDeps = {

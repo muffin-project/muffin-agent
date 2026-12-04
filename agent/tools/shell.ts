@@ -326,7 +326,21 @@ function makeLane(
     capability: capability.id,
     spec,
     throwTier: THROW_TIER,
-    approvalScope: (args) => shellInvocation(scope.root, args).scope,
+    approvalScope: (args) => {
+      const invocation = shellInvocation(scope.root, args);
+      const context = [
+        `Cartella di lavoro: ${JSON.stringify(invocation.rootResolved)}`,
+        `Comando eseguito da: ${JSON.stringify(invocation.cwdResolved)}`,
+        `Tempo massimo: ${(invocation.timeoutMs ?? EXEC_DEFAULT_TIMEOUT_MS) / 1_000} s`,
+      ];
+      if (capability.id === shellWriteCapability.id) {
+        context.push(
+          'Il checkpoint, se disponibile, copre solo i file inclusi della cartella di lavoro. ' +
+            '.git, node_modules, repository annidati e file oltre il limite di dimensione restano esclusi da /annulla.',
+        );
+      }
+      return { binding: invocation.scope, context: context.join('\n') };
+    },
     handler: async (args, ctx) => {
       let invocation: ReturnType<typeof shellInvocation>;
       try {

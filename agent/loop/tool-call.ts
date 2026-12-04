@@ -21,6 +21,7 @@ import {
   ApprovalRequired,
   assertNever,
   type LoopDeps,
+  type PreparedApprovalScope,
   type RegisteredTool,
   type ToolContext,
   type ToolOutcome,
@@ -256,7 +257,7 @@ export async function runTool(
     };
   }
 
-  const args = (call.args ?? {}) as Record<string, unknown>;
+  let args = (call.args ?? {}) as Record<string, unknown>;
   const isWorkMessage = call.name === WORK_MESSAGE_TOOL_NAME;
   const capability = tool.capability;
   const applyTaint = (tier: TrustTier, origin: string): void => {
@@ -472,16 +473,16 @@ export async function runTool(
     }
     case 'ask': {
       let invocation: ApprovalInvocation | undefined;
-      let preparedScope: string | undefined;
+      let preparedScope: PreparedApprovalScope | undefined;
+      let preparedInvocation: ApprovalInvocation | undefined;
       try {
         preparedScope = tool.approvalScope?.(call.args);
         // A checkpoint deliberately redacts secrets. Leave a consent for a
         // command that cannot be recovered exactly on the existing retry path.
         if (preparedScope !== undefined) {
+          preparedInvocation = approvalInvocation(call, preparedScope.binding);
           const checkpointArgs = JSON.stringify(call.args ?? null);
-          if (redactText(checkpointArgs) === checkpointArgs) {
-            invocation = approvalInvocation(call, preparedScope);
-          }
+          if (redactText(checkpointArgs) === checkpointArgs) invocation = preparedInvocation;
         }
       } catch (error) {
         span.end({ status: 'error', error: 'approval_resource_unavailable' });
@@ -493,13 +494,17 @@ export async function runTool(
           isError: true,
         };
       }
+      const policyPrompt = conProvenienza(
+        decision.ask.prompt,
+        snapshot.currentTaint(),
+        snapshot.taintOrigin(),
+      );
       const request: ApprovalRequest = {
         capability,
-        prompt: conProvenienza(
-          decision.ask.prompt,
-          snapshot.currentTaint(),
-          snapshot.taintOrigin(),
-        ),
+        prompt:
+          preparedScope?.context === undefined
+            ? policyPrompt
+            : `${policyPrompt}\n\n${preparedScope.context}`,
         // `path` carried this alone; `url` and `query` joined it (mandato inv.
         // 7, egress-params) so approving a params-gated fetch or search shows
         // the exact bytes, not just the kernel's prose — the gap ADR-0044
@@ -533,7 +538,7 @@ export async function runTool(
             isError: true,
           };
         }
-        approvedScope = preparedScope;
+        approvedScope = preparedScope?.binding;
         approved = {
           id: replay.approvalId,
           turnId: ctx.turnId,
@@ -689,7 +694,7 @@ export async function runTool(
               principal: ctx.principal.kind,
               tenant: ctx.tenant,
               delegationMode: delega,
-              askPrompt: request.prompt,
+              askPrompt: policyPrompt,
             },
             { approvalId, turnId: ctx.turnId },
           );
@@ -755,6 +760,34 @@ export async function runTool(
             return nega();
         }
         if (answer === 'deny') return nega();
+        if (preparedScope !== undefined) {
+          let sameInvocation = false;
+          try {
+            const current = tool.approvalScope?.(call.args);
+            if (
+              current?.binding === preparedScope.binding &&
+              approvalInvocation(call, current.binding).digest === preparedInvocation?.digest
+            ) {
+              // The handler must keep these bytes across the checkpoint await.
+              args = structuredClone(args);
+              sameInvocation = true;
+            }
+          } catch {
+            // A disappeared directory also invalidates the consent.
+          }
+          if (!sameInvocation) {
+            span.end({ status: 'error', error: 'inline_approval_scope_changed' });
+            emitToolEnd(true);
+            return {
+              type: 'tool_result',
+              toolCallId: call.id,
+              isError: true,
+              content:
+                'Il comando o la cartella approvata sono cambiati. Non ho eseguito il comando.',
+            };
+          }
+          approvedScope = preparedScope.binding;
+        }
       }
       break; // approved: fall through to execution below, same as 'allow'
     }
