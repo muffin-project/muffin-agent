@@ -38,7 +38,7 @@ export type ApprovalCard = {
 
 const DENY_LABEL = 'Rifiuta' as const;
 
-const NONPRINTING = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\u030a\u0333\u033f]/gu;
+const NONPRINTING = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\u030a|\u0333|\u033f/gu;
 
 function visibleCodeUnit(character: string): string {
   return character

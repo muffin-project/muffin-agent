@@ -679,7 +679,8 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
     });
     const prefix = '     Testo con caratteri speciali (JSON): ';
     const objectLine = lines.find((line) => line.startsWith(prefix));
-    expect(JSON.parse(objectLine!.slice(prefix.length))).toBe(resource);
+    if (objectLine === undefined) throw new Error('missing approval object in terminal output');
+    expect(JSON.parse(objectLine.slice(prefix.length))).toBe(resource);
     expect(lines.join('\n')).not.toContain(sep);
     expect(question).toBe('Consenti il comando? [s/N] ');
   });

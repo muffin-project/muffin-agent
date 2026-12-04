@@ -5,7 +5,7 @@ import {
   renderApprovalCardPlain,
 } from '../../core/approvals/card.js';
 import { type InlineButton, type TelegramApi, type TelegramApiLike, TelegramError } from './api.js';
-import { present, type Presentation, presentationOfHtml } from './present.js';
+import { type Presentation, present, presentationOfHtml } from './present.js';
 import { escapeHtml, TELEGRAM_MAX } from './render.js';
 
 /**

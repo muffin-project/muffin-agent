@@ -88,8 +88,9 @@ describe('formatApprovalCard', () => {
       details: `Cartella: "/fixture${String.fromCharCode(0x202e)}"\nTempo massimo: 120 s`,
     });
     const prefix = 'Testo con caratteri speciali (JSON): ';
-    expect(card.object?.startsWith(prefix)).toBe(true);
-    expect(JSON.parse(card.object!.slice(prefix.length))).toBe(resource);
+    if (card.object === null) throw new Error('missing approval object');
+    expect(card.object.startsWith(prefix)).toBe(true);
+    expect(JSON.parse(card.object.slice(prefix.length))).toBe(resource);
     expect(card.object).not.toContain(String.fromCharCode(13));
     expect(card.object).not.toContain(String.fromCharCode(0x202e));
     expect(card.details).toBe('Cartella: "/fixture\\u202e"\nTempo massimo: 120 s');
