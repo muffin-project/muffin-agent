@@ -901,30 +901,36 @@ export async function continueTurn(
     openingPrivateHistoryAdmission(messages) === viewerScope
       ? { text: existing.inputText, scope: viewerScope }
       : null;
-  const granted = deps.turns.grantContinuation(
-    turnId,
-    {
-      messages: [
-        ...evidenceForContinuation(messages),
-        // The grant targets this durable Turn, not whichever session plan is
-        // most salient. This reference is derived control, never owner input;
-        // Opening request and subsequent corrections remain in the retained evidence.
-        continuationTargetMessage(existing.id, request),
-        message,
-      ],
-      taint: existing.taint,
-      counters: buildFreshCounters(existing.counters),
-      newLeaseStartedAt: now().toISOString(),
-      ...(opts.automatic === true
-        ? { automatic: true }
-        : existing.projectSelection === undefined &&
-            existing.principal.kind === 'owner' &&
-            deps.profile.activity !== undefined
-          ? { activityExtension: deps.profile.activity }
-          : {}),
-    },
-    process.pid,
-  );
+  const patch = {
+    messages: [
+      ...evidenceForContinuation(messages),
+      // The grant targets this durable Turn, not whichever session plan is
+      // most salient. This reference is derived control, never owner input;
+      // Opening request and subsequent corrections remain in the retained evidence.
+      continuationTargetMessage(existing.id, request),
+      message,
+    ],
+    taint: existing.taint,
+    counters: buildFreshCounters(existing.counters),
+    newLeaseStartedAt: now().toISOString(),
+    ...(opts.automatic === true
+      ? { automatic: true as const }
+      : existing.projectSelection === undefined &&
+          existing.principal.kind === 'owner' &&
+          deps.profile.activity !== undefined
+        ? { activityExtension: deps.profile.activity }
+        : {}),
+  };
+  const awaitingDispatch = opts.projectNote !== undefined;
+  // Preparing a request may await provider setup. Keep the note and the
+  // next lease in memory until the existing guarded transport admits both.
+  const granted = awaitingDispatch
+    ? {
+        ...existing,
+        providerLease: { ...existing.providerLease, checkpoint: patch.messages },
+        counters: patch.counters,
+      }
+    : deps.turns.grantContinuation(turnId, patch);
   if (granted === null) {
     return {
       turnId,
@@ -941,7 +947,7 @@ export async function continueTurn(
       [ATTR.requestModel]: granted.providerLease.model,
       [ATTR.turnId]: granted.id,
       [ATTR.turnResume]: granted.counters.resumes,
-      'muffin.turn.lease': granted.leaseIndex,
+      ...(awaitingDispatch ? {} : { 'muffin.turn.lease': granted.leaseIndex }),
       'muffin.turn.continued': true,
     },
     remoteParent(granted.id),
@@ -961,17 +967,44 @@ export async function continueTurn(
       'muffin.turn.session_append_error': error instanceof Error ? error.message : String(error),
     });
   }
-  return drive(deps, granted, span, {
+  const result = await drive(deps, granted, span, {
     resumed: true,
     continued: true,
     wokenFromWait: false,
     session,
+    ...(awaitingDispatch
+      ? {
+          admitContinuation: (checkpoint, authorize) => {
+            const admitted = deps.turns.grantContinuation(turnId, {
+              ...checkpoint,
+              newLeaseStartedAt: now().toISOString(),
+              dispatchAdmission: { expected: existing, authorize },
+            });
+            if (admitted === null) return false;
+            // The engine holds this record by reference for its fenced writes.
+            Object.assign(granted, admitted);
+            return true;
+          },
+        }
+      : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.replyChannel !== undefined ? { replyChannel: opts.replyChannel } : {}),
     ...(opts.onDelta ? { onDelta: opts.onDelta } : {}),
     ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
     ...(opts.steer ? { steer: opts.steer } : {}),
   });
+  if (awaitingDispatch && granted.claimToken === null) {
+    if (result.reason === 'project_unavailable')
+      return {
+        turnId,
+        why: 'project_unavailable',
+        detail:
+          'Il progetto scelto non è più disponibile. La nota non è stata salvata e il lavoro resta riprendibile.',
+      };
+    if (result.reason === 'continuation_claimed')
+      return { turnId, why: 'claimed', detail: result.text };
+  }
+  return result;
 }
 
 /**

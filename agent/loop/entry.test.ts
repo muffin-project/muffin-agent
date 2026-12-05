@@ -73,6 +73,8 @@ class Scripted implements Provider {
     private readonly durante: (n: number) => void = () => {},
   ) {}
   async chat(request: ChatCall): Promise<ChatResult> {
+    request.beforeDispatch?.();
+    request.admitDispatch?.();
     this.seen.push(request);
     this.durante(this.seen.length);
     const next = this.script[this.i++] ?? this.script.at(-1);
@@ -1651,6 +1653,64 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   if (settled === null || 'why' in continued) throw new Error('fixture Work did not settle');
   expect(recoveredText(w.sessions, settled)).toBe(continued.text);
 });
+
+it.each(['transport guard', 'locked admission'] as const)(
+  'leaves a project note and lease uncommitted when the %s denies dispatch',
+  async (boundary) => {
+    const w = world([{ ...answer('fixture partial'), stopReason: 'max_tokens' }]);
+    const selection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+    let atTransport = false;
+    let transportAllowed = false;
+    w.deps.resolveProjectSelection = () => {
+      const deciding = atTransport && (boundary === 'transport guard' || w.db.inTransaction);
+      return deciding && !transportAllowed ? undefined : selection;
+    };
+    const first = await barrel.runTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session: w.sessions.open('owner'),
+      text: 'fixture goal',
+      projectSelection: selection,
+    });
+    expect(first.stopped).toBe('continuable');
+
+    const selectRow = w.db.prepare('SELECT * FROM turns WHERE id = ?');
+    const before = selectRow.get(first.turnId);
+    const leases = w.turns.leasesFor(first.turnId);
+    const provider = new Scripted([answer('fixture complete')]);
+    const chat = provider.chat.bind(provider);
+    provider.chat = async (call) => {
+      atTransport = true;
+      try {
+        return await chat(call);
+      } finally {
+        atTransport = false;
+      }
+    };
+    w.deps.provider = provider;
+    const resume = (projectNote: string) =>
+      barrel.continueTurn(w.deps, first.turnId, {
+        message: barrel.explicitResumeMessage(first.turnId),
+        projectCaller: 'terminal',
+        projectNote,
+      });
+    const rejected = 'Unsent fixture note.';
+    const refused = await resume(rejected);
+    expect(provider.seen).toEqual([]);
+    expect(selectRow.get(first.turnId)).toEqual(before);
+    expect(w.turns.leasesFor(first.turnId)).toEqual(leases);
+    expect(refused).toMatchObject({ why: 'project_unavailable' });
+
+    transportAllowed = true;
+    const note = 'Accepted fixture note.';
+    expect(await resume(note)).toMatchObject({ stopped: 'answered' });
+    expect(provider.seen).toHaveLength(1);
+    expect(JSON.stringify(provider.seen[0]?.messages)).toContain(note);
+    expect(JSON.stringify(selectRow.get(first.turnId))).toContain(note);
+    expect(JSON.stringify([provider.seen, selectRow.get(first.turnId)])).not.toContain(rejected);
+  },
+);
 
 it('keeps a Telegram project continuation on its authenticated private channel', async () => {
   const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);

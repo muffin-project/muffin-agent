@@ -66,6 +66,10 @@ import {
 export type TurnScope = {
   readonly deps: LoopDeps;
   readonly record: TurnRecord;
+  /** Until this callback acquires a claim, a prepared note remains in memory. */
+  readonly admitContinuation?:
+    | ((patch: Parameters<TurnStore['checkpoint']>[1], authorize: () => void) => boolean)
+    | undefined;
   /** The turn's span. `finish` ends it; nothing else here does. */
   readonly turn: SpanHandle;
   readonly input: TurnInput;
@@ -108,6 +112,7 @@ export type TurnScope = {
  */
 export function checkpoint(scope: TurnScope): boolean {
   const { deps, record, run, snapshot, turn } = scope;
+  if (scope.admitContinuation !== undefined && record.claimToken === null) return true;
   try {
     return deps.turns.checkpoint(
       record.id,
@@ -426,6 +431,7 @@ function withdrawApprovals(deps: LoopDeps, record: TurnRecord, at: Date): void {
 
 export function closeRecord(scope: TurnScope, outcome: TurnOutcome): boolean {
   const { deps, record, run, snapshot, turn } = scope;
+  if (scope.admitContinuation !== undefined && record.claimToken === null) return true;
   try {
     // P0-B: no lease audit arguments — the store derives the close (started
     // lease? harness split? transport spent? lifetime fold?) inside the same
@@ -666,17 +672,19 @@ export function releaseContinuable(
     'muffin.turn.lease': record.leaseIndex,
   });
   const text = continuableText(scope, failureClass, attempts, extra);
-  const written = deps.turns.releaseContinuable(
-    record.id,
-    {
-      messages: run.messages,
-      harnessMessages: harnessMessages(run.messages),
-      taint: snapshot.currentTaint(),
-      counters: run.counters(),
-      reason,
-    },
-    record.claimToken,
-  );
+  const written =
+    (scope.admitContinuation !== undefined && record.claimToken === null) ||
+    deps.turns.releaseContinuable(
+      record.id,
+      {
+        messages: run.messages,
+        harnessMessages: harnessMessages(run.messages),
+        taint: snapshot.currentTaint(),
+        counters: run.counters(),
+        reason,
+      },
+      record.claimToken,
+    );
   if (!written) {
     span.setAttributes({ 'muffin.turn.lost_claim': true });
     span.end({ status: 'error' });
