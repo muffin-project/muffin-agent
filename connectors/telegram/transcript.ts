@@ -70,6 +70,7 @@ type TranscriptProgress = TurnEvent | { type: 'preparing_context' };
  * "preparo il contesto" label in the first second of a turn.
  */
 const PREPARING_CONTEXT_STATUS = 'sto preparando il contesto';
+const CHECKING_CHATGPT_CATALOG_STATUS = 'verifico il catalogo ChatGPT';
 
 /**
  * The live status line in a Telegram draft (`thinking` block or legacy text).
@@ -854,14 +855,17 @@ export function startTranscript(
         case 'round':
           // A new model round means context is already built. Promote even
           // when `preparing_context` already set a status, otherwise the
-          // draft stays on "sto preparando il contesto" through
-          // `resolveReasoning` and the first-token wait.
+          // draft stays on "sto preparando il contesto" into the model wait.
           status = 'sto pensando';
+          break;
+        case 'chatgpt_catalog':
+          status = event.checking ? CHECKING_CHATGPT_CATALOG_STATUS : 'sto preparando la richiesta';
           break;
         case 'model':
           status = event.stopReason === 'tool_use' ? 'sto lavorando' : 'sto scrivendo la risposta';
           break;
         case 'model_status':
+          if (status === CHECKING_CHATGPT_CATALOG_STATUS) return;
           // Waiting for the first token is thinking, not tool work.
           // `sto lavorando` is reserved for a tool that is actually running
           // (`tool_start` / `tool_end` / a mid-turn tool-call preamble).

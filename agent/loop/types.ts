@@ -1067,6 +1067,7 @@ export type TurnDelta =
  */
 export type TurnEvent =
   | { type: 'round'; n: number }
+  | { type: 'chatgpt_catalog'; checking: boolean }
   | {
       type: 'model_status';
       status: 'waiting_for_model' | 'thinking' | 'receiving' | 'stalled';

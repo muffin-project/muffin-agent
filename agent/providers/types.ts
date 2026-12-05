@@ -289,6 +289,8 @@ export type ChatCall = {
   model: string;
   system: ContentBlock[];
   messages: Message[];
+  /** Advisory progress for a cold ChatGPT model catalog lookup. */
+  onChatGPTCatalog?: (checking: boolean) => void;
   tools?: ToolSpec[];
   /**
    * `'auto'` is the default: the model may answer in prose or call a tool.
