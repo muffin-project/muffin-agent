@@ -1,4 +1,4 @@
-import type { Message, Update, User } from '@grammyjs/types';
+import type { Message, ReactionTypeEmoji, Update, User } from '@grammyjs/types';
 import { causaDiRete } from '../../core/net/causa.js';
 import { sleep } from '../../core/net/sleep.js';
 import { isDirectChat } from './negoziazione.js';
@@ -126,6 +126,12 @@ export interface TelegramApiLike {
   ): Promise<T>;
   upload<T>(method: string, body: FormData): Promise<T>;
   getMe(): Promise<User>;
+  setMessageReaction?(
+    chatId: number,
+    messageId: number,
+    emoji: ReactionTypeEmoji['emoji'],
+    signal?: AbortSignal,
+  ): Promise<boolean>;
   getUpdates(offset: number, allowed?: string[], signal?: AbortSignal): Promise<Update[]>;
   sendMessage(chatId: number, html: string, options?: SendOptions): Promise<Message>;
   /**
@@ -394,6 +400,22 @@ export class TelegramApi implements TelegramApiLike {
   /** Who we are. Called once at startup, so a bad token fails at boot and not mid-conversation. */
   getMe(): Promise<User> {
     return this.call<User>('getMe');
+  }
+
+  setMessageReaction(
+    chatId: number,
+    messageId: number,
+    emoji: ReactionTypeEmoji['emoji'],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.request<boolean>(
+      'setMessageReaction',
+      { chat_id: chatId, message_id: messageId, reaction: [{ type: 'emoji', emoji }] },
+      false,
+      0,
+      signal,
+      true,
+    );
   }
 
   /**

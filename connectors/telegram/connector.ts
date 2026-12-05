@@ -142,6 +142,7 @@ import { startTranscript, type Transcript } from './transcript.js';
 const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
 
 import { present, presentationOf, presentationOfHtml, presentationOfPlainText } from './present.js';
+import { telegramReactionTool } from './reactions.js';
 import { escapeHtml, splitHtml, toTelegramHtml } from './render.js';
 import {
   normalizeInboundRich,
@@ -1325,6 +1326,33 @@ export class TelegramConnector {
       }).effect === 'allow'
     );
   }
+
+  reactionToolFor: NonNullable<LoopDeps['reactionToolFor']> = (turn) => {
+    const chatId = this.workChat(turn);
+    const messageId = turn.replyTo?.messageId;
+    if (
+      this.stopping ||
+      turn.claimToken === null ||
+      chatId === null ||
+      typeof messageId !== 'number' ||
+      !Number.isSafeInteger(messageId) ||
+      messageId <= 0 ||
+      turn.replyTo?.scheduledDeliveryVersion !== undefined
+    )
+      return undefined;
+
+    // Re-read the claim and pairing on either side of the Bot API lookup.
+    return telegramReactionTool(this.deps.api, { chatId, messageId }, () => {
+      const current = this.deps.loop.turns.get(turn.id);
+      return (
+        current?.status === 'running' &&
+        current.claimToken === turn.claimToken &&
+        current.replyTo?.messageId === messageId &&
+        current.replyTo.scheduledDeliveryVersion === undefined &&
+        this.canSendWork(current, chatId)
+      );
+    });
+  };
 
   /** Separate outbox identity: no access to the final delivery or its handoff. */
   sendWorkMessage = async (

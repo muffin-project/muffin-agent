@@ -220,7 +220,9 @@ function testoDaBlocchi(blocks: unknown): string {
   return blocks.map(blockText).join('\n');
 }
 
-export async function startFakeTelegram(): Promise<FakeTelegram> {
+export async function startFakeTelegram(options?: {
+  availableReactions?: ReadonlyArray<{ type: 'emoji'; emoji: string }>;
+}): Promise<FakeTelegram> {
   const queue: FakeUpdate[] = [];
   const calls: SentCall[] = [];
   let guasto = false;
@@ -443,6 +445,14 @@ export async function startFakeTelegram(): Promise<FakeTelegram> {
             description: guastoInCoda.description,
           }),
         );
+        return;
+      }
+      if (method === 'getChat') {
+        ok({
+          id: payload['chat_id'],
+          type: 'private',
+          available_reactions: options?.availableReactions,
+        });
         return;
       }
       if (recordedMethod === 'sendMessage' && nextSendResponse !== undefined) {
