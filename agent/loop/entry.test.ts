@@ -1607,8 +1607,27 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   });
   expect(first.stopped).toBe('continuable');
 
+  const note = 'Terminal Work note fixture';
+  w.deps.provider = new Scripted([
+    { ...answer('project partial again'), stopReason: 'max_tokens' },
+  ]);
+  const noted = await barrel.continueTurn(w.deps, first.turnId, {
+    projectCaller: 'terminal',
+    projectNote: note,
+    message: barrel.explicitResumeMessage(first.turnId),
+  });
+  expect(noted).toMatchObject({ stopped: 'continuable' });
+
   const provider = new Scripted([answer('finished fixture')]);
   w.deps.provider = provider;
+  const before = w.turns.get(first.turnId);
+  const otherSurface = await barrel.continueTurn(w.deps, first.turnId, {
+    message: { role: 'user', content: [{ type: 'text', text: 'continue fixture' }] },
+    replyChannel: 'telegram:42',
+  });
+  expect(otherSurface).toMatchObject({ why: 'project_unavailable' });
+  expect(provider.seen).toEqual([]);
+  expect(w.turns.get(first.turnId)).toEqual(before);
   const followUp = 'project continuation fixture marker';
   const continued = await barrel.continueTurn(w.deps, first.turnId, {
     projectCaller: 'terminal',
@@ -1620,6 +1639,7 @@ it('keeps an owner follow-up in the project transcript when continuing Work', as
   const sent = provider.seen[0]?.messages;
   const blocks = sent?.flatMap((message) => message.content);
   expect(quante(blocks, original)).toBe(1);
+  expect(quante(blocks, note)).toBe(1);
   expect(quante(blocks, followUp)).toBe(1);
   expect(
     sent?.some(
@@ -1657,6 +1677,14 @@ it('keeps a Telegram project continuation on its authenticated private channel',
     replyChannel: 'discord:fixture-dm',
   });
   expect(refused).toMatchObject({ why: 'project_unavailable' });
+  const before = w.turns.get(first.turnId);
+  const noteRefusal = await barrel.continueTurn(w.deps, first.turnId, {
+    message,
+    projectCaller: 'terminal',
+    projectNote: 'A note for the terminal fixture.',
+  });
+  expect(noteRefusal).toMatchObject({ why: 'project_unavailable' });
+  expect(w.turns.get(first.turnId)).toEqual(before);
   expect(provider.seen).toEqual([]);
   expect(w.turns.get(first.turnId)?.leaseIndex).toBe(0);
   const allowed = await barrel.continueTurn(w.deps, first.turnId, {

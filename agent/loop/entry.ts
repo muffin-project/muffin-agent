@@ -783,6 +783,8 @@ export async function continueTurn(
     replyChannel?: string;
     /** The local owner entered a Work ID explicitly with the terminal command. */
     projectCaller?: 'terminal';
+    /** Owner text submitted by the terminal for a project Work opened there. */
+    projectNote?: string;
     /** Current surface of an explicit grant, used only to project the opening request. */
     viewer?: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'replyTo'>;
     /** Runtime-owned renewal within the existing grant, never owner words. */
@@ -795,6 +797,22 @@ export async function continueTurn(
   const existing = deps.turns.get(turnId);
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
+  }
+  if (
+    opts.projectNote !== undefined &&
+    (opts.projectCaller !== 'terminal' ||
+      existing.projectSelection === undefined ||
+      existing.tenant !== 'host' ||
+      existing.surface !== 'cli' ||
+      existing.principal.kind !== 'owner' ||
+      existing.principal.connector !== 'cli' ||
+      existing.principal.externalId !== 'local')
+  ) {
+    return {
+      turnId,
+      why: 'project_unavailable',
+      detail: 'Per aggiungere una nota, riprendi un lavoro di progetto aperto dal terminale.',
+    };
   }
   if (existing.projectSelection !== undefined) {
     // A shared conversation can point at a Work, but it cannot redirect that
@@ -862,8 +880,12 @@ export async function continueTurn(
     }
   }
   const session = opts.session ?? deps.sessions.open(existing.sessionId);
+  const grantMessage =
+    opts.projectNote === undefined
+      ? opts.message
+      : inputMessage([{ type: 'text', text: opts.projectNote }]);
   const message =
-    existing.projectSelection === undefined ? opts.message : safeProjectMessage(opts.message);
+    existing.projectSelection === undefined ? grantMessage : safeProjectMessage(grantMessage);
   const messages = providerMessages(existing);
   const viewerScope =
     existing.projectSelection === undefined &&

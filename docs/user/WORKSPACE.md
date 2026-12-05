@@ -51,6 +51,10 @@ in the request. Local reference files stay on disk. Submitted project text
 matching known credential shapes is omitted before model inference.
 The existing grant must still match when the Work resumes. For Work started
 before project context was isolated, open a fresh Work with the same project.
+For a continuable project Work opened from the terminal, use
+`muffin resume <turn-id> --note "text"` to add a note and continue it. The
+note stays in that Work and is available on its next continuation. Use
+`muffin resume <turn-id>` to continue without adding a note.
 
 ## Shell commands still ask
 
