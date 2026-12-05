@@ -1,5 +1,10 @@
 import type { HistoryTurnStop } from '../../core/turns/store.js';
-import { ambienteSection, type IstanzaFacts, tenantClass } from '../context/assemble.js';
+import {
+  ambienteSection,
+  conversationTimeZone,
+  type IstanzaFacts,
+  tenantClass,
+} from '../context/assemble.js';
 import type { ReinjectedHistory } from '../context/history-taint.js';
 import type {
   AudioBlock,
@@ -279,9 +284,47 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
    * current owner input — which is exactly what a replayed line is.
    */
   const history: Message[] = [];
+  const classe = tenantClass(input.principal, input.tenant);
+  const historyZone = conversationTimeZone(classe, timeZone);
+  const dayFormat = new Intl.DateTimeFormat('it-IT', {
+    timeZone: historyZone,
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+  const timeFormat = new Intl.DateTimeFormat('it-IT', {
+    timeZone: historyZone,
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const datedDays = new Set<string>();
   for (const m of kept) {
     const privateHistoryScope =
       m.traceId === undefined ? undefined : args.privateHistory?.scopes.get(m.traceId);
+    // Keep calendar evidence on the same admission as its source request.
+    // Legacy owner text can still be read without deriving new private metadata.
+    if (
+      m.role === 'user' &&
+      (classe === 'group' ||
+        (privateHistoryScope !== undefined && m.privateHistoryScope === privateHistoryScope))
+    ) {
+      const timestamp = new Date(m.createdAt);
+      if (Number.isFinite(timestamp.getTime())) {
+        const day = dayFormat.format(timestamp);
+        if (!datedDays.has(day)) {
+          history.push({
+            ...provenanceMessage('user', 'history-time', [
+              {
+                type: 'text',
+                text: `[Data della conversazione: ${day}, ${timeFormat.format(timestamp)}.]`,
+              },
+            ]),
+            ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
+          });
+          datedDays.add(day);
+        }
+      }
+    }
     const altrove = m.surface !== undefined && m.surface !== '' && m.surface !== input.surface;
     const testo = altrove ? `[${m.surface}] ${m.content}` : m.content;
     /**
@@ -335,7 +378,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   const ambiente = ambienteSection({
     adesso,
     surface: input.surface,
-    classe: tenantClass(input.principal, input.tenant),
+    classe,
     tenant: input.tenant,
     model: modello,
     profilo,
