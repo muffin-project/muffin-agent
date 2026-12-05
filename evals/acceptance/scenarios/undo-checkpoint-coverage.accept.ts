@@ -14,21 +14,22 @@ const EXCLUDED = 'excluded.bin';
 const BEFORE = 'before\n';
 const AFTER = 'after\n';
 const OWNER_EDIT = 'owner edit after the checkpoint\n';
+const EDIT_COVERED: ScriptedReply[] = [
+  {
+    tool: {
+      name: 'capability_search',
+      args: { query: 'edit one exact block of text inside a file', max_results: 1 },
+    },
+  },
+  { tool: { name: 'fs_edit', args: { path: COVERED, oldText: 'before', newText: 'after' } } },
+];
 
 async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
   const tool = producer === 'shell' ? 'shell_run_write' : 'fs_edit';
   const main: ScriptedReply[] =
     producer === 'shell'
       ? [{ tool: { name: tool, args: { cwd: '.', command: "printf 'after\\n' > covered.txt" } } }]
-      : [
-          {
-            tool: {
-              name: 'capability_search',
-              args: { query: 'edit one exact block of text inside a file', max_results: 1 },
-            },
-          },
-          { tool: { name: tool, args: { path: COVERED, oldText: 'before', newText: 'after' } } },
-        ];
+      : [...EDIT_COVERED];
   main.push({ text: 'Synthetic edit complete.' });
 
   const inst = await install({ compiled: true, env: { MUFFIN_EXEC_LOCAL: '' }, main });
@@ -122,6 +123,106 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
 it(
   'undo follows a real gateway editor checkpoint and preserves an excluded file',
   () => checkGatewayUndo('editor'),
+  headlessTestTimeoutMs(1),
+);
+
+it(
+  'undo reports the covered edit and leaves a nested repository outside shadow coverage',
+  async () => {
+    const inst = await install({
+      compiled: true,
+      env: { MUFFIN_EXEC_LOCAL: '' },
+      main: [...EDIT_COVERED, { text: 'Synthetic edit complete.' }],
+    });
+    try {
+      const nested = 'nested';
+      const nestedRoot = join(inst.workspace, nested);
+      const covered = join(inst.workspace, COVERED);
+      const tracked = join(nestedRoot, 'tracked.txt');
+      const untracked = join(nestedRoot, 'untracked.txt');
+      const git = (cwd: string, ...args: string[]) =>
+        execFileSync('git', ['-c', 'core.hooksPath=/dev/null', ...args], {
+          cwd,
+          encoding: 'utf8',
+          env: {
+            PATH: process.env.PATH,
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_NOSYSTEM: '1',
+            GIT_AUTHOR_NAME: 'Fixture',
+            GIT_AUTHOR_EMAIL: 'fixture@checkpoint.invalid',
+            GIT_COMMITTER_NAME: 'Fixture',
+            GIT_COMMITTER_EMAIL: 'fixture@checkpoint.invalid',
+          },
+        }).trimEnd();
+      mkdirSync(nestedRoot);
+      git(nestedRoot, 'init', '--quiet', '--template=');
+      writeFileSync(tracked, 'synthetic committed content\n');
+      git(nestedRoot, 'add', 'tracked.txt');
+      git(nestedRoot, 'commit', '--quiet', '-m', 'Synthetic baseline');
+      const head = git(nestedRoot, 'rev-parse', 'HEAD');
+      writeFileSync(tracked, 'synthetic uncommitted content before the checkpoint\n');
+      writeFileSync(covered, BEFORE);
+
+      const gateway = await inst.gateway();
+      await gateway.waitFor(/muffin gateway/, 20_000);
+      const run = await inst.muffin([
+        'run',
+        '--timeout',
+        String(HEADLESS_TURN_TIMEOUT_SECONDS),
+        'edit the synthetic top-level file',
+      ]);
+      expect(run.code, run.err).toBe(0);
+      expect(run.err).toContain('esecuzione sul gateway');
+      expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+
+      const store = new CheckpointStore(paths(inst.home).checkpoints, inst.workspace);
+      const [turn] = store.turns();
+      expect(store.turns()).toHaveLength(1);
+      if (!turn) throw new Error('missing gateway checkpoint');
+      const manifest = JSON.parse(readFileSync(join(store.dir, 'manifest.json'), 'utf8')) as {
+        turns: Record<string, { first: string; omitted: string[] }>;
+      };
+      const snapshot = manifest.turns[turn.turnId];
+      if (!snapshot) throw new Error('missing gateway checkpoint in manifest');
+      expect(snapshot.omitted).toContain(nested);
+      const tree = git(
+        inst.workspace,
+        `--git-dir=${join(store.dir, 'git')}`,
+        'ls-tree',
+        '-r',
+        snapshot.first,
+      );
+      expect(tree.split('\n')).toEqual([
+        expect.stringMatching(/^100644 blob [a-f0-9]+\tcovered\.txt$/),
+        `160000 commit ${head}\t${nested}`,
+      ]);
+
+      writeFileSync(tracked, OWNER_EDIT);
+      writeFileSync(untracked, 'synthetic untracked file\n');
+      const pending = git(nestedRoot, 'status', '--porcelain=v1');
+      expect(pending).toBe(' M tracked.txt\n?? untracked.txt');
+
+      const preview = await inst.muffin(['undo', turn.turnId]);
+      expect(preview.code, preview.err).toBe(1);
+      expect(preview.out).toContain(`ripristinato: ${COVERED}`);
+      expect(preview.out + preview.err).not.toContain(nested);
+      expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+      expect(readFileSync(tracked, 'utf8')).toBe(OWNER_EDIT);
+
+      const undo = await inst.muffin(['undo', turn.turnId, '--yes']);
+      expect(undo.code, undo.err).toBe(0);
+      expect(undo.out).toContain(`ripristinato: ${COVERED}`);
+      expect(undo.out + undo.err).not.toContain(nested);
+      expect(readFileSync(covered, 'utf8')).toBe(BEFORE);
+      expect(readFileSync(tracked, 'utf8')).toBe(OWNER_EDIT);
+      expect(readFileSync(untracked, 'utf8')).toBe('synthetic untracked file\n');
+      expect(git(nestedRoot, 'rev-parse', 'HEAD')).toBe(head);
+      expect(git(nestedRoot, 'status', '--porcelain=v1')).toBe(pending);
+      expect(store.has(`annulla-${turn.turnId}`)).toBe(true);
+    } finally {
+      await inst.cleanup();
+    }
+  },
   headlessTestTimeoutMs(1),
 );
 

@@ -1,4 +1,11 @@
-import { mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -13,7 +20,14 @@ import { LANE_JOBS, LANE_TURNS, ModelLane } from '../core/turns/model-lane.js';
 import { startFakeProvider } from '../evals/acceptance/provider.js';
 import { capability, withReason } from '../test-support/requires.js';
 import { runInit } from './init.js';
-import { closingLine, formatProgressLine, makeReplCliWrite, runRepl, statusFor } from './repl.js';
+import {
+  closingLine,
+  formatProgressLine,
+  makeReplCliWrite,
+  runRepl,
+  statusFor,
+  terminalApprovalPrompt,
+} from './repl.js';
 import { applica } from './schermo.js';
 
 /**
@@ -577,16 +591,11 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
         // secondo ridisegno che lo cancella: applicare i byte è l'unico modo di
         // saperlo (`cli/schermo.ts`, header del file).
         expect(testo).not.toContain('⚠');
-        // Il vocabolario dei passi resta lo stesso di ogni altro tool: una riga
-        // `⏸` mentre aspetta, `✓`/il capability quando si risolve.
-        //
-        // Cosa c'è **su** quella riga è cambiato con ADR-0074 punto 2: era
-        // `sys.shell: aspetto la tua approvazione` — il nome della capability
-        // più una frase che non dice nulla — ed è diventata il testo del
-        // kernel, che dice cosa non si può annullare. Il terminale buttava via
-        // `ApprovalRequest.prompt`; Telegram lo mostrava già.
+        // Il passo spiega cosa resta fuori dal checkpoint e conserva lo
+        // stesso vocabolario degli altri tool fra domanda e verdetto.
         expect(testo).toContain('⏸ Vuoi che esegua questo comando?');
-        expect(testo).toContain('Questo comando non si può annullare.');
+        expect(testo).toContain('Il comando può avere effetti che /annulla non copre.');
+        expect(testo).toContain('Comando (JSON):');
         expect(testo).not.toContain('sys.shell');
         expect(testo).not.toContain('taint');
         expect(testo).not.toContain('livello 3');
@@ -606,6 +615,74 @@ describe("un'approvazione rientra nel vocabolario dei passi (§4.1/§5 della mem
       }
     },
   );
+
+  itWithShell(
+    'approva una nota nel workspace della fixture e la ripristina con /annulla',
+    async () => {
+      const fixture = realpathSync(mkdtempSync(join(tmpdir(), 'muffin-repl-scope-')));
+      const workspace = join(fixture, 'workspace');
+      const cwd = join(workspace, 'sub');
+      mkdirSync(cwd, { recursive: true });
+      const note = join(cwd, 'nota.txt');
+      const command = "printf 'nota di prova' > nota.txt";
+      const provider = await startFakeProvider({
+        main: [
+          { tool: { name: 'shell_run_write', args: { command, cwd: 'sub' } } },
+          { text: 'Fatto.' },
+        ],
+      });
+      // runRepl gives its explicit cwd precedence over MUFFIN_WORKSPACE.
+      const shellCwd = vi.spyOn(process, 'cwd').mockReturnValue(workspace);
+      try {
+        const home = homeAgainst(provider.baseUrl);
+        const { out, err } = capture();
+        expect(await runRepl(home, { stdin: stdinConSN('scrivi la nota di prova', 's') })).toBe(0);
+        const terminalWrites = err.join('');
+        // Scripted stdin supplies the answer without drawing the interactive
+        // prompt. The verdict follows consent and precedes the sandbox call.
+        const consent = terminalWrites.indexOf('✓ comando: consentito');
+        expect(consent, terminalWrites).toBeGreaterThan(-1);
+        for (const line of [
+          `Cartella di lavoro: ${JSON.stringify(workspace)}`,
+          `Comando eseguito da: ${JSON.stringify(cwd)}`,
+          'Tempo massimo: 120 s',
+          'node_modules',
+          '5 MiB',
+          '100000 file rilevati o 1 GiB',
+          command,
+        ]) {
+          expect(terminalWrites.slice(0, consent)).toContain(line);
+        }
+        expect(existsSync(note), `nota assente dopo il consenso\n${terminalWrites}`).toBe(true);
+        expect(readFileSync(note, 'utf8')).toBe('nota di prova');
+        const undoInput = new PassThrough();
+        undoInput.end('/annulla conferma\n');
+        expect(await runRepl(home, { stdin: undoInput })).toBe(0);
+        expect(existsSync(note), `risposta a /annulla\n${out.join('')}`).toBe(false);
+      } finally {
+        shellCwd.mockRestore();
+        await provider.close();
+      }
+    },
+  );
+
+  it('presents an escaped, recoverable approval before the terminal question', () => {
+    const sep = String.fromCharCode(13, 0x202e);
+    const resource = `command: fixture \\r${sep} fine`;
+    const { lines, question } = terminalApprovalPrompt({
+      capability: 'sys.shell.write',
+      prompt: 'non si può annullare',
+      details: 'Cartella di lavoro: "/fixture"\nTempo massimo: 120 s',
+      resource,
+      taint: 0,
+    });
+    const prefix = '     Testo con caratteri speciali (JSON): ';
+    const objectLine = lines.find((line) => line.startsWith(prefix));
+    if (objectLine === undefined) throw new Error('missing approval object in terminal output');
+    expect(JSON.parse(objectLine.slice(prefix.length))).toBe(resource);
+    expect(lines.join('\n')).not.toContain(sep);
+    expect(question).toBe('Consenti il comando? [s/N] ');
+  });
 
   itWithShell(
     'rifiutata: il verdetto dice «rifiutato» nello stesso vocabolario, e il tool non gira mai',

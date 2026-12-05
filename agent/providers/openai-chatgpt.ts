@@ -5,6 +5,7 @@ import {
   ChatGPTReauthenticationRequired,
 } from '../../core/config/chatgpt-oauth.js';
 import { isThinkingEffort } from '../../core/config/thinking.js';
+import { clientForDispatch } from './dispatch-guard.js';
 import {
   ReasoningConfigurationError,
   type ReasoningResolution,
@@ -315,7 +316,7 @@ export class OpenAIChatGPTProvider implements Provider {
         ...(this.options.fetch === undefined ? {} : { fetch: this.options.fetch }),
       });
       const requestStartedAt = performance.now();
-      const stream = await client.responses.create(
+      const stream = await clientForDispatch(client, call, this.options.fetch).responses.create(
         params,
         call.signal ? { signal: call.signal } : {},
       );

@@ -1,4 +1,10 @@
-import { ambienteSection, type IstanzaFacts, tenantClass } from '../context/assemble.js';
+import type { HistoryTurnStop } from '../../core/turns/store.js';
+import {
+  ambienteSection,
+  conversationTimeZone,
+  type IstanzaFacts,
+  tenantClass,
+} from '../context/assemble.js';
 import type { ReinjectedHistory } from '../context/history-taint.js';
 import type {
   AudioBlock,
@@ -115,18 +121,27 @@ export type SemanticArgs = {
   timeZone: string | undefined;
   undoneTraceIds: ReadonlySet<string>;
   firstEncounter?: boolean;
+  privateHistory?: {
+    stops: ReadonlyMap<string, HistoryTurnStop>;
+    scopes: ReadonlyMap<string, string>;
+    sourceScope?: string | null | undefined;
+  };
 };
+
+const HISTORY_STOP_LABELS: Record<HistoryTurnStop, string> = {
+  error: 'errore',
+  aborted: 'annullato',
+  interrupted: 'interrotto',
+};
+
 export function buildContext(
   input: TurnInput,
   recalled: ContentBlock[],
   /**
-   * The session history, already cut to what will actually be reinjected —
-   * **taint-accounted by the caller**, same reasoning as `open` immediately
-   * above and the same reason it is a parameter rather than a re-read here:
-   * `drive` computed `historyTaint` over this exact `kept` set and raised the
-   * snapshot with it before calling this function, so a second, independent
-   * read-and-slice in here could only ever disagree with that one by
-   * accident. See `agent/context/history-taint.ts`'s `reinjectedHistory`.
+   * The session history inside the stepped window, already taint-accounted
+   * by the caller. The projection can advance an overflowed window to its
+   * first user request while keeping the caller's original policy ceiling.
+   * See `agent/context/history-taint.ts`'s `reinjectedHistory`.
    */
   spoken: ReinjectedHistory,
   /**
@@ -166,6 +181,7 @@ export function buildContext(
    */
   undoneTraceIds: ReadonlySet<string>,
   firstEncounter = false,
+  privateHistory?: SemanticArgs['privateHistory'],
 ): Message[] {
   return flattenSemantic(
     assembleSemantic({
@@ -179,6 +195,7 @@ export function buildContext(
       timeZone,
       undoneTraceIds,
       firstEncounter,
+      ...(privateHistory === undefined ? {} : { privateHistory }),
     }),
   );
 }
@@ -216,6 +233,8 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     args;
   const firstEncounter = args.firstEncounter ?? false;
   const { kept, dropped } = spoken;
+  const firstRequest = dropped === 0 ? 0 : kept.findIndex((message) => message.role === 'user');
+  const retained = firstRequest < 0 ? [] : kept.slice(firstRequest);
 
   // A REPL session used all afternoon would otherwise grow until the provider
   // refuses the request — and then refuse it again on every following turn,
@@ -264,7 +283,47 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
    * current owner input — which is exactly what a replayed line is.
    */
   const history: Message[] = [];
-  for (const m of kept) {
+  const classe = tenantClass(input.principal, input.tenant);
+  const historyZone = conversationTimeZone(classe, timeZone);
+  const dayFormat = new Intl.DateTimeFormat('it-IT', {
+    timeZone: historyZone,
+    day: 'numeric',
+    month: 'long',
+    year: 'numeric',
+  });
+  const timeFormat = new Intl.DateTimeFormat('it-IT', {
+    timeZone: historyZone,
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  const datedDays = new Set<string>();
+  for (const m of retained) {
+    const privateHistoryScope =
+      m.traceId === undefined ? undefined : args.privateHistory?.scopes.get(m.traceId);
+    // Keep calendar evidence on the same admission as its source request.
+    // Legacy owner text can still be read without deriving new private metadata.
+    if (
+      m.role === 'user' &&
+      (classe === 'group' ||
+        (privateHistoryScope !== undefined && m.privateHistoryScope === privateHistoryScope))
+    ) {
+      const timestamp = new Date(m.createdAt);
+      if (Number.isFinite(timestamp.getTime())) {
+        const day = dayFormat.format(timestamp);
+        if (!datedDays.has(day)) {
+          history.push({
+            ...provenanceMessage('user', 'history-time', [
+              {
+                type: 'text',
+                text: `[Data della conversazione: ${day}, ${timeFormat.format(timestamp)}.]`,
+              },
+            ]),
+            ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
+          });
+          datedDays.add(day);
+        }
+      }
+    }
     const altrove = m.surface !== undefined && m.surface !== '' && m.surface !== input.surface;
     const testo = altrove ? `[${m.surface}] ${m.content}` : m.content;
     /**
@@ -278,6 +337,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
       m.role === 'assistant' && m.traceId !== undefined && undoneTraceIds.has(m.traceId);
     history.push({
       role: m.role as 'user' | 'assistant',
+      ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
       ...(m.role === 'assistant' && m.providerMetadata?.reasoning !== undefined
         ? { providerMetadata: m.providerMetadata }
         : {}),
@@ -290,6 +350,25 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
         },
       ],
     });
+    // The durable lifecycle supplies a fixed label. Provider diagnostics and
+    // tool results have separate recovery records and stay out of this notice.
+    const stop =
+      m.role === 'user' && m.traceId !== undefined && typeof m.privateHistoryScope === 'string'
+        ? args.privateHistory?.stops.get(m.traceId)
+        : undefined;
+    if (stop !== undefined && privateHistoryScope !== undefined) {
+      const timestamp = new Date(m.createdAt);
+      const when = Number.isFinite(timestamp.getTime()) ? ` (${timestamp.toISOString()})` : '';
+      history.push({
+        ...provenanceMessage('user', 'history-outcome', [
+          {
+            type: 'text',
+            text: `[Esito del turno${when}: ${HISTORY_STOP_LABELS[stop]}.]`,
+          },
+        ]),
+        privateHistoryScope,
+      });
+    }
   }
   /**
    * Che momento è, e dove stai parlando. Vedi `ambienteSection`: senza,
@@ -298,7 +377,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   const ambiente = ambienteSection({
     adesso,
     surface: input.surface,
-    classe: tenantClass(input.principal, input.tenant),
+    classe,
     tenant: input.tenant,
     model: modello,
     profilo,
@@ -314,6 +393,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
   // fencing structural instead of prose the model must notice.
   const memory: Message | null =
     recalled.length > 0 ? provenanceMessage('user', 'memory', [...recalled]) : null;
+  if (memory !== null && typeof args.privateHistory?.sourceScope === 'string') {
+    memory.privateHistoryScope = args.privateHistory.sourceScope;
+  }
 
   const runtime = provenanceMessage('user', 'runtime', [{ type: 'text' as const, text: ambiente }]);
 
@@ -339,6 +421,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     input.authoredText,
     input.hasVerifiedInputText,
   );
+  if (args.privateHistory?.sourceScope !== undefined) {
+    owner.privateHistoryAdmission = args.privateHistory.sourceScope;
+  }
 
   return { announcement, history, memory, runtime, owner };
 }

@@ -130,6 +130,19 @@ Secret contents are never normal diagnostic context. Prefer presence, reference,
 backend health and permission checks. A system that requires showing the model a
 secret in order to prove the secret system works is designed incorrectly.
 
+`secrets/terminal-work-artifact-receipts/` shares this read boundary. The local
+owner can register or replace a receipt for one file from a completed terminal
+Work and read it with the original Work and session identifiers. The Work row
+holds a fingerprint of its original workspace, and the receipt holds the
+selected relative path, byte count and digest at recording time. Readback reports
+whether the current file matches, differs, or could not be checked. It compares
+the file at the recorded path through an opened, verified workspace directory
+on Linux x64 or arm64 with system Python 3, procfs, and kernel `openat2`.
+If that bound open is unavailable, readback reports that the file could not be
+checked and still displays the historical receipt.
+The terminal keeps the receipt and comparison outside provider context,
+conversation history and shared memory.
+
 ### F. Operational evidence — `traces/`, gateway claim/state, sessions
 
 These answer “what actually happened?” and are often more valuable than prose
@@ -205,6 +218,12 @@ before the first workspace effect of a turn and one before each writing command;
 files over 5 MiB and `node_modules` are not covered, a workspace over
 100,000 files or 1 GiB is not checkpointed at all, and turns are forgotten after
 30 days or beyond the newest 300. Restored by `muffin undo` / `/annulla`.
+For an embedded Git repository with a checked-out commit, the parent shadow
+tree can record a gitlink (the commit ID). The nested directory is recorded as
+omitted, so the parent checkpoint supplies no copy of its tracked or untracked
+files. A successful undo of the parent checkpoint only establishes recovery
+of the reported paths. Nested file edits require a separate before-image, such
+as an entry from the per-file journal.
 An undo refuses to overwrite a path omitted from the safety checkpoint.
 For paths covered by the shadow tree, undo and redo use that tree's before-image.
 The per-file journal supplies paths outside shadow coverage. If a journaled

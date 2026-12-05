@@ -399,6 +399,7 @@ class ProviderChain implements Provider {
       try {
         const provider = this.provider(link);
         const linked = await this.callFor(call, link, provider);
+        linked.beforeDispatch?.();
         const result = await provider.chat(linked);
         this.succeeded(link);
         return stamp(result, link, this.links.indexOf(link), linked.model);
@@ -428,6 +429,7 @@ class ProviderChain implements Provider {
       try {
         const provider = this.provider(link);
         const linked = await this.callFor(call, link, provider);
+        linked.beforeDispatch?.();
         const index = this.links.indexOf(link);
         if (provider.chatStream === undefined) {
           const result = await provider.chat(linked);

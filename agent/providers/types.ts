@@ -160,6 +160,10 @@ export type MessageOrigin =
   | 'tool'
   /** Retrieved memory rendered for the prompt. */
   | 'memory'
+  /** A dated outcome from the durable lifecycle in a private history projection. */
+  | 'history-outcome'
+  /** A calendar boundary derived from a retained history row. */
+  | 'history-time'
   /** Per-turn runtime facts (clock, surface, model, instance). */
   | 'runtime'
   /** Open work/plan state reinjected for the turn. */
@@ -180,6 +184,10 @@ export type MessageOrigin =
 export type Message = {
   role: Role;
   content: ContentBlock[];
+  /** Checkpoint-only binding for the opening request or scoped historical evidence. */
+  privateHistoryScope?: string;
+  /** The opening request's binding at admission. Null records an unattested owner-session ingress. */
+  privateHistoryAdmission?: string | null;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).
@@ -366,6 +374,8 @@ export type ChatCall = {
   providerIgnore?: readonly string[];
   stream: boolean;
   signal?: AbortSignal;
+  /** Revalidate a Work's authority immediately before dispatch to any provider route. */
+  beforeDispatch?: () => void;
   /** Refresh a caller's monotonic deadline before the light lane starts or retries a request. */
   deadlineExpired?: () => boolean;
 };

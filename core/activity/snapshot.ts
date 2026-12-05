@@ -3,7 +3,12 @@ import { APPROVAL_WINDOW_MS } from '../approvals/store.js';
 import type { Principal } from '../policy/types.js';
 import { redactText } from '../tracing/redact.js';
 import { isOwnerActivityAutonomous } from '../turns/activity-allowance.js';
-import { isSchedulerAutonomous, MAX_AUTONOMOUS_LEASES, type TurnCounters } from '../turns/store.js';
+import {
+  type ContinuableClass,
+  isSchedulerAutonomous,
+  MAX_AUTONOMOUS_LEASES,
+  type TurnCounters,
+} from '../turns/store.js';
 import { decodeWaitFor } from '../turns/wait.js';
 
 /**
@@ -88,6 +93,7 @@ type TurnRow = {
   principal: string;
   counters: string;
   continuable_reason: string | null;
+  continuation_class: unknown;
   lease_index: number;
   chat_id: number | null;
   wait_for: string | null;
@@ -106,6 +112,37 @@ type OpenQuestion = {
   telegram_recorded: 0 | 1;
 };
 type OpenCall = { turn_id: string; tool: string; started_at: string };
+
+// Render only recognized runtime classes, including the historical watchdog
+// class. The stored reason can also carry provider IDs, which are not labels.
+const CONTINUATION_LABELS: Record<ContinuableClass | 'model_first_activity_timeout', string> = {
+  provider_empty: 'risposta vuota del modello',
+  truncated: 'risposta interrotta',
+  provider_transport: 'errore di comunicazione con il modello',
+  model_stall: 'modello senza attività',
+  model_deadline: 'tempo del modello esaurito',
+  turn_deadline: 'tempo del turno esaurito',
+  active_model_budget: 'budget di tempo del modello esaurito',
+  recovery_exhausted: 'tentativi di recupero esauriti',
+  plan_open: 'piano ancora aperto',
+  activity_budget: 'budget di attività esaurito',
+  model_first_activity_timeout: 'il modello non ha iniziato a rispondere in tempo',
+};
+
+function savedWorkDetail(row: TurnRow, includeMetadata: boolean): string {
+  const reference = `turno ${row.id}`;
+  if (!includeMetadata) return reference;
+  const fields = [reference];
+  const started = new Date(row.created_at);
+  if (Number.isFinite(started.getTime())) {
+    fields.push(`avviato ${started.toISOString().slice(0, 16).replace('T', ' ')} UTC`);
+  }
+  const kind = row.continuation_class;
+  if (typeof kind === 'string' && Object.hasOwn(CONTINUATION_LABELS, kind)) {
+    fields.push(CONTINUATION_LABELS[kind as keyof typeof CONTINUATION_LABELS]);
+  }
+  return fields.join(' · ');
+}
 
 /** La mappa fatti → stato. Pura, e l'unica. */
 export function stateOfTurn(
@@ -210,6 +247,8 @@ export function collectActivity(
     db,
     `SELECT id, surface, status, turn_outcome, delivery, input_text, job_id, wake_at,
             wait_for, principal, counters, continuable_reason, lease_index,
+            CASE WHEN status = 'continuable' AND json_valid(continuable_reason)
+              THEN json_extract(continuable_reason, '$.class') END AS continuation_class,
             CASE WHEN json_valid(reply_to) THEN json_extract(reply_to, '$.chatId') END AS chat_id,
             claimed_at, updated_at, created_at,
             CASE WHEN @session IS NOT NULL THEN (
@@ -302,8 +341,9 @@ export function collectActivity(
             );
     let detail: string | undefined;
     if (state === 'tool') detail = call?.tool;
-    else if (state === 'manual_continuation') detail = `turno ${row.id}`;
-    else if (state === 'waiting_approval' && telegramAudience && !telegramQuestionRecorded) {
+    else if (state === 'manual_continuation') {
+      detail = savedWorkDetail(row, audience !== undefined && !row.authored_text?.trim());
+    } else if (state === 'waiting_approval' && telegramAudience && !telegramQuestionRecorded) {
       detail = 'invio della conferma non verificato';
     } else if (state === 'background') {
       if (row.status === 'continuable') detail = 'idoneo alla ripresa automatica';

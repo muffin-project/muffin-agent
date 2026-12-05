@@ -1,7 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { LAUNCHD_LABEL, planUnit, SERVICE_NAME } from './unit.js';
+import { isAbsolute } from 'node:path';
+import { planUnit } from './unit.js';
 
 /**
  * "Is the supervisor actually holding this up" — `doctor`'s missing half.
@@ -30,8 +31,10 @@ import { LAUNCHD_LABEL, planUnit, SERVICE_NAME } from './unit.js';
 export type SupervisorProbes = {
   /** Is the unit/plist file where `planUnit` would write it? */
   unitFileExists: (path: string) => boolean;
+  /** Linux doctor: read back the Home binding, or return undefined when unverified. */
+  systemdHome?: (home: string, unit: string) => { directory: string; matches: boolean } | undefined;
   /** Linux: `systemctl --user is-enabled <service>` exited 0. */
-  systemdEnabled?: () => boolean;
+  systemdEnabled?: (unit: string) => boolean;
   /**
    * Linux: `systemctl --user is-failed <service>` exited 0 — note the polarity,
    * that command answers *yes it is failed* with a zero exit.
@@ -44,11 +47,11 @@ export type SupervisorProbes = {
    * coming back on its own*. That is exactly the state `doctor` existed to
    * catch, and it was reporting it green.
    */
-  systemdFailed?: () => boolean;
+  systemdFailed?: (unit: string) => boolean;
   /** Linux: `loginctl show-user <user> -p Linger` says `Linger=yes` — without it the user unit dies at logout. */
   lingerEnabled?: () => boolean;
   /** macOS: `launchctl print gui/$(id -u)/<label>` exited 0. */
-  launchdLoaded?: () => boolean;
+  launchdLoaded?: (label: string) => boolean;
 };
 
 export type SupervisorStatus =
@@ -93,8 +96,9 @@ export function checkSupervisor(
         };
   }
 
-  if (platform === 'darwin') {
-    if (probes.launchdLoaded?.() ?? false) {
+  const { serviceName } = plan;
+  if (plan.kind === 'launchd') {
+    if (probes.launchdLoaded?.(serviceName) ?? false) {
       return { engaged: true, detail: `${plan.path} — launchd lo tiene caricato` };
     }
     return {
@@ -104,23 +108,48 @@ export function checkSupervisor(
     };
   }
 
-  if (!(probes.systemdEnabled?.() ?? false)) {
+  const failedRemedy = `systemctl --user status ${serviceName}, e journalctl --user -u ${serviceName} -n 50 per il perché`;
+  if (probes.systemdHome !== undefined) {
+    const binding = probes.systemdHome(home, serviceName);
+    const readbackRemedy = `verifica con systemctl --user show --property=WorkingDirectory ${serviceName}`;
+    if (!binding) {
+      const detail = `WorkingDirectory di ${serviceName} non verificabile per la Home ${home}`;
+      // A failed state is evidence about the unit name even without its Home binding.
+      if (probes.systemdFailed?.(serviceName)) {
+        return {
+          engaged: false,
+          detail: `${serviceName} è in stato failed. ${detail}`,
+          remedy: failedRemedy,
+        };
+      }
+      return { engaged: false, detail, remedy: readbackRemedy };
+    }
+    if (!binding.matches) {
+      return {
+        engaged: false,
+        detail: `${serviceName} ha WorkingDirectory=${binding.directory}, diversa dalla Home ${home}`,
+        remedy: readbackRemedy,
+      };
+    }
+  }
+
+  if (!(probes.systemdEnabled?.(serviceName) ?? false)) {
     return {
       engaged: false,
       detail: `${plan.path} esiste ma il servizio non è enabled`,
-      remedy: `systemctl --user enable --now ${SERVICE_NAME}.service`,
+      remedy: `systemctl --user enable --now ${serviceName}`,
     };
   }
   // Prima del linger, di proposito: «è giù adesso e non torna» batte «morirà
   // al prossimo logout». Un servizio failed è già il guasto che l'altro
   // controllo si limita a prevedere.
-  if (probes.systemdFailed?.() ?? false) {
+  if (probes.systemdFailed?.(serviceName) ?? false) {
     return {
       engaged: false,
       detail:
         `${plan.path} è enabled ma il servizio è in stato failed — ` +
         `su questa unit non riparte da solo (RestartPreventExitStatus), quindi resta giù finché non lo si guarda`,
-      remedy: `systemctl --user status ${SERVICE_NAME}.service, e journalctl --user -u ${SERVICE_NAME}.service -n 50 per il perché`,
+      remedy: failedRemedy,
     };
   }
   if (!(probes.lingerEnabled?.() ?? false)) {
@@ -131,6 +160,27 @@ export function checkSupervisor(
     };
   }
   return { engaged: true, detail: `${plan.path} — enabled, linger attivo` };
+}
+
+/** The generated Linux unit sets WorkingDirectory to its data Home. */
+export function readSystemdHome(
+  home: string,
+  unit: string,
+): { directory: string; matches: boolean } | undefined {
+  const result = spawnSync(
+    'systemctl',
+    ['--user', 'show', '--property=WorkingDirectory', '--value', unit],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+  );
+  if (result.error || result.status !== 0) return undefined;
+  const directory = result.stdout.replace(/\r?\n$/, '');
+  if (!isAbsolute(directory) || /[\r\n]/.test(directory)) return undefined;
+  if (directory === home) return { directory, matches: true };
+  try {
+    return { directory, matches: realpathSync(directory) === realpathSync(home) };
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -153,12 +203,12 @@ export function realSupervisorProbes(): SupervisorProbes {
   };
   return {
     unitFileExists: (path) => existsSync(path),
-    systemdEnabled: () => ok('systemctl', ['--user', 'is-enabled', '--quiet', `${SERVICE_NAME}.service`]),
+    systemdEnabled: (unit) => ok('systemctl', ['--user', 'is-enabled', '--quiet', unit]),
     // Polarità invertita rispetto a tutte le altre sonde: `is-failed` esce 0
     // **quando è fallito**. Quindi qui `ok(...) === true` significa "rotto", e
     // il collasso a `false` di una sonda che non parte resta la lettura
     // prudente giusta — non confermato, non "sicuramente sano".
-    systemdFailed: () => ok('systemctl', ['--user', 'is-failed', '--quiet', `${SERVICE_NAME}.service`]),
+    systemdFailed: (unit) => ok('systemctl', ['--user', 'is-failed', '--quiet', unit]),
     lingerEnabled: () => {
       try {
         // `userInfo().username` e non `process.env['USER']`: sotto il gestore
@@ -167,14 +217,23 @@ export function realSupervisorProbes(): SupervisorProbes {
         // che questa sonda leggeva come "linger assente". Cioè `doctor`
         // lanciato da un job diceva all'owner di abilitare il linger su una
         // macchina dove era già attivo.
-        const result = spawnSync('loginctl', ['show-user', process.env['USER'] || userInfo().username, '-p', 'Linger'], {
-          timeout: 2000,
-        });
-        return result.error === undefined && result.status === 0 && /Linger=yes/.test(result.stdout?.toString() ?? '');
+        const result = spawnSync(
+          'loginctl',
+          ['show-user', process.env['USER'] || userInfo().username, '-p', 'Linger'],
+          {
+            timeout: 2000,
+          },
+        );
+        return (
+          result.error === undefined &&
+          result.status === 0 &&
+          /Linger=yes/.test(result.stdout?.toString() ?? '')
+        );
       } catch {
         return false;
       }
     },
-    launchdLoaded: () => ok('launchctl', ['print', `gui/${process.getuid?.() ?? ''}/${LAUNCHD_LABEL}`]),
+    launchdLoaded: (label) =>
+      ok('launchctl', ['print', `gui/${process.getuid?.() ?? ''}/${label}`]),
   };
 }

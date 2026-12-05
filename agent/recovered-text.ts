@@ -6,8 +6,8 @@ import { providerErrorReplyFromMessages } from './loop/provider-error-reply.js';
 /**
  * Recover the text a completed Work would have delivered after a crash.
  *
- * The final text-only assistant round lives in the append-only session file,
- * not in `TurnRecord.providerLease.checkpoint`. Session history may contain answers from many
+ * Ordinary final text lives in the append-only session file. Isolated project
+ * Work commits its final text with the existing Work checkpoint. Session history may contain answers from many
  * Works, so recovery is deliberately bound to the Work identity written by
  * the production `drive()` path (`SessionMessage.traceId === TurnRecord.id`).
  * Falling back to the latest assistant message would let Work A redeliver
@@ -24,7 +24,17 @@ export function recoveredText(
   record: TurnRecord,
   options?: { preserveEmptyAnswer: true },
 ): string {
+  if (record.continuationQuestion === 'legacy') {
+    return 'Scrivi «riprendi» per rivedere i lavori continuabili in questa conversazione.';
+  }
   if (record.outcome === 'answered') {
+    if (record.projectSelection !== undefined) {
+      const answer = providerMessages(record).findLast(
+        (message) => message.role === 'assistant' && message.origin === 'work',
+      )?.content[0];
+      if (answer?.type === 'text' && (options?.preserveEmptyAnswer || answer.text.trim() !== ''))
+        return answer.text;
+    }
     const answer = sessions
       .read(sessions.open(record.sessionId))
       .findLast(

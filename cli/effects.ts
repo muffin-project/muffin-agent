@@ -1,9 +1,25 @@
 import { existsSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
-import { paths } from '../core/config/config.js';
+import { artifactWorkspacePath, type FsScope } from '../agent/tools/fs.js';
+import { loadConfig, paths } from '../core/config/config.js';
+import {
+  isSameOrNestedPath,
+  muffinWorkspace,
+  requestedWorkspace,
+} from '../core/config/workspace.js';
+import { isSafeControlToken } from '../core/gateway/control-socket.js';
+import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
+import { mandatoryGuards } from '../core/rot/guards.js';
 import { type EffectsFilter, formatEffects, localDay, readEffects } from '../core/turns/effects.js';
+import {
+  ARTIFACTS_UNAVAILABLE,
+  compareTerminalWorkArtifact,
+  privateArtifactWorkspace,
+  readTerminalWorkArtifact,
+  recordTerminalWorkArtifact,
+} from '../core/turns/work-artifacts.js';
 
 /**
  * `muffin effects` — il registro degli effetti (D15) da terminale.
@@ -24,18 +40,103 @@ import { type EffectsFilter, formatEffects, localDay, readEffects } from '../cor
  * esiste per misurare *un* database e il suo mandato vietava di toccare la
  * home dell'owner, mentre questo risponde «cosa ho fatto **io**», e l'io è
  * l'installazione da cui lo lanci. Aperto in sola lettura comunque.
+ * La modalità ricevute usa l'installazione locale. I campi viaggiano solo
+ * tra l'archivio privato della Home e il terminale.
  */
 export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM-DD | --today] [--db <path>]
+       muffin effects --artifacts --turn <id> --session <id> [--record <file>]
   cosa e' passato senza domanda, per turno o per giornata: capability, risorsa,
   riga della matrice che l'ha ammesso, classe di reversibilita'.
   --turn  un turno preciso (l'id che il turno stampa alla fine)
   --day   una giornata locale (default: oggi)
   --today esplicito, equivale a nessun filtro
   --db    un database diverso da quello dell'installazione, in sola lettura
+  --artifacts  ricevute private del Work indicato, nella sua sessione da terminale
+               usa la directory del REPL o il workspace configurato per il gateway
+               confronta la ricevuta con il file corrente, se disponibile
+  --record     registra o sostituisce la ricevuta di un file del Work
 `;
 
+function privateWorkArtifacts(
+  home: string,
+  turnId: string,
+  sessionId: string,
+  selectedFile?: string,
+): number {
+  try {
+    const configured = loadConfig(home).workspace;
+    const proposals = [
+      requestedWorkspace(home, process.cwd(), configured), // REPL
+      requestedWorkspace(home, undefined, configured), // gateway
+    ];
+    const roots = new Set(
+      proposals.map((dir) => (isSameOrNestedPath(dir, home) ? muffinWorkspace(home) : dir)),
+    );
+    const projects = ProjectRegistry.forHome(home);
+    const granted = projects.scopeRoots();
+    const scopes: FsScope[] = [...roots]
+      .filter((root) => !isSameOrNestedPath(root, home))
+      .map((root) => ({
+        ...mandatoryGuards(home, root),
+        root,
+        roots: granted,
+        rootsDeny: projects.hardDeny(),
+      }));
+    const db = new DatabaseCtor(paths(home).db, { readonly: true, fileMustExist: true });
+    const binding = (() => {
+      try {
+        return privateArtifactWorkspace(db, turnId, sessionId);
+      } finally {
+        db.close();
+      }
+    })();
+    if (binding === null) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const findFile = (file: string) => {
+      for (const scope of scopes) {
+        const target = artifactWorkspacePath(scope, file, binding);
+        if (target !== null) return target;
+      }
+      return null;
+    };
+    if (selectedFile !== undefined) {
+      const target = findFile(selectedFile);
+      if (target === null) throw new Error(ARTIFACTS_UNAVAILABLE);
+      recordTerminalWorkArtifact(home, turnId, target);
+      process.stdout.write('Private Work receipt recorded.\n');
+      return 0;
+    }
+    const receipt = readTerminalWorkArtifact(home, turnId, binding);
+    if (receipt === null) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const target = findFile(receipt.path);
+    if (target === null || target.path !== receipt.path) throw new Error(ARTIFACTS_UNAVAILABLE);
+    const status = compareTerminalWorkArtifact(target, receipt);
+    const statusText = {
+      matches: 'Current workspace file matches the receipt.',
+      differs: 'Current workspace file differs from the receipt.',
+      unavailable: 'Current workspace file could not be checked.',
+    }[status];
+    process.stdout.write(
+      `Private Work receipt (digest at recording time)\n` +
+        `${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}\n` +
+        `${statusText}\n`,
+    );
+    return 0;
+  } catch {
+    process.stderr.write(`${ARTIFACTS_UNAVAILABLE}\n`);
+    return 1;
+  }
+}
+
 export function cmdEffects(argv: string[], now: () => Date = () => new Date()): number {
-  let values: { turn?: string; day?: string; today?: boolean; db?: string };
+  let values: {
+    turn?: string;
+    day?: string;
+    today?: boolean;
+    db?: string;
+    artifacts?: boolean;
+    session?: string;
+    record?: string;
+  };
   try {
     ({ values } = parseArgs({
       args: argv,
@@ -44,6 +145,9 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
         day: { type: 'string' },
         today: { type: 'boolean' },
         db: { type: 'string' },
+        artifacts: { type: 'boolean' },
+        session: { type: 'string' },
+        record: { type: 'string' },
       },
       allowPositionals: false,
     }) as { values: typeof values });
@@ -52,6 +156,23 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
       `${error instanceof Error ? error.message : String(error)}\n${EFFECTS_USAGE}`,
     );
     return 78;
+  }
+
+  if (values.artifacts || values.session !== undefined || values.record !== undefined) {
+    const { artifacts, turn, session, db, day, today, record } = values;
+    if (
+      artifacts !== true ||
+      !isSafeControlToken(turn) ||
+      !isSafeControlToken(session) ||
+      record === '' ||
+      db !== undefined ||
+      day !== undefined ||
+      today !== undefined
+    ) {
+      process.stderr.write(EFFECTS_USAGE);
+      return 78;
+    }
+    return privateWorkArtifacts(paths().home, turn, session, record);
   }
 
   if (values.turn !== undefined && values.day !== undefined) {
