@@ -680,15 +680,10 @@ async function runClaimedTurn(
     /**
      * La finestra di history, letta **prima** del recall e non dopo.
      *
-     * E lo stesso taglio che `buildContext` renderizza piu sotto — calcolato
-     * una volta sola perche i due non possano mai dissentire su cosa voglia
-     * dire "reinjected" (`agent/context/history-taint.ts`). Sale qui, e non
-     * cambia di contenuto salendo: la riga dell owner di questo turno viene
-     * appesa alla sessione piu sotto, quindi `spoken` non l ha mai vista.
-     *
-     * Cosa ci guadagna il recall: i `traceId` che questa finestra porta sono
-     * esattamente i turni che il modello ha gia davanti, e sono cio che il
-     * recall deve smettere di ripescare.
+     * La finestra a gradini governa il soffitto di taint e le esclusioni dal
+     * recall. `buildContext` allinea la sola proiezione alla prima richiesta
+     * rimasta. Le risposte scartate per allineare il taglio restano escluse
+     * dal recall e contribuiscono al soffitto esistente.
      */
     const currentHistoryScope = visiblePrivateHistoryScope(deps, input, sourceHistoryScope);
     const privateHistory = sessionHistoryForOwner(
@@ -826,11 +821,9 @@ async function runClaimedTurn(
      * §Revisione, "la history non lava la provenienza"; a DAY-1 readiness
      * invariant).
      *
-     * `reinjectedHistory` is the same cut `buildContext` renders — computed
-     * once here so the two can never disagree about what "reinjected" means
-     * (`agent/context/history-taint.ts`'s own docstring). `taintForIds` is one
-     * query for every `traceId` this window carries, not one per message: a
-     * long session can hand this dozens of rows to resolve.
+     * The policy ceiling covers the full stepped window, including leading
+     * reply fragments withheld by `buildContext`. `taintForIds` resolves
+     * every `traceId` in that window in one query.
      *
      * `raiseCeiling`, same reasoning as the plan above, and the exact gap the
      * 17/08 revision's own "Cosa NON copre" named and left open: without it, a

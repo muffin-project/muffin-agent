@@ -1,0 +1,9 @@
+# Start a stepped history cut at a user request
+
+On `dev@fe756a07`, A12 can cut between an owner's request and its interim or final reply. The synthetic regression enters the nominal window at an assistant fragment and records the orphaned reply on the model request before this change.
+
+ADR-0116 §4 calls for cuts at user turns. Within the existing stepped window, start the model projection at the next retained user request when a cut has occurred. The successive requests and their replies retain transcript order. If only replies survive the step, the projected history is empty. An uncut legacy transcript keeps its existing projection. A transcript user request supplies the boundary because a Work identifier can span continued requests and replies.
+
+Rewinding the boundary to the previous user request could exceed the existing message ceiling. Advancing only the projection keeps the A12 budget and step. The original stepped window continues to supply the recall exclusions, scoped lookup, and authority ceiling. A clipped reply can therefore retain the same policy ceiling without its bytes reaching the model. Model-relative budgets, summary, and idle or memory compaction remain with A5 (#1078), after A1, A2 and A4.
+
+The compiled fixture places an interim and final reply from an evicted request across the cutoff, then retains complete exchanges in their original order. A prior private binding and raw tool text stay outside the requests. The fake model suspends the CLI Work, and a fresh gateway uses the saved context after the fixture appends a later transcript entry. Both calls carry the same complete history and the resumed call includes the recorded tool result. The resulting Work retains its identifier and tier-3 ceiling. The fixture compares the historical transcript and checkpoint prefixes byte for byte.

@@ -138,13 +138,10 @@ export function buildContext(
   input: TurnInput,
   recalled: ContentBlock[],
   /**
-   * The session history, already cut to what will actually be reinjected —
-   * **taint-accounted by the caller**, same reasoning as `open` immediately
-   * above and the same reason it is a parameter rather than a re-read here:
-   * `drive` computed `historyTaint` over this exact `kept` set and raised the
-   * snapshot with it before calling this function, so a second, independent
-   * read-and-slice in here could only ever disagree with that one by
-   * accident. See `agent/context/history-taint.ts`'s `reinjectedHistory`.
+   * The session history inside the stepped window, already taint-accounted
+   * by the caller. The projection can advance an overflowed window to its
+   * first user request while keeping the caller's original policy ceiling.
+   * See `agent/context/history-taint.ts`'s `reinjectedHistory`.
    */
   spoken: ReinjectedHistory,
   /**
@@ -236,6 +233,8 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     args;
   const firstEncounter = args.firstEncounter ?? false;
   const { kept, dropped } = spoken;
+  const firstRequest = dropped === 0 ? 0 : kept.findIndex((message) => message.role === 'user');
+  const retained = firstRequest < 0 ? [] : kept.slice(firstRequest);
 
   // A REPL session used all afternoon would otherwise grow until the provider
   // refuses the request — and then refuse it again on every following turn,
@@ -298,7 +297,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     minute: '2-digit',
   });
   const datedDays = new Set<string>();
-  for (const m of kept) {
+  for (const m of retained) {
     const privateHistoryScope =
       m.traceId === undefined ? undefined : args.privateHistory?.scopes.get(m.traceId);
     // Keep calendar evidence on the same admission as its source request.
