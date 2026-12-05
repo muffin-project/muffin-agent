@@ -10,7 +10,7 @@ import { estimateTokens } from './tokens.js';
 /**
  * The owner's identity, in layers (ADR-0112).
  *
- *  1. **Policy kernel** — code: `WORK_RULES`, the policy matrix, `rot.*`
+ *  1. **Policy kernel** — code: `WORK_RULES_V2`, the policy matrix, `rot.*`
  *     `neverAtRuntime`. Not here, and not a file anybody edits.
  *  2. **Foundation** — `defaults/rot/identity.md` *as shipped with this
  *     build*, read at runtime, so a `muffin update` changes the character of

@@ -161,19 +161,10 @@ Sostituisci `<provider>/<modello-a>:free` con un id `:free` **concreto** che
 esiste oggi su OpenRouter; il dry-run (`--dry-run`) dichiara il costo d'input
 prima di autorizzare la corsa.
 
-**La stessa corsa su due versioni del prompt.** `--prompt-version v1|v2`
-seleziona quale system prompt la home del modello assembla (`config.prompt.version`,
-la stessa manopola di `muffin prompt version`). È il solo modo per rispondere a
-«il carattere l'ha ucciso il modello o il prompt?» misurando: lo stesso modello
-due volte, `report.md` con `<modello>@v1` e `<modello>@v2` come due righe
-distinte. In un `--config` la versione può stare **per modello**, così v1 e v2
-convivono in un report solo:
-
-```bash
-npx tsx evals/character/run.ts --provider openai-compat --base-url https://openrouter.ai/api/v1 \
-  --models <id>:free --prompt-version v2 --judge-model <giudice>:free
-```
-
+**Testo operativo della produzione.** L’eval usa il testo
+`WORK_RULES_V2` scelto nella [roadmap](../../docs/product/ROADMAP.md#decisions-from-the-owner-2026-11-21).
+Per riprodurre una misura storica su v1, esegui l’eval dal commit che la
+documenta.
 
 Le trascrizioni finiscono in `evals/character/out/<timestamp>/<modello>/` e
 **non** sono versionate: sono evidenza di una corsa, non del repo. Accanto a

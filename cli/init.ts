@@ -10,7 +10,6 @@ import {
   DEFAULT_CONFIG,
   loadConfig,
   locateSecret,
-  type PromptVersion,
   type ProviderKind,
   paths,
   type SecretBackend,
@@ -58,17 +57,6 @@ export type InitOptions = {
   auth?: 'none';
   /** Where `apiKey` is written. `persistent` survives `muffin uninstall`. */
   secretBackend?: SecretBackend;
-  /**
-   * La versione del system prompt da selezionare (`config.prompt.version`).
-   *
-   * Esiste come opzione, e non solo come comando `muffin prompt version`, per
-   * un solo chiamante: `evals/character/run.ts`, che misura lo stesso modello
-   * su v1 e su v2 e deve poter nascere con la manopola già girata. Qui scrive
-   * il campo in config; l'assemblaggio resta deciso da `promptVersion()`, che
-   * è l'unica risposta alla domanda. Assente = nessun campo scritto, e una
-   * config che non lo nomina resta byte per byte quella di prima.
-   */
-  promptVersion?: PromptVersion;
   force?: boolean;
   /** Il fuso da usare al posto di quello rilevato dal processo (test). */
   timeZone?: string;
@@ -302,7 +290,6 @@ export function runInit(options: InitOptions = {}): InitStep[] {
       light: options.lightModel ?? prior?.models.light ?? defaults.light,
     },
     rot: { mode: prior?.rot.mode ?? 'single-user' },
-    ...(options.promptVersion ? { prompt: { version: options.promptVersion } } : {}),
   };
   saveConfig(config, home);
   step(
