@@ -1663,15 +1663,28 @@ export class TurnStore {
       newLeaseStartedAt: string;
       automatic?: boolean;
       activityExtension?: ActivityLimits;
+      /** Recheck the prepared revision and authority with the writer lock held. */
+      dispatchAdmission?: {
+        expected: Pick<TurnRecord, 'leaseIndex' | 'updatedAt'>;
+        authorize: () => void;
+      };
     },
     pid: number = process.pid,
   ): TurnRecord | null {
     const at = this.clock().toISOString();
-    const token = mintHolderId(this.db, pid);
+    const admission = patch.dispatchAdmission;
+    const token = admission === undefined ? mintHolderId(this.db, pid) : undefined;
     let record: TurnRecord | null = null;
     const tx = this.db.transaction(() => {
       const before = this.getStmt.get(id) as Row | undefined;
       if (before === undefined || before.status !== 'continuable') return;
+      if (admission !== undefined) {
+        if (
+          (before.lease_index ?? 0) !== admission.expected.leaseIndex ||
+          before.updated_at !== admission.expected.updatedAt
+        )
+          return;
+      }
       let allowance = toCounters(before.counters).activityAllowance;
       if (patch.automatic === true) {
         if (
@@ -1700,10 +1713,11 @@ export class TurnStore {
       if (allowance !== undefined) counters.activityAllowance = allowance;
       const leaseIndex =
         (Number.isFinite(before.lease_index) ? (before.lease_index as number) : 0) + 1;
+      admission?.authorize();
       const r = this.leaseArea().grant.run({
         id,
         pid,
-        token,
+        token: token ?? mintHolderId(this.db, pid),
         now: at,
         messages: serializzaCheckpoint(patch.messages),
         taint: patch.taint,
@@ -1720,7 +1734,8 @@ export class TurnStore {
       });
       record = this.get(id);
     });
-    tx();
+    if (admission === undefined) tx();
+    else tx.immediate();
     return record;
   }
 
