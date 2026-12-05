@@ -109,7 +109,7 @@ function privateWorkArtifacts(
     if (receipt === null) throw new Error(ARTIFACTS_UNAVAILABLE);
     const target = findFile(receipt.path);
     if (target === null || target.path !== receipt.path) throw new Error(ARTIFACTS_UNAVAILABLE);
-    const status = compareTerminalWorkArtifact(target.full, receipt);
+    const status = compareTerminalWorkArtifact(target, receipt);
     const statusText = {
       matches: 'Current workspace file matches the receipt.',
       differs: 'Current workspace file differs from the receipt.',

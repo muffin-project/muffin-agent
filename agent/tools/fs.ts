@@ -1638,7 +1638,7 @@ export function artifactWorkspacePath(
     )
       return null;
     if (workArtifactWorkspace(root) !== expectedWorkspace) return null;
-    return { full, path, workspace: expectedWorkspace };
+    return { root, full, path, workspace: expectedWorkspace };
   } catch {
     return null;
   }

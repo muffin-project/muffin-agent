@@ -19,6 +19,7 @@ import { z } from 'zod';
 import { secretDir } from '../config/config.js';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/private-fs.js';
 import { redactText } from '../tracing/redact.js';
+import { compareBoundWorkArtifact } from './compare-work-artifact.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const receipt = z.strictObject({
@@ -31,14 +32,20 @@ const receipt = z.strictObject({
 export const ARTIFACTS_UNAVAILABLE = 'Work artifact receipts are unavailable in this origin.';
 const MAX_RECEIPT_BYTES = 8192;
 
+function workspaceIdentity(root: string) {
+  const stat = statSync(root, { bigint: true });
+  if (!stat.isDirectory()) return null;
+  const dev = stat.dev.toString();
+  const ino = stat.ino.toString();
+  const fingerprint = createHash('sha256')
+    .update(JSON.stringify([root, dev, ino]))
+    .digest('hex');
+  return { dev, ino, fingerprint };
+}
+
 export function workArtifactWorkspace(dir: string): string | null {
   try {
-    const root = realpathSync(dir);
-    const stat = statSync(root, { bigint: true });
-    if (!stat.isDirectory()) return null;
-    return createHash('sha256')
-      .update(JSON.stringify([root, stat.dev.toString(), stat.ino.toString()]))
-      .digest('hex');
+    return workspaceIdentity(realpathSync(dir))?.fingerprint ?? null;
   } catch {
     return null;
   }
@@ -86,8 +93,8 @@ function hashOpenFile(fd: number, bytes: number): string {
   return hash.digest('hex');
 }
 
-/** Inspect the selected regular file. Hash only when its size can match, or on recording. */
-function hashFile(full: string, expectedBytes?: number): { sha256: string | null; bytes: number } {
+/** Inspect the regular file the owner explicitly selected for recording. */
+function hashFile(full: string): { sha256: string; bytes: number } {
   const fd = openSync(full, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const before = fstatSync(fd, { bigint: true });
@@ -99,8 +106,7 @@ function hashFile(full: string, expectedBytes?: number): { sha256: string | null
     )
       throw new Error(ARTIFACTS_UNAVAILABLE);
     const bytes = Number(before.size);
-    const sha256 =
-      expectedBytes === undefined || bytes === expectedBytes ? hashOpenFile(fd, bytes) : null;
+    const sha256 = hashOpenFile(fd, bytes);
     const after = fstatSync(fd, { bigint: true });
     const current = lstatSync(full, { bigint: true });
     if (
@@ -120,11 +126,21 @@ function hashFile(full: string, expectedBytes?: number): { sha256: string | null
 
 /** Called only with the receipt's path after terminal Work and workspace authorization. */
 export function compareTerminalWorkArtifact(
-  full: string,
+  target: { root: string; path: string; workspace: string },
   saved: { sha256: string; bytes: number },
 ): 'matches' | 'differs' | 'unavailable' {
   try {
-    return hashFile(full, saved.bytes).sha256 === saved.sha256 ? 'matches' : 'differs';
+    const { root, path, workspace } = target;
+    const identity = workspaceIdentity(root);
+    if (identity === null || identity.fingerprint !== workspace) return 'unavailable';
+    return compareBoundWorkArtifact({
+      root,
+      path,
+      dev: identity.dev,
+      ino: identity.ino,
+      bytes: saved.bytes,
+      sha256: saved.sha256,
+    });
   } catch {
     return 'unavailable';
   }

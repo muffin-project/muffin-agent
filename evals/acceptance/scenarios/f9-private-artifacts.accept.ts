@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { install } from '../harness.js';
@@ -11,6 +11,15 @@ it('reads a private receipt across a gateway restart and checks the current work
   const text = 'Synthetic file, π.\n';
   const digest = createHash('sha256').update(text).digest('hex');
   const bytes = `${Buffer.byteLength(text)} bytes`;
+  const notChecked = 'Current workspace file could not be checked.';
+  const expectsLinuxBackend =
+    process.platform === 'linux' &&
+    (process.arch === 'x64' || process.arch === 'arm64') &&
+    existsSync('/usr/bin/python3');
+  const differs = expectsLinuxBackend
+    ? 'Current workspace file differs from the receipt.'
+    : notChecked;
+  const matches = expectsLinuxBackend ? 'Current workspace file matches the receipt.' : notChecked;
   const session = 'f9-fixture';
   const inst = await install({
     compiled: true,
@@ -65,21 +74,19 @@ it('reads a private receipt across a gateway restart and checks the current work
   writeFileSync(path, changedText);
   const changed = await command(turnId, session);
   expect(changed.code, changed.err).toBe(0);
-  expect(changed.out).toContain('Current workspace file differs from the receipt.');
+  expect(changed.out).toContain(differs);
   expect(changed.out).toContain(digest);
   expect(changed.out).not.toContain(changedText);
   const changedDigest = createHash('sha256').update(changedText).digest('hex');
   expect(changed.out).not.toContain(changedDigest);
-  expect(read.out).toContain('Current workspace file matches the receipt.');
+  expect(read.out).toContain(matches);
 
   writeFileSync(path, `${text}Extra bytes.\n`);
-  expect((await command(turnId, session)).out).toContain(
-    'Current workspace file differs from the receipt.',
-  );
+  expect((await command(turnId, session)).out).toContain(differs);
   unlinkSync(path);
   const missing = await command(turnId, session);
   expect(missing.code, missing.err).toBe(0);
-  expect(missing.out).toContain('Current workspace file could not be checked.');
+  expect(missing.out).toContain(notChecked);
   expect(missing.out).toContain(digest);
   writeFileSync(path, text);
   expect((await command(turnId, session)).out).toBe(read.out);
