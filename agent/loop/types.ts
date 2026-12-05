@@ -212,9 +212,9 @@ export const MAX_HISTORY_TURNS = 40;
  * C of the 2026-12-01 live eval, prefix 73% → only tools+system).
  *
  * Past `MAX_HISTORY_TURNS` the oldest `HISTORY_CUT_STEP` messages go at once,
- * then nothing moves for `HISTORY_CUT_STEP` more messages. The window therefore
- * holds between `MAX_HISTORY_TURNS - HISTORY_CUT_STEP + 1` and
- * `MAX_HISTORY_TURNS` messages; recall covers what fell off, as before.
+ * then nothing moves for `HISTORY_CUT_STEP` more messages. The model projection
+ * may start later, at the next user request. Recall and the authority ceiling
+ * use the stepped window.
  */
 export const HISTORY_CUT_STEP = 20;
 
