@@ -132,6 +132,7 @@ const HISTORY_STOP_LABELS: Record<HistoryTurnStop, string> = {
   error: 'errore',
   aborted: 'annullato',
   interrupted: 'interrotto',
+  continuable: 'in pausa',
 };
 
 export function buildContext(

@@ -451,7 +451,7 @@ describe('taintForIds — the batch read agent/context/history-taint.ts needs', 
 });
 
 describe('historyStopsForIds', () => {
-  it('returns only retained failures and interruptions for the exact tenant and session', () => {
+  it('returns retained failures, interruptions and paused work for the exact tenant and session', () => {
     const time = new Date('2026-12-04T12:00:00.000Z');
     const s = store(
       () => false,
@@ -460,6 +460,25 @@ describe('historyStopsForIds', () => {
     s.create(spec({ id: 'interrupted' }));
     s.reclaim(new Date(time.getTime() + TURN_STALE_AFTER_MS * HARD_STALE_MULTIPLIER + 1));
     s.create(spec({ id: 'running' }));
+    for (const fields of [
+      { id: 'paused' },
+      { id: 'paused-in-another-tenant', tenant: 'group:telegram:-5' },
+      { id: 'paused-in-another-topic', sessionId: 's1#2' },
+    ]) {
+      const turn = s.create(spec(fields));
+      expect(
+        s.releaseContinuable(
+          turn.id,
+          {
+            messages: [],
+            taint: 0,
+            counters: turn.counters,
+            reason: { class: 'provider_empty', lease: 0, at: time.toISOString() },
+          },
+          turn.claimToken,
+        ),
+      ).toBe(true);
+    }
 
     const finishes = [
       { id: 'failed', outcome: 'error' },
@@ -486,6 +505,9 @@ describe('historyStopsForIds', () => {
         'failed',
         'aborted',
         'interrupted',
+        'paused',
+        'paused-in-another-tenant',
+        'paused-in-another-topic',
         'running',
         'answered',
         'different-tenant',
@@ -497,6 +519,7 @@ describe('historyStopsForIds', () => {
         ['failed', 'error'],
         ['aborted', 'aborted'],
         ['interrupted', 'interrupted'],
+        ['paused', 'continuable'],
       ]),
     );
     expect(s.historyStopsForIds('host', 's1', [])).toEqual(new Map());
