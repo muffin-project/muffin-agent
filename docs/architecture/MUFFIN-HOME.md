@@ -134,9 +134,14 @@ secret in order to prove the secret system works is designed incorrectly.
 owner can register or replace a receipt for one file from a completed terminal
 Work and read it with the original Work and session identifiers. The Work row
 holds a fingerprint of its original workspace, and the receipt holds the
-selected relative path, byte count and digest at recording time. The terminal
-command keeps that payload outside provider context, conversation history and
-shared memory.
+selected relative path, byte count and digest at recording time. Readback reports
+whether the current file matches, differs, or could not be checked. It compares
+the file at the recorded path through an opened, verified workspace directory
+on Linux x64 or arm64 with system Python 3, procfs, and kernel `openat2`.
+If that bound open is unavailable, readback reports that the file could not be
+checked and still displays the historical receipt.
+The terminal keeps the receipt and comparison outside provider context,
+conversation history and shared memory.
 
 ### F. Operational evidence — `traces/`, gateway claim/state, sessions
 

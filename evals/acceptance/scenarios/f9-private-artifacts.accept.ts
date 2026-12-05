@@ -1,16 +1,25 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { install } from '../harness.js';
 
-it('records and reads a receipt directly at the terminal across a gateway restart', async ({
+it('reads a private receipt across a gateway restart and checks the current workspace file', async ({
   onTestFinished,
 }) => {
   const file = 'output/terminal-receipt.txt';
   const text = 'Synthetic file, π.\n';
   const digest = createHash('sha256').update(text).digest('hex');
   const bytes = `${Buffer.byteLength(text)} bytes`;
+  const notChecked = 'Current workspace file could not be checked.';
+  const expectsLinuxBackend =
+    process.platform === 'linux' &&
+    (process.arch === 'x64' || process.arch === 'arm64') &&
+    existsSync('/usr/bin/python3');
+  const differs = expectsLinuxBackend
+    ? 'Current workspace file differs from the receipt.'
+    : notChecked;
+  const matches = expectsLinuxBackend ? 'Current workspace file matches the receipt.' : notChecked;
   const session = 'f9-fixture';
   const inst = await install({
     compiled: true,
@@ -59,6 +68,30 @@ it('records and reads a receipt directly at the terminal across a gateway restar
   expect(read.out).toContain(digest);
   expect(read.out).toContain(bytes);
   expect(read.out).not.toContain(text);
+  const changedText = text.replace('Synthetic', 'Different');
+  expect(Buffer.byteLength(changedText)).toBe(Buffer.byteLength(text));
+  const path = join(configured, file);
+  writeFileSync(path, changedText);
+  const changed = await command(turnId, session);
+  expect(changed.code, changed.err).toBe(0);
+  expect(changed.out).toContain(differs);
+  expect(changed.out).toContain(digest);
+  expect(changed.out).not.toContain(changedText);
+  const changedDigest = createHash('sha256').update(changedText).digest('hex');
+  expect(changed.out).not.toContain(changedDigest);
+  expect(read.out).toContain(matches);
+
+  writeFileSync(path, `${text}Extra bytes.\n`);
+  expect((await command(turnId, session)).out).toContain(differs);
+  unlinkSync(path);
+  const missing = await command(turnId, session);
+  expect(missing.code, missing.err).toBe(0);
+  expect(missing.out).toContain(notChecked);
+  expect(missing.out).toContain(digest);
+  writeFileSync(path, text);
+  expect((await command(turnId, session)).out).toBe(read.out);
+  expect(inst.provider.main()).toHaveLength(calls);
+
   const different = await inst.muffin([
     'run',
     '--session',
@@ -67,8 +100,13 @@ it('records and reads a receipt directly at the terminal across a gateway restar
     'Continue normally.',
   ]);
   expect(different.code, different.err).toBe(0);
-  expect((await command(JSON.parse(different.out).turnId, session)).code).toBe(1);
-  expect((await command(turnId, 'different')).code).toBe(1);
+  for (const rejected of [
+    await command(JSON.parse(different.out).turnId, session),
+    await command(turnId, 'different'),
+  ]) {
+    expect(rejected.code).toBe(1);
+    expect(rejected.out).toBe('');
+  }
 
   const shared = inst.db((db) =>
     db.prepare("SELECT content FROM episodes WHERE tenant_id = 'host'").all(),
@@ -78,7 +116,7 @@ it('records and reads a receipt directly at the terminal across a gateway restar
     .main()
     .map(({ transcript }) => transcript)
     .join('\n');
-  for (const field of [file, digest, bytes]) {
+  for (const field of [file, digest, bytes, changedText.trim(), changedDigest]) {
     expect(requests).not.toContain(field);
     expect(JSON.stringify(shared)).not.toContain(field);
   }

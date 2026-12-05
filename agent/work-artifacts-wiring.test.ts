@@ -7,9 +7,12 @@ import { cmdEffects } from '../cli/effects.js';
 import { runInit } from '../cli/init.js';
 import { paths } from '../core/config/config.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
+import { compareBoundWorkArtifact } from '../core/turns/compare-work-artifact.js';
 import { runTurn } from './loop.js';
 import type { ChatCall, Provider } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
+
+vi.mock('../core/turns/compare-work-artifact.js', { spy: true });
 
 it('keeps a local receipt bound to its original Work and REPL workspace across restart', async () => {
   const root = mkdtempSync(join(tmpdir(), 'muffin-artifact-fixture-'));
@@ -125,6 +128,22 @@ it('keeps a local receipt bound to its original Work and REPL workspace across r
     expect(read.out).toContain(`${Buffer.byteLength(body)} bytes`);
     expect(read.out).not.toContain(body);
     expect(read.out).not.toContain('Later replacement');
+    writeFileSync(join(workspace, artifact), body);
+    const backend = await vi.importActual<typeof import('../core/turns/compare-work-artifact.js')>(
+      '../core/turns/compare-work-artifact.js',
+    );
+    const compare = vi.mocked(compareBoundWorkArtifact);
+    compare.mockClear();
+    compare.mockImplementationOnce((saved) =>
+      // The real backend sees an identity that it cannot attest, without moving files.
+      backend.compareBoundWorkArtifact({ ...saved, ino: '0' }),
+    );
+    const unavailable = command(source.turnId, session);
+    expect(compare).toHaveBeenCalledOnce();
+    expect(unavailable).toEqual({
+      code: 0,
+      out: `Private Work receipt (digest at recording time)\n"${artifact}" · ${Buffer.byteLength(body)} bytes · SHA-256 ${digest}\nCurrent workspace file could not be checked.\n`,
+    });
     expect(command(source.turnId, session, undefined, configured)).toEqual({ code: 1, out: '' });
     expect(command(source.turnId, 'other-session')).toEqual({ code: 1, out: '' });
     const later = { ...runtime.deps, provider };
