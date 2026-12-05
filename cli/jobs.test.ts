@@ -170,20 +170,18 @@ describe('muffin jobs add --once (#598 S3)', () => {
     expect(jobs[0]!.goal).toBe('fai una cosa sola');
   });
 
-  it('--once --delegation yolo si scrive sulla riga e la lista la mostra', () => {
-    const home = bootHome();
-    const detto: string[] = [];
-    vi.spyOn(process.stdout, 'write').mockImplementation((s) => (detto.push(String(s)), true));
-    vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  it.each(['manual', 'auto', 'yolo'])(
+    'accepts the old %s option without storing a mode',
+    (mode) => {
+      const home = bootHome();
+      vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
 
-    expect(cmdJobsAdd(home, ['--once', '--delegation', 'yolo', 'fai da solo'])).toBe(0);
-    expect(activeJobs(home)[0]!.delegation).toBe('yolo');
-
-    detto.length = 0;
-    expect(cmdJobsList(home)).toBe(0);
-    expect(detto.join('')).toContain('una volta');
-    expect(detto.join('')).toContain('delega yolo');
-  });
+      expect(cmdJobsAdd(home, ['--once', '--delegation', mode, 'fixture'])).toBe(0);
+      expect(activeJobs(home)[0]?.delegation).toBe('manual');
+      expect(stderr.mock.calls.flat().join('')).toContain('puoi omettere il flag');
+    },
+  );
 
   it('--delegation senza --once è un uso sbagliato (78), le ricorrenze restano manual', () => {
     const home = bootHome();
