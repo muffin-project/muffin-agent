@@ -76,7 +76,7 @@ verifica, scenario) è nell'ADR.
 | A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
 | A0 | Livelli di test e istanze: scenari E1…E11 come fixture; etichetta di servizio per istanza | — | un secondo servizio con home diversa parte senza toccare il primo | proposta | — |
-| A1 | Esiti e tempo nella storia | A12 | E1, E2 | proposta | — |
+| A1 | Esiti e tempo nella storia | A12 | E1, E2 | proposta | #1074 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
 | A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
