@@ -24,6 +24,7 @@ import {
   ProviderStreamError,
 } from '../providers/types.js';
 import { recoveredText } from '../recovered-text.js';
+import { INVITATION_WINDOW_MS } from './continuation.js';
 import { providerMessages } from './provider-checkpoint.js';
 
 afterEach(() => vi.restoreAllMocks());
@@ -1559,3 +1560,309 @@ it('closes queued project Work when its grant is gone so the next tick can reach
   expect(w.turns.due(NOW(), 1).map(({ id }) => id)).toEqual([next]);
   expect((w.deps.provider as Scripted).seen).toEqual([]);
 });
+
+it('keeps project Work and the private conversation out of each other’s model context', async () => {
+  const w = world([
+    answer('first project-only answer'),
+    answer('ordinary reply'),
+    answer('second project reply'),
+  ]);
+  const first = { id: 'first', path: '/fixture-a', version: 'version-a' };
+  const second = { id: 'second', path: '/fixture-b', version: 'version-b' };
+  w.deps.resolveProjectSelection = (id) => [first, second].find((grant) => grant.id === id);
+  const session = w.sessions.open('private-conversation');
+  w.sessions.append(session, {
+    role: 'user',
+    content: 'private conversation fixture marker',
+    surface: 'cli',
+    createdAt: NOW().toISOString(),
+  });
+  const sessionFiles = readdirSync(join(w.home, 'sessions'));
+  const input = { principal: owner, tenant: 'host', surface: 'cli', session, text: 'fixture goal' };
+  await barrel.runTurn(w.deps, { ...input, projectSelection: first });
+  expect(readdirSync(join(w.home, 'sessions'))).toEqual(sessionFiles);
+  await barrel.runTurn(w.deps, input);
+  await barrel.runTurn(w.deps, { ...input, projectSelection: second });
+
+  const [firstCall, ordinaryCall, secondCall] = (w.deps.provider as Scripted).seen;
+  expect(JSON.stringify(firstCall?.messages)).not.toContain('private conversation fixture marker');
+  expect(JSON.stringify(ordinaryCall?.messages)).toContain('private conversation fixture marker');
+  expect(JSON.stringify(ordinaryCall?.messages)).not.toContain('first project-only answer');
+  expect(JSON.stringify(secondCall?.messages)).not.toContain('first project-only answer');
+  expect(JSON.stringify(secondCall?.messages)).not.toContain('private conversation fixture marker');
+});
+
+it('keeps an owner follow-up in the project transcript when continuing Work', async () => {
+  const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);
+  const projectSelection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  w.deps.resolveProjectSelection = () => projectSelection;
+  const session = w.sessions.open('owner');
+  const viewer = { principal: owner, tenant: 'host', surface: 'cli' };
+  const original = 'fixture goal';
+  const first = await barrel.runTurn(w.deps, {
+    ...viewer,
+    session,
+    text: original,
+    projectSelection,
+  });
+  expect(first.stopped).toBe('continuable');
+
+  const provider = new Scripted([answer('finished fixture')]);
+  w.deps.provider = provider;
+  const followUp = 'project continuation fixture marker';
+  const continued = await barrel.continueTurn(w.deps, first.turnId, {
+    projectCaller: 'terminal',
+    session,
+    viewer,
+    message: { role: 'user', origin: 'owner', content: [{ type: 'text', text: followUp }] },
+  });
+  expect(continued).toMatchObject({ stopped: 'answered' });
+  const sent = provider.seen[0]?.messages;
+  const blocks = sent?.flatMap((message) => message.content);
+  expect(quante(blocks, original)).toBe(1);
+  expect(quante(blocks, followUp)).toBe(1);
+  expect(
+    sent?.some(
+      (message) => message.origin === 'harness' && message.privateHistoryScope !== undefined,
+    ),
+  ).toBe(false);
+  expect(w.sessions.read(session)).toEqual([]);
+  const settled = w.turns.get(first.turnId);
+  if (settled === null || 'why' in continued) throw new Error('fixture Work did not settle');
+  expect(recoveredText(w.sessions, settled)).toBe(continued.text);
+});
+
+it('keeps a Telegram project continuation on its authenticated private channel', async () => {
+  const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);
+  const selection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  const speaker: Principal = { kind: 'owner', connector: 'telegram', externalId: '42' };
+  const session = w.sessions.open('private-conversation');
+  w.deps.resolveProjectSelection = () => selection;
+  const first = await barrel.runTurn(w.deps, {
+    principal: speaker,
+    tenant: 'host',
+    surface: 'telegram',
+    session,
+    text: 'project fixture goal',
+    projectSelection: selection,
+    replyTo: { channel: 'telegram:42', chatId: 42 },
+  });
+  expect(first.stopped).toBe('continuable');
+  const provider = new Scripted([answer('project fixture answer')]);
+  w.deps.provider = provider;
+  const message: Message = { role: 'user', content: [{ type: 'text', text: 'fixture follow-up' }] };
+  const refused = await barrel.continueTurn(w.deps, first.turnId, {
+    session,
+    message,
+    replyChannel: 'discord:fixture-dm',
+  });
+  expect(refused).toMatchObject({ why: 'project_unavailable' });
+  expect(provider.seen).toEqual([]);
+  expect(w.turns.get(first.turnId)?.leaseIndex).toBe(0);
+  const allowed = await barrel.continueTurn(w.deps, first.turnId, {
+    session,
+    message,
+    replyChannel: 'telegram:42',
+  });
+  expect(allowed).toMatchObject({ stopped: 'answered' });
+  expect(provider.seen).toHaveLength(1);
+});
+
+it('omits recognized credential-shaped placeholders before project storage and dispatch', async () => {
+  const w = world([{ ...answer('project partial'), stopReason: 'max_tokens' }]);
+  const projectSelection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  w.deps.resolveProjectSelection = () => projectSelection;
+  const session = w.sessions.open('private-conversation');
+  const placeholders = ['fixture-opening', 'fixture-steer', 'fixture-continuation'];
+  const corrections = [`"token": "${placeholders[1]}"`];
+  const first = await barrel.runTurn(w.deps, {
+    principal: owner,
+    tenant: 'host',
+    surface: 'cli',
+    session,
+    text: `"token": "${placeholders[0]}"`,
+    projectSelection,
+    steer: () => corrections.splice(0),
+  });
+  expect(first.stopped).toBe('continuable');
+  const openingProvider = w.deps.provider as Scripted;
+  const provider = new Scripted([answer('fixture answer')]);
+  w.deps.provider = provider;
+  const continued = await barrel.continueTurn(w.deps, first.turnId, {
+    projectCaller: 'terminal',
+    session,
+    message: { role: 'user', content: [{ type: 'text', text: `"token": "${placeholders[2]}"` }] },
+  });
+  expect(continued).toMatchObject({ stopped: 'answered' });
+  const recorded = JSON.stringify([openingProvider.seen, provider.seen, w.turns.get(first.turnId)]);
+  for (const placeholder of placeholders) expect(recorded).not.toContain(placeholder);
+  expect(recorded).toContain('Project text omitted');
+});
+
+it('shows project IDs in the shared continuation chooser without copying project goals', async () => {
+  const w = world([answer('ordinary fixture reply')]);
+  const projectSelection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+  w.deps.resolveProjectSelection = () => projectSelection;
+  const session = w.sessions.open('owner');
+  const input = { principal: owner, tenant: 'host', surface: 'cli', session };
+  const projectGoal = 'project-only goal fixture marker';
+  const ordinaryGoal = 'ordinary goal fixture marker';
+  const projectId = barrel.enqueueTurn(w.deps, { ...input, text: projectGoal, projectSelection });
+  const ordinaryId = barrel.enqueueTurn(w.deps, { ...input, text: ordinaryGoal });
+  const times = [projectId, ordinaryId].map((id) => {
+    const row = w.turns.claim(id, process.pid, NOW());
+    if (row === null) throw new Error('fixture row was not claimed');
+    expect(
+      w.turns.releaseContinuable(
+        id,
+        {
+          messages: providerMessages(row),
+          taint: row.taint,
+          counters: row.counters,
+          reason: { class: 'provider_empty', lease: 0, at: NOW().toISOString() },
+        },
+        row.claimToken,
+      ),
+    ).toBe(true);
+    return Date.parse(w.turns.get(id)?.updatedAt ?? '');
+  });
+  const match = barrel.resolveContinuation({
+    turns: w.turns,
+    principal: owner,
+    tenant: input.tenant,
+    sessionId: session.id,
+    text: 'riprendi',
+    hasAttachment: false,
+    nowMs: Math.max(...times) + INVITATION_WINDOW_MS + 1,
+  });
+  if (match.kind !== 'ambiguous') throw new Error('expected the fixture continuation chooser');
+  expect(match.candidateIds).toEqual(expect.arrayContaining([projectId, ordinaryId]));
+  const before = [projectId, ordinaryId].map((id) => w.turns.get(id)?.providerLease.checkpoint);
+  const choice = await barrel.askWhichContinuation(
+    {
+      turns: w.turns,
+      sessions: w.sessions,
+      model: w.deps.model,
+      now: () => new Date(Math.max(...times)),
+    },
+    {
+      ...input,
+      text: 'riprendi',
+      workId: 'choose-fixture',
+      candidateIds: match.candidateIds,
+    },
+  );
+  expect(choice.text).toContain(projectId.slice(0, 12));
+  expect(choice.text).toContain(ordinaryGoal);
+  expect(choice.text).not.toContain(projectGoal);
+  expect(JSON.stringify(w.sessions.read(session))).not.toContain(ordinaryGoal);
+  expect([projectId, ordinaryId].map((id) => w.turns.get(id)?.providerLease.checkpoint)).toEqual(
+    before,
+  );
+  await barrel.runTurn(w.deps, { ...input, text: 'ordinary fixture question' });
+  expect(JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages)).not.toContain(
+    projectGoal,
+  );
+});
+
+it.each(['resume', 'continue'] as const)(
+  'requires a fresh Work before a %s can replay a pre-isolation project checkpoint',
+  async (entry) => {
+    const w = world([answer('must not be called')]);
+    const projectSelection = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+    w.deps.resolveProjectSelection = () => projectSelection;
+    const session = w.sessions.open('private-conversation');
+    const id = barrel.enqueueTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session,
+      text: 'fixture goal',
+      projectSelection,
+    });
+    const row = w.turns.claim(id, process.pid, NOW());
+    if (row === null) throw new Error('fixture row was not claimed');
+    const claimToken = row.claimToken;
+    const checkpoint = {
+      messages: [
+        {
+          role: 'user' as const,
+          content: [{ type: 'text' as const, text: 'legacy owner context' }],
+        },
+        ...providerMessages(row),
+      ],
+      taint: row.taint,
+      counters: { ...row.counters, contextBuilt: true },
+    };
+    const result = entry === 'resume' ? await resume() : await continueWork();
+    expect(result).toMatchObject({
+      why: 'project_unavailable',
+      detail: expect.stringContaining('Apri un nuovo lavoro con lo stesso progetto'),
+    });
+    expect((w.deps.provider as Scripted).seen).toEqual([]);
+    expect(w.sessions.read(session)).toEqual([]);
+
+    async function resume() {
+      expect(
+        w.turns.suspend(
+          id,
+          {
+            ...checkpoint,
+            wakeAt: new Date(NOW().getTime() - 1).toISOString(),
+            waitFor: null,
+          },
+          claimToken,
+        ),
+      ).toBe(true);
+      return barrel.resumeTurn(w.deps, id);
+    }
+
+    async function continueWork() {
+      expect(
+        w.turns.releaseContinuable(
+          id,
+          {
+            ...checkpoint,
+            reason: { class: 'provider_empty', lease: 0, at: NOW().toISOString() },
+          },
+          claimToken,
+        ),
+      ).toBe(true);
+      return barrel.continueTurn(w.deps, id, {
+        projectCaller: 'terminal',
+        session,
+        message: { role: 'user', content: [{ type: 'text', text: 'continue fixture' }] },
+      });
+    }
+  },
+);
+
+it.each(['revoked', 'mismatched'] as const)(
+  'denies project Work %s while a provider request is being prepared',
+  async (case_) => {
+    const w = world([answer('must not be called')]);
+    const selected = { id: 'fixture', path: '/fixture', version: 'fixture-version' };
+    let current: typeof selected | undefined = selected;
+    w.deps.resolveProjectSelection = () => current;
+    const provider = w.deps.provider;
+    provider.resolveReasoning = () => {
+      current = case_ === 'revoked' ? undefined : { ...selected, version: 'replaced' };
+      return undefined;
+    };
+
+    const result = await barrel.runTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session: w.sessions.open('project-request'),
+      text: 'fixture goal',
+      projectSelection: selected,
+    });
+    expect(result).toMatchObject({
+      stopped: 'error',
+      reason: 'project_unavailable',
+      text: expect.stringContaining('non è più disponibile'),
+    });
+    expect((provider as Scripted).seen).toEqual([]);
+  },
+);

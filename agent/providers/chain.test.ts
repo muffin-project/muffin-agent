@@ -151,6 +151,40 @@ describe('provider chain', () => {
     expect(providerChain([link('only', only)], { lane: 'main' })).toBe(only);
   });
 
+  it.each([false, true])('checks dispatch authority on fallback with stream=%s', async (stream) => {
+    let allowed = true;
+    const refusal = new Error('fixture authority changed');
+    const primary: Provider = {
+      kind: 'openai-compat',
+      async chat() {
+        allowed = false;
+        throw new ProviderError('fixture primary unavailable', true, 503);
+      },
+    };
+    const fallback = scripted('openai-compat', [answer('fixture')]);
+    const chain = providerChain([link('primary', primary), link('fallback', fallback.provider)], {
+      lane: 'main',
+    });
+    const request = call({
+      stream,
+      beforeDispatch: () => {
+        if (!allowed) throw refusal;
+      },
+    });
+    const dispatch = async () => {
+      if (stream && chain.chatStream !== undefined) {
+        for await (const _event of chain.chatStream(request)) {
+          /* drain the fixture */
+        }
+      } else {
+        await chain.chat(request);
+      }
+    };
+    await expect(dispatch()).rejects.toBe(refusal);
+    expect(allowed).toBe(false);
+    expect(fallback.seen).toEqual([]);
+  });
+
   it('a plan usage limit on link 1 falls through to link 2 within the same call', async () => {
     const reset = NOW + 2 * 24 * 60 * 60_000;
     const primary = scripted('openai-chatgpt', [planLimit(reset)]);

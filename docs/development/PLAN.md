@@ -163,7 +163,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
-| F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
+| F6 | Contesto conversazionale isolato nel Work di progetto. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. Appunti persistenti e modalità piano restano aperti | F1 | proposta | #1101 |
 | F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
 | F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. La rilettura confronta il file corrente con la ricevuta. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |

@@ -16,10 +16,11 @@ import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
 import { continuationTargetMessage } from './continuation-descriptions.js';
 import { closeRow } from './durability.js';
-import { type DriveOptions, guidaIlTurno } from './engine.js';
+import { type DriveOptions, guidaIlTurno, PROJECT_CONTEXT_NOTE } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
 import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
+import { safeProjectInput, safeProjectMessage, safeProjectText } from './project-context.js';
 import { providerMessages } from './provider-checkpoint.js';
 import {
   type LoopDeps,
@@ -74,6 +75,7 @@ import {
  */
 export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   requireCurrentOwnerProject(deps, input);
+  input = safeProjectInput(input);
   deps.prepareTurn?.();
   const id = input.id ?? randomBytes(16).toString('hex');
   deps.turns.enqueue({
@@ -144,13 +146,36 @@ function projectSelectionIsCurrent(
 ): boolean {
   if (selection === undefined) return true;
   const current = deps.resolveProjectSelection?.(selection.id);
-  return current?.path === selection.path && current.version === selection.version;
+  return (
+    current?.id === selection.id &&
+    current.path === selection.path &&
+    current.version === selection.version
+  );
+}
+
+function projectWorkRefusal(deps: LoopDeps, record: TurnRecord): string | undefined {
+  if (record.projectSelection === undefined) return undefined;
+  if (!projectSelectionIsCurrent(deps, record.projectSelection)) return PROJECT_UNAVAILABLE;
+  if (
+    record.counters.contextBuilt &&
+    !providerMessages(record).some(
+      (message) =>
+        message.origin === 'work' &&
+        message.content.some(
+          (block) => block.type === 'text' && block.text === PROJECT_CONTEXT_NOTE,
+        ),
+    )
+  ) {
+    return 'Questo lavoro è iniziato prima dell’isolamento del contesto di progetto. Apri un nuovo lavoro con lo stesso progetto.';
+  }
+  return undefined;
 }
 
 function requireCurrentOwnerProject(deps: LoopDeps, input: TurnInput): void {
   if (input.projectSelection === undefined) return;
   const { principal, replyTo } = input;
-  if (principal.kind !== 'owner' || input.tenant !== 'host') throw new ProjectUnavailableError();
+  if (principal.kind !== 'owner' || input.tenant !== 'host' || input.inputOrigin === 'external')
+    throw new ProjectUnavailableError();
   const fromTerminal = input.surface === 'cli' && principal.connector === 'cli';
   const fromOwnerDm =
     input.surface === 'telegram' &&
@@ -177,6 +202,7 @@ function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
 
 export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult> {
   requireCurrentOwnerProject(deps, input);
+  input = safeProjectInput(input);
   deps.prepareTurn?.();
   // Provider/model/profile are one per-turn snapshot. Runtime refreshes may
   // replace them for the next turn, but never move a retry or later round.
@@ -568,8 +594,9 @@ export async function resumeTurn(
    * click differito è un esito del turno come gli altri, e prima usciva di
    * qui senza lasciare traccia nel trace.
    */
-  if (!projectSelectionIsCurrent(deps, record.projectSelection)) {
-    const detail = PROJECT_UNAVAILABLE + codaMaiVista(record);
+  const projectRefusal = projectWorkRefusal(deps, record);
+  if (projectRefusal !== undefined) {
+    const detail = projectRefusal + codaMaiVista(record);
     closeRow(deps, span, record, 'error', detail);
     span.end({ status: 'error', error: 'project_unavailable' });
     return { turnId, why: 'project_unavailable', detail };
@@ -754,6 +781,8 @@ export async function continueTurn(
     onDelta?: (delta: import('./types.js').TurnDelta) => void;
     onProgress?: (event: import('./types.js').TurnEvent) => void;
     replyChannel?: string;
+    /** The local owner entered a Work ID explicitly with the terminal command. */
+    projectCaller?: 'terminal';
     /** Current surface of an explicit grant, used only to project the opening request. */
     viewer?: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'replyTo'>;
     /** Runtime-owned renewal within the existing grant, never owner words. */
@@ -767,8 +796,21 @@ export async function continueTurn(
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
   }
-  if (!projectSelectionIsCurrent(deps, existing.projectSelection))
-    return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
+  if (existing.projectSelection !== undefined) {
+    // A shared conversation can point at a Work, but it cannot redirect that
+    // Work to another connector. The terminal is a separate explicit entry.
+    const privateTelegram =
+      existing.surface === 'telegram' &&
+      existing.principal.kind === 'owner' &&
+      existing.principal.connector === 'telegram' &&
+      opts.replyChannel === `telegram:${existing.principal.externalId}` &&
+      opts.replyChannel === existing.replyTo?.channel;
+    if (opts.automatic === true || (opts.projectCaller !== 'terminal' && !privateTelegram))
+      return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
+  }
+  const projectRefusal = projectWorkRefusal(deps, existing);
+  if (projectRefusal !== undefined)
+    return { turnId, why: 'project_unavailable', detail: projectRefusal };
   if (existing.status !== 'continuable') {
     return {
       turnId,
@@ -820,8 +862,11 @@ export async function continueTurn(
     }
   }
   const session = opts.session ?? deps.sessions.open(existing.sessionId);
+  const message =
+    existing.projectSelection === undefined ? opts.message : safeProjectMessage(opts.message);
   const messages = providerMessages(existing);
   const viewerScope =
+    existing.projectSelection === undefined &&
     opts.viewer !== undefined &&
     opts.viewer.tenant === existing.tenant &&
     session.id === existing.sessionId
@@ -840,9 +885,9 @@ export async function continueTurn(
         ...evidenceForContinuation(messages),
         // The grant targets this durable Turn, not whichever session plan is
         // most salient. This reference is derived control, never owner input;
-        // opening request and subsequent corrections remain in the retained evidence.
+        // Opening request and subsequent corrections remain in the retained evidence.
         continuationTargetMessage(existing.id, request),
-        opts.message,
+        message,
       ],
       taint: existing.taint,
       counters: buildFreshCounters(existing.counters),
@@ -879,10 +924,10 @@ export async function continueTurn(
     remoteParent(granted.id),
   );
   try {
-    if (opts.automatic !== true)
+    if (opts.automatic !== true && granted.projectSelection === undefined)
       deps.sessions.append(session, {
         role: 'user',
-        content: ownerMessageText(opts.message),
+        content: ownerMessageText(message),
         surface: granted.surface,
         createdAt: now().toISOString(),
         traceId: granted.id,
@@ -927,6 +972,7 @@ function scriviCorrezioniInSessione(
   record: TurnRecord,
   correzioni: readonly string[],
 ): string[] {
+  if (record.projectSelection !== undefined) return [...correzioni];
   const now = deps.now ?? (() => new Date());
   const nonScritte: string[] = [];
   for (const residua of correzioni) {
@@ -1005,6 +1051,7 @@ async function drive(
    * scrivere. Risolverla due volte (una qui e una dentro) vorrebbe dire due
    * `open` per lo stesso turno; risolverla qui e passarla giù ne lascia una.
    */
+  const selection = record.projectSelection;
   const session = options.session ?? deps.sessions.open(record.sessionId);
   /**
    * Le correzioni che il motore ha già tolto dalla porta ma non è riuscito a
@@ -1021,10 +1068,22 @@ async function drive(
    * `recupero` per primo: è uscito dalla porta prima di ciò che l'imbuto trova
    * ancora dentro.
    */
-  const residue = (): string[] => [...recupero.splice(0), ...(options.steer?.() ?? [])];
+  const residue = (): string[] => [...recupero.splice(0), ...(opzioni.steer?.() ?? [])];
 
-  // A project selector is a label for this Work, never a tool or filesystem grant.
-  if (record.projectSelection !== undefined) deps = { ...deps, tools: [] };
+  if (selection !== undefined) {
+    opzioni.projectIsCurrent = () => projectSelectionIsCurrent(deps, selection);
+    const steer = options.steer;
+    if (steer !== undefined) opzioni.steer = () => steer().map(safeProjectText);
+    // The minimal code-owned prompt has no owner pact, profile or skills.
+    opzioni.promptMode = 'minimal';
+    const { minimalPrompt: _personalizedMinimalPrompt, ...isolated } = deps;
+    deps = {
+      ...isolated,
+      tools: [],
+      memory: undefined,
+      onTurnEnd: undefined,
+    };
+  }
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);
