@@ -1,7 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
@@ -48,6 +48,7 @@ import {
 } from '../core/gateway/software-update.js';
 import {
   checkSupervisor,
+  isPlannedSystemdUnitLoaded,
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
@@ -59,6 +60,7 @@ import {
   resolveInterpreterDir,
   resolveLauncher,
   STOP_TIMEOUT_SEC,
+  type UnitOptions,
 } from '../core/gateway/unit.js';
 import {
   clearGatewayClaim,
@@ -398,26 +400,31 @@ export async function cmdGatewayStart(
 ): Promise<number> {
   const semaforo = paths(home).gatewayStopped;
   const cera = existsSync(semaforo);
-  if (cera) rmSync(semaforo, { force: true });
+  const linux = process.platform === 'linux';
+  if (cera && !linux) rmSync(semaforo, { force: true });
 
   const gia = inspect(home);
   if (gia) {
+    if (cera && linux) rmSync(semaforo, { force: true });
     process.stdout.write(`${describe(gia)}\n`);
     if (cera) process.stderr.write(`(il semaforo di stop è stato tolto)\n`);
     return 0;
   }
 
-  // Nessun LaunchAgent/unit installato: non c'è un supervisore da svegliare, e
-  // dirlo è meglio che eseguire un comando che fallirà.
+  // Resolve the installed supervisor before sending any start request.
   const supervisore = supervisorStart(home);
   if (supervisore === null) {
     process.stderr.write(
-      `semaforo tolto, ma non c'è un supervisore installato su questa macchina\n` +
-        `→ \`muffin gateway install --write --start\`\n`,
+      linux
+        ? `avvio rifiutato: unità del supervisore systemd mancante o non verificabile per la Home ${home}\n` +
+            `→ \`muffin gateway install\` per mostrare l'unità attesa\n`
+        : `semaforo tolto, ma non c'è un supervisore installato su questa macchina\n` +
+            `→ \`muffin gateway install --write --start\`\n`,
     );
     return 1;
   }
 
+  if (cera && linux) rmSync(semaforo, { force: true });
   const run = deps.run ?? REAL_RUNNER;
   const esito = run(supervisore);
   if (esito.status !== 0) {
@@ -454,23 +461,27 @@ export async function cmdGatewayStart(
   return 0;
 }
 
-/**
- * Il comando che dice al supervisore «riparti adesso», o `null` se su questa
- * macchina non ce n'è uno installato.
- *
- * Il semaforo che `start` ha appena tolto riarma il KeepAlive per il futuro;
- * non fa partire un processo ora. Sono due cose diverse e vanno fatte
- * entrambe.
- */
+/** Resolve the supervisor command before rearming a stopped Linux gateway. */
 function supervisorStart(home: string): string[] | null {
   if (process.platform === 'darwin') {
     return existsSync(launchAgentPath())
       ? ['launchctl', 'kickstart', `gui/${String(userInfo().uid)}/${LAUNCHD_LABEL}`]
       : null;
   }
-  return existsSync(join(homedir(), '.config', 'systemd', 'user', `${LAUNCHD_LABEL}.service`))
-    ? ['systemctl', '--user', 'start', `${LAUNCHD_LABEL}.service`]
-    : null;
+  if (process.platform !== 'linux') return null;
+  const options = gatewayUnitOptions(home, currentLauncher().argv, {});
+  // The generated unit uses unquoted values. Decline inputs that would need
+  // systemd escaping before treating the generated text as a literal binding.
+  const values = [home, ...options.exec, options.interpreterDir, options.toolBinDir];
+  if (
+    !isAbsolute(home) ||
+    values.some((value) => value !== undefined && /[^\p{L}\p{N}_.:/+@-]/u.test(value))
+  ) {
+    return null;
+  }
+  const plan = planUnit(options);
+  if (!isPlannedSystemdUnitLoaded(home, plan)) return null;
+  return ['systemctl', '--user', 'start', plan.serviceName];
 }
 
 export async function cmdGatewayStop(home: string): Promise<number> {
@@ -611,6 +622,28 @@ const REAL_RUNNER: StepRunner = (argv) => {
   return { status: r.status, stderr: r.stderr ?? '' };
 };
 
+function gatewayUnitOptions(
+  home: string,
+  exec: string[],
+  location: Pick<UnitOptions, 'configHome' | 'homeDir'> & { platform?: NodeJS.Platform },
+  identity?: UnitOptions['identity'],
+): UnitOptions {
+  const configHome = location.configHome ?? (process.env['XDG_CONFIG_HOME'] || undefined);
+  return {
+    platform: location.platform ?? process.platform,
+    home,
+    exec,
+    systemdNotify: hasSystemdNotify(),
+    // Explicit even in fixtures: unit files belong to the account's config
+    // directory, which is distinct from the selected Muffin data Home.
+    homeDir: location.homeDir ?? homedir(),
+    interpreterDir: resolveInterpreterDir(process.execPath, REAL_INTERPRETER_PROBES),
+    ...(process.env['MUFFIN_TOOL_BIN'] ? { toolBinDir: process.env['MUFFIN_TOOL_BIN'] } : {}),
+    ...(identity ? { identity } : {}),
+    ...(configHome !== undefined ? { configHome } : {}),
+  };
+}
+
 /** Esce 3 quando la unit è al suo posto e il servizio no: né rifiuto (2) né avvertenza (1). */
 export const EXIT_NOT_ACTIVATED = 3;
 
@@ -663,48 +696,11 @@ export async function cmdGatewayInstall(
   const write = values.write === true || values.start === true;
 
   const launcher = currentLauncher();
-  const plan = planUnit({
-    // Sovrascrivibile per la stessa ragione per cui esiste `gate-linux.sh`: lo
-    // sviluppo si fa su macOS e la produzione è Linux, quindi la sequenza
-    // systemd — la sola con più di un passo, e perciò la sola dove l'ordine e
-    // il fermarsi al primo errore si possano osservare — non sarebbe provabile
-    // dalla macchina che la scrive.
-    platform: deps.platform ?? process.platform,
-    home,
-    exec: launcher.argv,
-    systemdNotify: hasSystemdNotify(),
-    // Both passed explicitly rather than defaulted inside the planner. XDG is
-    // where systemd genuinely looks for user units when it is set, and having
-    // the destination be an argument is what lets a test target a temp home
-    // instead of writing a real service into the owner's `~/Library` — which it
-    // did, once, before this line existed.
-    //
-    // E di nuovo il 27/08, perché la difesa era a metà: il *planner* prendeva
-    // la destinazione come argomento, questa funzione la leggeva da
-    // `homedir()`. Bastava provare il percorso in-process (l'unico modo di
-    // vedere la sequenza systemd da un Mac) e un `muffin-gateway.service`
-    // compariva nella `~/.config` vera, con `WorkingDirectory` su una home
-    // temporanea. Ora la destinazione è un argomento anche qui.
-    homeDir: deps.homeDir ?? homedir(),
-    // Where this install's Node lives. Without it launchd/systemd hand the
-    // launcher a PATH that has no `node` in it at all — and with the *wrong*
-    // one it hands it a path that expires (see `resolveInterpreterDir`).
-    interpreterDir: resolveInterpreterDir(process.execPath, REAL_INTERPRETER_PROBES),
-    // The Muffin-owned tool bin dir, written by `install.sh` beside the
-    // launcher PATH: the unit must select the verified bubblewrap, not the
-    // distro copy the system PATH would find first.
-    ...(process.env['MUFFIN_TOOL_BIN'] ? { toolBinDir: process.env['MUFFIN_TOOL_BIN'] } : {}),
-    // Solo se serve: senza `--start` la lista stampata resta quella con
-    // `$(id -u)`, che è giusta per una shell e non richiede di sapere chi sia.
-    ...(values.start === true
-      ? { identity: deps.identity ?? { user: userInfo().username, uid: userInfo().uid } }
-      : {}),
-    ...(deps.configHome !== undefined
-      ? { configHome: deps.configHome }
-      : process.env['XDG_CONFIG_HOME']
-        ? { configHome: process.env['XDG_CONFIG_HOME'] }
-        : {}),
-  });
+  // Only the real activation sequence needs an explicit user identity.
+  const identity = values.start
+    ? (deps.identity ?? { user: userInfo().username, uid: userInfo().uid })
+    : undefined;
+  const plan = planUnit(gatewayUnitOptions(home, launcher.argv, deps, identity));
 
   if (write) {
     if (existsSync(plan.path) && !values.force) {
