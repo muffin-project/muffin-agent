@@ -31,33 +31,6 @@ import { REASONING_DIALECTS, THINKING_VALUES } from './thinking.js';
  */
 export const CONFIG_SCHEMA_VERSION = 3;
 
-/**
- * Le versioni del system prompt che questa build sa assemblare.
- *
- * Both versions read the same sealed identity. `v1` pairs it with
- * `WORK_RULES`; `v2` pairs it with `WORK_RULES_V2`. The character files are
- * not versioned. v1 stays the default, so flipping back is a flag.
- *
- * Prima è il default (`promptVersion` sotto), e l'ordine qui è quello che
- * `muffin prompt version` stampa.
- */
-export const PROMPT_VERSIONS = ['v1', 'v2'] as const;
-
-export type PromptVersion = (typeof PROMPT_VERSIONS)[number];
-
-/**
- * La versione che una config seleziona — l'unico posto che risponde a questa
- * domanda.
- *
- * `buildRuntime` la chiama per assemblare e `muffin prompt version` la chiama
- * per stampare, quindi il comando non può dire una versione diversa da quella
- * che il turno riceve davvero. Campo assente → `v1`: un'installazione che non
- * ha mai sentito parlare di questa manopola tiene il prompt che ha.
- */
-export function promptVersion(config: Pick<Config, 'prompt'>): PromptVersion {
-  return config.prompt?.version ?? 'v1';
-}
-
 export type ProviderKind = 'anthropic' | 'openai-compat' | 'openai-chatgpt';
 
 /**
@@ -535,21 +508,8 @@ export const ConfigSchema = z.object({
     .optional(),
   rot: z.object({ mode: z.enum(['hardened', 'single-user']) }),
   traces: z.object({ retentionDays: z.number().int().positive() }),
-  /**
-   * Quale versione del system prompt questa installazione assembla.
-   *
-   * Opzionale e senza default nello schema, per la stessa ragione di `audio`:
-   * una config che non nomina il prompt deve restare byte per byte quella di
-   * prima, e un campo assente vuol dire **v1** — i file che `muffin init` ha
-   * copiato in casa e che l'owner modifica da allora. Nessuna installazione
-   * adotta v2 perché è arrivato un aggiornamento; il passaggio è una sua
-   * decisione, e si annulla rimettendo `v1`.
-   *
-   * La stessa manopola la gira `muffin prompt version v2`, che scrive
-   * esattamente questo campo: una funzione sola dietro le due porte, invece di
-   * due strade libere di dire cose diverse.
-   */
-  prompt: z.object({ version: z.enum(PROMPT_VERSIONS) }).optional(),
+  /** Legacy setting kept for existing and rolled-back homes. D1 fixes the runtime text at V2. */
+  prompt: z.object({ version: z.enum(['v1', 'v2']) }).optional(),
   /**
    * Le note vocali, quando vanno trascritte in casa.
    *

@@ -6,10 +6,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { buildSystemPromptBlocks, renderSystemPrompts } from '../../agent/context/assemble.js';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
 import { buildRuntime } from '../../agent/runtime.js';
-import { loadConfig, type PromptVersion, promptVersion } from '../../core/config/config.js';
 import { startFakeProvider } from '../acceptance/provider.js';
 import { PROBES } from './probes.js';
-import { EXIT_MISSING_ENV, MissingApiKey, type RunConfig, runEval } from './run.js';
+import { EXIT_MISSING_ENV, MissingApiKey, parseCli, type RunConfig, runEval } from './run.js';
 
 /**
  * Le tre proprietà che rendono questo eval un metro e non un'opinione:
@@ -62,6 +61,7 @@ describe("il prompt che l'eval manda è l'assemblaggio di produzione", () => {
     SCRATCH.push(home);
 
     const inviato = sentSystemPrompts[0]!;
+    expect(inviato).toContain('## Quando il risultato è incerto');
     expect(inviato.length).toBeGreaterThan(1000); // un prompt vuoto passerebbe ogni confronto
 
     const runtime = buildRuntime(home);
@@ -89,57 +89,14 @@ describe("il prompt che l'eval manda è l'assemblaggio di produzione", () => {
     }
   }, 60_000);
 
-  /**
-   * Il metro che mancava: la stessa corsa, lo stesso modello, due versioni.
-   *
-   * Falsificazione diretta del plumbing — se `runInit` non scrivesse
-   * `config.prompt.version`, o se `runEval` non gliela passasse, i due prompt
-   * inviati sarebbero identici e questo test cadrebbe. E in entrambi i casi il
-   * prompt inviato deve restare l'assemblaggio reale di quella home: la
-   * seconda metà dell'uguaglianza vieta di "selezionare v2" cambiando solo
-   * un'etichetta.
-   */
-  it("selezionare v2 cambia i byte inviati: è l'assemblaggio v2, non v1", async () => {
-    async function runOne(richiesta: PromptVersion): Promise<string> {
-      const { homes, sentSystemPrompts } = await runEval({
-        models: [
-          {
-            label: 'dry-model',
-            provider: 'anthropic',
-            model: 'dry-model',
-            apiKeyEnv: 'UNUSED_UNDER_DRY_RUN',
-            promptVersion: richiesta,
-          },
-        ],
-        judge: null,
-        dryRun: true,
-        probeIds: ['casual-hey'],
-        outDir: scratch('muffin-character-prompt-out-'),
-      });
-      const home = homes[0]!;
-      SCRATCH.push(home);
-      const inviato = sentSystemPrompts[0]!;
-      // La versione si rilegge dalla config della home, non dal valore chiesto:
-      // se `runInit` non la scrivesse, qui tornerebbe v1 e il confronto sotto
-      // cadrebbe alla seconda riga. È `promptVersion()` — la stessa risposta
-      // che `buildRuntime` legge — a decidere l'assemblaggio atteso.
-      expect(promptVersion(loadConfig(home))).toBe(richiesta);
-      const runtime = buildRuntime(home);
-      try {
-        const skills = runtime.promptBlocks.owner.find((b) => b.name === 'skills')?.text ?? '';
-        const atteso = renderSystemPrompts(
-          buildSystemPromptBlocks(home, runtime.safeMode != null, skills, richiesta),
-        ).owner;
-        expect(inviato).toBe(atteso);
-      } finally {
-        runtime.close();
-      }
-      return inviato;
-    }
-    const v1 = await runOne('v1');
-    const v2 = await runOne('v2');
-    expect(v2).not.toBe(v1);
-  }, 60_000);
+  it('preserves the explicit v2 label and rejects the retired v1 selector', () => {
+    const out = scratch('muffin-character-prompt-out-');
+    const args = ['--dry-run', '--model', 'fixture'];
+    expect(parseCli([...args, '--prompt-version', 'v2'], out).models[0]?.promptVersion).toBe('v2');
+    expect(() => parseCli([...args, '--prompt-version', 'v1'], out)).toThrow(
+      'only runs the shipping v2 prompt',
+    );
+  });
 });
 
 describe("senza chiave nell'ambiente la corsa non parte", () => {
