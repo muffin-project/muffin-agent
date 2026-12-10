@@ -439,8 +439,8 @@ jobs:
             exit 2
           fi
 
-          product=3cdcdbf142fd2f2bb63eda642d809e21adf1892e
-          review_parent=4804f3918fce256a8019128aa4512006129a27ac
+          product=85e0ef875dcdac807d7de0953e923951b6dd9a00
+          review_parent=2410ccb30f0fd4ee9dd1a51be79e425ddccb22e6
           a0=7e96f29af468744f2e2d1914200f6dda800c56ea
           pr_shas="$(jq -er '
             select(.number == 1195 and .repository.id == 1328296446)
@@ -448,7 +448,7 @@ jobs:
             | select(all(.[]; type == "string" and test("^[a-f0-9]{40}$"))) | @tsv
           ' "$GITHUB_EVENT_PATH")"
           IFS=$'\t' read -r PR_HEAD_SHA PR_BASE_SHA <<< "$pr_shas"
-          [[ "$PR_BASE_SHA" == 371eb5e3523a1f919c3ab27296f9eceec57f8bf2 ]]
+          [[ "$PR_BASE_SHA" == 7e71cf0f10ac088e87fe26a31ea10be55858e9b8 ]]
           event_commit="$(git rev-parse HEAD)"
           deepen=()
           if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then deepen=(--unshallow); fi
@@ -459,7 +459,7 @@ jobs:
           [[ "$(git rev-parse HEAD^{tree})" == "$(git rev-parse "$PR_HEAD_SHA^{tree}")" ]]
           git diff --quiet "$review_parent" "$PR_HEAD_SHA" -- . ':(exclude).github/workflows/ci.yml'
           git merge-base --is-ancestor "$product" HEAD
-          [[ "$(git rev-parse "$product^{tree}")" == 6c1d5bff6a76e0b26f77a9774142b07f29483636 ]]
+          [[ "$(git rev-parse "$product^{tree}")" == ad9808876d962a4edb5252f2a18a1e2037119b95 ]]
           [[ "$(git rev-parse "$a0^{tree}")" == 481b931ae47701191750dec34a5e53d9cefccff1 ]]
 
           fixture="$(mktemp -d "$RUNNER_TEMP/muffin-1195-ci.XXXXXXXX")"
