@@ -18,6 +18,11 @@ import Database from 'better-sqlite3';
 import { SERVICE_NAME } from '../../../core/gateway/unit.js';
 import { isUpdateRequestId } from '../../../core/maintenance/update-requests.js';
 import type { OwnedUpdateFixturePort } from './update-fixture-transport.js';
+import {
+  configureFixtureWorker,
+  holdFixtureWorkerLaunch,
+  queuedFixtureRequest,
+} from './update-worker-scope.js';
 
 const run = promisify(execFile);
 const gateway = `${SERVICE_NAME}.service`;
@@ -48,23 +53,31 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
 
   const unitDir = join(manager.runtime, 'systemd/user');
   const gatewayFile = join(unitDir, gateway);
-  const dropIn = join(unitDir, `${workerPrefix}.service.d`);
   const arm = join(root, 'restart-armed');
   const entered = join(root, 'restart-entered');
   const released = join(root, 'restart-released');
   const env = { LC_ALL: 'C', PATH: '/usr/bin:/bin', XDG_RUNTIME_DIR: manager.runtime };
   const files = new Map<string, { dev: number; ino: number }>();
-  let createdDropIn = false;
+  let workerSettings: string | undefined;
+  let workerDropIn: string | undefined;
+  let scopedRequest: string | undefined;
   let createdUnitDir = false;
 
   const checkLease = (actual: Lease) => assert.deepEqual(actual, lease);
   const ctl = (...args: string[]) =>
     run('/usr/bin/systemctl', ['--user', '--no-pager', ...args], { env, timeout: 30_000 });
 
+  const journal = join(root, 'muffin-home/maintenance/update-requests.sqlite');
+  function openJournal(readonly: boolean) {
+    assert.equal(realpathSync(journal), journal);
+    const file = lstatSync(journal);
+    assert.ok(file.isFile() && file.uid === manager.uid, 'Foreign fixture journal');
+    return new Database(journal, { readonly, fileMustExist: true });
+  }
+
   function receipt() {
-    const path = join(root, 'muffin-home/maintenance/update-requests.sqlite');
-    if (!existsSync(path)) return null;
-    const db = new Database(path, { readonly: true, fileMustExist: true });
+    if (!existsSync(journal)) return null;
+    const db = openJournal(true);
     try {
       const rows = db.prepare('SELECT id, state, restart_requested FROM update_requests').all() as {
         id: string;
@@ -86,6 +99,7 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
       'MainPID',
       'InvocationID',
       'ControlGroup',
+      'DropInPaths',
       'WorkingDirectory',
     ];
     let raw: string;
@@ -126,7 +140,7 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
   async function observe(actual: Lease, unit: string) {
     checkLease(actual);
     const requested = instanceFromUnit(unit);
-    assert.ok(unit === gateway || (requested !== null && receipt()?.id === requested));
+    assert.ok(unit === gateway || (requested !== null && scopedRequest === requested));
     const value = await show(unit);
     if (value.get('LoadState') === 'not-found' && value.get('ActiveState') === 'inactive')
       return null;
@@ -134,7 +148,14 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
     const fragment =
       unit === gateway ? gatewayFile : join(manager.runtime, 'systemd/transient', unit);
     assert.equal(value.get('FragmentPath'), fragment);
-    if (unit === gateway) assertOwned(gatewayFile);
+    if (unit === gateway) {
+      assertOwned(gatewayFile);
+    } else {
+      assert.ok(workerDropIn);
+      const exactDropIn = join(workerDropIn, '1195-fixture.conf');
+      assertOwned(exactDropIn);
+      assert.ok(value.get('DropInPaths')?.split(/\s+/).includes(exactDropIn));
+    }
     assert.equal(value.get('WorkingDirectory'), join(root, 'muffin-home'));
     const pid = Number(value.get('MainPID'));
     if (pid === 0 && ['inactive', 'failed', 'activating'].includes(value.get('ActiveState') ?? ''))
@@ -178,8 +199,10 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
         ).stdout.trim(),
         '',
       );
-      assert.ok(!existsSync(gatewayFile) && !existsSync(dropIn));
-      // Worker services inherit only the confined test environment.
+      assert.ok(
+        !existsSync(gatewayFile) && !existsSync(join(unitDir, `${workerPrefix}.service.d`)),
+      );
+      // Stage environment for the gateway and, after admission, its exact worker.
       const settings =
         [
           'HOME',
@@ -209,12 +232,7 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
         createdUnitDir = true;
       }
       assert.equal(realpathSync(unitDir), unitDir);
-      mkdirSync(dropIn);
-      createdDropIn = true;
-      writeOwned(
-        join(dropIn, '1195-fixture.conf'),
-        `[Service]\n${settings}WorkingDirectory=${input.home}\nRuntimeMaxSec=600\n`,
-      );
+      workerSettings = `[Service]\n${settings}WorkingDirectory=${input.home}\nRuntimeMaxSec=600\n`;
       writeOwned(
         gatewayFile,
         `[Service]\nType=exec\nWorkingDirectory=${input.home}\n` +
@@ -225,13 +243,44 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
       await ctl('start', '--', gateway);
     },
     observe,
-    async hold(actual, first) {
+    async hold(actual, first, origin) {
       checkLease(actual);
       assert.deepEqual(first, await observe(actual, gateway));
+      const db = openJournal(false);
+      try {
+        holdFixtureWorkerLaunch(db);
+      } finally {
+        db.close();
+      }
       writeOwned(arm, first.invocation_id);
       return {
-        entered: (limit) =>
-          waitFor(limit, async () => {
+        entered: async (limit) => {
+          const deadline = performance.now() + limit;
+          const journal = openJournal(false);
+          try {
+            await waitFor(Math.min(limit, 30_000), () =>
+              Promise.resolve(queuedFixtureRequest(journal, origin)),
+            );
+            scopedRequest = await configureFixtureWorker(
+              journal,
+              origin,
+              unitDir,
+              async (unit, directory) => {
+                assert.deepEqual(first, await observe(actual, gateway));
+                const slot = await show(unit);
+                assert.equal(slot.get('LoadState'), 'not-found');
+                assert.equal(slot.get('ActiveState'), 'inactive');
+                assert.ok(workerSettings);
+                mkdirSync(directory);
+                workerDropIn = directory;
+                writeOwned(join(directory, '1195-fixture.conf'), workerSettings);
+                await ctl('daemon-reload');
+              },
+            );
+          } finally {
+            journal.close();
+          }
+          return waitFor(Math.max(0, deadline - performance.now()), async () => {
             if (!existsSync(entered)) return null;
             const invocation_id = readFileSync(entered, 'utf8');
             assert.match(invocation_id, invocationPattern);
@@ -240,6 +289,7 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
             assert.equal(state.get('InvocationID'), invocation_id);
             const row = receipt();
             if (!row || row.state !== 'pending_restart' || row.restart_requested !== 1) return null;
+            assert.equal(row.id, scopedRequest);
             return {
               uid: manager.uid,
               leaseId: id,
@@ -248,7 +298,8 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
               requestId: row.id,
               invocation_id,
             };
-          }),
+          });
+        },
         async release() {
           writeOwned(released, 'release');
         },
@@ -314,16 +365,15 @@ export function ownedRunnerPort(lease: Lease): OwnedUpdateFixturePort {
           await ctl('stop', '--', gateway);
         }
       }
-      const id = receipt()?.id;
-      if (id && isUpdateRequestId(id)) {
-        const unit = `${workerPrefix}${id}.service`;
+      if (scopedRequest !== undefined) {
+        const unit = `${workerPrefix}${scopedRequest}.service`;
         if (await observe(actual, unit)) await ctl('stop', '--', unit);
       }
       for (const file of files.keys()) {
         assertOwned(file);
         unlinkSync(file);
       }
-      if (createdDropIn) rmdirSync(dropIn);
+      if (workerDropIn !== undefined) rmdirSync(workerDropIn);
       if (createdUnitDir) rmdirSync(unitDir);
       if (files.has(gatewayFile)) {
         await ctl('daemon-reload');

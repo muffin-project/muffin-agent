@@ -4,6 +4,7 @@ import { SERVICE_NAME } from '../../../core/gateway/unit.js';
 import { isUpdateRequestId } from '../../../core/maintenance/update-requests.js';
 import type { FixtureProcess, FixtureWorker } from '../../acceptance/native-update-adapter.js';
 import type { AttestedUpdateManager, UpdateAppSupervisor } from './update-app.js';
+import type { FixtureUpdateOrigin } from './update-worker-scope.js';
 
 type Lease = Readonly<{ id: string; root: string; manager: AttestedUpdateManager }>;
 type Observation = FixtureProcess &
@@ -26,6 +27,7 @@ export type OwnedUpdateFixturePort = {
   hold(
     lease: Lease,
     gateway: Observation,
+    origin: FixtureUpdateOrigin,
   ): Promise<{
     entered(timeoutMs: number): Promise<HeldStart>;
     release(): Promise<void>;
@@ -107,12 +109,12 @@ export function mapOwnedUpdateFixture(
       const snapshot = await observe(workerUnit(id), 'transient');
       return snapshot === null ? null : { ...snapshot, requestId: id };
     },
-    async holdNextGatewayStart() {
+    async holdNextGatewayStart(origin) {
       assert.ok(!barrierClaimed, 'Fixture restart barrier is already armed');
       barrierClaimed = true;
       const first = await observe(gatewayUnit, 'user');
       assert.ok(first, 'No owned gateway to hold');
-      const barrier = await port.hold(owned, first);
+      const barrier = await port.hold(owned, first, origin);
       let released = false;
       return {
         async entered(timeoutMs) {

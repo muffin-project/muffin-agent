@@ -5,6 +5,7 @@ import { mapOwnedUpdateFixture } from './update-fixture-transport.js';
 const manager = { uid: 1001, pid: 123, runtime: '/run/user/1001' };
 const lease = { id: 'a'.repeat(32), root: '/tmp/muffin-1195-case', manager };
 const gatewayUnit = 'muffin-gateway.service';
+const origin = { ownerId: '999', eventId: '42:999:10' };
 const requestId = '11111111-2222-3333-4444-555555555555';
 const otherRequest = '33333333-4444-5555-6666-777777777777';
 const workerUnit = `muffin-update-${requestId}.service`;
@@ -82,7 +83,7 @@ describe('request-scoped A0 update fixture transport', () => {
     const transport = mapOwnedUpdateFixture(manager, lease, fake);
     await transport.startGateway(start);
     expect(await transport.gateway()).toEqual(gateway);
-    const barrier = await transport.holdNextGatewayStart();
+    const barrier = await transport.holdNextGatewayStart(origin);
     expect(await barrier.entered(10)).toEqual({
       gatewayUnit,
       requestId,
@@ -99,7 +100,7 @@ describe('request-scoped A0 update fixture transport', () => {
     expect(await transport.interruptWorkerIfCurrent(expected)).toBe(false);
     await transport.stop();
     expect(fake.start).toHaveBeenCalledExactlyOnceWith(lease, start);
-    expect(fake.hold).toHaveBeenCalledExactlyOnceWith(lease, gateway);
+    expect(fake.hold).toHaveBeenCalledExactlyOnceWith(lease, gateway, origin);
     expect(fake.stop).toHaveBeenCalledExactlyOnceWith(lease);
     expect(fake.observe.mock.calls.map(([, unit]) => unit)).toEqual([
       gatewayUnit,
@@ -121,7 +122,7 @@ describe('request-scoped A0 update fixture transport', () => {
     fake.observe.mockResolvedValue({ ...gateway, ...change });
     const transport = mapOwnedUpdateFixture(manager, lease, fake);
     await transport.startGateway(start);
-    await expect(transport.holdNextGatewayStart()).rejects.toThrow();
+    await expect(transport.holdNextGatewayStart(origin)).rejects.toThrow();
     expect(fake.observe).toHaveBeenCalledExactlyOnceWith(lease, gatewayUnit);
     expect(fake.hold).not.toHaveBeenCalled();
     expect(fake.interruptIfCurrent).not.toHaveBeenCalled();
@@ -139,7 +140,7 @@ describe('request-scoped A0 update fixture transport', () => {
     fake.entered.mockResolvedValue({ ...witness, ...change });
     const transport = mapOwnedUpdateFixture(manager, lease, fake);
     await transport.startGateway(start);
-    const barrier = await transport.holdNextGatewayStart();
+    const barrier = await transport.holdNextGatewayStart(origin);
     await expect(barrier.entered(10)).rejects.toThrow();
     expect(await transport.interruptWorkerIfCurrent({ ...worker, requestId })).toBe(false);
     expect(fake.interruptIfCurrent).not.toHaveBeenCalled();
@@ -151,7 +152,7 @@ describe('request-scoped A0 update fixture transport', () => {
     const fake = record();
     const transport = mapOwnedUpdateFixture(manager, lease, fake);
     await transport.startGateway(start);
-    const barrier = await transport.holdNextGatewayStart();
+    const barrier = await transport.holdNextGatewayStart(origin);
     await barrier.entered(10);
     await expect(transport.worker('../../unowned.service')).rejects.toThrow(
       /Invalid fixture request/,

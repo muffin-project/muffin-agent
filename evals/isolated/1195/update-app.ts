@@ -19,6 +19,7 @@ import {
 } from '../../acceptance/native-update-adapter.js';
 import { startFakeProvider } from '../../acceptance/provider.js';
 import { privateMessage, startFakeTelegram } from '../../acceptance/telegram.js';
+import type { FixtureUpdateOrigin } from './update-worker-scope.js';
 
 type ServiceSnapshot = FixtureProcess & { cgroup: string };
 type WorkerSnapshot = FixtureWorker & { cgroup: string };
@@ -32,7 +33,7 @@ export type UpdateAppSupervisor = {
   startGateway(input: { launcher: string; home: string; env: NodeJS.ProcessEnv }): Promise<void>;
   gateway(): Promise<ServiceSnapshot | null>;
   worker(id: string): Promise<WorkerSnapshot | null>;
-  holdNextGatewayStart(): Promise<{
+  holdNextGatewayStart(origin: FixtureUpdateOrigin): Promise<{
     entered(timeoutMs: number): Promise<HeldStartWitness>;
     release(): Promise<void>;
   }>;
@@ -286,7 +287,13 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
     const firstGateway = await supervisor.gateway();
     assert.ok(firstGateway);
     assert.equal(firstGateway.pid, boot.pid);
-    const gate = await supervisor.holdNextGatewayStart();
+    const message = command.message as { message_id?: unknown } | undefined;
+    assert.ok(typeof message?.message_id === 'number');
+    // The loopback Telegram fixture advertises bot ID 42 through getMe.
+    const gate = await supervisor.holdNextGatewayStart({
+      ownerId: String(owner.id),
+      eventId: `42:${owner.id}:${message.message_id}`,
+    });
     let releasePromise: Promise<void> | undefined;
     const release = () => (releasePromise ??= Promise.resolve().then(() => gate.release()));
     const successReplies = () => telegram.messages().filter(({ text }) => text === successText);
