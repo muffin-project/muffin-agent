@@ -14,17 +14,18 @@ node --import tsx evals/acceptance/native-systemd-fixture.ts local-two
 ## Percorso Actions
 
 Il job ordinario `accettazione-shard` usa runner GitHub-hosted Ubuntu 26.04.
-Dopo la review del preflight di [#1251](https://github.com/muffin-project/muffin-agent/pull/1251),
-eseguire la fixture in un solo shard, dopo `npm ci` e `npm run build`, su un
-runner fresco della PR. Usare il tree esatto del candidato per ogni scenario.
+Il preflight di #1251 è su `dev` dal commit `2dcc4f03`. Dopo la review del
+tree di prova, eseguire la fixture in un solo shard, dopo `npm ci` e
+`npm run build`, su un runner fresco della PR. Usare il tree esatto del
+candidato per ogni scenario. [#1251](https://github.com/muffin-project/muffin-agent/pull/1251)
 Le modalità native eseguono il preflight a ogni invocazione. Richiedono il
 manager già attivo e attestato per lo stesso UID. Un prerequisito assente
 termina con `BLOCKED` e codice 2 prima delle operazioni della fixture. Il job
 deve propagare quel codice.
 
-Nel run 48609860850 di #1251, il job `accettazione-shard (1/3)` ha emesso
-`ATTESTED` per il manager di quel runner. La ricevuta copre il preflight.
-[Log del job 149387934338](https://github.com/muffin-project/muffin-agent/actions/runs/48609860850/job/149387934338)
+Nel run del merge group 48629369783, il job `accettazione-shard (1/3)` ha
+emesso `ATTESTED` per il manager di quel runner. La ricevuta copre il
+preflight. [Log del job 149449099930](https://github.com/muffin-project/muffin-agent/actions/runs/48629369783/job/149449099930)
 
 Le modalità `native-two` e `native-home-binding` richiedono ancora due prove
 distinte con un manager attestato sul runner di ciascuna esecuzione.
