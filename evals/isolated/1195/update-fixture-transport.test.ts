@@ -8,7 +8,7 @@ const gatewayUnit = 'muffin-gateway.service';
 const requestId = '11111111-2222-3333-4444-555555555555';
 const otherRequest = '33333333-4444-5555-6666-777777777777';
 const workerUnit = `muffin-update-${requestId}.service`;
-const cgroup = '/user.slice/user-1001.slice/user@1001.service/app.slice';
+const cgroup = `/user.slice/user-${manager.uid}.slice/user@${manager.uid}.service/app.slice`;
 const gateway = {
   uid: manager.uid,
   leaseId: lease.id,
@@ -113,7 +113,7 @@ describe('request-scoped A0 update fixture transport', () => {
     { uid: 1002 },
     { leaseId: 'e'.repeat(32) },
     { unit: 'other.service' },
-    { fragment: '/home/fixture/.config/systemd/user/muffin-gateway.service' },
+    { fragment: '/tmp/unowned-fixture/.config/systemd/user/muffin-gateway.service' },
     { pid: 1 },
     { invocation_id: 'unknown' },
   ])('rejects unowned process evidence %j before arming a barrier', async (change) => {
