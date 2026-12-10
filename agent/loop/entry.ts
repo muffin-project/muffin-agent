@@ -784,6 +784,8 @@ export async function continueTurn(
     replyChannel?: string;
     /** The local owner entered a Work ID explicitly with the terminal command. */
     projectCaller?: 'terminal';
+    /** Owner text submitted by the terminal for a project Work opened there. */
+    projectNote?: string;
     /** Current surface of an explicit grant, used only to project the opening request. */
     viewer?: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'replyTo'>;
     /** Runtime-owned renewal within the existing grant, never owner words. */
@@ -796,6 +798,22 @@ export async function continueTurn(
   const existing = deps.turns.get(turnId);
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
+  }
+  if (
+    opts.projectNote !== undefined &&
+    (opts.projectCaller !== 'terminal' ||
+      existing.projectSelection === undefined ||
+      existing.tenant !== 'host' ||
+      existing.surface !== 'cli' ||
+      existing.principal.kind !== 'owner' ||
+      existing.principal.connector !== 'cli' ||
+      existing.principal.externalId !== 'local')
+  ) {
+    return {
+      turnId,
+      why: 'project_unavailable',
+      detail: 'Per aggiungere una nota, riprendi un lavoro di progetto aperto dal terminale.',
+    };
   }
   if (existing.projectSelection !== undefined) {
     // A shared conversation can point at a Work, but it cannot redirect that
@@ -863,8 +881,12 @@ export async function continueTurn(
     }
   }
   const session = opts.session ?? deps.sessions.open(existing.sessionId);
+  const grantMessage =
+    opts.projectNote === undefined
+      ? opts.message
+      : inputMessage([{ type: 'text', text: opts.projectNote }]);
   const message =
-    existing.projectSelection === undefined ? opts.message : safeProjectMessage(opts.message);
+    existing.projectSelection === undefined ? grantMessage : safeProjectMessage(grantMessage);
   const messages = providerMessages(existing);
   const viewerScope =
     existing.projectSelection === undefined &&
@@ -879,30 +901,36 @@ export async function continueTurn(
     openingPrivateHistoryAdmission(messages) === viewerScope
       ? { text: existing.inputText, scope: viewerScope }
       : null;
-  const granted = deps.turns.grantContinuation(
-    turnId,
-    {
-      messages: [
-        ...evidenceForContinuation(messages),
-        // The grant targets this durable Turn, not whichever session plan is
-        // most salient. This reference is derived control, never owner input;
-        // Opening request and subsequent corrections remain in the retained evidence.
-        continuationTargetMessage(existing.id, request),
-        message,
-      ],
-      taint: existing.taint,
-      counters: buildFreshCounters(existing.counters),
-      newLeaseStartedAt: now().toISOString(),
-      ...(opts.automatic === true
-        ? { automatic: true }
-        : existing.projectSelection === undefined &&
-            existing.principal.kind === 'owner' &&
-            deps.profile.activity !== undefined
-          ? { activityExtension: deps.profile.activity }
-          : {}),
-    },
-    process.pid,
-  );
+  const patch = {
+    messages: [
+      ...evidenceForContinuation(messages),
+      // The grant targets this durable Turn, not whichever session plan is
+      // most salient. This reference is derived control, never owner input;
+      // Opening request and subsequent corrections remain in the retained evidence.
+      continuationTargetMessage(existing.id, request),
+      message,
+    ],
+    taint: existing.taint,
+    counters: buildFreshCounters(existing.counters),
+    newLeaseStartedAt: now().toISOString(),
+    ...(opts.automatic === true
+      ? { automatic: true as const }
+      : existing.projectSelection === undefined &&
+          existing.principal.kind === 'owner' &&
+          deps.profile.activity !== undefined
+        ? { activityExtension: deps.profile.activity }
+        : {}),
+  };
+  const awaitingDispatch = opts.projectNote !== undefined;
+  // Preparing a request may await provider setup. Keep the note and the
+  // next lease in memory until the existing guarded transport admits both.
+  const granted = awaitingDispatch
+    ? {
+        ...existing,
+        providerLease: { ...existing.providerLease, checkpoint: patch.messages },
+        counters: patch.counters,
+      }
+    : deps.turns.grantContinuation(turnId, patch);
   if (granted === null) {
     return {
       turnId,
@@ -919,7 +947,7 @@ export async function continueTurn(
       [ATTR.requestModel]: granted.providerLease.model,
       [ATTR.turnId]: granted.id,
       [ATTR.turnResume]: granted.counters.resumes,
-      'muffin.turn.lease': granted.leaseIndex,
+      ...(awaitingDispatch ? {} : { 'muffin.turn.lease': granted.leaseIndex }),
       'muffin.turn.continued': true,
     },
     remoteParent(granted.id),
@@ -939,17 +967,44 @@ export async function continueTurn(
       'muffin.turn.session_append_error': error instanceof Error ? error.message : String(error),
     });
   }
-  return drive(deps, granted, span, {
+  const result = await drive(deps, granted, span, {
     resumed: true,
     continued: true,
     wokenFromWait: false,
     session,
+    ...(awaitingDispatch
+      ? {
+          admitContinuation: (checkpoint, authorize) => {
+            const admitted = deps.turns.grantContinuation(turnId, {
+              ...checkpoint,
+              newLeaseStartedAt: now().toISOString(),
+              dispatchAdmission: { expected: existing, authorize },
+            });
+            if (admitted === null) return false;
+            // The engine holds this record by reference for its fenced writes.
+            Object.assign(granted, admitted);
+            return true;
+          },
+        }
+      : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.replyChannel !== undefined ? { replyChannel: opts.replyChannel } : {}),
     ...(opts.onDelta ? { onDelta: opts.onDelta } : {}),
     ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
     ...(opts.steer ? { steer: opts.steer } : {}),
   });
+  if (awaitingDispatch && granted.claimToken === null) {
+    if (result.reason === 'project_unavailable')
+      return {
+        turnId,
+        why: 'project_unavailable',
+        detail:
+          'Il progetto scelto non è più disponibile. La nota non è stata salvata e il lavoro resta riprendibile.',
+      };
+    if (result.reason === 'continuation_claimed')
+      return { turnId, why: 'claimed', detail: result.text };
+  }
+  return result;
 }
 
 /**

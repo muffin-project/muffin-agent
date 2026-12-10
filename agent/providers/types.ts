@@ -376,6 +376,8 @@ export type ChatCall = {
   signal?: AbortSignal;
   /** Revalidate a Work's authority immediately before dispatch to any provider route. */
   beforeDispatch?: () => void;
+  /** Admit a pending continuation at the guarded inference transport boundary. */
+  admitDispatch?: () => void;
   /** Refresh a caller's monotonic deadline before the light lane starts or retries a request. */
   deadlineExpired?: () => boolean;
 };
