@@ -227,6 +227,8 @@ const MAX_TOOL_RETRIES_MOSTRATI = 3;
 export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): string | null {
   if (verbosity === 'debug') {
     switch (event.type) {
+      case 'chatgpt_catalog':
+        return null;
       case 'round':
         return `· giro ${event.n}`;
       case 'model':
@@ -256,6 +258,7 @@ export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): stri
     // lo dice la riga di stato mentre è vero, e uno scrollback pieno di `giro
     // 3` è la strumentazione del loop, non il racconto di cosa è successo.
     case 'round':
+    case 'chatgpt_catalog':
     case 'model':
       return null;
     case 'model_status':

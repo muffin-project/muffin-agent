@@ -654,6 +654,17 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     };
     const call: Omit<ChatCall, 'system' | 'messages'> = {
       model: deps.model,
+      ...(input.onProgress === undefined
+        ? {}
+        : {
+            onChatGPTCatalog: (checking) => {
+              try {
+                input.onProgress?.({ type: 'chatgpt_catalog', checking });
+              } catch {
+                // Rendering progress cannot change the provider outcome.
+              }
+            },
+          }),
       // Quale conversazione è questa, per chi smista fra più provider a
       // monte: la sessione, che è già l'identità che dura quanto dura il
       // filo del discorso. Vedi `ChatCall.conversation` per cosa ci si
