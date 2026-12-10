@@ -9,6 +9,7 @@ import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
 import { makeSendFileTool, sendFileCapability } from '../agent/tools/deliver.js';
 import type { FsScope } from '../agent/tools/fs.js';
+import { makeOpenViewTool } from '../agent/tools/open-view.js';
 import type { AttachStream, LaneDeliver } from '../agent/turn-lane.js';
 import { DiscordApi } from '../connectors/discord/api.js';
 import {
@@ -48,6 +49,9 @@ import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
+import { githubReadStatus } from '../core/github/read.js';
+import { gmailMetadataStatus } from '../core/gmail/metadata.js';
+import { replyCapability } from '../core/policy/doors.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
   discordOwner,
@@ -1371,6 +1375,14 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
+    ...(gatewayAtBoot === null && onWork !== undefined
+      ? {
+          connectionStatus: {
+            github: () => githubReadStatus(home).detail,
+            gmail: () => gmailMetadataStatus(home).detail,
+          },
+        }
+      : {}),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
@@ -1457,6 +1469,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       log(`telegram: caduta — ${causa}`);
     });
   };
+
+  if (gatewayAtBoot === null && onWork !== undefined) {
+    runtime.register(makeOpenViewTool(connector.openConnectionView), replyCapability);
+  }
 
   return {
     // La porta del connettore stesso, non una seconda costruita qui: è quella

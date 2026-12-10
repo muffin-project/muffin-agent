@@ -35,6 +35,7 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
+import { OPEN_VIEW_TOOL_NAME } from '../tools/open-view.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
 import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
@@ -471,6 +472,7 @@ async function runClaimedTurn(
       taint: snapshot.currentTaint(),
     });
   const eligibleTools = principalVisibleTools.filter((tool) => {
+    if (tool.spec.name === OPEN_VIEW_TOOL_NAME && !canWorkMessage) return false;
     const decision = catalogueDecision(tool.capability);
     return (
       decision.effect !== 'deny' ||
