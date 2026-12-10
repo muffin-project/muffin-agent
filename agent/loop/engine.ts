@@ -930,13 +930,22 @@ async function runClaimedTurn(
     // clean once a later turn in the same conversation reinjects it
     // (`agent/context/history-taint.ts`, ADR-0044 §"la history non lava la
     // provenienza").
+    const voiceEvidence = persistedInput?.privateVoiceEvidence;
+    const privateExcerpt =
+      typeof sourceHistoryScope === 'string' && voiceEvidence?.scope === sourceHistoryScope
+        ? voiceEvidence
+        : undefined;
     deps.sessions.appendTurnIngress(input.session, {
       role: 'user',
-      content: input.text,
+      content:
+        privateExcerpt === undefined ? input.text : `${input.text}\n\n${privateExcerpt.text}`,
       surface: input.surface,
       createdAt: now().toISOString(),
       traceId: turn.traceId,
-      tier: record.taint,
+      tier:
+        privateExcerpt !== undefined && privateExcerpt.tier > record.taint
+          ? privateExcerpt.tier
+          : record.taint,
       ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
     });
     // Marked before the first model call, so a crash inside recall replays the

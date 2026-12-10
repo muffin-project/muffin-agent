@@ -27,7 +27,13 @@ import type {
 } from '../capability-exposure.js';
 import type { IstanzaFacts, SystemPrompts } from '../context/assemble.js';
 import type { Profile, ProfileOrigin } from '../profiles/profile.js';
-import type { AudioBlock, ImageBlock, Provider, ToolSpec } from '../providers/types.js';
+import type {
+  AudioBlock,
+  ImageBlock,
+  PrivateVoiceEvidence,
+  Provider,
+  ToolSpec,
+} from '../providers/types.js';
 
 /**
  * Types and constants for the agent loop, moved out of `agent/loop.ts` in pure
@@ -905,6 +911,7 @@ export type TurnInput = {
    * ragionando, e una referenza a un file del vault non lo garantisce.
    */
   audios?: AudioBlock[];
+  privateVoiceEvidence?: PrivateVoiceEvidence;
   signal?: AbortSignal;
   /**
    * Le correzioni dell'owner arrivate mentre il turno gira (`/steer`,
