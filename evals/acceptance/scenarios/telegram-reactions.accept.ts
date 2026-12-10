@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { seal } from '../../../core/rot/verify.js';
 import { type Install, install, until } from '../harness.js';
@@ -7,6 +8,19 @@ import { startFakeTelegram } from '../telegram.js';
 
 const OWNER = 424242;
 const STRANGER = 141414;
+
+function clearReactionOrigin(inst: Install, messageId: number): number {
+  const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+  try {
+    return db
+      .prepare(`UPDATE turns SET reply_to = json_remove(reply_to, '$.reactionOrigin')
+        WHERE status = 'running' AND json_extract(reply_to, '$.messageId') = ?
+          AND json_type(reply_to, '$.reactionOrigin') = 'object'`)
+      .run(messageId).changes;
+  } finally {
+    db.close();
+  }
+}
 
 function dm(updateId: number, chatId: number, messageId: number, text: string) {
   return {
@@ -54,12 +68,17 @@ describe('acceptance · Telegram owner DM reactions · A8', () => {
       compiled: true,
       main: [
         { tool: { name: 'react', args: {} } },
-        { tool: { name: 'react', args: { emoji: '👍', message_id: 999 } } },
         { tool: { name: 'react', args: { emoji: '🔥' } } },
         { tool: { name: 'react', args: { emoji: '👍' } } },
         { text: 'The fixture turn continued after reacting.' },
         { tool: { name: 'react', args: { emoji: '👍' } } },
         { text: 'The fixture turn continued without reaction support.' },
+        { text: 'Forwarded fixture noted.' },
+        { text: 'Edited fixture noted.' },
+        { text: 'Inline fixture noted.' },
+        { text: 'Fixture with incomplete sender metadata noted.' },
+        { tool: { name: 'react', args: { emoji: '👍' } } },
+        { text: 'The fixture turn continued after losing its origin proof.' },
       ],
     });
     const telegram = await startFakeTelegram({
@@ -104,15 +123,14 @@ describe('acceptance · Telegram owner DM reactions · A8', () => {
       await processed(inst, 4);
       const model = inst.provider.main();
       expect(model[1]?.transcript).toContain('"status":"available","emoji":["👍"]');
-      expect(model[2]?.transcript).toContain('"status":"wrong_message"');
-      expect(model[3]?.transcript).toContain('"status":"reaction_not_allowed"');
-      expect(model[4]?.transcript).toContain('"status":"sent"');
+      expect(model[2]?.transcript).toContain('"status":"reaction_not_allowed"');
+      expect(model[3]?.transcript).toContain('"status":"sent"');
 
       telegram.guasta('getChat', 404, 'Unsupported method');
       telegram.deliver(dm(5, OWNER, 124, 'Try when reaction support is missing.'));
       await processed(inst, 5);
-      expect(inst.provider.main()).toHaveLength(7);
-      expect(inst.provider.main()[6]?.transcript).toContain('"status":"reaction_unavailable"');
+      expect(inst.provider.main()).toHaveLength(6);
+      expect(inst.provider.main()[5]?.transcript).toContain('"status":"reaction_unavailable"');
       expect(
         telegram
           .sent()
@@ -129,6 +147,65 @@ describe('acceptance · Telegram owner DM reactions · A8', () => {
         { chatId: OWNER, text: 'The fixture turn continued after reacting.' },
         { chatId: OWNER, text: 'The fixture turn continued without reaction support.' },
       ]);
+
+      const forwarded = dm(6, OWNER, 125, 'A forwarded weather note.');
+      telegram.deliver({
+        ...forwarded,
+        message: {
+          ...forwarded.message,
+          forward_origin: {
+            type: 'hidden_user',
+            date: forwarded.message.date,
+            sender_user_name: 'Fixture author',
+          },
+        },
+      });
+      await processed(inst, 6);
+      expect(inst.provider.main()[6]?.tools).not.toContain('react');
+
+      const edited = dm(7, OWNER, 126, 'An edited weather note.');
+      telegram.deliver({ update_id: edited.update_id, edited_message: edited.message });
+      await processed(inst, 7);
+      expect(inst.provider.main()[7]?.tools).not.toContain('react');
+
+      const inline = dm(8, OWNER, 127, 'An inline weather note.');
+      telegram.deliver({
+        ...inline,
+        message: {
+          ...inline.message,
+          via_bot: { id: 101, is_bot: true, first_name: 'Fixture bot' },
+        },
+      });
+      await processed(inst, 8);
+      expect(inst.provider.main()[8]?.tools).not.toContain('react');
+
+      const incomplete = dm(9, OWNER, 128, 'A weather note with incomplete metadata.');
+      telegram.deliver({
+        ...incomplete,
+        message: { ...incomplete.message, from: { id: OWNER, first_name: 'Fixture user' } },
+      });
+      await processed(inst, 9);
+      expect(inst.provider.main()[9]?.tools).not.toContain('react');
+      expect(inst.provider.main()).toHaveLength(10);
+      expect(telegram.sent().filter((call) => call.method === 'getChat')).toHaveLength(4);
+
+      // In this ephemeral Home the proof disappears while Telegram answers the read.
+      let cleared = 0;
+      telegram.beforeNextResponse('getChat', () => {
+        cleared = clearReactionOrigin(inst, 129);
+      });
+      telegram.deliver(dm(10, OWNER, 129, 'An original weather note.'));
+      await processed(inst, 10);
+      expect(cleared).toBe(1);
+      expect(inst.provider.main()[10]?.tools).toContain('react');
+      expect(inst.provider.main()[11]?.transcript).toContain('"status":"reaction_unavailable"');
+      expect(telegram.sent().filter((call) => call.method === 'setMessageReaction')).toHaveLength(
+        1,
+      );
+      expect(telegram.messages().at(-1)).toEqual({
+        chatId: OWNER,
+        text: 'The fixture turn continued after losing its origin proof.',
+      });
       await gateway.stop();
     } finally {
       await inst.cleanup();

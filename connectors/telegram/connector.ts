@@ -142,7 +142,11 @@ import { startTranscript, type Transcript } from './transcript.js';
 const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
 
 import { present, presentationOf, presentationOfHtml, presentationOfPlainText } from './present.js';
-import { telegramReactionTool } from './reactions.js';
+import {
+  isOriginalDirectReactionMessage,
+  telegramReactionTool,
+  verifiedReactionTarget,
+} from './reactions.js';
 import { escapeHtml, splitHtml, toTelegramHtml } from './render.js';
 import {
   normalizeInboundRich,
@@ -352,6 +356,8 @@ type ForwardedOrigin = { kind: 'user' | 'hidden_user' | 'chat' | 'channel'; labe
 export type Incoming = {
   updateId: number;
   chatId: number;
+  /** The Bot API attributes this new, non-forwarded message to its private sender. */
+  originalDirectMessage?: true;
   /** The sender's own words, typed in this chat. `''` when this message carries none of its own — a pure forward, or an attachment with no caption. */
   text: string;
   /** Set only when `text` comes from the wire's own, non-forwarded text field. */
@@ -648,6 +654,7 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
   const base = {
     updateId: update.update_id,
     chatId: message.chat.id,
+    ...(isOriginalDirectReactionMessage(update) ? { originalDirectMessage: true as const } : {}),
     isPrivate: message.chat.type === 'private',
     // `from` is absent on channel posts and anonymous admins. Zero rather than
     // undefined so the field is always there to read, and zero is never a real
@@ -1328,28 +1335,25 @@ export class TelegramConnector {
   }
 
   reactionToolFor: NonNullable<LoopDeps['reactionToolFor']> = (turn) => {
-    const chatId = this.workChat(turn);
-    const messageId = turn.replyTo?.messageId;
+    const target = verifiedReactionTarget(turn.replyTo);
     if (
       this.stopping ||
       turn.claimToken === null ||
-      chatId === null ||
-      typeof messageId !== 'number' ||
-      !Number.isSafeInteger(messageId) ||
-      messageId <= 0 ||
-      turn.replyTo?.scheduledDeliveryVersion !== undefined
+      target === undefined ||
+      this.workChat(turn) !== target.chatId
     )
       return undefined;
 
-    // Re-read the claim and pairing on either side of the Bot API lookup.
-    return telegramReactionTool(this.deps.api, { chatId, messageId }, () => {
+    // Re-read the claim, pairing and origin on either side of the Bot API lookup.
+    return telegramReactionTool(this.deps.api, target, () => {
       const current = this.deps.loop.turns.get(turn.id);
+      const origin = verifiedReactionTarget(current?.replyTo ?? null);
       return (
         current?.status === 'running' &&
         current.claimToken === turn.claimToken &&
-        current.replyTo?.messageId === messageId &&
-        current.replyTo.scheduledDeliveryVersion === undefined &&
-        this.canSendWork(current, chatId)
+        origin?.chatId === target.chatId &&
+        origin.messageId === target.messageId &&
+        this.canSendWork(current, target.chatId)
       );
     });
   };
@@ -3039,10 +3043,12 @@ export class TelegramConnector {
       address: {
         channel: canaleDi(incoming),
         replyTo: String(incoming.messageId),
-        // The opaque durable record, unchanged: it is what `turns.replyTo`
-        // already holds on this installation, and this slice does not touch
-        // the durable schema (§4 invariant 2).
-        record: indirizzoDi(incoming),
+        record: {
+          ...indirizzoDi(incoming),
+          ...(incoming.originalDirectMessage === true && this.currentOwnerChat() === incoming.chatId
+            ? { reactionOrigin: { chatId: incoming.chatId, messageId: incoming.messageId } }
+            : {}),
+        },
       },
       addressing: {
         direct: incoming.isPrivate,

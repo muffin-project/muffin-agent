@@ -1,10 +1,82 @@
-import type { ChatFullInfo, ReactionTypeEmoji } from '@grammyjs/types';
+import type { ChatFullInfo, ReactionTypeEmoji, Update } from '@grammyjs/types';
 import type { RegisteredTool, ToolOutcome } from '../../agent/loop/types.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import { type TelegramApiLike, TelegramError } from './api.js';
 
 type Emoji = ReactionTypeEmoji['emoji'];
 type Target = { chatId: number; messageId: number };
+
+const NON_DIRECT_MESSAGE_FIELDS = new Set([
+  'business_connection_id',
+  'direct_messages_topic',
+  'edit_date',
+  'ephemeral_message_id',
+  'guest_query_id',
+  'guest_bot_caller_chat',
+  'guest_bot_caller_user',
+  'is_automatic_forward',
+  'is_from_offline',
+  'is_topic_message',
+  'message_thread_id',
+  'sender_business_bot',
+  'sender_chat',
+  'via_bot',
+]);
+
+/** Classify wire provenance before ordinary and edited updates share a parser. */
+export function isOriginalDirectReactionMessage(update: Update): boolean {
+  const { message } = update;
+  if (!message) return false;
+  const chatId = message.chat?.id;
+  const text = message.text ?? message.caption;
+  return (
+    Object.keys(update).every((field) => field === 'update_id' || field === 'message') &&
+    Number.isSafeInteger(update.update_id) &&
+    update.update_id > 0 &&
+    message.chat?.type === 'private' &&
+    typeof chatId === 'number' &&
+    Number.isSafeInteger(chatId) &&
+    chatId > 0 &&
+    message.from?.id === chatId &&
+    message.from.is_bot === false &&
+    Number.isSafeInteger(message.message_id) &&
+    message.message_id > 0 &&
+    Number.isSafeInteger(message.date) &&
+    message.date > 0 &&
+    (message.text === undefined || message.caption === undefined) &&
+    typeof text === 'string' &&
+    text.trim() !== '' &&
+    !Object.keys(message).some(
+      (field) => field.startsWith('forward_') || NON_DIRECT_MESSAGE_FIELDS.has(field),
+    )
+  );
+}
+
+/** A reaction may use the address only with an explicit, matching proof from ingress. */
+export function verifiedReactionTarget(
+  address: Record<string, unknown> | null,
+): Target | undefined {
+  const chatId = address?.chatId;
+  const messageId = address?.messageId;
+  const origin = address?.reactionOrigin;
+  if (
+    typeof chatId !== 'number' ||
+    !Number.isSafeInteger(chatId) ||
+    chatId <= 0 ||
+    typeof messageId !== 'number' ||
+    !Number.isSafeInteger(messageId) ||
+    messageId <= 0 ||
+    address?.scheduledDeliveryVersion !== undefined ||
+    origin === null ||
+    typeof origin !== 'object' ||
+    !('chatId' in origin) ||
+    origin.chatId !== chatId ||
+    !('messageId' in origin) ||
+    origin.messageId !== messageId
+  )
+    return undefined;
+  return { chatId, messageId };
+}
 
 // Bot API ReactionTypeEmoji. An omitted available_reactions allows every standard emoji.
 const STANDARD_EMOJI = [
