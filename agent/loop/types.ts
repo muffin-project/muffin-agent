@@ -17,7 +17,7 @@ import type { Delega } from '../../core/runtime/delega.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
-import type { TurnStopped, TurnStore } from '../../core/turns/store.js';
+import type { TurnRecord, TurnStopped, TurnStore } from '../../core/turns/store.js';
 import type { TodoStore } from '../../core/turns/todo.js';
 import type { WaitSpec } from '../../core/turns/wait.js';
 import type { UndoJournal } from '../../core/undo/journal.js';
@@ -584,6 +584,8 @@ export type RegisteredTool = {
 
 export type LoopDeps = {
   resolveProjectSelection?: (id: string) => ProjectSelection | undefined;
+  /** A surface may provide a reaction tool already bound to the claimed turn's message. */
+  reactionToolFor?: ((turn: TurnRecord) => RegisteredTool | undefined) | undefined;
   /** Telegram gateway's journaled progress delivery, addressed by the canonical turn. */
   sendWorkMessage?:
     | ((

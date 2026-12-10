@@ -451,8 +451,17 @@ async function runClaimedTurn(
   const canWorkMessage =
     workMessagesAvailable(deps, input) &&
     snapshot.check(replyCapability.id, { kind: 'none' }, {}).effect === 'allow';
+  const reactionTool =
+    deps.reactionToolFor !== undefined &&
+    input.promptMode === 'interactive' &&
+    snapshot.check(replyCapability.id, { kind: 'none' }, {}).effect === 'allow'
+      ? deps.reactionToolFor(record)
+      : undefined;
+  // Project and execute against the same per-turn catalogue.
+  const turnDeps =
+    reactionTool === undefined ? deps : { ...deps, tools: [...deps.tools, reactionTool] };
   const principalVisibleTools = visibleTools(
-    deps.tools,
+    turnDeps.tools,
     input.principal,
     deps.capabilities,
     deps.grants?.get(input.tenant),
@@ -519,6 +528,7 @@ async function runClaimedTurn(
     sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
+      ...(reactionTool === undefined ? [] : [reactionTool.spec.name]),
       ...initialTools,
       ...resumedToolNames,
     ],
@@ -638,7 +648,7 @@ async function runClaimedTurn(
    * guardare due copie diverse dello stesso turno.
    */
   const scope: RoundScope = {
-    deps,
+    deps: turnDeps,
     record,
     turn,
     input,
