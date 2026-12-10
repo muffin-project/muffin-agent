@@ -227,17 +227,21 @@ export function discordSurface(
 /**
  * Discord as an **ingress** port (slice 14, §2.3).
  *
- * Every inbound-only capability is declared as it is **today**, not as slice
- * 15 will leave it: `connectors/discord/connector.ts` has no slash commands
- * (its own docstring says so), no approval buttons, no streaming transport
+ * Commands declare the optional wired maintenance handler; general slash
+ * commands still belong to the separate parity work. There are no approval
+ * buttons or streaming transport
  * (`streaming: {transport: \'off\'}` above, which `makeIngressPort` checks
  * `edit: false` against) and no queue notice. Declaring any of them true here
  * would make `DIVERGENZE_AMMESSE` (slice 16) a fiction on the day it is
  * written.
  */
-export function discordPort(api: DiscordApi, ownerUserId: string | undefined): IngressPort {
+export function discordPort(
+  api: DiscordApi,
+  ownerUserId: string | undefined,
+  maintenanceCommands = false,
+): IngressPort {
   return makeIngressPort(discordSurface(api, ownerUserId), {
-    commands: false,
+    commands: maintenanceCommands,
     buttons: false,
     edit: false,
     typing: true,

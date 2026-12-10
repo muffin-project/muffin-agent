@@ -73,11 +73,13 @@ export type Identify = {
   /** Older gateways do not make these two claims. */
   ready?: boolean;
   verifiedBuild?: boolean;
+  managedUpdates?: boolean;
 };
 
 export type GatewayBootReadback = Pick<Identify, 'pid' | 'home' | 'codeSha'> & {
   ready: boolean;
   verifiedBuild: boolean;
+  managedUpdates?: true;
 };
 
 type ControlAnswer = { ok: true; verb: string; data: unknown } | { ok: false; error: string };
@@ -489,5 +491,6 @@ export async function readGatewayBoot(
     codeSha: isFullBuildSha(reply.codeSha) ? reply.codeSha : null,
     ready: reply.ready === true,
     verifiedBuild: reply.verifiedBuild === true,
+    ...(reply.managedUpdates === true ? { managedUpdates: true as const } : {}),
   };
 }

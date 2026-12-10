@@ -18,6 +18,10 @@ import {
 import { DiscordInbox } from '../connectors/discord/inbox.js';
 import { DISCORD_ID, discordSurface } from '../connectors/discord/surface.js';
 import type { IngressPort } from '../connectors/shared/ingress/types.js';
+import {
+  sendDiscordUpdateResult,
+  sendTelegramUpdateResult,
+} from '../connectors/shared/update-result.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { type ConnectorDeps, TelegramConnector } from '../connectors/telegram/connector.js';
 import { deliverTelegram, TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
@@ -50,6 +54,12 @@ import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
 import { githubConnectionProvider } from '../core/github/connection.js';
+import type { DeliverUpdateResult } from '../core/maintenance/update-notify.js';
+import {
+  restrictUpdateSubmissionToCurrentOwner,
+  updateOwnerIsCurrent,
+} from '../core/maintenance/update-owner.js';
+import type { SubmitUpdate } from '../core/maintenance/update-requests.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
   discordOwner,
@@ -147,6 +157,7 @@ type PortConnectContext = {
   readonly sealedOwner: SealedOwner;
   readonly gatewayAtBoot: { pid: number } | null;
   readonly onWork: (() => void) | undefined;
+  readonly submitUpdate: SubmitUpdate | undefined;
   /** Le righe d'avvio, per la porta che deve dire perché **non** parte. */
   readonly lines: string[];
   /** La ModelLane dell'execution owner — da `connectSurfaces`, mai ricostruita qui dentro. */
@@ -166,6 +177,7 @@ type PortConnection = {
     | undefined;
   readonly stream?: AttachStream | undefined;
   readonly approver?: Approver | undefined;
+  readonly deliverUpdateResult?: DeliverUpdateResult | undefined;
   readonly line: string;
 };
 
@@ -894,6 +906,7 @@ export function connectSurfaces(
    * serve», che e' il caso del gateway stesso e di `observe`.
    */
   gatewayServes?: () => { pid: number } | null,
+  submitUpdate?: SubmitUpdate,
 ): {
   lines: string[];
   /**
@@ -914,6 +927,7 @@ export function connectSurfaces(
   stop: (budgetMs?: number) => Promise<void>;
   registry: SurfaceRegistry;
   deliverToChannel: Deliver;
+  deliverUpdateResult: DeliverUpdateResult;
   deliver: LaneDeliver;
   attachStream: AttachStream;
   salute: SaluteSuperfici;
@@ -942,6 +956,10 @@ export function connectSurfaces(
    * ripete con il rimedio; qui basta che non sia silenzioso.
    */
   const sealedOwner = loadSealedOwner(home);
+  const submitOwnerUpdate =
+    submitUpdate === undefined
+      ? undefined
+      : restrictUpdateSubmissionToCurrentOwner(home, submitUpdate);
   if (sealedOwner.note !== undefined) log(`root of trust: ${sealedOwner.note}`);
   /**
    * I poller che il cancello governa — uno per superficie che ne ha uno.
@@ -966,6 +984,7 @@ export function connectSurfaces(
   const adesso = (): Date => new Date();
   const stops: ((budgetMs: number) => Promise<void>)[] = [];
   const surfaces: Surface[] = [cliSurface(cliWrite)];
+  const updateResults = new Map<string, DeliverUpdateResult>();
   let telegramJournal: TelegramDeliveryStore | undefined;
   const telegramDelivery = (): TelegramDeliveryStore =>
     (telegramJournal ??= new TelegramDeliveryStore(runtime.db));
@@ -1020,6 +1039,7 @@ export function connectSurfaces(
         sealedOwner,
         gatewayAtBoot,
         onWork,
+        submitUpdate: submitOwnerUpdate,
         lines,
         lane,
         telegramDelivery,
@@ -1034,6 +1054,7 @@ export function connectSurfaces(
         throw new Error(`porta "${reg.id}" registrata ma costruita come "${conn.port.surface.id}"`);
       }
       const id = conn.port.surface.id;
+      if (conn.deliverUpdateResult !== undefined) updateResults.set(id, conn.deliverUpdateResult);
       // Registrato prima di far partire il connettore: un turno che chiede
       // un'approvazione al primo messaggio non deve trovare l'instradatore
       // vuoto e rispondere «qui non posso chiedertelo».
@@ -1141,6 +1162,16 @@ export function connectSurfaces(
       Promise.all(stops.map((s) => s(budgetMs))).then(() => undefined),
     registry,
     deliverToChannel,
+    deliverUpdateResult: (origin, text) => {
+      const deliver = updateResults.get(origin.surface);
+      return deliver === undefined
+        ? Promise.resolve({
+            delivered: false,
+            status: 'deferred',
+            why: 'Superficie di origine ancora indisponibile.',
+          })
+        : deliver(origin, text);
+    },
     /**
      * The lane's delivery, over whichever surfaces are up.
      *
@@ -1342,6 +1373,17 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     const userId = owner?.userId;
     return userId !== undefined && (owner?.chatId ?? userId) === userId ? userId : undefined;
   };
+  const verifyUpdateOwner = (ownerId: string, directAddress: string): boolean => {
+    try {
+      return (
+        updateOwnerIsCurrent(home, { surface: 'telegram', ownerId, directAddress }) &&
+        pairedPrivateChat() === Number(directAddress) &&
+        readSecret('secret://telegram_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   const api = new TelegramApi(token, base, (chatId) => pairedPrivateChat() === chatId);
   // Question answers and their inbox consumption commit together.
   const inbox = new UpdateInbox(runtime.db);
@@ -1374,6 +1416,8 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
     serviceConnections: createConnectionController([githubConnectionProvider(home)]),
+    submitUpdate: ctx.submitUpdate,
+    verifyUpdateOwner,
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
@@ -1466,6 +1510,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // La porta del connettore stesso, non una seconda costruita qui: è quella
     // il cui `surface.id` finisce in `turns.surface`.
     port: connector.ingressPort,
+    deliverUpdateResult: (origin, text) =>
+      sendTelegramUpdateResult(api, origin, text, (request) =>
+        verifyUpdateOwner(request.ownerId, request.directAddress ?? ''),
+      ),
     // Delivery for `SurfaceRegistry`, from the same token the listener uses.
     // `ownerChatId` is what makes `handles('telegram')` true, so an unpaired
     // surface listens but does not claim to be a destination — which is the
@@ -1610,6 +1658,16 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     return null;
   }
   const api = new DiscordApi(token);
+  const verifyUpdateOwner = (ownerId: string, directAddress: string): boolean => {
+    try {
+      return (
+        updateOwnerIsCurrent(home, { surface: 'discord', ownerId, directAddress }) &&
+        readSecret('secret://discord_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   const inbox = new DiscordInbox(openDb(paths(home).db));
   const vaultRoot = paths(home).vault;
   if (!ensurePrivateDir(join(vaultRoot, 'inbox'))) {
@@ -1630,6 +1688,8 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     lane,
     inbox,
     api,
+    verifyUpdateOwner,
+    submitUpdate: ctx.submitUpdate,
     vault: discordVault(runtime, vaultRoot),
     salute,
     config: {
@@ -1690,6 +1750,10 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     // nessun codice di Discord leggeva ancora una `IngressPort`; dalla fetta
     // 15 il connettore la costruisce e la percorre.
     port: connector.ingressPort,
+    deliverUpdateResult: (origin, text) =>
+      sendDiscordUpdateResult(api, origin, text, (request) =>
+        verifyUpdateOwner(request.ownerId, request.directAddress ?? ''),
+      ),
     surface: discordSurface(api, ownerUserId, () => {
       try {
         const current = loadConfig(home);

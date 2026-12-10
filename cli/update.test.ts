@@ -7,20 +7,24 @@ import {
   readFileSync,
   readlinkSync,
   realpathSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
 import { type Config, loadConfig, saveConfig } from '../core/config/config.js';
 import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-socket.js';
-import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
+import { readInstalledBuildSha, writeInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { GatewayLock } from '../core/gateway/lock.js';
 import { markSoftwareUpdateActivated } from '../core/gateway/software-update.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
+import type { ReleasePublication } from '../core/maintenance/update-requests.js';
 import {
+  acquireUpdateLifecycle,
   arrivalsSummary,
   atomicSymlink,
   channelLagNote,
@@ -30,8 +34,10 @@ import {
   fetchFailureRemedy,
   findCheckoutRoot,
   findOwnedLaunchers,
+  managedReleaseMetadata,
   noteDopoLoSwing,
   offerGatewayRestart,
+  reconcileManagedPublication,
   repairRoutingStep,
   restartSupervisedGateway,
   restartVerdict,
@@ -385,6 +391,169 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     expect(schemaStep?.detail).toMatch(/v3/);
     expect(schemaStep?.detail).toMatch(/in sospeso/);
   });
+});
+
+const managedRequest = 'c347f13c-230e-4e16-9fad-94c7b5ca3c95';
+const nextRequest = '48cc184f-b167-45fd-afc9-140bb503de47';
+
+it('binds managed materialization and activation to one owned service launcher', () => {
+  const f = makeFixture();
+  const { bindir, entry0 } = seedLauncher(f.installed);
+  const launcher = join(bindir, 'muffin');
+  const other = join(bindir, 'muffin-agent');
+  symlinkSync(entry0, other);
+  const previous = sh('git', ['rev-parse', 'HEAD'], f.installed).trim();
+  pushNewVersion(f, 'Make setup simpler');
+  const target = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+  const home = dir('muffin-managed-synthetic-home-');
+  const plan = vi.fn(() => expect(releaseDirNames(f.installed)).toHaveLength(0));
+  const beforeFlip = vi.fn(() => expect(readlinkSync(launcher)).toBe(entry0));
+  const result = runUpdate({
+    home,
+    moduleDir: dirname(entry0),
+    bindirs: [bindir],
+    managed: { requestId: managedRequest, launcher, beforeApply: plan, beforeFlip },
+    npmCi: compiled,
+    smokeTest: ok,
+    readNewSchemaVersion: () => 1,
+  });
+  expect(result).toMatchObject({ code: 0, installedSha: target, activated: true });
+  expect(plan).toHaveBeenCalledWith({ previousSha: previous, targetSha: target });
+  expect(beforeFlip).toHaveBeenCalledOnce();
+  expect(readlinkSync(launcher)).not.toBe(entry0);
+  expect(readlinkSync(other)).toBe(entry0);
+});
+
+it.each(['previous', 'current'] as const)(
+  'repairs actual launcher publication interrupted at the %s marker',
+  async (interruptedMarker) => {
+    const f = makeFixture();
+    const { bindir, entry0 } = seedLauncher(f.installed);
+    const launcher = join(bindir, 'muffin');
+    const previous = sh('git', ['rev-parse', 'HEAD'], f.installed).trim();
+    writeInstalledBuildSha(dirname(dirname(entry0)), previous);
+    pushNewVersion(f, 'Make activation observable');
+    const current = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+    const home = dir('muffin-managed-flip-recovery-');
+    const marker = join(f.installed, '.releases', interruptedMarker);
+    const commitIntent = vi.fn((_publication: ReleasePublication) => {
+      // Let the real atomic symlink rename succeed, then make one marker rename
+      // fail. The directory is deliberately unreadable as a marker.
+      mkdirSync(marker);
+    });
+    const moduleDir = dirname(entry0);
+    const lock = await acquireUpdateLifecycle(moduleDir);
+    try {
+      expect(() =>
+        runUpdate({
+          home,
+          moduleDir,
+          npmCi: compiled,
+          smokeTest: ok,
+          readNewSchemaVersion: () => 1,
+          managed: {
+            requestId: managedRequest,
+            launcher,
+            beforeApply: () => {},
+            beforeFlip: commitIntent,
+          },
+        }),
+      ).toThrow();
+      const publication = commitIntent.mock.calls[0]?.[0];
+      if (publication === undefined) throw new Error('test interruption missed the publication');
+      expect(readlinkSync(launcher)).toBe(publication.current.entry);
+      expect(managedReleaseMetadata(moduleDir, launcher, publication)).toBe('unknown');
+      expect(
+        softwareUpdateAtBoot(home, dirname(publication.current.entry), () => current),
+      ).toBeNull();
+      expect(reconcileManagedPublication(moduleDir, managedRequest, publication)).toBe('unknown');
+      rmSync(marker, { recursive: true, force: true });
+      expect(reconcileManagedPublication(moduleDir, managedRequest, publication)).toBe('target');
+      expect(reconcileManagedPublication(moduleDir, managedRequest, publication)).toBe('target');
+      expect(
+        softwareUpdateAtBoot(home, dirname(publication.current.entry), () => current),
+      ).toMatchObject({
+        previous,
+        current,
+      });
+    } finally {
+      lock();
+    }
+  },
+);
+
+it('prepares the same candidate in a fresh request while the previous stage remains unactivated', () => {
+  const f = makeFixture();
+  const { bindir, entry0 } = seedLauncher(f.installed);
+  const launcher = join(bindir, 'muffin');
+  pushNewVersion(f, 'Make retry independent of an abandoned stage');
+  const home = dir('muffin-managed-stage-recovery-');
+  const db = new DatabaseCtor(join(home, 'muffin.db'));
+  try {
+    expect(new GatewayLock(db).claim(new Date(), 'serving fixture')).toHaveProperty('release');
+    const moduleDir = dirname(entry0);
+    const beforeFlip = vi.fn();
+    const common = {
+      home,
+      moduleDir,
+      npmCi: compiled,
+      smokeTest: ok,
+      readNewSchemaVersion: () => 1,
+    };
+    expect(
+      runUpdate({
+        ...common,
+        backup: () => {
+          throw new Error('interrupted snapshot');
+        },
+        managed: { requestId: managedRequest, launcher, beforeApply: () => {}, beforeFlip },
+      }).code,
+    ).toBe(1);
+    expect(beforeFlip).not.toHaveBeenCalled();
+    expect(readlinkSync(launcher)).toBe(entry0);
+    expect(releaseDirNames(f.installed)[0]).toContain(managedRequest);
+    expect(
+      runUpdate({
+        ...common,
+        backup: () => ({ file: join(home, 'snapshot'), bytes: 42 }),
+        managed: { requestId: nextRequest, launcher, beforeApply: () => {}, beforeFlip },
+      }).code,
+    ).toBe(0);
+    expect(readlinkSync(launcher)).toContain(nextRequest);
+    expect(releaseDirNames(f.installed)).toHaveLength(2);
+  } finally {
+    db.close();
+  }
+});
+
+it('does not create a checkout mutex in the consumer repository of a package', async () => {
+  const root = dir('muffin-update-external-root-');
+  sh('git', ['init', '-q', '-b', 'main'], root);
+  const packageRoot = join(root, 'node_modules', 'muffin-agent');
+  const moduleDir = join(packageRoot, 'dist', 'cli');
+  mkdirSync(moduleDir, { recursive: true });
+  writeFileSync(join(packageRoot, 'package.json'), '{"name":"muffin-agent"}');
+  const release = await acquireUpdateLifecycle(moduleDir);
+  release();
+  expect(existsSync(join(root, '.releases'))).toBe(false);
+});
+
+it('uses the same lifecycle lock from another Home on the same checkout', async () => {
+  const f = makeFixture();
+  const { entry0 } = seedLauncher(f.installed);
+  const first = await acquireUpdateLifecycle(dirname(entry0));
+  let releaseSecond: (() => void) | undefined;
+  const second = acquireUpdateLifecycle(dirname(entry0)).then((release) => {
+    releaseSecond = release;
+  });
+  try {
+    await delay(50);
+    expect(releaseSecond).toBeUndefined();
+  } finally {
+    first();
+    await second;
+    releaseSecond?.();
+  }
 });
 
 /**
