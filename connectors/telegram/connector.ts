@@ -28,6 +28,7 @@ import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import type { Voce } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import type { ConnectionController } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
 import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
@@ -76,6 +77,7 @@ import {
 } from '../shared/ingress/types.js';
 import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
+import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
 import {
   CONNECTIONS_CALLBACK,
   CONNECTIONS_COMMAND,
@@ -290,6 +292,7 @@ export type ConnectorDeps = {
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
   comandi?: EseguiComando;
+  serviceConnections?: ConnectionController;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.
@@ -3586,6 +3589,21 @@ export class TelegramConnector {
       await rispondi();
       await this.showConnectionView(chat.id, provider, messageId);
       return;
+    }
+
+    const connection = parseConnectionAction(query.data ?? '');
+    if (connection) {
+      if (!this.deps.serviceConnections || chat?.type !== 'private' || query.from.id !== chat.id)
+        return rispondi();
+      const result = await this.deps.serviceConnections.handle(
+        {
+          key: `telegram:${chat.id}`,
+          isCurrentOwnerDm: () => this.currentOwnerChat() === chat.id,
+        },
+        connection.provider,
+        connection.action,
+      );
+      return rispondi(result ? connectionCallbackText(result, connection.action) : undefined);
     }
 
     const parsed = /^(ok|no):([0-9a-f]+)$/.exec(query.data ?? '');

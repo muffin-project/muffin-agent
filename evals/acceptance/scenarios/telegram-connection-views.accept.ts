@@ -94,6 +94,27 @@ describe('compiled Telegram · connection views', () => {
           chat_id: OWNER.id,
           text: expect.stringContaining('GitHub is not connected in this Muffin Home.'),
         });
+        const callbackReply = (id: string) =>
+          tg
+            .sent()
+            .find(
+              ({ method, payload }) =>
+                method === 'answerCallbackQuery' && payload.callback_query_id === id,
+            )?.payload;
+        const pressStatus = (sender: { id: number; name: string }) => {
+          const update = callbackQuery(sender, 'svc:github:status', {
+            chatId: OWNER.id,
+            messageId: hubId,
+            text: 'GitHub',
+          });
+          const { id } = update.callback_query as { id: string };
+          tg.deliver(update);
+          return id;
+        };
+        const ownerStatus = pressStatus(OWNER);
+        await until(() => callbackReply(ownerStatus) !== undefined, 10_000);
+        expect(callbackReply(ownerStatus)?.text).toBe('Il servizio è scollegato da questa Home.');
+        expect(cards()).toHaveLength(1);
         expect(inst.provider.main()).toHaveLength(0);
         for (const [i, prompt] of prompts.entries()) {
           tg.deliver(privateMessage(OWNER, prompt.text));
@@ -113,32 +134,40 @@ describe('compiled Telegram · connection views', () => {
         });
 
         const foreign = { id: 9898, name: 'Other fixture user' };
+        const foreignStatus = pressStatus(foreign);
         tg.deliver(privateMessage(foreign, '/connettori'));
-        tg.deliver(
-          callbackQuery(foreign, 'view:github', {
-            chatId: foreign.id,
-            messageId: hubId,
-            text: 'Connettori',
-          }),
-        );
-        tg.deliver({
-          callback_query: {
-            id: 'fixture-group-navigation',
-            from: { id: OWNER.id, is_bot: false, first_name: OWNER.name },
-            chat_instance: 'fixture-group',
-            data: 'view:github',
-            message: {
-              message_id: hubId,
-              date: Math.floor(Date.now() / 1000),
-              chat: { id: -12345, type: 'supergroup', title: 'Fixture group' },
-              text: 'Connettori',
-            },
-          },
+        const foreignNavigation = callbackQuery(foreign, 'view:github', {
+          chatId: foreign.id,
+          messageId: hubId,
+          text: 'Connettori',
         });
-        await until(
-          () => tg.sent().filter((call) => call.method === 'answerCallbackQuery').length >= 3,
-          10_000,
-        );
+        tg.deliver(foreignNavigation);
+        const groupCallbacks = [
+          { id: 'fixture-group-navigation', data: 'view:github' },
+          { id: 'fixture-group-status', data: 'svc:github:status' },
+        ];
+        for (const callback of groupCallbacks) {
+          tg.deliver({
+            callback_query: {
+              ...callback,
+              from: { id: OWNER.id, is_bot: false, first_name: OWNER.name },
+              chat_instance: 'fixture-group',
+              message: {
+                message_id: hubId,
+                date: Math.floor(Date.now() / 1000),
+                chat: { id: -12345, type: 'supergroup', title: 'Fixture group' },
+                text: 'Connettori',
+              },
+            },
+          });
+        }
+        const rejectedCallbacks = [
+          foreignStatus,
+          (foreignNavigation.callback_query as { id: string }).id,
+          ...groupCallbacks.map(({ id }) => id),
+        ];
+        await until(() => rejectedCallbacks.every((id) => callbackReply(id)), 10_000);
+        for (const id of rejectedCallbacks) expect(callbackReply(id)?.text).toBeUndefined();
         expect(cards()).toHaveLength(4);
         expect(tg.messages().filter(({ chatId }) => chatId !== OWNER.id)).toEqual([]);
 

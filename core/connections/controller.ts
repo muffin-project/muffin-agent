@@ -1,0 +1,61 @@
+/** Owner controls for the service card. This contract is never a model tool. */
+export type ConnectionAction =
+  | { kind: 'status' }
+  | { kind: 'verify' }
+  | { kind: 'disconnect' }
+  | { kind: 'begin'; resource: string }
+  | { kind: 'complete' | 'cancel'; requestId: string };
+
+export type ConnectionResult =
+  | { state: 'disconnected' | 'cancelled' | 'expired' }
+  | { state: 'configured' | 'verified'; resource: string }
+  | {
+      state: 'awaiting-consent';
+      resource: string;
+      requestId: string;
+      consentUrl: string;
+      expiresAt: number;
+    }
+  | { state: 'unavailable' | 'failed'; detail: string };
+
+export type ConnectionActor = {
+  /** A surface-qualified key derived from the authenticated event. */
+  key: string;
+  /** Rechecks that the private owner binding is current. */
+  isCurrentOwnerDm(): boolean;
+};
+
+export type ConnectionProvider = {
+  id: string;
+  browserConsentAvailable: boolean;
+  handle(action: ConnectionAction, actor: ConnectionActor): Promise<ConnectionResult>;
+};
+
+export function createConnectionController(providers: readonly ConnectionProvider[]) {
+  const byId = new Map(providers.map((provider) => [provider.id, provider]));
+  return {
+    describe: Array.from(byId.values(), ({ id, browserConsentAvailable }) => ({
+      id,
+      browserConsentAvailable,
+    })),
+    async handle(
+      actor: ConnectionActor,
+      providerId: string,
+      action: ConnectionAction,
+    ): Promise<ConnectionResult | null> {
+      if (!actor.isCurrentOwnerDm()) return null;
+      const provider = byId.get(providerId);
+      if (provider === undefined) return { state: 'unavailable', detail: 'Service unavailable.' };
+      try {
+        const result = await provider.handle(action, actor);
+        return actor.isCurrentOwnerDm() ? result : null;
+      } catch {
+        return actor.isCurrentOwnerDm()
+          ? { state: 'failed', detail: 'Service action failed.' }
+          : null;
+      }
+    },
+  };
+}
+
+export type ConnectionController = ReturnType<typeof createConnectionController>;

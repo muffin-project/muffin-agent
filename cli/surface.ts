@@ -44,11 +44,13 @@ import {
 } from '../core/config/config.js';
 import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
+import { createConnectionController } from '../core/connections/controller.js';
 import { openDb } from '../core/db/open.js';
 import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
+import { githubConnectionProvider } from '../core/github/connection.js';
 import { githubReadStatus } from '../core/github/read.js';
 import { gmailMetadataStatus } from '../core/gmail/metadata.js';
 import { replyCapability } from '../core/policy/doors.js';
@@ -1383,6 +1385,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
           },
         }
       : {}),
+    serviceConnections: createConnectionController([githubConnectionProvider(home)]),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
