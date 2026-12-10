@@ -134,11 +134,20 @@ export function sessionHistoryForOwner(history: SessionMessage[], current?: stri
       } else scopes.set(message.traceId, scope);
     }
   }
-  const visible = history.filter(
-    (message) =>
-      message.privateHistoryScope !== null &&
-      (message.traceId === undefined || !excluded.has(message.traceId)),
-  );
+  const visible: SessionMessage[] = [];
+  for (const message of history) {
+    const traceId = message.traceId;
+    if (message.privateHistoryScope === null || (traceId !== undefined && excluded.has(traceId))) {
+      continue;
+    }
+    if (message.providerReceipt === undefined || (traceId !== undefined && scopes.has(traceId))) {
+      visible.push(message);
+    } else {
+      // Without its admitted ingress a reply cannot attest its own association.
+      const { providerReceipt: _unattested, ...unscoped } = message;
+      visible.push(unscoped);
+    }
+  }
   return { visible, scopes, hasForeignBinding };
 }
 

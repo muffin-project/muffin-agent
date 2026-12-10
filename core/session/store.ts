@@ -60,6 +60,13 @@ export type SessionMessage = {
    * (an old row) from `traceId` instead of guessing — see that module.
    */
   tier?: TrustTier;
+  /** Identity observed for this reply, local to its admitted transcript row. */
+  providerReceipt?: {
+    kind: 'anthropic' | 'openai-compat' | 'openai-chatgpt';
+    linkFingerprint: string;
+    requestedModel: string;
+    reportedModel: string;
+  };
   /**
    * The provider's opaque continuation for this answer — encrypted reasoning
    * the model gets back with the answer on the next turn (ADR-0110, A10).
