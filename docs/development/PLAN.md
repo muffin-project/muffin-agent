@@ -79,7 +79,7 @@ verifica, scenario) è nell'ADR.
 | A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno e confine tra cronologia privata e memoria condivisa | A12 | E1, E2 | proposta | #1074 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
-| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
+| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | #1077 |
 | A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, deciso), recinto e taint | A1, A2, A4 | E7 | proposta | — |
 | A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
 | A7 | `auth:'none'` (#1071) e `fallback add local <modello> --url <endpoint>` (#1147) integrati. Restano connessioni con nome, opzioni generali per l'endpoint e un tetto in tempo per la catena | — | modello locale come ripiego di `main` | proposta | #1107 |
@@ -167,7 +167,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F6 | Contesto isolato e nota esplicita alla ripresa di un Work di progetto dal terminale. Gli appunti condivisi tra Work richiedono una decisione su lettura, identità e concessione. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. La modalità piano dipende dal passaggio autorizzato da sola lettura a esecuzione (F3) | F1 | proposta | #1101 |
 | F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
-| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. La rilettura confronta il file corrente con la ricevuta. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
+| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |

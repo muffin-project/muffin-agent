@@ -1,14 +1,21 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, type TestContext } from 'vitest';
 import { install } from '../harness.js';
 
-it('reads a private receipt across a gateway restart and checks the current workspace file', async ({
-  onTestFinished,
-}) => {
+it.for([10_000, 17_000])(
+  'reads a %i-byte private artifact across a gateway restart',
+  { timeout: 90_000 },
+  checkReceipt,
+);
+
+async function checkReceipt(size: number, { onTestFinished }: TestContext) {
   const file = 'output/terminal-receipt.txt';
-  const text = 'Synthetic file, π.\n';
+  const intro = 'Synthetic file, π.\n';
+  const suffix = 'Last line of the original fixture, λ.\n';
+  const text = `${intro}${'.'.repeat(size - Buffer.byteLength(intro + suffix))}${suffix}`;
+  const tailArgs = ['--tail-bytes', String(Buffer.byteLength(suffix))];
   const digest = createHash('sha256').update(text).digest('hex');
   const bytes = `${Buffer.byteLength(text)} bytes`;
   const notChecked = 'Current workspace file could not be checked.';
@@ -68,6 +75,17 @@ it('reads a private receipt across a gateway restart and checks the current work
   expect(read.out).toContain(digest);
   expect(read.out).toContain(bytes);
   expect(read.out).not.toContain(text);
+  const tail = await command(turnId, session, tailArgs);
+  if (expectsLinuxBackend) {
+    expect(tail.code, tail.err).toBe(0);
+    expect(JSON.parse(tail.out)).toEqual({
+      encoding: 'base64',
+      tail: Buffer.from(suffix).toString('base64'),
+    });
+  } else {
+    expect(tail.code).toBe(1);
+    expect(tail.out).toBe('');
+  }
   const changedText = text.replace('Synthetic', 'Different');
   expect(Buffer.byteLength(changedText)).toBe(Buffer.byteLength(text));
   const path = join(configured, file);
@@ -80,6 +98,10 @@ it('reads a private receipt across a gateway restart and checks the current work
   const changedDigest = createHash('sha256').update(changedText).digest('hex');
   expect(changed.out).not.toContain(changedDigest);
   expect(read.out).toContain(matches);
+  // A same-size edit outside the returned suffix still invalidates this version.
+  const changedTail = await command(turnId, session, tailArgs);
+  expect(changedTail.code).toBe(1);
+  expect(changedTail.out).toBe('');
 
   writeFileSync(path, `${text}Extra bytes.\n`);
   expect((await command(turnId, session)).out).toContain(differs);
@@ -88,6 +110,9 @@ it('reads a private receipt across a gateway restart and checks the current work
   expect(missing.code, missing.err).toBe(0);
   expect(missing.out).toContain(notChecked);
   expect(missing.out).toContain(digest);
+  const missingTail = await command(turnId, session, tailArgs);
+  expect(missingTail.code).toBe(1);
+  expect(missingTail.out).toBe('');
   writeFileSync(path, text);
   expect((await command(turnId, session)).out).toBe(read.out);
   expect(inst.provider.main()).toHaveLength(calls);
@@ -95,14 +120,14 @@ it('reads a private receipt across a gateway restart and checks the current work
   const different = await inst.muffin([
     'run',
     '--session',
-    'different',
+    session,
     '--json',
     'Continue normally.',
   ]);
   expect(different.code, different.err).toBe(0);
   for (const rejected of [
-    await command(JSON.parse(different.out).turnId, session),
-    await command(turnId, 'different'),
+    await command(JSON.parse(different.out).turnId, session, tailArgs),
+    await command(turnId, 'different', tailArgs),
   ]) {
     expect(rejected.code).toBe(1);
     expect(rejected.out).toBe('');
@@ -116,9 +141,9 @@ it('reads a private receipt across a gateway restart and checks the current work
     .main()
     .map(({ transcript }) => transcript)
     .join('\n');
-  for (const field of [file, digest, bytes, changedText.trim(), changedDigest]) {
+  for (const field of [file, digest, bytes, suffix.trim(), changedText.trim(), changedDigest]) {
     expect(requests).not.toContain(field);
     expect(JSON.stringify(shared)).not.toContain(field);
   }
   await gateway.stop();
-}, 90_000);
+}
