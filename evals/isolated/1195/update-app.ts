@@ -77,7 +77,7 @@ const owner = { id: 7001195, name: 'Fixture owner' };
 const successText = 'Aggiornamento completato. Muffin è ripartito con la nuova versione.';
 const marker = 'A marker from the pre-existing update Home.\n';
 
-async function attestNativeManager(
+export async function attestNativeManager(
   a0Checkout: string,
   env: NodeJS.ProcessEnv,
 ): Promise<AttestedUpdateManager> {
