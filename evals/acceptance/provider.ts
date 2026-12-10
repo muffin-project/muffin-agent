@@ -30,6 +30,8 @@ import type { AddressInfo } from 'node:net';
 /** One model reply. `tool` and `text` may arrive together; a tool call wins the stop reason. */
 export type ScriptedReply = {
   finishReason?: 'length';
+  /** Override the response's model field for wire validation tests. */
+  reportedModel?: unknown;
   text?: string;
   tool?: { name: string; args: Record<string, unknown> };
   /**
@@ -345,6 +347,7 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
           ]
         : [];
       const content = reply.text ?? null;
+      const model = Object.hasOwn(reply, 'reportedModel') ? reply.reportedModel : entry.model;
       const usage = {
         prompt_tokens: tokensOf(entry.transcript),
         completion_tokens: tokensOf(content ?? '') + toolCalls.length * 20,
@@ -365,7 +368,7 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
             id: `chatcmpl-${requests.length}`,
             object: 'chat.completion.chunk',
             created: Math.floor(Date.now() / 1000),
-            model: entry.model,
+            model,
           };
           const send = (patch: Record<string, unknown>): void => {
             res.write(`data: ${JSON.stringify({ ...base, ...patch })}\n\n`);
@@ -427,7 +430,7 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
           id: `chatcmpl-${requests.length}`,
           object: 'chat.completion',
           created: Math.floor(Date.now() / 1000),
-          model: entry.model,
+          model,
           choices: [
             {
               index: 0,
