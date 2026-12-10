@@ -79,6 +79,8 @@ export type FakeProviderOptions = {
    * request when the scenario allows more than one tool-discovery path.
    */
   main: ScriptedReply[] | ((request: RecordedRequest) => ScriptedReply);
+  /** The advertised audio-capable model for scenarios that exercise direct listening. */
+  audioModel?: string;
   /**
    * HTTP-level failures for main-lane calls, consumed in order before the
    * scripted replies begin (#496: 429 + `Retry-After`). Each entry answers
@@ -274,7 +276,11 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
       // still writes it (E7).
       if (req.method === 'GET' && req.url?.endsWith('/models')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ data: [] }));
+        const data =
+          options.audioModel === undefined
+            ? []
+            : [{ id: options.audioModel, architecture: { input_modalities: ['text', 'audio'] } }];
+        res.end(JSON.stringify({ data }));
         return;
       }
 

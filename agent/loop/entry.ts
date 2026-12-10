@@ -114,6 +114,13 @@ function openingInputMessage(deps: LoopDeps, input: TurnInput) {
   );
   const admission = privateHistoryAdmission(deps, input);
   if (admission !== undefined) message.privateHistoryAdmission = admission;
+  if (
+    input.projectSelection === undefined &&
+    typeof admission === 'string' &&
+    input.privateVoiceEvidence?.scope === admission
+  ) {
+    message.privateVoiceEvidence = input.privateVoiceEvidence;
+  }
   return message;
 }
 

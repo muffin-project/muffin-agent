@@ -11,7 +11,10 @@ import type {
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
 import { COMANDI } from '../../agent/comandi.js';
-import { openingPrivateHistoryAdmission } from '../../agent/loop/private-history.js';
+import {
+  openingPrivateHistoryAdmission,
+  privateHistoryAdmission,
+} from '../../agent/loop/private-history.js';
 import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
 import type {
   ApprovalRequest,
@@ -26,7 +29,7 @@ import { recoveredText } from '../../agent/recovered-text.js';
 import type { ConnectionProvider } from '../../agent/tools/open-view.js';
 import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
-import type { Voce } from '../../core/audio/voce.js';
+import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
 import type { ConnectionController } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
@@ -101,7 +104,7 @@ import {
   safeVaultName,
   sendDocument,
 } from './media.js';
-import { telegramPort } from './surface.js';
+import { TELEGRAM_ID, telegramPort } from './surface.js';
 
 /**
  * Cosa e' arrivato con un allegato: la riga da raccontare al modello e, quando
@@ -278,7 +281,7 @@ export type ConnectorDeps = {
    * giorno che una nota vocale arriva da un'altra superficie, quella non
    * riscrive la decisione, chiama la stessa funzione.
    */
-  voce?: (percorso: string) => Promise<Voce>;
+  voce?: VoiceReader;
   /**
    * Cosa fare di un'immagine — `core/vista/vista.ts`.
    *
@@ -3185,8 +3188,18 @@ export class TelegramConnector {
       ...(spec === undefined
         ? {}
         : {
-            ingest: (ctx) =>
-              this.ingest(
+            ingest: (ctx) => {
+              const voiceScope =
+                spec.kind === 'voice' && incoming.forwarded === undefined
+                  ? privateHistoryAdmission(this.deps.loop, {
+                      principal: ctx.identity.principal,
+                      tenant: ctx.identity.tenant,
+                      surface: TELEGRAM_ID,
+                      session: { id: ctx.identity.sessionKey },
+                      replyTo: indirizzoDi(incoming),
+                    })
+                  : undefined;
+              return this.ingest(
                 incoming,
                 spec,
                 ctx.identity.tenant,
@@ -3195,7 +3208,9 @@ export class TelegramConnector {
                 // mittente da una chiamata mentre il turno parte a tier 2
                 // dall'altra (DAY-1 requirement B16, ADR-0044 amendment).
                 maxTier(tierOf(ctx.identity.principal), contentTaintOf(incoming)),
-              ),
+                typeof voiceScope === 'string' ? voiceScope : undefined,
+              );
+            },
           }),
       claim: async (ctx) => {
         // P0-B: an event naming previous work binds to that work's row
@@ -3894,6 +3909,7 @@ export class TelegramConnector {
     spec: MediaSpec,
     tenantId: string,
     tier: TrustTier,
+    voiceHistoryScope?: string,
   ): Promise<Arrivo> {
     // Gli sticker hanno tre formati e il messaggio non dice qual è: si
     // scaricano, si leggono i byte e si instradano — webp dritto dentro,
@@ -3910,6 +3926,7 @@ export class TelegramConnector {
       {
         ...(this.deps.vault === undefined ? {} : { vault: this.deps.vault }),
         ...(this.deps.voce === undefined ? {} : { voce: this.deps.voce }),
+        ...(voiceHistoryScope === undefined ? {} : { voiceHistoryScope }),
         ...(this.deps.vista === undefined ? {} : { vista: this.deps.vista }),
         // Un-prefixed on the shared side (§4 invariant 11); the port's own
         // name is added here, so the line in `gateway.err` is unchanged.
