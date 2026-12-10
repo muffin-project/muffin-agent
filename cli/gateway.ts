@@ -404,15 +404,17 @@ export async function cmdGatewayStart(
   if (cera && !linux) rmSync(semaforo, { force: true });
 
   const gia = inspect(home);
-  if (gia) {
+  // A draining gateway still has a live claim. Clearing its stop marker on
+  // Linux rearms the installed service and requires the same Home proof as start.
+  const verifyRearm = linux && cera;
+  const supervisore = !gia || verifyRearm ? supervisorStart(home) : null;
+  if (gia && (!verifyRearm || supervisore !== null)) {
     if (cera && linux) rmSync(semaforo, { force: true });
     process.stdout.write(`${describe(gia)}\n`);
     if (cera) process.stderr.write(`(il semaforo di stop è stato tolto)\n`);
     return 0;
   }
 
-  // Resolve the installed supervisor before sending any start request.
-  const supervisore = supervisorStart(home);
   if (supervisore === null) {
     process.stderr.write(
       linux

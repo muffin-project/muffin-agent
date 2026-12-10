@@ -1,8 +1,26 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, join } from 'node:path';
+import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
+import { GatewayLock } from '../../../core/gateway/lock.js';
 import { type Install, install } from '../harness.js';
+
+async function whileDraining(home: string, check: () => Promise<void>) {
+  const db = new Database(join(home, 'muffin.db'));
+  try {
+    const lock = new GatewayLock(db);
+    lock.claim(new Date(), 'in attesa');
+    expect(lock.markDraining()).toBe(1);
+    try {
+      await check();
+    } finally {
+      lock.release();
+    }
+  } finally {
+    db.close();
+  }
+}
 
 it.runIf(process.platform === 'linux')(
   'starts only the installed systemd gateway attested to the selected Home',
@@ -86,6 +104,42 @@ esac
       expect(other.code, other.err).toBe(1);
       expect(readFileSync(otherMarker, 'utf8')).toBe('stopped B');
       expect(existsSync(starts)).toBe(false);
+
+      const fixture = inst;
+      await whileDraining(otherHome, async () => {
+        const status = await fixture.muffinAt(otherHome, ['gateway', 'status']);
+        expect(status.out).toContain('drenaggio');
+        const draining = await fixture.muffinAt(otherHome, command);
+        const markerBytes = existsSync(otherMarker) ? readFileSync(otherMarker, 'utf8') : null;
+        expect
+          .soft({ code: draining.code, marker: markerBytes, startSent: existsSync(starts) })
+          .toEqual({ code: 1, marker: 'stopped B', startSent: false });
+        expect.soft(draining.err).toContain('avvio rifiutato');
+      });
+
+      await whileDraining(home, async () => {
+        writeFileSync(marker, 'stopped A');
+        writeReport({ ...verified, NeedDaemonReload: 'yes' });
+        const unverifiable = await fixture.muffin(command);
+        const markerBytes = existsSync(marker) ? readFileSync(marker, 'utf8') : null;
+        expect
+          .soft({ code: unverifiable.code, marker: markerBytes, startSent: existsSync(starts) })
+          .toEqual({ code: 1, marker: 'stopped A', startSent: false });
+
+        writeFileSync(marker, 'stopped A');
+        writeReport(verified);
+        const draining = await fixture.muffin(command);
+        expect(draining.code, draining.err).toBe(0);
+        expect(draining.out).toContain('drenaggio');
+        expect(existsSync(marker)).toBe(false);
+        expect(existsSync(starts)).toBe(false);
+
+        writeReport({ ...verified, NeedDaemonReload: 'yes' });
+        const withoutMarker = await fixture.muffin(command);
+        expect(withoutMarker.code, withoutMarker.err).toBe(0);
+        expect(withoutMarker.out).toContain('drenaggio');
+        expect(existsSync(starts)).toBe(false);
+      });
 
       writeFileSync(marker, 'stopped A');
       for (const invalid of [
