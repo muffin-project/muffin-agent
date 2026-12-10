@@ -242,6 +242,8 @@ type RecallGap = {
 
 export type RecallOptions = {
   limit?: number;
+  /** Prior conversation text can promote one current FTS hit. It stays inside SQLite. */
+  localEpisodeContext?: string;
   /**
    * **The instant the graph is evaluated at.** Absent means now.
    *
@@ -629,13 +631,27 @@ export async function recall(
   // --- half one: exact words -------------------------------------------------
   const escludi = options.excludeTurnIds ?? [];
   const esclusiSet = new Set(escludi);
-  const textHits = deps.store.searchEpisodes(tenantId, query, limit * 2, {
+  const episodeFilter = {
     includeSuperseded,
     excludeTurnIds: escludi,
     surface: options.surface,
     since: options.since,
     until: options.until,
-  });
+  };
+  const textHits = deps.store.searchEpisodes(tenantId, query, limit * 2, episodeFilter);
+  if (textHits.length > 1 && options.localEpisodeContext !== undefined) {
+    const context = options.localEpisodeContext.replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ');
+    const contextualIds = new Set(
+      deps.store.searchEpisodes(tenantId, context, limit * 2, episodeFilter).map(({ id }) => id),
+    );
+    const position = textHits.findIndex(({ id }) => contextualIds.has(id));
+    const promoted = textHits[position];
+    if (position > 0 && promoted !== undefined) {
+      textHits.splice(position, 1);
+      textHits.unshift(promoted);
+      strategies.push('fts-contesto');
+    }
+  }
   if (textHits.length > 0) strategies.push('fts');
   if (options.surface !== undefined || options.since !== undefined || options.until !== undefined) {
     strategies.push(
