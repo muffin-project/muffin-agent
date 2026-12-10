@@ -9,6 +9,12 @@ type BoundFile = {
   sha256: string;
 };
 
+export const MAX_ARTIFACT_TAIL_BYTES = 4096;
+
+export type ArtifactComparison =
+  | { status: 'matches'; tail?: Buffer }
+  | { status: 'differs' | 'unavailable' };
+
 // The installer also validates an O_PATH descriptor before opening that inode
 // for reading through procfs. Here openat2 confines the entire relative lookup
 // to the recorded root. Only Linux's x86-64 and AArch64 ABIs are enabled.
@@ -63,29 +69,47 @@ def check(saved):
 
     digest = hashlib.sha256()
     remaining = before.st_size
+    tail_bytes = saved.get("tailBytes", 0)
+    tail = bytearray()
     while remaining:
         chunk = os.read(fd, min(remaining, 65536))
         if not chunk:
             return 2
         digest.update(chunk)
         remaining -= len(chunk)
+        if remaining < tail_bytes:
+            keep = min(tail_bytes - remaining, len(chunk))
+            tail.extend(chunk[-keep:])
     if identity(os.fstat(fd)) != identity(before):
         return 2
-    return 0 if digest.hexdigest() == saved["sha256"] else 10
+    if digest.hexdigest() != saved["sha256"]:
+        return 10
+    sys.stdout.buffer.write(tail)
+    return 0
 
 sys.exit(check(json.load(sys.stdin)))
 `;
 
-export function compareBoundWorkArtifact(saved: BoundFile): 'matches' | 'differs' | 'unavailable' {
+export function compareBoundWorkArtifact(saved: BoundFile, tailBytes?: number): ArtifactComparison {
   if (process.platform !== 'linux' || (process.arch !== 'x64' && process.arch !== 'arm64'))
-    return 'unavailable';
+    return { status: 'unavailable' };
+  if (
+    tailBytes !== undefined &&
+    (!Number.isInteger(tailBytes) || tailBytes < 1 || tailBytes > MAX_ARTIFACT_TAIL_BYTES)
+  )
+    return { status: 'unavailable' };
   const result = spawnSync('/usr/bin/python3', ['-I', '-S', '-X', 'utf8', '-c', compare], {
     cwd: '/',
     env: {},
-    input: JSON.stringify(saved),
-    stdio: ['pipe', 'ignore', 'ignore'],
+    input: JSON.stringify({ ...saved, tailBytes }),
+    stdio: ['pipe', tailBytes === undefined ? 'ignore' : 'pipe', 'ignore'],
+    maxBuffer: MAX_ARTIFACT_TAIL_BYTES,
   });
-  if (result.status === 0) return 'matches';
-  if (result.status === 10) return 'differs';
-  return 'unavailable';
+  if (result.error !== undefined) return { status: 'unavailable' };
+  if (result.status === 10) return { status: 'differs' };
+  if (result.status !== 0) return { status: 'unavailable' };
+  if (tailBytes === undefined) return { status: 'matches' };
+  const tail = result.stdout;
+  if (tail.length !== Math.min(tailBytes, saved.bytes)) return { status: 'unavailable' };
+  return { status: 'matches', tail };
 }

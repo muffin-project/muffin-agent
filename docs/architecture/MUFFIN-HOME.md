@@ -140,6 +140,10 @@ the file at the recorded path through an opened, verified workspace directory
 on Linux x64 or arm64 with system Python 3, procfs, and kernel `openat2`.
 If that bound open is unavailable, readback reports that the file could not be
 checked and still displays the historical receipt.
+The same terminal command accepts `--tail-bytes <n>` for up to 4096 final bytes.
+It returns base64 JSON only after the entire file matches the recorded receipt.
+The user workspace remains the backing for the recorded version. If the file
+changes or disappears, the tail read fails with no payload.
 The terminal keeps the receipt and comparison outside provider context,
 conversation history and shared memory.
 
