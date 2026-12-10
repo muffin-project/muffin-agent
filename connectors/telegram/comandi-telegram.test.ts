@@ -1,20 +1,21 @@
-import type { Update } from '@grammyjs/types';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
 import { describe, expect, it } from 'vitest';
-import { COMANDI } from '../../agent/comandi.js';
 import type { Controlli } from '../../agent/comandi.js';
+import { COMANDI } from '../../agent/comandi.js';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatResult, Provider } from '../../agent/providers/types.js';
 import { buildRuntime } from '../../agent/runtime.js';
 import { runInit } from '../../cli/init.js';
+import { type SubmitUpdate, UpdateRequestStore } from '../../core/maintenance/update-requests.js';
+import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
 import { TelegramError } from './api.js';
-import { TELEGRAM_MAX } from './render.js';
 import { TelegramConnector } from './connector.js';
-import { ModelLane } from '../../core/turns/model-lane.js';
 import { TelegramDeliveryStore } from './delivery.js';
+import { TELEGRAM_MAX } from './render.js';
 import { UpdateInbox } from './updates.js';
 
 /**
@@ -31,7 +32,10 @@ import { UpdateInbox } from './updates.js';
 const OWNER = 555001;
 const STRANGER = 555002;
 
-const msg = (id: number, over: { chatId: number; fromId: number; text: string; type?: string }): Update =>
+const msg = (
+  id: number,
+  over: { chatId: number; fromId: number; text: string; type?: string },
+): Update =>
   ({
     update_id: id,
     message: {
@@ -43,11 +47,18 @@ const msg = (id: number, over: { chatId: number; fromId: number; text: string; t
     },
   }) as unknown as Update;
 
-function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo: string } | null>) {
+function harness(
+  comandi?: (riga: string, sessionId: string) => Promise<{ testo: string } | null>,
+  maintenance: boolean | 'unavailable' = false,
+  verifyUpdateOwner?: () => boolean,
+) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-ws-'));
   runInit({ home, apiKey: 'sk-comandi-never-called' });
   const runtime = buildRuntime(home, workspace);
+  const updates = maintenance === true ? new UpdateRequestStore(runtime.db) : undefined;
+  const submitUpdate: SubmitUpdate | undefined =
+    updates === undefined ? undefined : (origin, channel) => updates.submit(origin, channel);
 
   const sent: { method: string; chatId: number; text: string; replyTo?: number }[] = [];
   const failRich = { value: false };
@@ -68,14 +79,28 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
       return true;
     },
     sendMessage: async (chatId: number, text: string, options?: { replyTo?: number }) => {
-      sent.push({ method: 'sendMessage', chatId, text, ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+      sent.push({
+        method: 'sendMessage',
+        chatId,
+        text,
+        ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
+      });
       return {} as never;
     },
     // La lane rich si registra come il suo gemello legacy; con `failRich` il
     // rifiuto è deterministico e `present` scende ai pezzi sotto il limite.
-    sendRichMessage: async (chatId: number, rich: { html?: string; blocks?: unknown[] }, options?: { replyTo?: number }) => {
+    sendRichMessage: async (
+      chatId: number,
+      rich: { html?: string; blocks?: unknown[] },
+      options?: { replyTo?: number },
+    ) => {
       if (failRich.value) throw new TelegramError(400, 'Bad Request: ricco rifiutato (simulato)');
-      sent.push({ method: 'sendRichMessage', chatId, text: rich.html ?? JSON.stringify(rich.blocks ?? []), ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+      sent.push({
+        method: 'sendRichMessage',
+        chatId,
+        text: rich.html ?? JSON.stringify(rich.blocks ?? []),
+        ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
+      });
       return {} as never;
     },
     sendChatAction: async () => true,
@@ -100,7 +125,11 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
   };
 
   const connector = new TelegramConnector({
-    loop: { ...runtime.deps, provider } satisfies LoopDeps,
+    loop: {
+      ...runtime.deps,
+      provider,
+      ...(maintenance ? { workMessageOwner: () => ({ userId: OWNER, chatId: OWNER }) } : {}),
+    } satisfies LoopDeps,
     sessions: runtime.deps.sessions,
     lane: new ModelLane(),
     inbox: new UpdateInbox(runtime.db),
@@ -108,11 +137,13 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
     api,
     config: { token: 't', ownerUserId: OWNER, ownerChatId: OWNER },
     ...(comandi ? { comandi } : {}),
+    submitUpdate,
+    verifyUpdateOwner,
     // Come `cli/surface.ts`: senza registro i pulsanti non si mandano e la
     // leva di delega non si costruisce — l'harness deve dirlo come la produzione.
     ...(runtime.deps.approvals === undefined ? {} : { approvals: runtime.deps.approvals }),
   });
-  return { connector, sent, turns, menu, controller, failRich, runtime };
+  return { connector, sent, turns, menu, controller, failRich, runtime, updates };
 }
 
 async function deliver(h: ReturnType<typeof harness>, updates: Update[]): Promise<void> {
@@ -120,6 +151,59 @@ async function deliver(h: ReturnType<typeof harness>, updates: Update[]): Promis
   inbox.accept(updates, new Date().toISOString());
   await (h.connector as unknown as { drain: () => Promise<void> }).drain();
 }
+
+it('reserves an original DM update request once without a model turn', async () => {
+  const h = harness(undefined, true);
+  await h.connector.run(h.controller.signal);
+  const original = msg(572, {
+    chatId: OWNER,
+    fromId: OWNER,
+    text: '/update@muffinbot --channel dev',
+  });
+  await deliver(h, [original, original]);
+  expect(h.turns).toEqual([]);
+  expect(h.sent).toHaveLength(1);
+  expect(h.sent[0]?.text).toContain('richiesta di aggiornamento');
+  expect(h.updates?.active()).toMatchObject({
+    channel: 'dev',
+    state: 'queued',
+    origin: { surface: 'telegram', ownerId: String(OWNER), eventId: `1:${OWNER}:572` },
+  });
+});
+
+it('explains unavailable maintenance in the owner DM without asking a model', async () => {
+  const h = harness(undefined, 'unavailable');
+  await h.connector.run(h.controller.signal);
+  await deliver(h, [msg(577, { chatId: OWNER, fromId: OWNER, text: '/update' })]);
+  expect(h.turns).toEqual([]);
+  expect(h.sent[0]?.text).toContain('muffin update');
+  expect(h.menu.flat().some((command) => command.command === 'update')).toBe(false);
+});
+
+it('does not reply to a maintenance command from a stale Telegram binding', async () => {
+  const h = harness(undefined, 'unavailable', () => false);
+  await h.connector.run(h.controller.signal);
+  await deliver(h, [msg(578, { chatId: OWNER, fromId: OWNER, text: '/update' })]);
+  expect(h.turns).toEqual([]);
+  expect(h.sent).toEqual([]);
+});
+
+it('keeps edits, forwarded commands, group commands and another bot out of maintenance', async () => {
+  const h = harness(undefined, true);
+  await h.connector.run(h.controller.signal);
+  const original = msg(573, { chatId: OWNER, fromId: OWNER, text: '/update' });
+  if (!('message' in original)) throw new Error('test fixture has no message');
+  const edited = { update_id: 573, edited_message: original.message } as Update;
+  const forwarded = {
+    update_id: 574,
+    message: { ...original.message, message_id: 574, forward_date: 1 },
+  } as Update;
+  const group = msg(575, { chatId: -80, fromId: OWNER, text: '/update', type: 'group' });
+  const otherBot = msg(576, { chatId: OWNER, fromId: OWNER, text: '/update@anotherbot' });
+  await deliver(h, [edited, forwarded, group, otherBot]);
+  expect(h.updates?.active()).toBeNull();
+  expect(h.sent.every((message) => !message.text.includes('registrato la richiesta'))).toBe(true);
+});
 
 describe('un comando dell owner non passa dal modello', () => {
   it('risponde con quello che dice `agent/comandi.ts`, e nessun turno gira', async () => {
@@ -162,7 +246,10 @@ describe('un comando dell owner non passa dal modello', () => {
    * supera — scende ai pezzi legacy, mai troncata.
    */
   it('e una risposta lunga arriva tutta — ricca in un messaggio, o a pezzi sotto il limite', async () => {
-    const lunga = Array.from({ length: 150 }, (_, i) => `riga numero ${i} del catalogo dei modelli`).join('\n');
+    const lunga = Array.from(
+      { length: 150 },
+      (_, i) => `riga numero ${i} del catalogo dei modelli`,
+    ).join('\n');
     const h = harness(async () => ({ testo: lunga }));
 
     await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/model --list' })]);
@@ -201,7 +288,9 @@ describe('un comando che non è dell owner non è un comando', () => {
       return { testo: 'segreto' };
     });
 
-    await deliver(h, [msg(1, { chatId: -900, fromId: STRANGER, text: '/spend', type: 'supergroup' })]);
+    await deliver(h, [
+      msg(1, { chatId: -900, fromId: STRANGER, text: '/spend', type: 'supergroup' }),
+    ]);
 
     expect(chiamato).toBe(false);
     expect(h.turns).toEqual(['turn ran']);
@@ -326,7 +415,9 @@ describe('/yolo dal telefono: la leva è vera, e solo dell owner', () => {
     const h = harness(l.comandi);
     accodaLavoro(h);
 
-    await deliver(h, [msg(1, { chatId: -900, fromId: STRANGER, text: '/yolo', type: 'supergroup' })]);
+    await deliver(h, [
+      msg(1, { chatId: -900, fromId: STRANGER, text: '/yolo', type: 'supergroup' }),
+    ]);
 
     expect(l.visti).toEqual([]);
     expect(h.turns).toEqual(['turn ran']);

@@ -38,7 +38,11 @@ import {
   readGatewayBoot,
   resolveSocketPath,
 } from '../core/gateway/control-socket.js';
-import { isFullBuildSha, writeInstalledBuildSha } from '../core/gateway/installed-build.js';
+import {
+  isFullBuildSha,
+  readInstalledBuildSha,
+  writeInstalledBuildSha,
+} from '../core/gateway/installed-build.js';
 import { readGateway } from '../core/gateway/lock.js';
 import {
   type ActivatedSoftwareUpdate,
@@ -52,6 +56,12 @@ import {
 } from '../core/gateway/supervisor.js';
 import { LAUNCHD_LABEL, SERVICE_NAME, STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import { readGatewayClaim } from '../core/gateway/unlock.js';
+import { acquireSqliteMutex } from '../core/lock/sqlite-mutex.js';
+import {
+  isUpdateRequestId,
+  type ReleaseObservation,
+  type ReleasePublication,
+} from '../core/maintenance/update-requests.js';
 import { keyForEndpoints } from './model.js';
 import { promptLine } from './prompt.js';
 
@@ -245,6 +255,13 @@ export type UpdateDeps = {
   rollback?: boolean;
   /** Da quale ramo leggere. `main` (promosso) di default; `dev` è una scelta esplicita, mai un default salvato — vedi la testa di questo file. */
   channel?: Channel;
+  /** Managed workers bind the exact launcher and journal the candidate before applying. */
+  managed?: {
+    requestId: string;
+    launcher: string;
+    beforeApply: (candidate: { previousSha: string; targetSha: string }) => void;
+    beforeFlip: (publication: ReleasePublication) => void;
+  };
   /** Real `spawnSync('git', …)` by default; overridden only for the pure unit tests below. */
   git?: GitRunner;
   /** Real `npm ci` inside the release by default — the one step tests fake, per the injection pattern already used for `npmCi`/probes elsewhere in this CLI. */
@@ -482,10 +499,27 @@ export function atomicSymlink(target: string, linkPath: string): void {
   renameSync(tmp, linkPath);
 }
 
-type ReleaseMarker = { sha: string; entry: string; forwardFrom?: string };
+type ReleaseMarker = ReleasePublication['current'];
 
 function releasesDir(checkoutRoot: string): string {
   return join(checkoutRoot, '.releases');
+}
+
+function updateCheckout(moduleDir: string, runner: GitRunner): string | null {
+  const servingCheckout = resolveShippedDefaultSources(moduleDir).checkoutRoot;
+  return servingCheckout === null ? null : findCheckoutRoot(servingCheckout, runner);
+}
+
+/** Serialize update, rollback, and verified activation over checkout-wide release state. */
+export async function acquireUpdateLifecycle(
+  moduleDir = dirname(fileURLToPath(import.meta.url)),
+): Promise<() => void> {
+  const checkout = updateCheckout(moduleDir, git);
+  if (checkout === null) return () => {};
+  return acquireSqliteMutex(
+    join(releasesDir(checkout), 'update-lock.sqlite'),
+    'C’è già un aggiornamento o un ripristino in corso per questa installazione.',
+  );
 }
 
 function markerPath(checkoutRoot: string, name: 'current' | 'previous'): string {
@@ -503,6 +537,110 @@ function readMarker(checkoutRoot: string, name: 'current' | 'previous'): Release
   } catch {
     return null;
   }
+}
+
+function sameMarker(first: ReleaseMarker | null, second: ReleaseMarker | null): boolean {
+  if (first === null || second === null) return first === second;
+  return (
+    first.sha === second.sha &&
+    first.entry === second.entry &&
+    first.forwardFrom === second.forwardFrom
+  );
+}
+
+/** Read the exact release metadata independently of process and launcher health. */
+export function managedReleaseMetadata(
+  moduleDir: string,
+  launcher: string,
+  publication: ReleasePublication | null,
+): ReleaseObservation['metadata'] {
+  const checkout = updateCheckout(moduleDir, git);
+  if (checkout === null) return 'unknown';
+  return releaseMetadata(checkout, launcher, publication);
+}
+
+function releaseMetadata(
+  checkout: string,
+  launcher: string,
+  publication: ReleasePublication | null,
+): ReleaseObservation['metadata'] {
+  const current = readMarker(checkout, 'current');
+  const previous = readMarker(checkout, 'previous');
+  if (
+    (current === null && existsSync(markerPath(checkout, 'current'))) ||
+    (previous === null && existsSync(markerPath(checkout, 'previous')))
+  )
+    return 'unknown';
+  const entry = resolvedLauncherTarget(launcher);
+  if (publication === null) {
+    const installed = current ?? currentOrBootstrap(checkout, git).marker;
+    return entry === realishPath(installed.entry) ? 'previous' : 'unknown';
+  }
+  if (publication.launcher !== launcher) return 'unknown';
+  if (
+    entry === publication.current.entry &&
+    sameMarker(current, publication.current) &&
+    sameMarker(previous, publication.previous)
+  ) {
+    return 'target';
+  }
+  if (
+    entry === publication.previous.entry &&
+    sameMarker(current, publication.currentBefore) &&
+    sameMarker(previous, publication.previousBefore)
+  ) {
+    return 'previous';
+  }
+  return 'unknown';
+}
+
+/**
+ * Complete only a proven partial marker publication, without rebuilding or flipping.
+ * The supervised recovery worker holds the same checkout lifecycle mutex as the updater.
+ */
+export function reconcileManagedPublication(
+  moduleDir: string,
+  requestId: string,
+  publication: ReleasePublication,
+): ReleaseObservation['metadata'] {
+  const checkout = updateCheckout(moduleDir, git);
+  if (checkout === null || !isUpdateRequestId(requestId)) return 'unknown';
+  const target = releaseRootOf(publication.current.entry);
+  const from = releaseRootOf(publication.previous.entry);
+  if (
+    dirname(target) !== releasesDir(checkout) ||
+    !basename(target).endsWith(`-${requestId}`) ||
+    (from !== checkout && dirname(from) !== releasesDir(checkout)) ||
+    publication.current.entry !== join(target, 'dist', 'cli', 'main.js') ||
+    publication.previous.entry !== join(from, 'dist', 'cli', 'main.js') ||
+    (publication.current.forwardFrom !== undefined &&
+      publication.current.forwardFrom !== publication.previous.sha)
+  )
+    return 'unknown';
+  if (
+    readInstalledBuildSha(dirname(publication.current.entry)) !== publication.current.sha ||
+    readInstalledBuildSha(dirname(publication.previous.entry)) !== publication.previous.sha
+  )
+    return 'unknown';
+  const state = releaseMetadata(checkout, publication.launcher, publication);
+  if (state !== 'unknown') return state;
+  if (resolvedLauncherTarget(publication.launcher) !== publication.current.entry) return 'unknown';
+  const current = readMarker(checkout, 'current');
+  const previous = readMarker(checkout, 'previous');
+  if (
+    (current === null && existsSync(markerPath(checkout, 'current'))) ||
+    (previous === null && existsSync(markerPath(checkout, 'previous'))) ||
+    (!sameMarker(current, publication.currentBefore) &&
+      !sameMarker(current, publication.current)) ||
+    (!sameMarker(previous, publication.previousBefore) &&
+      !sameMarker(previous, publication.previous))
+  )
+    return 'unknown';
+  if (!sameMarker(previous, publication.previous))
+    writeMarker(checkout, 'previous', publication.previous);
+  if (!sameMarker(current, publication.current))
+    writeMarker(checkout, 'current', publication.current);
+  return releaseMetadata(checkout, publication.launcher, publication);
 }
 
 function currentForwardUpdate(moduleDir: string): { previous: string; current: string } | null {
@@ -1250,9 +1388,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
 
   // A package can sit under a consumer's Git tree. Establish the running
   // module's repository before asking Git for its primary worktree.
-  const servingCheckout = resolveShippedDefaultSources(moduleDir).checkoutRoot;
-  const checkoutRoot =
-    servingCheckout === null ? null : findCheckoutRoot(servingCheckout, gitRunner);
+  const checkoutRoot = updateCheckout(moduleDir, gitRunner);
   if (checkoutRoot === null) {
     step(
       'checkout',
@@ -1351,13 +1487,33 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
 
   step('fetch', `origin/${channel} a ${newShort}${bootstrapNote}`);
 
+  if (deps.managed !== undefined) {
+    if (!isUpdateRequestId(deps.managed.requestId)) return { steps, code: 1 };
+    const managedLauncher = resolvedLauncherTarget(deps.managed.launcher);
+    if (managedLauncher !== realishPath(baseline.marker.entry)) {
+      step(
+        'launcher',
+        'Il servizio non punta più alla release verificata di questa installazione.',
+        false,
+      );
+      return { steps, code: 1 };
+    }
+    deps.managed.beforeApply({
+      previousSha: baseline.marker.sha,
+      targetSha: behind === 0 ? baseline.marker.sha : newSha,
+    });
+  }
+
   if (behind === 0) {
     step('aggiornamento', unchanged);
     lag();
     return { steps, code: 0, installedSha: baseline.marker.sha, activated: false };
   }
 
-  const releaseDir = join(releasesDir(checkoutRoot), newShort);
+  // An abandoned preparation cannot occupy a later explicit request's worktree.
+  const releaseName =
+    deps.managed === undefined ? newShort : `${newShort}-${deps.managed.requestId}`;
+  const releaseDir = join(releasesDir(checkoutRoot), releaseName);
   if (existsSync(releaseDir)) {
     const previous = readMarker(checkoutRoot, 'previous');
     const target = realishPath(releaseDir);
@@ -1507,14 +1663,33 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   }
 
   const bindirs = deps.bindirs ?? defaultBindirs();
-  const owned = findOwnedLaunchers(checkoutRoot, bindirs);
-  for (const link of owned) atomicSymlink(entry, link);
-  writeMarker(checkoutRoot, 'previous', previousForMarker);
-  writeMarker(checkoutRoot, 'current', {
+  const owned =
+    deps.managed === undefined
+      ? findOwnedLaunchers(checkoutRoot, bindirs)
+      : [deps.managed.launcher];
+  if (
+    deps.managed !== undefined &&
+    (resolvedLauncherTarget(deps.managed.launcher) !== realishPath(baseline.marker.entry) ||
+      !sameMarker(previousForMarker, baseline.marker))
+  ) {
+    step('launcher', 'Il launcher del servizio è cambiato mentre preparavo la release.', false);
+    return { steps, code: 1 };
+  }
+  const currentForMarker: ReleaseMarker = {
     sha: newSha,
     entry,
     ...(forwardFrom === undefined ? {} : { forwardFrom }),
+  };
+  deps.managed?.beforeFlip({
+    launcher: deps.managed.launcher,
+    previous: previousForMarker,
+    previousBefore: readMarker(checkoutRoot, 'previous'),
+    currentBefore: readMarker(checkoutRoot, 'current'),
+    current: currentForMarker,
   });
+  for (const link of owned) atomicSymlink(entry, link);
+  writeMarker(checkoutRoot, 'previous', previousForMarker);
+  writeMarker(checkoutRoot, 'current', currentForMarker);
   step(
     'flip',
     owned.length > 0
@@ -1525,7 +1700,7 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   lag();
 
   const keepNames = new Set(
-    [newShort, releaseDirNameOf(checkoutRoot, previousForMarker)].filter(
+    [releaseName, releaseDirNameOf(checkoutRoot, previousForMarker)].filter(
       (x): x is string => x !== null,
     ),
   );
@@ -1706,29 +1881,40 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     (text) => process.stderr.write(text),
     process.stderr.isTTY === true,
   );
-  const result = runUpdate({
-    home,
-    channel: requested,
-    dryRun: values['dry-run'] ?? false,
-    rollback: values.rollback ?? false,
-    onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
-    onStep: (s) => status.line(`${s.done ? '✓' : '!'} ${s.name.padEnd(14)} ${s.detail}`),
-  });
-  status.stop();
+  const update = (): UpdateResult =>
+    runUpdate({
+      home,
+      channel: requested,
+      dryRun: values['dry-run'] ?? false,
+      rollback: values.rollback ?? false,
+      onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
+      onStep: (s) => status.line(`${s.done ? '✓' : '!'} ${s.name.padEnd(14)} ${s.detail}`),
+    });
+  let release: (() => void) | undefined;
+  try {
+    if (!values['dry-run']) release = await acquireUpdateLifecycle();
+    const result = update();
+    status.stop();
+    if (result.code !== 0 || values['dry-run']) return result.code;
 
-  if (result.code !== 0 || values['dry-run']) return result.code;
-
-  if (!result.activated) {
-    process.stderr.write(
-      'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
-    );
-    return 0;
+    if (!result.activated) {
+      process.stderr.write(
+        'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
+      );
+      return 0;
+    }
+    if (result.installedSha === undefined) return 1;
+    const restart = await offerGatewayRestart(home, {
+      yes: values.yes ?? false,
+      platform: process.platform,
+      expectedSha: result.installedSha,
+    });
+    return restart.outcome === 'unconfirmed' ? 1 : 0;
+  } catch (error) {
+    status.stop();
+    process.stderr.write(`${(error as Error).message}\n`);
+    return 1;
+  } finally {
+    release?.();
   }
-  if (result.installedSha === undefined) return 1;
-  const restart = await offerGatewayRestart(home, {
-    yes: values.yes ?? false,
-    platform: process.platform,
-    expectedSha: result.installedSha,
-  });
-  return restart.outcome === 'unconfirmed' ? 1 : 0;
 }
