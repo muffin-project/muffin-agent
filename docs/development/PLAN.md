@@ -79,7 +79,7 @@ verifica, scenario) è nell'ADR.
 | A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno e confine tra cronologia privata e memoria condivisa | A12 | E1, E2 | proposta | #1074 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
-| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
+| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | #1077 |
 | A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, deciso), recinto e taint | A1, A2, A4 | E7 | proposta | — |
 | A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
 | A7 | `auth:'none'` (#1071) e `fallback add local <modello> --url <endpoint>` (#1147) integrati. Restano connessioni con nome, opzioni generali per l'endpoint e un tetto in tempo per la catena | — | modello locale come ripiego di `main` | proposta | #1107 |
