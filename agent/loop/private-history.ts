@@ -6,15 +6,8 @@ import type { LoopDeps, TurnInput } from './types.js';
 
 type HistoryInput = Pick<
   TurnInput,
-  | 'principal'
-  | 'tenant'
-  | 'surface'
-  | 'session'
-  | 'jobId'
-  | 'promptMode'
-  | 'inputOrigin'
-  | 'replyTo'
->;
+  'principal' | 'tenant' | 'surface' | 'jobId' | 'promptMode' | 'inputOrigin' | 'replyTo'
+> & { session: Pick<TurnInput['session'], 'id'> };
 type HistoryDependencies = Pick<LoopDeps, 'workMessageOwner'>;
 
 /** The canonical owner session name is shared, including across pairing changes. */

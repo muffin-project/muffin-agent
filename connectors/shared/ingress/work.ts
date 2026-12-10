@@ -111,6 +111,7 @@ export type WorkRequest = {
   readonly steer: () => string[];
   readonly images?: readonly ImageBlock[] | undefined;
   readonly audios?: readonly AudioBlock[] | undefined;
+  readonly privateVoiceEvidence?: TurnInput['privateVoiceEvidence'];
   readonly onDelta?: ((delta: TurnDelta) => void) | undefined;
   readonly onProgress?: ((event: TurnEvent) => void) | undefined;
   /**
@@ -212,6 +213,9 @@ async function runAgentWork(
         contentTaint: req.contentTaint,
         ...(req.images === undefined ? {} : { images: [...req.images] }),
         ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+        ...(req.privateVoiceEvidence === undefined
+          ? {}
+          : { privateVoiceEvidence: req.privateVoiceEvidence }),
         id: req.workId,
         replyTo: req.replyTo,
       });
@@ -358,6 +362,9 @@ async function runAgentWork(
       // nota vocale è già diventata testo dentro la riga d'arrivo, recintata
       // come dati.
       ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+      ...(req.privateVoiceEvidence === undefined
+        ? {}
+        : { privateVoiceEvidence: req.privateVoiceEvidence }),
       contentTaint: req.contentTaint,
       id: req.workId,
       replyTo: req.replyTo,

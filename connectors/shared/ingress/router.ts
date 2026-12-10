@@ -525,6 +525,9 @@ async function runStage(
           steer: lane.steer,
           ...(ctx.arrival?.image === undefined ? {} : { images: [ctx.arrival.image] }),
           ...(ctx.arrival?.audio === undefined ? {} : { audios: [ctx.arrival.audio] }),
+          ...(ctx.arrival?.privateVoiceEvidence === undefined
+            ? {}
+            : { privateVoiceEvidence: ctx.arrival.privateVoiceEvidence }),
           ...(sinks?.onDelta === undefined ? {} : { onDelta: sinks.onDelta }),
           ...(sinks?.onProgress === undefined ? {} : { onProgress: sinks.onProgress }),
           enqueueNow: busyEnqueue,

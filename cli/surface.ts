@@ -31,7 +31,7 @@ import {
 } from '../connectors/telegram/surface.js';
 import { UpdateInbox } from '../connectors/telegram/updates.js';
 import { collectActivity, formatActivity } from '../core/activity/snapshot.js';
-import { decidiVoce, type Voce } from '../core/audio/voce.js';
+import { decidiVoce, type VoiceReader } from '../core/audio/voce.js';
 import {
   type Config,
   type ConfigError,
@@ -649,16 +649,17 @@ export function rigaDatata(line: string): string {
 /** Dove finisce una riga di log di superficie: stderr, o la regione sopra la casella. */
 export type SinkDiLog = (line: string) => void;
 
-export function voceFor(runtime: Runtime, home: string): (percorso: string) => Promise<Voce> {
+export function voceFor(runtime: Runtime, home: string): VoiceReader {
   const audio = runtime.config.audio;
   const modello = audio?.whisperModel ?? paths(home).whisperModel;
-  return (percorso) =>
+  return (percorso, retainPrivateHistory) =>
     decidiVoce(percorso, {
       baseUrl: inferenceProvider(runtime.config, 'main').baseUrl,
       model: runtime.config.models.main,
       carica: loadAudio,
       misuraAudio: audioAccettato,
       whisperModel: modello,
+      retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
       // Prepare the local model only for an attachment that needs local transcription.
       provisiona: true,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
