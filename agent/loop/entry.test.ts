@@ -550,6 +550,34 @@ describe('unattested owner history admission', () => {
       );
     },
   );
+
+  it('keeps queued work private if the Home was paired before execution', async () => {
+    const request = 'blue index for the fixture';
+    const reply = 'blue index is ready';
+    const w = world([answer(reply)]);
+    const memory = new MemoryStore(new DatabaseCtor(':memory:'));
+    w.deps.memory = { store: memory, recall: { store: memory } };
+    const session = w.sessions.open('owner');
+    const id = barrel.enqueueTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session,
+      text: request,
+    });
+    expect(providerMessages(w.turns.get(id))[0]?.privateHistoryAdmission).toBe('local');
+    w.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+
+    expect(await barrel.resumeTurn(w.deps, id)).toMatchObject({
+      turnId: id,
+      stopped: 'answered',
+      text: reply,
+    });
+    expect(memory.searchEpisodes('host', 'blue')).toEqual([]);
+    expect(w.sessions.read(session)).toContainEqual(
+      expect.objectContaining({ traceId: id, role: 'assistant', content: reply }),
+    );
+  });
 });
 
 describe('private history on a real continuation', () => {

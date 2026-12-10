@@ -72,6 +72,8 @@ export type ToolContext = {
    * a plan that died with the turn that wrote it would not be a plan.
    */
   sessionId: string;
+  /** Whether this turn may publish conversation evidence to tenant memory. */
+  shareConversationMemory?: boolean;
   /** Runtime facts pinned with this turn, for truthful tools such as sys_inspect. */
   runtimeInfo?: TurnRuntimeInfo | undefined;
   /**

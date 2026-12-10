@@ -254,23 +254,17 @@ describe('osservatore passivo spento — un gruppo che non chiama Muffin non las
   it('lo stesso testo, in privata, non passa da questo ramo', async () => {
     const h = harness({ token: 't', ownerUserId: OWNER, ownerChatId: OWNER });
     try {
-      // In privata `apreUnTurno` e' sempre vero: il ramo nuovo non e'
-      // raggiungibile affatto, e i due episodi (utente + risposta) arrivano
-      // dalla scrittura che `agent/loop.ts` fa dentro un turno vero — ognuno
-      // porta un `turn_id`, cosa che la scrittura di questo slice non porta
-      // mai (nessun turno esiste quando la scrive). Se un giorno un refactor
-      // spostasse la chiamata fuori dal ramo gated-out e la facesse eseguire
-      // anche qui, il messaggio privato produrrebbe un terzo episodio con
-      // `turn_id NULL` — questa asserzione lo scoprirebbe.
+      // The private message opens a Work and writes to the paired transcript.
+      // The passive observer and the shared episode writer stay idle.
       await deliver(h, [privateMsg(1, 'il criceto di Sara è scappato di nuovo stasera')]);
       expect(h.seen).toHaveLength(1);
 
-      const rows = episodes(h);
-      expect(rows).toHaveLength(2); // il messaggio dell'owner e la risposta dell'agente
-      for (const row of rows) expect(row.turn_id).not.toBeNull();
-      const utente = rows.find((r) => r.role === 'user')!;
-      expect(utente.thread_key).toBe('owner');
-      expect(utente.trust_tier).toBe(0);
+      expect(episodes(h)).toEqual([]);
+      const sessions = h.runtime.deps.sessions;
+      expect(sessions.read(sessions.open('owner'))).toMatchObject([
+        { role: 'user', tier: 0, privateHistoryScope: `telegram:${OWNER}` },
+        { role: 'assistant' },
+      ]);
     } finally {
       h.runtime.close();
     }
