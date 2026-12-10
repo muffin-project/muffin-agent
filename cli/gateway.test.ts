@@ -1040,8 +1040,14 @@ describe('muffin gateway install', () => {
     expect(readFileSync(path!, 'utf8')).toBe('# mio\n');
 
     const forced = muffin(dir, ['gateway', 'install', '--write', '--force']);
-    expect(forced.code).not.toBe(2);
-    expect(readFileSync(path!, 'utf8')).not.toBe('# mio\n');
+    if (process.platform === 'linux') {
+      expect(forced.code).toBe(2);
+      expect(forced.err).toContain('Home della unità');
+      expect(readFileSync(path!, 'utf8')).toBe('# mio\n');
+    } else {
+      expect(forced.code).not.toBe(2);
+      expect(readFileSync(path!, 'utf8')).not.toBe('# mio\n');
+    }
   });
 });
 

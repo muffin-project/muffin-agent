@@ -1,5 +1,13 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -666,11 +674,27 @@ function gatewayUnitOptions(
 /** Esce 3 quando la unit è al suo posto e il servizio no: né rifiuto (2) né avvertenza (1). */
 export const EXIT_NOT_ACTIVATED = 3;
 
+function unverifiedSystemdInstall(plan: UnitPlan): Error {
+  return new Error(
+    `Home della unità ${plan.path} non verificabile. Verifica WorkingDirectory e MUFFIN_HOME nel supervisore dell’utente, poi riprova dalla Home associata. Anche --force richiede questa verifica.`,
+  );
+}
+
+function readInstallUnit(plan: UnitPlan): string | undefined {
+  if (plan.kind === 'systemd') {
+    const file = lstatSync(plan.path, { throwIfNoEntry: false });
+    if (!file) return undefined;
+    if (!file.isFile()) throw unverifiedSystemdInstall(plan);
+  } else if (!existsSync(plan.path)) {
+    return undefined;
+  }
+  return readFileSync(plan.path, 'utf8');
+}
+
 function verifiedLegacyOwner(options: UnitOptions, directory: string): string {
   const home = realpathSync(directory);
-  if (!isPlannedSystemdUnitLoaded(home, planUnit({ ...options, home }))) {
-    throw new Error('unità legacy non verificabile');
-  }
+  const plan = planUnit({ ...options, home });
+  if (!isPlannedSystemdUnitLoaded(home, plan)) throw unverifiedSystemdInstall(plan);
   return home;
 }
 
@@ -731,12 +755,14 @@ export async function cmdGatewayInstall(
   const planCandidate = (candidate: { home: string; serviceName: string }) =>
     planUnit({ ...options, home: candidate.home, systemdServiceName: candidate.serviceName });
   let plan: UnitPlan;
+  let existing: string | undefined;
   try {
-    if (write && options.platform === 'linux' && systemdRegistrationPending(home)) {
+    const resuming = write && options.platform === 'linux' && systemdRegistrationPending(home);
+    if (resuming) {
       const stock = planUnit(options);
-      if (existsSync(stock.path)) {
+      if (readInstallUnit(stock) !== undefined) {
         const binding = readSystemdHome(home, stock.serviceName);
-        if (!binding) throw new Error('unità legacy non verificabile');
+        if (!binding) throw unverifiedSystemdInstall(stock);
         registerSystemdIdentity(
           home,
           { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory) },
@@ -747,21 +773,38 @@ export async function cmdGatewayInstall(
       }
     }
     plan = planUnit(withSystemdIdentity(options));
+    if (write) existing = readInstallUnit(plan);
+    if (resuming && existing !== plan.text) throw unverifiedSystemdInstall(plan);
     if (
       write &&
-      options.platform === 'linux' &&
-      plan.serviceName === `${SERVICE_NAME}.service` &&
-      existsSync(plan.path) &&
-      readFileSync(plan.path, 'utf8') !== plan.text
+      !resuming &&
+      plan.kind === 'systemd' &&
+      existing !== undefined &&
+      (existing !== plan.text || values.start)
     ) {
       const binding = readSystemdHome(home, plan.serviceName);
-      if (binding && !binding.matches) {
+      if (!binding) throw unverifiedSystemdInstall(plan);
+      if (!binding.matches && plan.serviceName === `${SERVICE_NAME}.service`) {
         registerSystemdIdentity(
           home,
           { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory) },
           planCandidate,
         );
         plan = planUnit(withSystemdIdentity(options));
+        existing = readInstallUnit(plan);
+        if (existing !== plan.text) throw unverifiedSystemdInstall(plan);
+      } else {
+        const directories = existing
+          .split('\n')
+          .filter((line) => line.startsWith('WorkingDirectory='));
+        if (
+          !binding.matches ||
+          directories.length !== 1 ||
+          directories[0] !== `WorkingDirectory=${binding.directory}` ||
+          !isPlannedSystemdUnitLoaded(binding.directory, { ...plan, text: existing })
+        ) {
+          throw unverifiedSystemdInstall(plan);
+        }
       }
     }
   } catch (error) {
@@ -770,7 +813,6 @@ export async function cmdGatewayInstall(
   }
 
   if (write) {
-    const existing = existsSync(plan.path) ? readFileSync(plan.path, 'utf8') : undefined;
     if (existing !== undefined && !values.force) {
       if (existing !== plan.text) {
         // Never silently overwrite: the owner is expected to hand-edit these

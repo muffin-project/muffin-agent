@@ -48,12 +48,14 @@ async function withTwoHomes(
     unexpected: string;
     failure: string;
     requests: string;
+    readback: string;
   }) => Promise<void>,
 ) {
   const bin = mkdtempSync(join(tmpdir(), 'muffin-legacy-and-second-home-'));
   const unexpected = join(bin, 'unexpected-supervisor-command');
   const failure = join(bin, 'fail-registration');
   const requests = join(bin, 'requests');
+  const readback = join(bin, 'readback');
   const preload = join(bin, 'fail-registration.cjs');
   writeFileSync(
     preload,
@@ -99,10 +101,18 @@ case "$1 $2 $3 $4" in
   '--user show --property=WorkingDirectory --value')
     case "$5" in muffin-*.service) ;; *) exit 1 ;; esac
     case "$5" in */*) exit 1 ;; esac
+    if [ -f "$FIXTURE_READBACK" ]; then
+      value=$(cat "$FIXTURE_READBACK")
+      if [ "$value" = missing ]; then exit 1; fi
+      printf '%s\n' "$value"
+      exit 0
+    fi
     sed -n 's/^WorkingDirectory=//p' "$XDG_CONFIG_HOME/systemd/user/$5"
     ;;
   '--user is-enabled --quiet 'muffin-*.service) exit 0 ;;
   '--user is-failed --quiet 'muffin-*.service) exit 1 ;;
+  '--user daemon-reload  ')
+    printf '%s\n' "$*" >> "$FIXTURE_REQUESTS"; exit 42 ;;
   '--user start 'muffin-*.service' '|'--user restart 'muffin-*.service' ')
     printf '%s\\n' "$*" >> "$FIXTURE_REQUESTS"; exit 42 ;;
   *) printf '%s\\n' "$*" >> "$FIXTURE_UNEXPECTED_SUPERVISOR"; exit 1 ;;
@@ -129,9 +139,11 @@ fi
       env: {
         MUFFIN_EXEC_LOCAL: '',
         PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+        XDG_RUNTIME_DIR: bin,
         FIXTURE_UNEXPECTED_SUPERVISOR: unexpected,
         FIXTURE_FAIL_REGISTRATION: failure,
         FIXTURE_REQUESTS: requests,
+        FIXTURE_READBACK: readback,
         NODE_OPTIONS: `--require=${preload}`,
       },
       main: [],
@@ -150,7 +162,7 @@ fi
       'sk-acceptance-fake-key',
     );
     expect(init.code, init.err).toBe(0);
-    await check({ inst, homeB, units, legacy, marker, unexpected, failure, requests });
+    await check({ inst, homeB, units, legacy, marker, unexpected, failure, requests, readback });
   } finally {
     try {
       await inst?.cleanup();
@@ -159,6 +171,58 @@ fi
     }
   }
 }
+
+it.runIf(process.platform === 'linux')(
+  'requires a verified legacy Home before forced writes or activation',
+  async () =>
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, requests, readback }) => {
+      const markerB = join(homeB, 'gateway.stopped');
+      writeFileSync(markerB, 'second fixture stopped\n');
+      const prior = [legacy, marker, markerB].map(snapshot);
+      const entriesB = homeEntries(homeB);
+
+      for (const readbackValue of ['missing', homeB]) {
+        writeFileSync(readback, readbackValue);
+        for (const flags of [
+          write,
+          [...write, '--force'],
+          ['gateway', 'install', '--start', '--force'],
+        ]) {
+          const rejected = await inst.muffinAt(homeB, flags);
+          expect(rejected.code, rejected.err).toBe(2);
+          expect(rejected.err).toContain(legacy);
+          expect(rejected.err).toContain('Verifica WorkingDirectory e MUFFIN_HOME');
+          expect([legacy, marker, markerB].map(snapshot)).toEqual(prior);
+          expect(homeEntries(homeB)).toEqual(entriesB);
+          expect(readdirSync(units)).toEqual([legacyName]);
+          expect(existsSync(requests)).toBe(false);
+          expect(existsSync(unexpected)).toBe(false);
+        }
+      }
+
+      rmSync(readback);
+      const original = readFileSync(legacy, 'utf8');
+      const edited = `${original}# fixture owner edit\n`;
+      writeFileSync(legacy, edited);
+      const preservesEdit = await inst.muffin(write);
+      expect(preservesEdit.code).toBe(2);
+      expect(preservesEdit.err).toContain('gateway install --write --force');
+      expect(readFileSync(legacy, 'utf8')).toBe(edited);
+      const forced = await inst.muffin([...write, '--force']);
+      expect([0, 1], forced.err).toContain(forced.code);
+      expect(readFileSync(legacy, 'utf8')).toBe(original);
+      expect([marker, markerB].map(snapshot)).toEqual(prior.slice(1));
+      expect(homeEntries(homeB)).toEqual(entriesB);
+      expect(readdirSync(units)).toEqual([legacyName]);
+      expect(existsSync(requests)).toBe(false);
+
+      const activation = await inst.muffin(['gateway', 'install', '--start']);
+      expect(activation.code, activation.err).toBe(3);
+      expect(readFileSync(requests, 'utf8')).toBe('--user daemon-reload\n');
+      expect(existsSync(unexpected)).toBe(false);
+    }),
+  90_000,
+);
 
 it.runIf(process.platform === 'linux')(
   'installs a second Home without changing the legacy unit',
