@@ -431,10 +431,11 @@ export function recover(scope: TurnScope, failure: RecoveryFailure): boolean {
   return true;
 }
 
-function isReceiptModelId(value: string): boolean {
+function isReceiptModelId(value: unknown): value is string {
   // Compatible servers supply their own response.model; keep URLs, credential
   // references, and secret-shaped values out of this optional audit field.
   return (
+    typeof value === 'string' &&
     /^[A-Za-z0-9._:@/+-]{1,512}$/.test(value) &&
     !value.includes('://') &&
     redactText(value) === value

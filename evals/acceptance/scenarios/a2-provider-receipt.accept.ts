@@ -15,13 +15,17 @@ it('keeps the served provider receipt across restart within the original pairing
   const fallbackAnswer = 'Risposta sintetica del ripiego CALCE-138.';
   const primaryAnswer = 'Risposta sintetica del primario.';
   const fallbackModel = 'fixture-a2-fallback';
+  const numericModelInput = 'Controllo con un modello numerico nella risposta.';
   const telegram = await startFakeTelegram();
   const fallback = await startFakeProvider({ main: () => ({ text: fallbackAnswer }) });
   const inst = await install({
     compiled: true,
     env: { MUFFIN_EXEC_LOCAL: '0' },
     failMain: [{ status: 503 }],
-    main: () => ({ text: primaryAnswer }),
+    main: (request) =>
+      request.transcript.includes(numericModelInput)
+        ? { text: primaryAnswer, reportedModel: 123 }
+        : { text: primaryAnswer },
   });
   let gateway: Awaited<ReturnType<typeof inst.gateway>> | undefined;
   try {
@@ -140,6 +144,32 @@ it('keeps the served provider receipt across restart within the original pairing
     );
     expect(malformedReply?.content).toBe(primaryAnswer);
     expect(malformedReply).not.toHaveProperty('providerReceipt');
+    await stop();
+    const numericConfig = loadConfig(inst.home);
+    // Keep this fixture unmetered so billing stays out of receipt validation.
+    saveConfig(
+      {
+        ...numericConfig,
+        provider: {
+          ...numericConfig.provider,
+          baseUrl: inst.provider.baseUrl.replace('[::1]', 'localhost'),
+        },
+        models: { ...numericConfig.models, main: fallbackModel },
+      },
+      inst.home,
+    );
+    await start();
+    await ask(numericModelInput, primaryAnswer);
+    const numericRows = read();
+    const numericIngress = numericRows.find(
+      (row) => row.role === 'user' && row.content === numericModelInput,
+    );
+    expect(numericIngress?.traceId).toBeDefined();
+    const numericReply = numericRows.find(
+      (row) => row.role === 'assistant' && row.traceId === numericIngress?.traceId,
+    );
+    expect(numericReply?.content).toBe(primaryAnswer);
+    expect(numericReply).not.toHaveProperty('providerReceipt');
     expect(telegram.messages()).toHaveLength(0);
   } finally {
     await gateway?.stop();
