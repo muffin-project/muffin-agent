@@ -64,9 +64,14 @@ const { syncBuiltinESMExports } = require('node:module');
 const link = fs.linkSync;
 fs.linkSync = (source, target) => {
   if (basename(target) === 'gateway-service.json' && fs.existsSync(process.env.FIXTURE_FAIL_REGISTRATION)) {
-    const { id } = JSON.parse(fs.readFileSync(source, 'utf8'));
+    const { id, home } = JSON.parse(fs.readFileSync(source, 'utf8'));
     const unit = join(process.env.XDG_CONFIG_HOME, 'systemd/user', 'muffin-gateway-' + id + '.service');
     if (!fs.existsSync(unit)) throw new Error('fixture expected unit publication first');
+    if (fs.readFileSync(process.env.FIXTURE_FAIL_REGISTRATION, 'utf8') === 'kill-once') {
+      fs.writeFileSync(process.env.FIXTURE_FAIL_REGISTRATION + '.killed', JSON.stringify({ id, home }), { flag: 'wx' });
+      fs.unlinkSync(process.env.FIXTURE_FAIL_REGISTRATION);
+      process.kill(process.pid, 'SIGKILL');
+    }
     throw new Error('fixture refused registration after unit publication');
   }
   return link(source, target);
@@ -213,6 +218,84 @@ it.runIf(process.platform === 'linux')(
       expect(snapshot(marker)).toEqual(prior.marker);
       expect(existsSync(unexpected)).toBe(false);
       expect(inst.provider.main()).toHaveLength(0);
+    }),
+  90_000,
+);
+
+it.runIf(process.platform === 'linux')(
+  'recovers a second Home after abrupt interruption before registration',
+  async () =>
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, failure, requests }) => {
+      const foreignName = 'muffin-gateway-unrelated-fixture.service';
+      const foreignUnit = join(units, foreignName);
+      writeFileSync(foreignUnit, '# unrelated fixture\n');
+      const markerB = join(homeB, 'gateway.stopped');
+      writeFileSync(markerB, 'second fixture stopped\n', { mode: 0o600 });
+      const prior = [legacy, marker, markerB, foreignUnit].map(snapshot);
+      const entriesA = homeEntries(inst.home);
+      const entriesB = homeEntries(homeB);
+      const doctorA = supervisor((await inst.muffin(doctor)).out);
+      expect(doctorA).toMatchObject({ level: 'ok', detail: expect.stringContaining(legacy) });
+      const binding = { kind: 'verified', home: inst.home } as const;
+      const aliasB = join(inst.workspace, 'crash-home-alias');
+      symlinkSync(homeB, aliasB);
+
+      writeFileSync(failure, 'kill-once');
+      const killed = await inst.muffinAt(aliasB, write);
+      expect(killed.code).toBe(-1);
+      expect(killed.err).toContain('[spawn] ucciso da SIGKILL');
+      const attempt = JSON.parse(readFileSync(`${failure}.killed`, 'utf8')) as {
+        id: string;
+        home: string;
+      };
+      expect(attempt.home).toBe(realpathSync(homeB));
+      expect(attempt.id).toMatch(/^[0-9a-f]{32}$/);
+      const pending = join(units, `muffin-gateway-${attempt.id}.service`);
+      expect(readFileSync(pending, 'utf8')).toContain(`WorkingDirectory=${attempt.home}\n`);
+      expect(existsSync(join(homeB, 'gateway-service.json'))).toBe(false);
+      expect(supervisor((await inst.muffinAt(aliasB, doctor)).out)).toMatchObject({
+        level: 'warn',
+      });
+
+      const reopened = await inst.muffin(write);
+      expect([0, 1], reopened.err).toContain(reopened.code);
+      expect(reopened.err).toContain(legacy);
+      expect(supervisor((await inst.muffin(doctor)).out)).toEqual(doctorA);
+      expect([legacy, marker, markerB, foreignUnit].map(snapshot)).toEqual(prior);
+      expect(existsSync(requests)).toBe(false);
+
+      const retry = await inst.muffinAt(aliasB, write);
+      expect([0, 1], retry.err).toContain(retry.code);
+      const chosen = resolveSystemdIdentity(homeB, binding);
+      if (chosen.kind !== 'registered') throw new Error('retry did not register Home B');
+      const chosenUnit = join(units, chosen.serviceName);
+      expect(resolveSystemdIdentity(aliasB, binding)).toEqual(chosen);
+      expect(readFileSync(chosenUnit, 'utf8')).toContain(`WorkingDirectory=${attempt.home}\n`);
+      expect((await inst.muffinAt(aliasB, plan)).err).toContain(chosenUnit);
+      expect(supervisor((await inst.muffinAt(aliasB, doctor)).out)).toMatchObject({
+        level: 'ok',
+        detail: expect.stringContaining(chosenUnit),
+      });
+      const record = join(homeB, 'gateway-service.json');
+      const committed = [chosenUnit, record].map(snapshot);
+      const again = await inst.muffinAt(homeB, write);
+      expect([0, 1], again.err).toContain(again.code);
+      expect(again.err).toContain(chosenUnit);
+      expect([chosenUnit, record].map(snapshot)).toEqual(committed);
+      expect([legacy, marker, markerB, foreignUnit].map(snapshot)).toEqual(prior);
+      expect(homeEntries(inst.home)).toEqual(entriesA);
+      expect(existsSync(requests)).toBe(false);
+      expect(existsSync(unexpected)).toBe(false);
+      expect
+        .soft(readdirSync(units).sort())
+        .toEqual([legacyName, foreignName, chosen.serviceName].sort());
+      expect.soft(homeEntries(homeB)).toEqual([...entriesB, 'gateway-service.json'].sort());
+
+      // The retry itself sent no requests. This explicit synthetic restart
+      // proves the command also resolves the registered B through the alias.
+      const restarted = await inst.muffinAt(aliasB, ['gateway', 'restart']);
+      expect(restarted.code).toBe(1);
+      expect(readFileSync(requests, 'utf8')).toBe(`--user restart ${chosen.serviceName}\n`);
     }),
   90_000,
 );
