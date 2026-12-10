@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { parseArgs } from 'node:util';
 import {
+  OPERATING_PROMPT_VERSION,
   PREFIX_TOKEN_BUDGET,
   type PromptBlock,
   reportPrefix,
@@ -10,13 +11,7 @@ import {
 import { caratteriInEco, eco } from '../agent/context/eco.js';
 import { estimateTokens, formatPrefixBreakdown } from '../agent/context/tokens.js';
 import { buildRuntime } from '../agent/runtime.js';
-import {
-  loadConfig,
-  PROMPT_VERSIONS,
-  type PromptVersion,
-  promptVersion,
-  saveConfig,
-} from '../core/config/config.js';
+import { loadConfig } from '../core/config/config.js';
 import type { Principal, TenantId } from '../core/policy/types.js';
 import { sha256 } from '../core/rot/verify.js';
 import { redactText } from '../core/tracing/redact.js';
@@ -44,7 +39,7 @@ import { redactText } from '../core/tracing/redact.js';
  */
 
 export const PROMPT_USAGE = `usage: muffin prompt show [--surface cli|telegram|discord] [--member] [--tenant ID] [--blocks]
-       muffin prompt version [v1|v2]
+       muffin prompt version
   stampa il system prompt che il modello riceverebbe davvero, sulla home corrente.
   --surface   surface simulata, solo per scegliere principal/tenant di default (default: cli)
   --member    simula un membro di un gruppo invece dell'owner (classe "group")
@@ -54,9 +49,7 @@ export const PROMPT_USAGE = `usage: muffin prompt show [--surface cli|telegram|d
   --eco       invece del prompt, le affermazioni che compaiono in più di un blocco:
               la stessa regola detta due o quattro volte in registri diversi
 
-  version     senza argomento stampa la versione del prompt attiva; con v1 o v2
-              la scrive in config.json (campo prompt.version). Il default resta
-              v1: nessuna installazione passa a v2 da sola.
+  version     stampa la versione del testo operativo attiva (${OPERATING_PROMPT_VERSION}).
 `;
 
 const SURFACES = ['cli', 'telegram', 'discord'] as const;
@@ -123,7 +116,7 @@ export function cmdPromptShow(home: string, argv: string[]): number {
     process.stderr.write(
       `home: ${home}\n` +
         `surface: ${surface} · principal: ${principal.kind} · tenant: ${tenant} · classe: ${cls}\n` +
-        `versione prompt: ${promptVersion(loadConfig(home))} (config.prompt.version; \`muffin prompt version v1|v2\` la cambia)\n` +
+        `versione prompt: ${OPERATING_PROMPT_VERSION}\n` +
         `${charCount} caratteri, ~${approxTokens} token stimati (4 char/token, non un tokenizer reale)\n` +
         `${breakdown}\n` +
         `[memoria] il recall non è nel system prompt: entra nei messages a ogni turno (agent/loop.ts buildContext) — qui non è mostrato\n` +
@@ -201,61 +194,27 @@ function renderEco(blocchi: readonly PromptBlock[], caratteriTotali: number): st
   return righe.join('\n').trimEnd();
 }
 
-/**
- * `muffin prompt version [v1|v2]` — la seconda porta sulla stessa manopola.
- *
- * Legge e scrive `config.prompt.version` e niente altro, attraverso lo stesso
- * `promptVersion` che `buildRuntime` usa per assemblare: il comando non ha un
- * modo di credere una versione diversa da quella che il turno riceve, perché
- * non c'è una seconda risposta alla domanda. La memoria di questa casa lo dice
- * come regola — flag, comando e config chiamano una funzione sola — ed è nata
- * dalle manopole esposte da una porta soltanto.
- *
- * Non tocca nessun file del prompt: `~/.muffin/persona.md` e `~/.muffin/voice.md`
- * restano dove sono qualunque versione sia attiva, che è ciò che rende il
- * ritorno a v1 un flag e non un ripristino.
- */
+/** Report the operating text. A legacy request for v2 is an idempotent no-op. */
 export function cmdPromptVersion(home: string, argv: string[]): number {
   const [wanted, ...extra] = argv;
   if (extra.length > 0) {
     process.stderr.write(PROMPT_USAGE);
     return 78;
   }
+  if (wanted !== undefined && wanted !== OPERATING_PROMPT_VERSION) {
+    process.stderr.write(
+      `Il testo operativo usa solo ${OPERATING_PROMPT_VERSION}. Per vederlo: muffin prompt show.\n`,
+    );
+    return 78;
+  }
 
-  let config: ReturnType<typeof loadConfig>;
   try {
-    config = loadConfig(home);
+    loadConfig(home);
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
   }
 
-  const attuale = promptVersion(config);
-  if (wanted === undefined) {
-    process.stdout.write(`${attuale}\n`);
-    process.stderr.write(`versioni disponibili: ${PROMPT_VERSIONS.join(', ')} — default v1\n`);
-    return 0;
-  }
-
-  if (!(PROMPT_VERSIONS as readonly string[]).includes(wanted)) {
-    process.stderr.write(
-      `versione sconosciuta: ${wanted} (attese: ${PROMPT_VERSIONS.join(', ')})\n`,
-    );
-    return 78;
-  }
-
-  const nuova = wanted as PromptVersion;
-  if (nuova === attuale) {
-    process.stderr.write(`già ${nuova}: config.json non toccata\n`);
-    process.stdout.write(`${nuova}\n`);
-    return 0;
-  }
-
-  saveConfig({ ...config, prompt: { version: nuova } }, home);
-  process.stderr.write(
-    `prompt: ${attuale} → ${nuova}. Vale dal prossimo boot (\`muffin run\`, gateway, job): ` +
-      `il prompt si assembla all'avvio, non a ogni turno. Guardalo con \`muffin prompt show\`.\n`,
-  );
-  process.stdout.write(`${nuova}\n`);
+  process.stdout.write(`${OPERATING_PROMPT_VERSION}\n`);
   return 0;
 }
