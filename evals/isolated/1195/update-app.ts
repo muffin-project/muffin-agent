@@ -12,10 +12,17 @@ import {
 } from '../../../core/gateway/installed-build.js';
 import { updateOwnerIsCurrent } from '../../../core/maintenance/update-owner.js';
 import { isUpdateRequestId } from '../../../core/maintenance/update-requests.js';
+import {
+  type FixtureProcess,
+  type FixtureWorker,
+  interruptAtNextStart,
+} from '../../acceptance/native-update-adapter.js';
 import { startFakeProvider } from '../../acceptance/provider.js';
 import { privateMessage, startFakeTelegram } from '../../acceptance/telegram.js';
 
-type ServiceSnapshot = { pid: number; invocationId: string; cgroup: string };
+type ServiceSnapshot = FixtureProcess & { cgroup: string };
+type WorkerSnapshot = FixtureWorker & { cgroup: string };
+type HeldStartWitness = { gatewayUnit: string; requestId: string; invocation_id: string };
 
 /**
  * Only A0 owns the disposable manager, service definitions and exact-unit cleanup.
@@ -24,12 +31,12 @@ type ServiceSnapshot = { pid: number; invocationId: string; cgroup: string };
 export type UpdateAppSupervisor = {
   startGateway(input: { launcher: string; home: string; env: NodeJS.ProcessEnv }): Promise<void>;
   gateway(): Promise<ServiceSnapshot | null>;
-  worker(id: string): Promise<ServiceSnapshot | null>;
+  worker(id: string): Promise<WorkerSnapshot | null>;
   holdNextGatewayStart(): Promise<{
-    entered(timeoutMs: number): Promise<void>;
+    entered(timeoutMs: number): Promise<HeldStartWitness>;
     release(): Promise<void>;
   }>;
-  interruptWorker(id: string, invocationId: string): Promise<void>;
+  interruptWorkerIfCurrent(worker: FixtureWorker): Promise<boolean>;
   stop(): Promise<void>;
 };
 
@@ -259,36 +266,67 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
     const supervisor = mode.supervisor;
     assert.ok(boot.managedUpdates, 'The fixture manager did not activate the update dispatcher');
     const firstGateway = await supervisor.gateway();
-    assert.equal(firstGateway?.pid, boot.pid);
+    assert.ok(firstGateway);
+    assert.equal(firstGateway.pid, boot.pid);
     const gate = await supervisor.holdNextGatewayStart();
+    let releasePromise: Promise<void> | undefined;
+    const release = () => (releasePromise ??= Promise.resolve().then(() => gate.release()));
     const successReplies = () => telegram.messages().filter(({ text }) => text === successText);
     let waiting: Receipt;
-    let worker: ServiceSnapshot;
+    let worker: WorkerSnapshot;
+    let held: HeldStartWitness;
     try {
       telegram.deliver(command);
-      await gate.entered(9 * 60_000);
+      held = await gate.entered(9 * 60_000);
       waiting = await waitFor('durable restart intent with replacement held', 10_000, () => {
         const row = getReceipt();
         return row?.state === 'pending_restart' && row.restart_requested === 1 ? row : undefined;
       });
       assert.ok(isUpdateRequestId(waiting.id));
+      assert.equal(held.gatewayUnit, firstGateway.unit);
+      assert.equal(held.requestId, waiting.id);
+      assert.ok(held.invocation_id && held.invocation_id !== firstGateway.invocation_id);
       assert.equal(waiting.target_sha, installation.target);
       assert.equal(waiting.launch_attempts, 1);
       const sampled = await supervisor.worker(waiting.id);
       assert.ok(sampled);
       worker = sampled;
-      assert.notEqual(worker.cgroup, firstGateway?.cgroup);
+      assert.equal(worker.requestId, waiting.id);
+      assert.notEqual(worker.cgroup, firstGateway.cgroup);
       assert.notEqual((await readGatewayBoot(home, 250))?.codeSha, installation.target);
       assert.deepEqual(successReplies(), []);
       assertExistingHome();
       if (mode.kind === 'interrupted') {
-        await supervisor.interruptWorker(waiting.id, worker.invocationId);
-        assert.equal(await supervisor.worker(waiting.id), null);
-        assert.equal(getReceipt()?.state, 'pending_restart');
-        assert.deepEqual(successReplies(), []);
+        await interruptAtNextStart(
+          { requestId: waiting.id, gatewayUnit: firstGateway.unit, workerUnit: worker.unit },
+          {
+            // The first gateway was observed before we armed the replacement barrier.
+            observeGateway: async () => firstGateway,
+            observeWorker: async () => (await supervisor.worker(waiting.id)) ?? undefined,
+            // Reuse the armed barrier so the request cannot race another start.
+            holdNextStart: async () => ({
+              wait: async (signal) => {
+                signal.throwIfAborted();
+                return held;
+              },
+              release,
+            }),
+            interruptWorkerIfCurrent: async (identity) => {
+              assert.equal(identity.pid, worker.pid);
+              assert.equal(identity.invocation_id, worker.invocation_id);
+              const stopped = await supervisor.interruptWorkerIfCurrent(identity);
+              if (stopped) {
+                assert.equal(await supervisor.worker(waiting.id), null);
+                assert.equal(getReceipt()?.state, 'pending_restart');
+                assert.deepEqual(successReplies(), []);
+              }
+              return stopped;
+            },
+          },
+        );
       }
     } finally {
-      await gate.release();
+      await release();
     }
 
     let spanningWorker: ServiceSnapshot | null = null;
@@ -318,6 +356,7 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
     assert.equal(realpathSync(replacement.home), home);
     const newGateway = await supervisor.gateway();
     assert.equal(newGateway?.pid, replacement.pid);
+    assert.equal(newGateway?.invocation_id, held.invocation_id);
     const resolvedLauncher = realpathSync(launcher);
     assert.equal(readInstalledBuildSha(dirname(resolvedLauncher)), installation.target);
     assert.equal(git(dirname(resolvedLauncher), 'rev-parse', 'HEAD^{tree}'), installation.tree);
