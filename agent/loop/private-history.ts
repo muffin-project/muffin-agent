@@ -107,8 +107,11 @@ export function allowsSharedConversationMemory(
   source: string | null | undefined,
 ): boolean {
   const bound = (scope: string | null | undefined) => scope !== undefined && scope !== 'local';
-  const admission = source === undefined ? privateHistoryAdmission(deps, input) : source;
-  return !bound(admission) && !messages.some((message) => bound(message.privateHistoryScope));
+  return (
+    !bound(source) &&
+    !bound(privateHistoryAdmission(deps, input)) &&
+    !messages.some((message) => bound(message.privateHistoryScope))
+  );
 }
 
 export function visiblePrivateHistoryScope(
