@@ -725,10 +725,10 @@ async function runClaimedTurn(
      * modello cio che ha appena detto come se qualcun altro l avesse
      * confermato.
      */
-    const turniInContesto = [
-      record.id,
-      ...spoken.kept.map((m) => m.traceId).filter((id): id is string => id !== undefined),
-    ];
+    const traceIdsInWindow = spoken.kept
+      .map((m) => m.traceId)
+      .filter((id): id is string => id !== undefined);
+    const turniInContesto = [record.id, ...traceIdsInWindow];
 
     // Evidence first: what was said is recorded before anything is generated, so
     // a crash mid-turn cannot lose the input that caused it.
@@ -766,6 +766,8 @@ async function runClaimedTurn(
     const recalled: ContentBlock[] = [];
     const creation = routineCreationBlock(deps, input);
     if (creation !== null) recalled.push(creation);
+    // Both local recall ranking and the transcript must know which effects undo put back.
+    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
     if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
@@ -781,8 +783,32 @@ async function runClaimedTurn(
         // worth that wait. Read at call time, so a hot-swapped reranker is
         // still excluded here.
         const { reranker: _deliberateOnly, ...automaticRecall } = deps.memory.recall;
+        const priorUser = spoken.kept.findLast((message) => message.role === 'user');
+        const priorId = priorUser?.traceId;
+        const priorReply =
+          currentHistoryScope !== undefined &&
+          priorId !== undefined &&
+          priorId !== record.id &&
+          privateHistory.scopes.get(priorId) === currentHistoryScope &&
+          !undoneTraceIds.has(priorId) &&
+          record.taint === 0 &&
+          priorUser?.tier === 0
+            ? spoken.kept.findLast(
+                (message) =>
+                  message.traceId === priorId &&
+                  message.role === 'assistant' &&
+                  message.interim === undefined &&
+                  message.tier === 0,
+              )
+            : undefined;
         const result = await recall(automaticRecall, input.tenant, input.text, {
           excludeTurnIds: turniInContesto,
+          // This text can rank existing local matches only, under the same history scope.
+          ...(priorUser && priorReply
+            ? {
+                localEpisodeContext: `${priorUser.content.slice(0, 400)} ${priorReply.content.slice(0, 400)}`,
+              }
+            : {}),
           // Tenuto accanto al lineage e non sostituito da lui: e la garanzia
           // che non dipende dalla colonna nuova, quindi vale anche su una
           // riga che il lineage non ce l ha.
@@ -838,24 +864,12 @@ async function runClaimedTurn(
      * `check()` below — only the *stamp this turn leaves for the next one* no
      * longer inherits a tier this turn did not itself produce.
      */
-    const traceIdsInWindow = spoken.kept
-      .map((m) => m.traceId)
-      .filter((id): id is string => id !== undefined);
     const taintByTrace = deps.turns.taintForIds(traceIdsInWindow);
     snapshot.raiseCeiling(
       historyTaint(spoken.kept, taintByTrace),
       'la conversazione precedente, riletta in questo turno',
     );
 
-    /**
-     * D11's other half: which turns in this window `muffin undo` has already
-     * put back. Resolved through the same `traceId` join as `taintByTrace`
-     * immediately above, one query for the whole window, and read by
-     * `buildContext` so a turn re-reading its own past does not believe an
-     * effect that is no longer on disk (`docs/status/day1/critical-path.md`
-     * §"Chiudere la compensazione, non solo il restore").
-     */
-    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
     const historyStops = deps.turns.historyStopsForIds(
       input.tenant,
       input.session.id,

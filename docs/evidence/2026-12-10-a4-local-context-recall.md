@@ -1,0 +1,13 @@
+# A4 · Context for local recall ranking
+
+Issue #1077, baseline `3363c24d2546fd6c7d89d243900ae02bc7868acb`. The compiled gateway already passes the previous exchange to the model, while the embedder gets the current request. The automatic FTS query also uses only the current request. ADR-0116 §9 calls for using the previous exchange while preserving quiet recall on greetings. The earlier synthetic E1 bis and E6 replays reached correction, retirement and recall. Those claims are separate from this slice.
+
+| Option | Reason to choose or reject |
+|---|---|
+| Rank one existing local FTS candidate using the preceding verified owner exchange | Reuses the two existing histories of record: the admitted conversation and tenant recall. Can resolve a contested match without admitting any document based on old context alone. |
+| Concatenate the exchange for every retriever, or rewrite it with a model | Research on conversational search finds benefits from selecting useful terms, but tests a different problem. Raw expansion can reward the previous topic after a topic change. Rewriting would add foreground cost and put historical text outside the existing embedder contract. |
+| Keep current retrieval and let the model use its history or call `memory_search` | This already works when the answer is in the exchange. It does not recover a competing memory that the automatic shortlist cut. Use this baseline to test whether the local change earns its place. |
+
+[OpenClaw's primary search docs](https://docs.openclaw.ai/concepts/memory-search) distinguish candidate scoping, keyword ranking and vector input. [TREC CAsT 2020](https://pages.nist.gov/trec-browser/trec29/proceedings/) includes systems that downweight historical terms or select them before expansion. [Lin et al., EMNLP 2021](https://aclanthology.org/2021.emnlp-main.77/) compares term selection and contextual representations, with latency and task-specific trade-offs. These sources support the alternatives, not the quality of this patch on real conversations.
+
+CRITICAL falsifier on the compiled gateway: the same follow-up has a relevant active episode behind competing FTS hits. With an admitted prior exchange it must present that episode, with attribution, within the existing result cap. In a separate session the exchange must not affect ranking. A retired or foreign record and a greeting with no current FTS hit must gain nothing from context. A loopback embedder must still receive only the current query. This slice leaves open the product decision on queries with no current match and any change to external embedding input. L3 is pending.
