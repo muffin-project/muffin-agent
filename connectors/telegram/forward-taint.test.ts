@@ -301,26 +301,6 @@ function ownLineTier(h: ReturnType<typeof harness>): number | undefined {
 }
 
 /**
- * Il tier della riga **episodio** — il piano Evidence, che è un posto diverso
- * dalla sessione e va guardato a parte.
- *
- * Il judge di questa slice ha mutato `trustTier: record.taint` in `trustTier: 0`
- * (`agent/loop.ts`) e **261 test sono rimasti verdi**: `ownLineTier` legge la
- * sessione, non gli episodi, e nessun altro guardava questa riga. Il
- * comportamento era giusto e la garanzia non era provata — che è la forma di
- * difetto che questo repo chiama «dichiarato e non collegato», qui applicata a
- * una riga di evidenza invece che a un meccanismo.
- */
-function episodeTier(h: ReturnType<typeof harness>, needle: string): number | undefined {
-  const row = h.runtime.db
-    .prepare(
-      `SELECT trust_tier AS tier FROM episodes WHERE content LIKE ? ORDER BY id DESC LIMIT 1`,
-    )
-    .get(`%${needle}%`) as { tier: number } | undefined;
-  return row?.tier;
-}
-
-/**
  * Il taint con cui il **kernel** ha deciso ogni chiamata di questo turno,
  * letto dalla colonna che il loop scrive dallo snapshot (`TurnStore`, «the
  * turn's taint, as a column and never derived»).
@@ -379,9 +359,11 @@ describe('(a) a forwarded, hostile message — red before the fix, per docs/deve
       // at tier 2, not laundered back to the owner's own tier 0 — the exact
       // failure the audit named ("entra in memoria... giustificare azioni").
       expect(ownLineTier(h)).toBe(2);
-      // E la stessa cosa nel piano Evidence: l'episodio di questo messaggio non
-      // entra come parola dell'owner (reperto del judge, via A).
-      expect(episodeTier(h, HOSTILE_TEXT.slice(0, 24))).toBe(2);
+      expect(
+        h.runtime.db
+          .prepare('SELECT id FROM episodes WHERE content LIKE ?')
+          .all(`%${HOSTILE_TEXT.slice(0, 24)}%`),
+      ).toEqual([]);
     } finally {
       h.runtime.close();
     }
