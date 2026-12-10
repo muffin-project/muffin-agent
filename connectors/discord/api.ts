@@ -41,7 +41,7 @@ const API = 'https://discord.com/api/v10';
 /** Required by Discord's reference, in this exact shape. */
 const USER_AGENT = 'DiscordBot (https://github.com/muffin-project/muffin-agent, 0.0.0)';
 
-class DiscordError extends Error {
+export class DiscordError extends Error {
   constructor(
     readonly status: number,
     readonly description: string,
@@ -101,6 +101,9 @@ export const DiscordMessageSchema = z.object({
     .optional(),
   content: z.string().optional(),
   attachments: z.array(DiscordAttachmentSchema).optional(),
+  message_reference: z.unknown().optional(),
+  message_snapshots: z.unknown().optional(),
+  webhook_id: z.unknown().optional(),
   /** Who the message names. Used to tell "addressed to Muffin" from "said nearby". */
   mentions: z.array(z.object({ id: z.string() })).optional(),
 });
@@ -122,6 +125,7 @@ export class DiscordApi {
     path: string,
     payload?: Record<string, unknown>,
     attempt = 0,
+    singleAttempt = false,
   ): Promise<T> {
     let response: Response;
     try {
@@ -133,10 +137,11 @@ export class DiscordApi {
           ...(payload === undefined ? {} : { 'content-type': 'application/json' }),
         },
         ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+        ...(singleAttempt ? { redirect: 'error' as const } : {}),
         signal: AbortSignal.timeout(30_000),
       });
     } catch (error) {
-      if (attempt === 0) {
+      if (!singleAttempt && attempt === 0) {
         await sleep(1000);
         return this.call<T>(method, path, payload, 1);
       }
@@ -153,7 +158,7 @@ export class DiscordApi {
       retry_after?: number;
     };
     const retryAfter = body.retry_after;
-    if (attempt === 0 && (response.status === 429 || response.status >= 500)) {
+    if (!singleAttempt && attempt === 0 && (response.status === 429 || response.status >= 500)) {
       await sleep((retryAfter ?? 1) * 1000 + 1000);
       return this.call<T>(method, path, payload, 1);
     }
@@ -185,7 +190,8 @@ export class DiscordApi {
       'POST',
       `/channels/${channelId}/messages`,
       { content },
-      options?.singleAttempt ? 1 : 0,
+      0,
+      options?.singleAttempt === true,
     );
   }
 
