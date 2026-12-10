@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   isSoftwareUpdateSummary,
   UPDATE_WITHOUT_DETAILS,
@@ -11,6 +12,7 @@ import type {
   TrustTier,
 } from '../../core/policy/types.js';
 import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
+import type { SessionMessage } from '../../core/session/store.js';
 import { redactText, scrubResourceEchoes } from '../../core/tracing/redact.js';
 import { ATTR, type AttributeValue } from '../../core/tracing/types.js';
 import type { ContinuableClass } from '../../core/turns/store.js';
@@ -64,7 +66,7 @@ import {
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
 import { resourceFor } from './permissions.js';
-import { projectHistoryForModel } from './private-history.js';
+import { projectHistoryForModel, visiblePrivateHistoryScope } from './private-history.js';
 import { safeProjectMessage } from './project-context.js';
 import type { TurnRun } from './run-state.js';
 import {
@@ -427,6 +429,37 @@ export function recover(scope: TurnScope, failure: RecoveryFailure): boolean {
     'muffin.recovery.failure': failure,
   });
   return true;
+}
+
+function replyProviderReceipt(
+  scope: RoundScope,
+  result: ChatResult,
+): SessionMessage['providerReceipt'] {
+  const { deps, input, sourceHistoryScope } = scope;
+  const { route, model, providerMetadata } = result;
+  const link = providerMetadata?.link;
+  if (
+    route === undefined ||
+    link === undefined ||
+    model.length === 0 ||
+    model.length > 512 ||
+    route.model.length > 512 ||
+    typeof sourceHistoryScope !== 'string' ||
+    visiblePrivateHistoryScope(deps, input, sourceHistoryScope) !== sourceHistoryScope
+  )
+    return undefined;
+  try {
+    if (deps.sessions.generationOf(input.session) !== (input.session.generation ?? 0))
+      return undefined;
+  } catch {
+    return undefined;
+  }
+  return {
+    kind: route.kind,
+    linkFingerprint: createHash('sha256').update(link).digest('hex'),
+    requestedModel: redactText(route.model),
+    reportedModel: redactText(model),
+  };
 }
 
 /**
@@ -1403,7 +1436,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         if (emitText !== '') input.onDelta({ type: 'text', text: emitText });
       }
 
-      if (!projectWork)
+      if (!projectWork) {
+        // A stitched reply has no single producer. The receipt is evidence only;
+        // routing and the provider's opaque continuation have separate contracts.
+        const providerReceipt =
+          prefixSoFar === '' ? replyProviderReceipt(scope, result) : undefined;
         deps.sessions.append(input.session, {
           role: 'assistant',
           content: text,
@@ -1428,7 +1465,9 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
             ? { providerMetadata: result.providerMetadata }
             : {}),
+          ...(providerReceipt === undefined ? {} : { providerReceipt }),
         });
+      }
       if (deps.memory && memoryDoorOpen()) {
         deps.memory.store.addEpisode({
           tenantId: input.tenant,
