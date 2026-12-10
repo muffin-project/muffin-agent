@@ -1588,7 +1588,7 @@ describe('muffin gateway install --start', () => {
  * «morto» restano due cose diverse per il supervisore.
  *
  * Qui si prova la metà che vive dentro Muffin: il semaforo esiste, `run` lo
- * rispetta, `start` lo toglie. La metà dentro launchd è provata in
+ * rispetta, `start` lo toglie dopo la verifica del supervisore su Linux. La metà dentro launchd è provata in
  * `core/gateway/unit.test.ts`, contro il plist generato.
  */
 describe('uno stop chiesto tiene giù il gateway', () => {
@@ -1621,12 +1621,12 @@ describe('uno stop chiesto tiene giù il gateway', () => {
     expect(r.err).not.toContain('fermato di proposito');
   });
 
-  it('`gateway start` toglie il semaforo', () => {
+  it('keeps the stop marker on Linux when no unit can be verified', () => {
     const dir = home();
     writeFileSync(paths(dir).gatewayStopped, 'x\n', 'utf8');
 
     muffin(dir, ['gateway', 'start']);
-    expect(existsSync(paths(dir).gatewayStopped)).toBe(false);
+    expect(existsSync(paths(dir).gatewayStopped)).toBe(process.platform === 'linux');
   });
 
   /**
