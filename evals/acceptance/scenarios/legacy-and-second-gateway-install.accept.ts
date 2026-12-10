@@ -61,12 +61,16 @@ async function withTwoHomes(
 const fs = require('node:fs');
 const { join, basename } = require('node:path');
 const { syncBuiltinESMExports } = require('node:module');
-const link = fs.linkSync;
-fs.linkSync = (source, target) => {
+const rename = fs.renameSync;
+fs.renameSync = (source, target) => {
   if (basename(target) === 'gateway-service.json' && fs.existsSync(process.env.FIXTURE_FAIL_REGISTRATION)) {
     const { id, home } = JSON.parse(fs.readFileSync(source, 'utf8'));
     const unit = join(process.env.XDG_CONFIG_HOME, 'systemd/user', 'muffin-gateway-' + id + '.service');
     if (!fs.existsSync(unit)) throw new Error('fixture expected unit publication first');
+    const pending = JSON.parse(fs.readFileSync(target, 'utf8'));
+    if (pending.phase !== 'pending' || pending.id !== id || pending.home !== home) {
+      throw new Error('fixture expected a durable pending registration');
+    }
     if (fs.readFileSync(process.env.FIXTURE_FAIL_REGISTRATION, 'utf8') === 'kill-once') {
       fs.writeFileSync(process.env.FIXTURE_FAIL_REGISTRATION + '.killed', JSON.stringify({ id, home }), { flag: 'wx' });
       fs.unlinkSync(process.env.FIXTURE_FAIL_REGISTRATION);
@@ -74,7 +78,7 @@ fs.linkSync = (source, target) => {
     }
     throw new Error('fixture refused registration after unit publication');
   }
-  return link(source, target);
+  return rename(source, target);
 };
 syncBuiltinESMExports();
 `,
@@ -252,10 +256,17 @@ it.runIf(process.platform === 'linux')(
       expect(attempt.id).toMatch(/^[0-9a-f]{32}$/);
       const pending = join(units, `muffin-gateway-${attempt.id}.service`);
       expect(readFileSync(pending, 'utf8')).toContain(`WorkingDirectory=${attempt.home}\n`);
-      expect(existsSync(join(homeB, 'gateway-service.json'))).toBe(false);
+      const bindingBefore = resolveSystemdIdentity(homeB, binding);
+      expect(bindingBefore).toEqual({
+        kind: 'pending',
+        home: attempt.home,
+        serviceName: `muffin-gateway-${attempt.id}.service`,
+      });
       expect(supervisor((await inst.muffinAt(aliasB, doctor)).out)).toMatchObject({
         level: 'warn',
       });
+      expect((await inst.muffinAt(aliasB, ['gateway', 'start'])).code).toBe(1);
+      expect((await inst.muffinAt(aliasB, ['gateway', 'restart'])).code).toBe(1);
 
       const reopened = await inst.muffin(write);
       expect([0, 1], reopened.err).toContain(reopened.code);
@@ -264,11 +275,26 @@ it.runIf(process.platform === 'linux')(
       expect([legacy, marker, markerB, foreignUnit].map(snapshot)).toEqual(prior);
       expect(existsSync(requests)).toBe(false);
 
+      // An external edit of B's fixture unit is an ambiguous binding, not cleanup authority.
+      const unitText = readFileSync(pending, 'utf8');
+      writeFileSync(pending, `${unitText}\n# fixture edit\n`);
+      const changed = snapshot(pending);
+      const refused = await inst.muffinAt(aliasB, write);
+      expect(refused.code, refused.err).toBe(2);
+      expect(refused.err).toContain('binding conflicts');
+      expect(snapshot(pending)).toEqual(changed);
+      expect(resolveSystemdIdentity(homeB, binding)).toEqual(bindingBefore);
+      expect([legacy, marker, markerB, foreignUnit].map(snapshot)).toEqual(prior);
+      writeFileSync(pending, unitText);
+      const published = snapshot(pending);
+
       const retry = await inst.muffinAt(aliasB, write);
       expect([0, 1], retry.err).toContain(retry.code);
       const chosen = resolveSystemdIdentity(homeB, binding);
       if (chosen.kind !== 'registered') throw new Error('retry did not register Home B');
       const chosenUnit = join(units, chosen.serviceName);
+      expect(chosenUnit).toBe(pending);
+      expect(snapshot(chosenUnit)).toEqual(published);
       expect(resolveSystemdIdentity(aliasB, binding)).toEqual(chosen);
       expect(readFileSync(chosenUnit, 'utf8')).toContain(`WorkingDirectory=${attempt.home}\n`);
       expect((await inst.muffinAt(aliasB, plan)).err).toContain(chosenUnit);
@@ -336,19 +362,21 @@ it.runIf(process.platform === 'linux')(
       expect(refused.code, refused.err).toBe(2);
       expect(refused.err).toContain('fixture refused registration after unit publication');
       rmSync(failure);
-      expect(resolveSystemdIdentity(homeB, binding)).toMatchObject({ kind: 'new' });
-      expect(homeEntries(homeB)).toEqual(entriesB);
+      const pending = resolveSystemdIdentity(homeB, binding);
+      if (pending.kind !== 'pending') throw new Error('failed commit lost the pending reservation');
+      const unit = join(units, pending.serviceName);
+      const published = snapshot(unit);
       expect(resolveSystemdIdentity(inst.home, binding)).toEqual(legacyIdentity);
       const refusedRestart = await inst.muffinAt(aliasB, ['gateway', 'restart']);
       expect(refusedRestart.code).toBe(1);
-      expect(refusedRestart.err).toContain('diversa dalla Home');
+      expect(refusedRestart.err).toContain('identità del servizio non verificabile');
       expect(existsSync(requests)).toBe(false);
 
       const reopened = await inst.muffin(plan);
       expect(reopened.err).toContain(legacy);
       expect(reopened.out).toBe(before.out);
       expect(supervisor((await inst.muffin(doctor)).out)).toEqual(doctorA);
-      expect(readdirSync(units)).toEqual([legacyName]);
+      expect(readdirSync(units).sort()).toEqual([legacyName, pending.serviceName].sort());
       const rewrittenA = await inst.muffin(write);
       expect([0, 1], rewrittenA.err).toContain(rewrittenA.code);
       expect(homeEntries(inst.home)).toEqual(entriesA);
@@ -360,6 +388,8 @@ it.runIf(process.platform === 'linux')(
       expect([0, 1], retry.err).toContain(retry.code);
       const second = resolveSystemdIdentity(homeB, binding);
       expect(second).toMatchObject({ kind: 'registered', home: realpathSync(homeB) });
+      expect(second).toEqual({ ...pending, kind: 'registered' });
+      expect(snapshot(unit)).toEqual(published);
       expect(resolveSystemdIdentity(aliasB, binding)).toEqual(second);
       expect(homeEntries(homeB)).toEqual([...entriesB, 'gateway-service.json'].sort());
       expect(snapshot(markerB)).toEqual(prior.markerB);

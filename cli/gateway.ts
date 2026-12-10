@@ -1,15 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import {
-  existsSync,
-  linkSync,
-  lstatSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -63,7 +53,11 @@ import {
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
-import { registerSystemdIdentity, withSystemdIdentity } from '../core/gateway/systemd-identity.js';
+import {
+  registerSystemdIdentity,
+  systemdRegistrationPending,
+  withSystemdIdentity,
+} from '../core/gateway/systemd-identity.js';
 import {
   EXIT_PERMANENT,
   type InterpreterProbes,
@@ -672,27 +666,12 @@ function gatewayUnitOptions(
 /** Esce 3 quando la unit è al suo posto e il servizio no: né rifiuto (2) né avvertenza (1). */
 export const EXIT_NOT_ACTIVATED = 3;
 
-function publishNewSystemdUnit(plan: UnitPlan): () => void {
-  const dir = mkdtempSync(join(dirname(plan.path), '.muffin-unit-'));
-  const staged = join(dir, plan.serviceName);
-  let rollback: (() => void) | undefined;
-  try {
-    try {
-      writeFileSync(staged, plan.text, { flag: 'wx', flush: true });
-      const created = lstatSync(staged);
-      linkSync(staged, plan.path);
-      rollback = () => {
-        const current = lstatSync(plan.path, { throwIfNoEntry: false });
-        if (current?.ino === created.ino && current.dev === created.dev) rmSync(plan.path);
-      };
-      return rollback;
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  } catch (error) {
-    rollback?.();
-    throw error;
+function verifiedLegacyOwner(options: UnitOptions, directory: string): string {
+  const home = realpathSync(directory);
+  if (!isPlannedSystemdUnitLoaded(home, planUnit({ ...options, home }))) {
+    throw new Error('unità legacy non verificabile');
   }
+  return home;
 }
 
 export async function cmdGatewayInstall(
@@ -749,8 +728,24 @@ export async function cmdGatewayInstall(
     ? (deps.identity ?? { user: userInfo().username, uid: userInfo().uid })
     : undefined;
   const options = gatewayUnitOptions(home, launcher.argv, deps, identity);
+  const planCandidate = (candidate: { home: string; serviceName: string }) =>
+    planUnit({ ...options, home: candidate.home, systemdServiceName: candidate.serviceName });
   let plan: UnitPlan;
   try {
+    if (write && options.platform === 'linux' && systemdRegistrationPending(home)) {
+      const stock = planUnit(options);
+      if (existsSync(stock.path)) {
+        const binding = readSystemdHome(home, stock.serviceName);
+        if (!binding) throw new Error('unità legacy non verificabile');
+        registerSystemdIdentity(
+          home,
+          { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory) },
+          planCandidate,
+        );
+      } else {
+        registerSystemdIdentity(home, { kind: 'missing' }, planCandidate);
+      }
+    }
     plan = planUnit(withSystemdIdentity(options));
     if (
       write &&
@@ -761,18 +756,10 @@ export async function cmdGatewayInstall(
     ) {
       const binding = readSystemdHome(home, plan.serviceName);
       if (binding && !binding.matches) {
-        const ownerHome = realpathSync(binding.directory);
-        if (!isPlannedSystemdUnitLoaded(ownerHome, planUnit({ ...options, home: ownerHome }))) {
-          throw new Error('unità legacy di un’altra Home non verificabile');
-        }
-        registerSystemdIdentity(home, { kind: 'verified', home: ownerHome }, (candidate) =>
-          publishNewSystemdUnit(
-            planUnit({
-              ...options,
-              home: candidate.home,
-              systemdServiceName: candidate.serviceName,
-            }),
-          ),
+        registerSystemdIdentity(
+          home,
+          { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory) },
+          planCandidate,
         );
         plan = planUnit(withSystemdIdentity(options));
       }

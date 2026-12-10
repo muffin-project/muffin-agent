@@ -1057,7 +1057,10 @@ describe('offerGatewayRestart', () => {
       'targets the registered Home during update restart',
       async () => {
         const home = dir('muffin-update-home-');
-        const identity = registerSystemdIdentity(home, { kind: 'missing' });
+        const identity = registerSystemdIdentity(home, { kind: 'missing' }, (candidate) => ({
+          path: join(home, candidate.serviceName),
+          text: `WorkingDirectory=${candidate.home}\n`,
+        }));
         const restart = vi.fn(() => ({ status: 0, stdout: '', stderr: '' }));
         const systemdHome = vi.fn(engaged.systemdHome);
         await captureErr(() =>
