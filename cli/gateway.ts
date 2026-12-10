@@ -639,9 +639,9 @@ export async function cmdGatewayRestart(
  */
 export type StepRunner = (argv: string[]) => { status: number | null; stderr: string };
 
-const REAL_RUNNER: StepRunner = (argv) => {
+const REAL_RUNNER = (argv: string[], env?: NodeJS.ProcessEnv): ReturnType<StepRunner> => {
   const [cmd, ...rest] = argv;
-  const r = spawnSync(cmd ?? '', rest, { encoding: 'utf8' });
+  const r = spawnSync(cmd ?? '', rest, { encoding: 'utf8', env });
   // `spawnSync` non lancia quando il binario non c'è: mette l'errore in `error`
   // e `status` a null. Un `systemctl` assente dentro un container è esattamente
   // questo caso, e senza questa riga si legge come un successo silenzioso.
@@ -691,10 +691,14 @@ function readInstallUnit(plan: UnitPlan): string | undefined {
   return readFileSync(plan.path, 'utf8');
 }
 
-function verifiedLegacyOwner(options: UnitOptions, directory: string): string {
+function verifiedLegacyOwner(
+  options: UnitOptions,
+  directory: string,
+  env: NodeJS.ProcessEnv,
+): string {
   const home = realpathSync(directory);
   const plan = planUnit({ ...options, home });
-  if (!isPlannedSystemdUnitLoaded(home, plan)) throw unverifiedSystemdInstall(plan);
+  if (!isPlannedSystemdUnitLoaded(home, plan, env)) throw unverifiedSystemdInstall(plan);
   return home;
 }
 
@@ -720,7 +724,7 @@ export async function cmdGatewayInstall(
     sleep?: (ms: number) => Promise<void>;
     verifyAttempts?: number;
     verifyIntervalMs?: number;
-    /** The environment the activation steps run in. Tests hand in their own; production is `process.env`. */
+    /** Environment for the supervisor probes and activation steps. */
     env?: NodeJS.ProcessEnv;
     /** Whether `/run/user/<uid>` exists — i.e. a user systemd instance is up (login or linger). */
     runtimeDirExists?: (path: string) => boolean;
@@ -752,6 +756,25 @@ export async function cmdGatewayInstall(
     ? (deps.identity ?? { user: userInfo().username, uid: userInfo().uid })
     : undefined;
   const options = gatewayUnitOptions(home, launcher.argv, deps, identity);
+  const env = deps.env ?? { ...process.env };
+  let noUserBus: string | null = null;
+  // A login or lingering manager may be reachable even from su - or sudo -i.
+  // Use the same resolved environment for binding checks and activation.
+  if (options.platform === 'linux' && identity && !env.XDG_RUNTIME_DIR) {
+    const runtimeDir = `/run/user/${identity.uid}`;
+    if ((deps.runtimeDirExists ?? existsSync)(runtimeDir)) {
+      env.XDG_RUNTIME_DIR = runtimeDir;
+      if (!env.DBUS_SESSION_BUS_ADDRESS)
+        env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${runtimeDir}/bus`;
+      process.stderr.write(
+        `\nquesta shell non aveva XDG_RUNTIME_DIR (su -, sudo): uso ${runtimeDir}\n`,
+      );
+    } else {
+      noUserBus =
+        `nessun bus systemd per l'utente ${identity.user} in questa shell (tipico di \`su -\`/\`sudo -i\`), e ${runtimeDir} non esiste: ` +
+        `lo crea solo root con \`loginctl enable-linger ${identity.user}\` — poi rilancia \`muffin gateway install --write --start\` da questa stessa shell.`;
+    }
+  }
   const planCandidate = (candidate: { home: string; serviceName: string }) =>
     planUnit({ ...options, home: candidate.home, systemdServiceName: candidate.serviceName });
   let plan: UnitPlan;
@@ -761,11 +784,11 @@ export async function cmdGatewayInstall(
     if (resuming) {
       const stock = planUnit(options);
       if (readInstallUnit(stock) !== undefined) {
-        const binding = readSystemdHome(home, stock.serviceName);
+        const binding = readSystemdHome(home, stock.serviceName, env);
         if (!binding) throw unverifiedSystemdInstall(stock);
         registerSystemdIdentity(
           home,
-          { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory) },
+          { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory, env) },
           planCandidate,
         );
       } else {
@@ -782,12 +805,12 @@ export async function cmdGatewayInstall(
       existing !== undefined &&
       (existing !== plan.text || values.start)
     ) {
-      const binding = readSystemdHome(home, plan.serviceName);
+      const binding = readSystemdHome(home, plan.serviceName, env);
       if (!binding) throw unverifiedSystemdInstall(plan);
       if (!binding.matches && plan.serviceName === `${SERVICE_NAME}.service`) {
         registerSystemdIdentity(
           home,
-          { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory) },
+          { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory, env) },
           planCandidate,
         );
         plan = planUnit(withSystemdIdentity(options));
@@ -801,7 +824,7 @@ export async function cmdGatewayInstall(
           !binding.matches ||
           directories.length !== 1 ||
           directories[0] !== `WorkingDirectory=${binding.directory}` ||
-          !isPlannedSystemdUnitLoaded(binding.directory, { ...plan, text: existing })
+          !isPlannedSystemdUnitLoaded(binding.directory, { ...plan, text: existing }, env)
         ) {
           throw unverifiedSystemdInstall(plan);
         }
@@ -809,6 +832,7 @@ export async function cmdGatewayInstall(
     }
   } catch (error) {
     process.stderr.write(`installazione del supervisore rifiutata — ${String(error)}\n`);
+    if (noUserBus !== null) process.stderr.write(`\n! ${noUserBus}\n`);
     return 2;
   }
 
@@ -848,37 +872,7 @@ export async function cmdGatewayInstall(
       for (const c of plan.commands) process.stderr.write(`  ${c}\n`);
       return EXIT_NOT_ACTIVATED;
     }
-    const run = deps.run ?? REAL_RUNNER;
-    // Measured on the owner's VPS, 08/09/2026: `adduser muffin && su - muffin`
-    // then `install.sh` — the unit was written and `systemctl --user
-    // daemon-reload` died with «Failed to connect to bus: No medium found».
-    // A `su -`/`sudo -i` shell has no XDG_RUNTIME_DIR, but the user's systemd
-    // instance may well be running (a real login, or `loginctl
-    // enable-linger` done by root): then `/run/user/<uid>` exists and naming it
-    // is all systemctl needs. When it does not exist, no command this user can
-    // run creates it — only root's `enable-linger` does — so that is the one
-    // remedy worth printing, instead of «a container, or a shell that never
-    // logged in».
-    const platform = deps.platform ?? process.platform;
-    const env = deps.env ?? process.env;
-    let noUserBus: string | null = null;
-    if (platform === 'linux' && !env['XDG_RUNTIME_DIR'] && plan.activation.length > 0) {
-      const uid = deps.identity?.uid ?? userInfo().uid;
-      const runtimeDir = `/run/user/${uid}`;
-      if ((deps.runtimeDirExists ?? existsSync)(runtimeDir)) {
-        env['XDG_RUNTIME_DIR'] = runtimeDir;
-        if (!env['DBUS_SESSION_BUS_ADDRESS'])
-          env['DBUS_SESSION_BUS_ADDRESS'] = `unix:path=${runtimeDir}/bus`;
-        process.stderr.write(
-          `\nquesta shell non aveva XDG_RUNTIME_DIR (su -, sudo): uso ${runtimeDir}\n`,
-        );
-      } else {
-        const user = deps.identity?.user ?? userInfo().username;
-        noUserBus =
-          `nessun bus systemd per l'utente ${user} in questa shell (tipico di \`su -\`/\`sudo -i\`), e ${runtimeDir} non esiste: ` +
-          `lo crea solo root con \`loginctl enable-linger ${user}\` — poi rilancia \`muffin gateway install --write --start\` da questa stessa shell.`;
-      }
-    }
+    const run = deps.run ?? ((argv: string[]) => REAL_RUNNER(argv, env));
     process.stderr.write(`\nl'accendo:\n`);
     for (const step of plan.activation) {
       // Stampato PRIMA di eseguirlo, non dopo: se il passo si pianta (systemctl

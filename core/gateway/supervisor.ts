@@ -177,11 +177,12 @@ export function checkSupervisor(
 export function readSystemdHome(
   home: string,
   unit: string,
+  env?: NodeJS.ProcessEnv,
 ): { directory: string; matches: boolean } | undefined {
   const result = spawnSync(
     'systemctl',
     ['--user', 'show', '--property=WorkingDirectory', '--value', unit],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env },
   );
   if (result.error || result.status !== 0) return undefined;
   const directory = result.stdout.replace(/\r?\n$/, '');
@@ -195,7 +196,11 @@ export function readSystemdHome(
 }
 
 /** Only a stock unit with a matching, current manager definition can be started. */
-export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolean {
+export function isPlannedSystemdUnitLoaded(
+  home: string,
+  plan: UnitPlan,
+  env?: NodeJS.ProcessEnv,
+): boolean {
   if (plan.kind !== 'systemd' || !isAbsolute(plan.path) || /[\r\n]/.test(plan.path)) return false;
   try {
     const file = lstatSync(plan.path);
@@ -229,7 +234,7 @@ export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolea
   const result = spawnSync(
     'systemctl',
     ['--user', 'show', '--all', `--property=${properties.join(',')}`, '--', plan.serviceName],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env },
   );
   if (result.error || result.status !== 0) return false;
   const lines = result.stdout.replace(/\n$/, '').split('\n');

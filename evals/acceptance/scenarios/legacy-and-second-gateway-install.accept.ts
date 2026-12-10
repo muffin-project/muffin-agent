@@ -49,13 +49,17 @@ async function withTwoHomes(
     failure: string;
     requests: string;
     readback: string;
+    runtimePresent: string;
   }) => Promise<void>,
+  recoverSession = false,
 ) {
   const bin = mkdtempSync(join(tmpdir(), 'muffin-legacy-and-second-home-'));
   const unexpected = join(bin, 'unexpected-supervisor-command');
   const failure = join(bin, 'fail-registration');
   const requests = join(bin, 'requests');
   const readback = join(bin, 'readback');
+  const runtimePresent = join(bin, 'runtime-present');
+  const runtime = recoverSession ? `/run/user/${process.getuid?.()}` : '';
   const preload = join(bin, 'fail-registration.cjs');
   writeFileSync(
     preload,
@@ -64,6 +68,11 @@ const fs = require('node:fs');
 const { join, basename } = require('node:path');
 const { syncBuiltinESMExports } = require('node:module');
 const rename = fs.renameSync;
+const exists = fs.existsSync;
+fs.existsSync = (path) =>
+  process.env.FIXTURE_MANAGER_RUNTIME && path === process.env.FIXTURE_MANAGER_RUNTIME
+    ? exists(process.env.FIXTURE_RUNTIME_PRESENT)
+    : exists(path);
 fs.renameSync = (source, target) => {
   if (basename(target) === 'gateway-service.json' && fs.existsSync(process.env.FIXTURE_FAIL_REGISTRATION)) {
     const { id, home } = JSON.parse(fs.readFileSync(source, 'utf8'));
@@ -88,6 +97,10 @@ syncBuiltinESMExports();
   writeFileSync(
     join(bin, 'systemctl'),
     `#!/bin/sh
+if [ -n "$FIXTURE_MANAGER_RUNTIME" ]; then
+  test "$XDG_RUNTIME_DIR" = "$FIXTURE_MANAGER_RUNTIME" || exit 1
+  test "$DBUS_SESSION_BUS_ADDRESS" = "unix:path=$FIXTURE_MANAGER_RUNTIME/bus" || exit 1
+fi
 case "$1 $2 $3 $4" in
   '--user show --all --property='*)
     case "$6" in muffin-*.service) ;; *) exit 1 ;; esac
@@ -112,6 +125,10 @@ case "$1 $2 $3 $4" in
   '--user is-enabled --quiet 'muffin-*.service) exit 0 ;;
   '--user is-failed --quiet 'muffin-*.service) exit 1 ;;
   '--user daemon-reload  ')
+    printf '%s\n' "$*" >> "$FIXTURE_REQUESTS"
+    if [ -n "$FIXTURE_MANAGER_RUNTIME" ]; then exit 0; fi
+    exit 42 ;;
+  '--user enable --now 'muffin-*.service)
     printf '%s\n' "$*" >> "$FIXTURE_REQUESTS"; exit 42 ;;
   '--user start 'muffin-*.service' '|'--user restart 'muffin-*.service' ')
     printf '%s\\n' "$*" >> "$FIXTURE_REQUESTS"; exit 42 ;;
@@ -139,11 +156,14 @@ fi
       env: {
         MUFFIN_EXEC_LOCAL: '',
         PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
-        XDG_RUNTIME_DIR: bin,
+        XDG_RUNTIME_DIR: recoverSession ? '' : bin,
+        ...(recoverSession ? { DBUS_SESSION_BUS_ADDRESS: '' } : {}),
         FIXTURE_UNEXPECTED_SUPERVISOR: unexpected,
         FIXTURE_FAIL_REGISTRATION: failure,
         FIXTURE_REQUESTS: requests,
         FIXTURE_READBACK: readback,
+        FIXTURE_MANAGER_RUNTIME: runtime,
+        FIXTURE_RUNTIME_PRESENT: runtimePresent,
         NODE_OPTIONS: `--require=${preload}`,
       },
       main: [],
@@ -162,7 +182,18 @@ fi
       'sk-acceptance-fake-key',
     );
     expect(init.code, init.err).toBe(0);
-    await check({ inst, homeB, units, legacy, marker, unexpected, failure, requests, readback });
+    await check({
+      inst,
+      homeB,
+      units,
+      legacy,
+      marker,
+      unexpected,
+      failure,
+      requests,
+      readback,
+      runtimePresent,
+    });
   } finally {
     try {
       await inst?.cleanup();
@@ -171,6 +202,50 @@ fi
     }
   }
 }
+
+it.runIf(process.platform === 'linux')(
+  'recovers the user bus before attesting an existing legacy Home',
+  async () =>
+    withTwoHomes(
+      async ({ inst, homeB, units, legacy, marker, requests, readback, runtimePresent }) => {
+        const prior = [legacy, marker].map(snapshot);
+        const entriesA = homeEntries(inst.home);
+        const entriesB = homeEntries(homeB);
+        const activate = ['gateway', 'install', '--write', '--start', '--force'];
+
+        const noRuntime = await inst.muffin(activate);
+        expect(noRuntime.code, noRuntime.err).toBe(2);
+        expect(noRuntime.err).toContain('Home della unità');
+        expect(noRuntime.err).toContain('loginctl enable-linger');
+        expect(existsSync(requests)).toBe(false);
+
+        writeFileSync(runtimePresent, '');
+        writeFileSync(readback, 'missing');
+        for (const home of [inst.home, homeB]) {
+          const unknown = await inst.muffinAt(home, activate);
+          expect(unknown.code, unknown.err).toBe(2);
+          expect(unknown.err).toContain('Home della unità');
+          expect(existsSync(requests)).toBe(false);
+          expect([legacy, marker].map(snapshot)).toEqual(prior);
+          expect(readdirSync(units)).toEqual([legacyName]);
+        }
+
+        rmSync(readback);
+        const verified = await inst.muffin(activate);
+        expect(verified.code, verified.err).toBe(3);
+        expect(verified.err).toContain('questa shell non aveva XDG_RUNTIME_DIR');
+        expect(readFileSync(requests, 'utf8')).toBe(
+          `--user daemon-reload\n--user enable --now ${legacyName}\n`,
+        );
+        expect([legacy, marker].map(snapshot)).toEqual(prior);
+        expect(homeEntries(inst.home)).toEqual(entriesA);
+        expect(homeEntries(homeB)).toEqual(entriesB);
+        expect(readdirSync(units)).toEqual([legacyName]);
+      },
+      true,
+    ),
+  90_000,
+);
 
 it.runIf(process.platform === 'linux')(
   'requires a verified legacy Home before forced writes or activation',
