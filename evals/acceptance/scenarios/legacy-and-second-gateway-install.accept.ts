@@ -12,10 +12,7 @@ import {
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { expect, it } from 'vitest';
-import {
-  registerSystemdIdentity,
-  resolveSystemdIdentity,
-} from '../../../core/gateway/systemd-identity.js';
+import { resolveSystemdIdentity } from '../../../core/gateway/systemd-identity.js';
 import { type Install, install } from '../harness.js';
 
 function snapshot(path: string) {
@@ -49,14 +46,47 @@ async function withTwoHomes(
     legacy: string;
     marker: string;
     unexpected: string;
+    failure: string;
+    requests: string;
   }) => Promise<void>,
 ) {
   const bin = mkdtempSync(join(tmpdir(), 'muffin-legacy-and-second-home-'));
   const unexpected = join(bin, 'unexpected-supervisor-command');
+  const failure = join(bin, 'fail-registration');
+  const requests = join(bin, 'requests');
+  const preload = join(bin, 'fail-registration.cjs');
+  writeFileSync(
+    preload,
+    `
+const fs = require('node:fs');
+const { join, basename } = require('node:path');
+const { syncBuiltinESMExports } = require('node:module');
+const link = fs.linkSync;
+fs.linkSync = (source, target) => {
+  if (basename(target) === 'gateway-service.json' && fs.existsSync(process.env.FIXTURE_FAIL_REGISTRATION)) {
+    const { id } = JSON.parse(fs.readFileSync(source, 'utf8'));
+    const unit = join(process.env.XDG_CONFIG_HOME, 'systemd/user', 'muffin-gateway-' + id + '.service');
+    if (!fs.existsSync(unit)) throw new Error('fixture expected unit publication first');
+    throw new Error('fixture refused registration after unit publication');
+  }
+  return link(source, target);
+};
+syncBuiltinESMExports();
+`,
+  );
   writeFileSync(
     join(bin, 'systemctl'),
     `#!/bin/sh
 case "$1 $2 $3 $4" in
+  '--user show --all --property='*)
+    case "$6" in muffin-*.service) ;; *) exit 1 ;; esac
+    case "$6" in */*) exit 1 ;; esac
+    unit="$XDG_CONFIG_HOME/systemd/user/$6"
+    test -f "$unit" || exit 1
+    printf 'Id=%s\nLoadState=loaded\nFragmentPath=%s\nNeedDaemonReload=no\nDropInPaths=\n' "$6" "$unit"
+    sed -n '/^WorkingDirectory=/p' "$unit"
+    printf 'Environment=%s\nUnsetEnvironment=\nPAMName=\n' "$(sed -n 's/^Environment=//p' "$unit" | paste -sd ' ' -)"
+    ;;
   '--user show --property=WorkingDirectory --value')
     case "$5" in muffin-*.service) ;; *) exit 1 ;; esac
     case "$5" in */*) exit 1 ;; esac
@@ -64,6 +94,8 @@ case "$1 $2 $3 $4" in
     ;;
   '--user is-enabled --quiet 'muffin-*.service) exit 0 ;;
   '--user is-failed --quiet 'muffin-*.service) exit 1 ;;
+  '--user start 'muffin-*.service' '|'--user restart 'muffin-*.service' ')
+    printf '%s\\n' "$*" >> "$FIXTURE_REQUESTS"; exit 42 ;;
   *) printf '%s\\n' "$*" >> "$FIXTURE_UNEXPECTED_SUPERVISOR"; exit 1 ;;
 esac
 `,
@@ -89,6 +121,9 @@ fi
         MUFFIN_EXEC_LOCAL: '',
         PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
         FIXTURE_UNEXPECTED_SUPERVISOR: unexpected,
+        FIXTURE_FAIL_REGISTRATION: failure,
+        FIXTURE_REQUESTS: requests,
+        NODE_OPTIONS: `--require=${preload}`,
       },
       main: [],
     });
@@ -106,7 +141,7 @@ fi
       'sk-acceptance-fake-key',
     );
     expect(init.code, init.err).toBe(0);
-    await check({ inst, homeB, units, legacy, marker, unexpected });
+    await check({ inst, homeB, units, legacy, marker, unexpected, failure, requests });
   } finally {
     try {
       await inst?.cleanup();
@@ -119,7 +154,7 @@ fi
 it.runIf(process.platform === 'linux')(
   'installs a second Home without changing the legacy unit',
   async () =>
-    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected }) => {
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, requests }) => {
       const prior = { unit: snapshot(legacy), marker: snapshot(marker) };
       const priorEntries = homeEntries(homeB);
       const planA = await inst.muffin(plan);
@@ -149,16 +184,31 @@ it.runIf(process.platform === 'linux')(
       expect(otherNames).toHaveLength(1);
       const other = join(units, otherNames[0] as string);
       const bytes = readFileSync(other, 'utf8');
+      const registration = join(homeB, 'gateway-service.json');
+      const recorded = snapshot(registration);
       expect(bytes).toContain(`WorkingDirectory=${homeB}\n`);
       expect(supervisor((await inst.muffinAt(homeB, doctor)).out)).toMatchObject({
         level: 'ok',
         detail: expect.stringContaining(other),
       });
-      const repeated = await inst.muffinAt(homeB, write);
+      const aliasB = join(inst.workspace, 'alias-b');
+      symlinkSync(homeB, aliasB);
+      const repeated = await inst.muffinAt(aliasB, write);
       expect([0, 1], repeated.err).toContain(repeated.code);
       expect(repeated.err).toContain(other);
       expect(readFileSync(other, 'utf8')).toBe(bytes);
+      expect(snapshot(registration)).toEqual(recorded);
       expect(readdirSync(units).sort()).toEqual([legacyName, ...otherNames].sort());
+      const markerB = join(homeB, 'gateway.stopped');
+      writeFileSync(markerB, 'second fixture stopped\n');
+      const started = await inst.muffinAt(aliasB, ['gateway', 'start']);
+      expect(started.err).toContain('uscita 42');
+      expect(existsSync(markerB)).toBe(false);
+      const restarted = await inst.muffinAt(aliasB, ['gateway', 'restart']);
+      expect(restarted.code).toBe(1);
+      expect(readFileSync(requests, 'utf8')).toBe(
+        `--user start ${otherNames[0]}\n--user restart ${otherNames[0]}\n`,
+      );
       expect(snapshot(legacy)).toEqual(prior.unit);
       expect(snapshot(marker)).toEqual(prior.marker);
       expect(existsSync(unexpected)).toBe(false);
@@ -170,7 +220,7 @@ it.runIf(process.platform === 'linux')(
 it.runIf(process.platform === 'linux')(
   'registers only the new Home and reopens the legacy Home after rollback',
   async () =>
-    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected }) => {
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, failure, requests }) => {
       const markerB = join(homeB, 'gateway.stopped');
       writeFileSync(markerB, 'second fixture stopped\n', { mode: 0o600 });
       const prior = {
@@ -198,42 +248,40 @@ it.runIf(process.platform === 'linux')(
         home: realpathSync(homeB),
       });
       expect(homeEntries(homeB)).toEqual(entriesB);
-      expect(() =>
-        registerSystemdIdentity(aliasB, binding, () => {
-          throw new Error('fixture refused candidate');
-        }),
-      ).toThrow('fixture refused candidate');
+      writeFileSync(failure, 'armed');
+      const refused = await inst.muffinAt(aliasB, write);
+      expect(refused.code, refused.err).toBe(2);
+      expect(refused.err).toContain('fixture refused registration after unit publication');
+      rmSync(failure);
       expect(resolveSystemdIdentity(homeB, binding)).toMatchObject({ kind: 'new' });
       expect(homeEntries(homeB)).toEqual(entriesB);
       expect(resolveSystemdIdentity(inst.home, binding)).toEqual(legacyIdentity);
-
-      const second = registerSystemdIdentity(aliasB, binding, ({ serviceName }) => {
-        expect(existsSync(join(units, serviceName))).toBe(false);
-      });
-      expect(second).toMatchObject({ kind: 'registered', home: realpathSync(homeB) });
-      expect(second.serviceName).toMatch(/^muffin-gateway-[0-9a-f]{32}\.service$/);
-      expect(resolveSystemdIdentity(homeB, binding)).toEqual(second);
-      expect(
-        registerSystemdIdentity(homeB, binding, () => {
-          throw new Error('already registered');
-        }),
-      ).toEqual(second);
-      expect(
-        registerSystemdIdentity(inst.home, binding, () => {
-          throw new Error('already legacy');
-        }),
-      ).toEqual(legacyIdentity);
+      const refusedRestart = await inst.muffinAt(aliasB, ['gateway', 'restart']);
+      expect(refusedRestart.code).toBe(1);
+      expect(refusedRestart.err).toContain('diversa dalla Home');
+      expect(existsSync(requests)).toBe(false);
 
       const reopened = await inst.muffin(plan);
       expect(reopened.err).toContain(legacy);
       expect(reopened.out).toBe(before.out);
       expect(supervisor((await inst.muffin(doctor)).out)).toEqual(doctorA);
       expect(readdirSync(units)).toEqual([legacyName]);
+      const rewrittenA = await inst.muffin(write);
+      expect([0, 1], rewrittenA.err).toContain(rewrittenA.code);
       expect(homeEntries(inst.home)).toEqual(entriesA);
-      expect(homeEntries(homeB)).toEqual([...entriesB, 'gateway-service.json'].sort());
       expect(snapshot(legacy)).toEqual(prior.unit);
       expect(snapshot(marker)).toEqual(prior.marker);
       expect(snapshot(markerB)).toEqual(prior.markerB);
+
+      const retry = await inst.muffinAt(aliasB, write);
+      expect([0, 1], retry.err).toContain(retry.code);
+      const second = resolveSystemdIdentity(homeB, binding);
+      expect(second).toMatchObject({ kind: 'registered', home: realpathSync(homeB) });
+      expect(resolveSystemdIdentity(aliasB, binding)).toEqual(second);
+      expect(homeEntries(homeB)).toEqual([...entriesB, 'gateway-service.json'].sort());
+      expect(snapshot(markerB)).toEqual(prior.markerB);
+      expect(snapshot(legacy)).toEqual(prior.unit);
+      expect(snapshot(marker)).toEqual(prior.marker);
       expect(existsSync(unexpected)).toBe(false);
       expect(inst.provider.main()).toHaveLength(0);
     }),

@@ -19,6 +19,7 @@ import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-so
 import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { GatewayLock } from '../core/gateway/lock.js';
 import { markSoftwareUpdateActivated } from '../core/gateway/software-update.js';
+import { registerSystemdIdentity } from '../core/gateway/systemd-identity.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
   arrivalsSummary,
@@ -978,6 +979,7 @@ describe('offerGatewayRestart', () => {
         gatewayRunning: false,
         supervisorProbes: {
           unitFileExists: () => true,
+          systemdHome: (home) => ({ directory: home, matches: true }),
           systemdEnabled: () => true,
           systemdFailed: () => false,
           lingerEnabled: () => true,
@@ -1045,10 +1047,38 @@ describe('offerGatewayRestart', () => {
   describe('verifying the restart by state, not by exit code', () => {
     const engaged = {
       unitFileExists: () => true,
+      systemdHome: (home: string) => ({ directory: home, matches: true }),
       systemdEnabled: () => true,
       systemdFailed: () => false,
       lingerEnabled: () => true,
     };
+
+    it.runIf(process.platform === 'linux')(
+      'targets the registered Home during update restart',
+      async () => {
+        const home = dir('muffin-update-home-');
+        const identity = registerSystemdIdentity(home, { kind: 'missing' });
+        const restart = vi.fn(() => ({ status: 0, stdout: '', stderr: '' }));
+        const systemdHome = vi.fn(engaged.systemdHome);
+        await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: true,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes: { ...engaged, systemdHome },
+            restart,
+            readGatewayPid: pidSequence([88175, 65671]),
+            readGatewaySocketPid: async () => 65671,
+            sleep: noSleep,
+          }),
+        );
+        expect(systemdHome).toHaveBeenCalledWith(home, identity.serviceName);
+        expect(restart).toHaveBeenCalledExactlyOnceWith(
+          ['systemctl', '--user', 'restart', identity.serviceName],
+          STOP_TIMEOUT_SEC * 1000,
+        );
+      },
+    );
 
     it('1. restarted and verified — regardless of the command also saying 0', async () => {
       const out = await captureErr(() =>

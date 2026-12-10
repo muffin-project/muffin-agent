@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { planUnit, type UnitPlan } from './unit.js';
+import { withSystemdIdentity } from './systemd-identity.js';
+import { planUnit, type UnitOptions, type UnitPlan } from './unit.js';
 
 /**
  * "Is the supervisor actually holding this up" — `doctor`'s missing half.
@@ -55,7 +56,7 @@ export type SupervisorProbes = {
 };
 
 export type SupervisorStatus =
-  | { engaged: true; detail: string }
+  | { engaged: true; detail: string; serviceName?: string }
   | { engaged: false; detail: string; remedy: string };
 
 /**
@@ -74,13 +75,23 @@ export function checkSupervisor(
   // `exec`'s content never reaches `.path` (systemdPlan/launchdPlan in
   // unit.ts compute it from platform/home/homeDir/configHome alone) — a
   // placeholder here cannot make this check look at the wrong file.
-  const plan = planUnit({
-    platform,
-    home,
-    exec: ['muffin', 'gateway', 'run'],
-    homeDir,
-    ...(configHome ? { configHome } : {}),
-  });
+  let options: UnitOptions;
+  try {
+    options = withSystemdIdentity({
+      platform,
+      home,
+      exec: ['muffin', 'gateway', 'run'],
+      homeDir,
+      ...(configHome ? { configHome } : {}),
+    });
+  } catch {
+    return {
+      engaged: false,
+      detail: `identità del servizio non verificabile per la Home ${home}`,
+      remedy: 'verifica il registro del servizio prima di riprovare',
+    };
+  }
+  const plan = planUnit(options);
 
   if (!probes.unitFileExists(plan.path)) {
     return gatewayRunning
@@ -159,7 +170,7 @@ export function checkSupervisor(
       remedy: 'loginctl enable-linger "$USER"',
     };
   }
-  return { engaged: true, detail: `${plan.path} — enabled, linger attivo` };
+  return { engaged: true, detail: `${plan.path} — enabled, linger attivo`, serviceName };
 }
 
 /** The generated Linux unit sets WorkingDirectory to its data Home. */
@@ -251,6 +262,7 @@ export function realSupervisorProbes(): SupervisorProbes {
   };
   return {
     unitFileExists: (path) => existsSync(path),
+    systemdHome: readSystemdHome,
     systemdEnabled: (unit) => ok('systemctl', ['--user', 'is-enabled', '--quiet', unit]),
     // Polarità invertita rispetto a tutte le altre sonde: `is-failed` esce 0
     // **quando è fallito**. Quindi qui `ok(...) === true` significa "rotto", e

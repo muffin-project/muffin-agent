@@ -1,5 +1,15 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  linkSync,
+  lstatSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -49,9 +59,11 @@ import {
 import {
   checkSupervisor,
   isPlannedSystemdUnitLoaded,
+  readSystemdHome,
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
+import { registerSystemdIdentity, withSystemdIdentity } from '../core/gateway/systemd-identity.js';
 import {
   EXIT_PERMANENT,
   type InterpreterProbes,
@@ -59,8 +71,10 @@ import {
   planUnit,
   resolveInterpreterDir,
   resolveLauncher,
+  SERVICE_NAME,
   STOP_TIMEOUT_SEC,
   type UnitOptions,
+  type UnitPlan,
 } from '../core/gateway/unit.js';
 import {
   clearGatewayClaim,
@@ -471,10 +485,15 @@ function supervisorStart(home: string): string[] | null {
       : null;
   }
   if (process.platform !== 'linux') return null;
-  const options = gatewayUnitOptions(home, currentLauncher().argv, {});
+  let options: UnitOptions;
+  try {
+    options = withSystemdIdentity(gatewayUnitOptions(home, currentLauncher().argv, {}));
+  } catch {
+    return null;
+  }
   // The generated unit uses unquoted values. Decline inputs that would need
   // systemd escaping before treating the generated text as a literal binding.
-  const values = [home, ...options.exec, options.interpreterDir, options.toolBinDir];
+  const values = [options.home, ...options.exec, options.interpreterDir, options.toolBinDir];
   if (
     !isAbsolute(home) ||
     values.some((value) => value !== undefined && /[^\p{L}\p{N}_.:/+@-]/u.test(value))
@@ -482,7 +501,7 @@ function supervisorStart(home: string): string[] | null {
     return null;
   }
   const plan = planUnit(options);
-  if (!isPlannedSystemdUnitLoaded(home, plan)) return null;
+  if (!isPlannedSystemdUnitLoaded(options.home, plan)) return null;
   return ['systemctl', '--user', 'start', plan.serviceName];
 }
 
@@ -592,10 +611,14 @@ export async function cmdGatewayRestart(
     return 1;
   }
 
-  const verdict = await restartSupervisedGateway(home, restartCommand(platform), {
-    ...deps,
-    readGatewayPid,
-  });
+  const verdict = await restartSupervisedGateway(
+    home,
+    restartCommand(platform, status.serviceName),
+    {
+      ...deps,
+      readGatewayPid,
+    },
+  );
   if (verdict.restarted) {
     process.stdout.write(`${verdict.line}\n`);
     return 0;
@@ -648,6 +671,29 @@ function gatewayUnitOptions(
 
 /** Esce 3 quando la unit è al suo posto e il servizio no: né rifiuto (2) né avvertenza (1). */
 export const EXIT_NOT_ACTIVATED = 3;
+
+function publishNewSystemdUnit(plan: UnitPlan): () => void {
+  const dir = mkdtempSync(join(dirname(plan.path), '.muffin-unit-'));
+  const staged = join(dir, plan.serviceName);
+  let rollback: (() => void) | undefined;
+  try {
+    try {
+      writeFileSync(staged, plan.text, { flag: 'wx', flush: true });
+      const created = lstatSync(staged);
+      linkSync(staged, plan.path);
+      rollback = () => {
+        const current = lstatSync(plan.path, { throwIfNoEntry: false });
+        if (current?.ino === created.ino && current.dev === created.dev) rmSync(plan.path);
+      };
+      return rollback;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  } catch (error) {
+    rollback?.();
+    throw error;
+  }
+}
 
 export async function cmdGatewayInstall(
   home: string,
@@ -702,11 +748,43 @@ export async function cmdGatewayInstall(
   const identity = values.start
     ? (deps.identity ?? { user: userInfo().username, uid: userInfo().uid })
     : undefined;
-  const plan = planUnit(gatewayUnitOptions(home, launcher.argv, deps, identity));
+  const options = gatewayUnitOptions(home, launcher.argv, deps, identity);
+  let plan: UnitPlan;
+  try {
+    plan = planUnit(withSystemdIdentity(options));
+    if (
+      write &&
+      options.platform === 'linux' &&
+      plan.serviceName === `${SERVICE_NAME}.service` &&
+      existsSync(plan.path) &&
+      readFileSync(plan.path, 'utf8') !== plan.text
+    ) {
+      const binding = readSystemdHome(home, plan.serviceName);
+      if (binding && !binding.matches) {
+        const ownerHome = realpathSync(binding.directory);
+        if (!isPlannedSystemdUnitLoaded(ownerHome, planUnit({ ...options, home: ownerHome }))) {
+          throw new Error('unità legacy di un’altra Home non verificabile');
+        }
+        registerSystemdIdentity(home, { kind: 'verified', home: ownerHome }, (candidate) =>
+          publishNewSystemdUnit(
+            planUnit({
+              ...options,
+              home: candidate.home,
+              systemdServiceName: candidate.serviceName,
+            }),
+          ),
+        );
+        plan = planUnit(withSystemdIdentity(options));
+      }
+    }
+  } catch (error) {
+    process.stderr.write(`installazione del supervisore rifiutata — ${String(error)}\n`);
+    return 2;
+  }
 
   if (write) {
-    if (existsSync(plan.path) && !values.force) {
-      const existing = readFileSync(plan.path, 'utf8');
+    const existing = existsSync(plan.path) ? readFileSync(plan.path, 'utf8') : undefined;
+    if (existing !== undefined && !values.force) {
       if (existing !== plan.text) {
         // Never silently overwrite: the owner is expected to hand-edit these
         // (a different WatchdogSec, an extra Environment line), and a
@@ -722,8 +800,10 @@ export async function cmdGatewayInstall(
         return 2;
       }
     }
-    mkdirSync(dirname(plan.path), { recursive: true });
-    writeFileSync(plan.path, plan.text, 'utf8');
+    if (plan.kind !== 'systemd' || existing !== plan.text) {
+      mkdirSync(dirname(plan.path), { recursive: true });
+      writeFileSync(plan.path, plan.text, 'utf8');
+    }
     process.stderr.write(`scritto ${plan.path}\n`);
   } else {
     // stdout is the result (house rule), so `muffin gateway install > file`

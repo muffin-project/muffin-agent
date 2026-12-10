@@ -1094,6 +1094,7 @@ describe('muffin gateway restart', () => {
   const noSleep = async (): Promise<void> => {};
   const engaged = {
     unitFileExists: () => true,
+    systemdHome: (home: string) => ({ directory: home, matches: true }),
     systemdEnabled: () => true,
     systemdFailed: () => false,
     lingerEnabled: () => true,

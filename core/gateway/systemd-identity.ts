@@ -4,6 +4,7 @@ import {
   constants,
   fstatSync,
   linkSync,
+  lstatSync,
   mkdtempSync,
   openSync,
   readFileSync,
@@ -14,7 +15,7 @@ import {
 } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { PRIVATE_FILE_MODE } from '../config/private-fs.js';
-import { SERVICE_NAME } from './unit.js';
+import { SERVICE_NAME, type UnitOptions } from './unit.js';
 
 const REGISTRATION = 'gateway-service.json';
 const ID = /^[0-9a-f]{32}$/;
@@ -97,11 +98,24 @@ export function resolveSystemdIdentity(
   return { kind: legacy.kind === 'unverified' ? 'unverified' : 'new', home: canonical };
 }
 
-/** Publish just the registration. The candidate check must be read-only. */
+/** Apply the persisted choice while retaining the existing legacy plan by default. */
+export function withSystemdIdentity(options: UnitOptions): UnitOptions {
+  if (
+    options.platform !== 'linux' ||
+    !lstatSync(join(options.home, REGISTRATION), { throwIfNoEntry: false })
+  ) {
+    return options;
+  }
+  const identity = resolveSystemdIdentity(options.home, { kind: 'unverified' });
+  if (identity.kind !== 'registered') throw new Error('Gateway registration disappeared');
+  return { ...options, home: identity.home, systemdServiceName: identity.serviceName };
+}
+
+/** Prepare may publish a new unit and return a rollback for that unit only. */
 export function registerSystemdIdentity(
   home: string,
   legacy: LegacySystemdBinding,
-  checkCandidate: (identity: Identity) => void,
+  prepare?: (identity: Identity) => () => void,
 ): Identity {
   const current = resolveSystemdIdentity(home, legacy);
   if (current.kind === 'legacy' || current.kind === 'registered') return current;
@@ -111,14 +125,17 @@ export function registerSystemdIdentity(
   const candidate = registered(current.home, id);
   const staging = mkdtempSync(join(current.home, '.gateway-registration-'));
   const staged = join(staging, REGISTRATION);
+  let rollback: (() => void) | undefined;
   try {
     writeFileSync(staged, JSON.stringify({ version: 1, home: current.home, id }), {
       flag: 'wx',
       mode: PRIVATE_FILE_MODE,
+      flush: true,
     });
-    checkCandidate(candidate);
+    rollback = prepare?.(candidate);
     try {
       linkSync(staged, join(current.home, REGISTRATION));
+      rollback = undefined;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       const winner = readRegistration(current.home);
@@ -127,6 +144,10 @@ export function registerSystemdIdentity(
     }
     return candidate;
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    try {
+      rollback?.();
+    } finally {
+      rmSync(staging, { recursive: true, force: true });
+    }
   }
 }
