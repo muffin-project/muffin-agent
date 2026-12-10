@@ -1,7 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AudioLoad } from '../../agent/audio.js';
 import type { AudioBlock } from '../../agent/providers/types.js';
 import { decidiVoce, type MisuraAudio } from './voce.js';
@@ -81,6 +81,50 @@ describe('chi ascolta, ascolta', () => {
     if (esito.modo !== 'ascolta') return;
     expect(esito.blocco.mediaType).toBe('audio/ogg');
     expect(girato).toBe(false);
+  });
+
+  it('retains a bounded local excerpt when the configured transcription is ready', async () => {
+    const { whisperModel } = conWhisper();
+    const whisperBin = join(dir, 'whisper-cli');
+    const ffmpegBin = join(dir, 'ffmpeg');
+    writeFileSync(whisperBin, '');
+    writeFileSync(ffmpegBin, '');
+    const prefix = 'x'.repeat(2046);
+    const esito = await decidiVoce(audio, {
+      model: 'audio',
+      carica: caricaOk,
+      misuraAudio: misuraSi,
+      retainPrivateHistory: true,
+      whisperModel,
+      whisperBin,
+      ffmpegBin,
+      run: async (bin, args, timeoutMs) => {
+        expect(timeoutMs).toBe(10_000);
+        if (bin === whisperBin) {
+          writeFileSync(`${args[args.indexOf('-of') + 1]}.txt`, `${prefix}🦊 local suffix`);
+        }
+        return { stdout: '' };
+      },
+    });
+    expect(esito).toEqual({ modo: 'ascolta', blocco: BLOCCO, privateHistoryExcerpt: `${prefix}…` });
+  });
+
+  it('keeps the direct audio path without provisioning when local transcription is unavailable', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    const run = vi.fn(async () => ({ stdout: '' }));
+    const esito = await decidiVoce(audio, {
+      model: 'audio',
+      carica: caricaOk,
+      misuraAudio: misuraSi,
+      retainPrivateHistory: true,
+      whisperModel: join(dir, 'missing.bin'),
+      provisiona: true,
+      fetch,
+      run,
+    });
+    expect(esito).toEqual({ modo: 'ascolta', blocco: BLOCCO });
+    expect(fetch).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
   });
 });
 

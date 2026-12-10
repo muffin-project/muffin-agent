@@ -10,6 +10,7 @@
  * See docs/decisions/0008-provider-adapter-unico.md.
  */
 
+import type { TrustTier } from '../../core/policy/types.js';
 import type { ReasoningRequest, ReasoningResolution } from './reasoning.js';
 
 export type Role = 'user' | 'assistant';
@@ -181,6 +182,13 @@ export type MessageOrigin =
    */
   | 'partial';
 
+/** A fenced derivative for transcript projection, carrying its admission and tier. */
+export type PrivateVoiceEvidence = {
+  scope: string;
+  text: string;
+  tier: TrustTier;
+};
+
 export type Message = {
   role: Role;
   content: ContentBlock[];
@@ -188,6 +196,8 @@ export type Message = {
   privateHistoryScope?: string;
   /** The opening request's binding at admission. Null records an unattested owner-session ingress. */
   privateHistoryAdmission?: string | null;
+  /** Opening checkpoint metadata. Provider adapters must leave this off the wire. */
+  privateVoiceEvidence?: PrivateVoiceEvidence;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).
@@ -289,6 +299,8 @@ export type ChatCall = {
   model: string;
   system: ContentBlock[];
   messages: Message[];
+  /** Advisory progress for a cold ChatGPT model catalog lookup. */
+  onChatGPTCatalog?: (checking: boolean) => void;
   tools?: ToolSpec[];
   /**
    * `'auto'` is the default: the model may answer in prose or call a tool.
@@ -374,6 +386,8 @@ export type ChatCall = {
   signal?: AbortSignal;
   /** Revalidate a Work's authority immediately before dispatch to any provider route. */
   beforeDispatch?: () => void;
+  /** Admit a pending continuation at the guarded inference transport boundary. */
+  admitDispatch?: () => void;
   /** Refresh a caller's monotonic deadline before the light lane starts or retries a request. */
   deadlineExpired?: () => boolean;
 };

@@ -76,14 +76,14 @@ verifica, scenario) è nell'ADR.
 | A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
 | A0 | Livelli di test e istanze: scenari E1…E11 come fixture; etichetta di servizio per istanza | — | un secondo servizio con home diversa parte senza toccare il primo | proposta | — |
-| A1 | Esiti e tempo nella storia | A12 | E1, E2 | proposta | #1074 |
+| A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno ed estratti vocali locali confinati alla cronologia privata associata | A12 | E1, E2 | proposta | #1074 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
-| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
+| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | #1077 |
 | A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, deciso), recinto e taint | A1, A2, A4 | E7 | proposta | — |
 | A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
 | A7 | `auth:'none'` (#1071) e `fallback add local <modello> --url <endpoint>` (#1147) integrati. Restano connessioni con nome, opzioni generali per l'endpoint e un tetto in tempo per la catena | — | modello locale come ripiego di `main` | proposta | #1107 |
-| A8 | Strumento `react` e reazioni dell'owner come eventi tipizzati | — | reazione scelta dal modello, stessa chat | proposta | — |
+| A8 | Strumento `react` per il messaggio d'origine nel DM dell'owner associato. Restano gli eventi tipizzati in ingresso, le altre stanze e la chiusura con la sola reazione | — | emoji scelta dal modello nel DM d'origine, una chiamata anche con un update duplicato | proposta | #1080 |
 | A9 | Consegne tardive ancorate, contratto dei job, input segmentato | A5 | E3, E8, E10 | proposta | — |
 | A10 | xAI su Responses con reasoning cifrato | — | tracce prima e dopo | su dev | #1063 |
 
@@ -113,10 +113,11 @@ tool).
 | B1 | xAI con `reasoning_effort`, tool di sola lettura in parallelo, stato onesto su Telegram | — | su dev | #1050 |
 | B2 | Cache del prefisso: sono **A13, A11, A12** e **A2** (menu stabile, finestra a gradini, filo append-only) | A13 | proposta | — |
 | B4 | Latenza di `memory_search`: è **A14** | — | su dev | #1061 |
-| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | proposta | — |
+| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | su dev | #1088 |
 
-B3 va riverificato su `dev` prima di partire: #1050 potrebbe averlo già
-coperto.
+La prova sintetica copre anello xAI sano, passaggio al fallback configurato,
+cache fredda e calda, ragionamento adattivo e richiesta esplicita del catalogo.
+Resta da verificare il giro sul bot di test (L3).
 
 ## Workstream C — Proattività e salienza (design in revisione)
 
@@ -163,10 +164,10 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
-| F6 | Contesto conversazionale isolato nel Work di progetto. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. Appunti persistenti e modalità piano restano aperti | F1 | proposta | #1101 |
+| F6 | Contesto isolato e nota esplicita alla ripresa di un Work di progetto dal terminale. Gli appunti condivisi tra Work richiedono una decisione su lettura, identità e concessione. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. La modalità piano dipende dal passaggio autorizzato da sola lettura a esecuzione (F3) | F1 | proposta | #1101 |
 | F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
-| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. La rilettura confronta il file corrente con la ricevuta. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
+| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
@@ -181,6 +182,12 @@ non vincoli verificati: chi prende una slice le riconferma sul codice.
 La lettura GitHub di #665 ha un grant di repository e una credenziale dedicati.
 La pubblicazione resta nella slice F10. La prova di autorizzazione reale resta
 aperta dopo l'accettazione con fixture.
+
+Per il collegamento da Telegram, la scheda usa un contratto unico per stato,
+consenso esterno, verifica e scollegamento. Il primo adapter riusa il grant
+GitHub in sola lettura. Il menu può renderizzare lo stato e inviare le azioni
+tipizzate. Il completamento nel browser richiede una GitHub App autorizzata e
+la verifica della sua installazione sul repository scelto.
 
 ## Workstream U — Stato dell'attività (ADR-0118)
 

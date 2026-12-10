@@ -464,6 +464,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     return finish(scope, 'answered', text);
   };
   let projectDispatchDenied = false;
+  let continuationClaimed = false;
   const beforeDispatch =
     scope.projectIsCurrent === undefined
       ? undefined
@@ -471,6 +472,21 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           if (projectDispatchDenied || scope.projectIsCurrent?.() === false) {
             projectDispatchDenied = true;
             throw new ProjectUnavailableError();
+          }
+        };
+  const { admitContinuation } = scope;
+  const admitDispatch =
+    admitContinuation === undefined || beforeDispatch === undefined
+      ? undefined
+      : () => {
+          if (record.claimToken !== null) return;
+          const admitted = admitContinuation(
+            { messages: run.messages, counters: run.counters(), taint: snapshot.currentTaint() },
+            beforeDispatch,
+          );
+          if (!admitted) {
+            continuationClaimed = true;
+            throw new Error('The prepared continuation no longer matches the Work.');
           }
         };
   const updateConfirmationOnly =
@@ -638,6 +654,17 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     };
     const call: Omit<ChatCall, 'system' | 'messages'> = {
       model: deps.model,
+      ...(input.onProgress === undefined
+        ? {}
+        : {
+            onChatGPTCatalog: (checking) => {
+              try {
+                input.onProgress?.({ type: 'chatgpt_catalog', checking });
+              } catch {
+                // Rendering progress cannot change the provider outcome.
+              }
+            },
+          }),
       // Quale conversazione è questa, per chi smista fra più provider a
       // monte: la sessione, che è già l'identità che dura quanto dura il
       // filo del discorso. Vedi `ChatCall.conversation` per cosa ci si
@@ -648,6 +675,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         ? `project-work/${record.id}`
         : resolveConversationId(input.session),
       ...(beforeDispatch === undefined ? {} : { beforeDispatch }),
+      ...(admitDispatch === undefined ? {} : { admitDispatch }),
       // Simple-loop (OpenAI final-output rule, LangGraph tools_condition):
       // text with no calls is terminal, calls re-run the loop. No round ever
       // asks for `tool_choice: required` — not even the last recovery rung.
@@ -908,6 +936,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         });
       }
       result = await requestChatResult(reasoningResolution);
+      if (admitContinuation !== undefined && record.claimToken === null)
+        throw new Error('The inference transport did not admit the prepared continuation.');
     } catch (error) {
       const abortReason = lastAbortReason;
       chatSpan.setAttributes({
@@ -926,6 +956,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       closeLive('superseded');
       if (projectDispatchDenied || error instanceof ProjectUnavailableError)
         return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
+      if (continuationClaimed)
+        return finish(
+          scope,
+          'error',
+          'Il lavoro è cambiato prima della ripresa. Controlla lo stato e riprova.',
+          'continuation_claimed',
+        );
       // `/stop` (ADR-0054 §3) or Ctrl+C **during** the model call: the SDK
       // rejects the request with an `AbortError`, and until 03/09/2026 that
       // rejection fell through to `throw error` — the turn ended `error`

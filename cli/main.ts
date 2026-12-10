@@ -252,7 +252,7 @@ Per un riassunto di poche righe: muffin status`,
   secret: 'uso: muffin secret set NOME   (valore da stdin, o al prompt nascosto su un terminale)',
   trace:
     'uso: muffin trace tail [-n N] [--errors] [--json] | muffin trace grep PATTERN | muffin trace turn <id>',
-  resume: 'uso: muffin resume <turn-id> [--json]',
+  resume: 'uso: muffin resume <turn-id> [--note TESTO] [--json]',
   undo: UNDO_USAGE,
   orientamento: ORIENTAMENTO_USAGE,
   effects: EFFECTS_USAGE,
@@ -417,13 +417,23 @@ async function main(rawArgv: string[]): Promise<number> {
     case 'trace':
       return cmdTrace(rest);
     case 'resume': {
-      const target = rest.find((a) => !a.startsWith('--'));
-      if (target === undefined || rest.includes('--help') || rest.includes('-h')) {
-        process.stderr.write(`usage: muffin resume <turn-id> [--json]\n`);
+      const parsed = parseArgs({
+        args: rest,
+        options: { note: { type: 'string' }, json: { type: 'boolean' } },
+        allowPositionals: true,
+      });
+      const [target] = parsed.positionals;
+      const { json, note } = parsed.values;
+      if (target === undefined || parsed.positionals.length !== 1 || note?.trim() === '') {
+        process.stderr.write(`${COMMAND_USAGE.resume}\n`);
         return 78;
       }
       const { runResume } = await import('./resume.js');
-      return runResume({ turnId: target, ...(rest.includes('--json') ? { json: true } : {}) });
+      return runResume({
+        turnId: target,
+        ...(json ? { json: true } : {}),
+        ...(note === undefined ? {} : { note }),
+      });
     }
     case 'undo':
       return cmdUndoAll(rest);

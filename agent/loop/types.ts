@@ -17,7 +17,7 @@ import type { Delega } from '../../core/runtime/delega.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
-import type { TurnStopped, TurnStore } from '../../core/turns/store.js';
+import type { TurnRecord, TurnStopped, TurnStore } from '../../core/turns/store.js';
 import type { TodoStore } from '../../core/turns/todo.js';
 import type { WaitSpec } from '../../core/turns/wait.js';
 import type { UndoJournal } from '../../core/undo/journal.js';
@@ -27,7 +27,13 @@ import type {
 } from '../capability-exposure.js';
 import type { IstanzaFacts, SystemPrompts } from '../context/assemble.js';
 import type { Profile, ProfileOrigin } from '../profiles/profile.js';
-import type { AudioBlock, ImageBlock, Provider, ToolSpec } from '../providers/types.js';
+import type {
+  AudioBlock,
+  ImageBlock,
+  PrivateVoiceEvidence,
+  Provider,
+  ToolSpec,
+} from '../providers/types.js';
 
 /**
  * Types and constants for the agent loop, moved out of `agent/loop.ts` in pure
@@ -72,6 +78,8 @@ export type ToolContext = {
    * a plan that died with the turn that wrote it would not be a plan.
    */
   sessionId: string;
+  /** Whether this turn may publish conversation evidence to tenant memory. */
+  shareConversationMemory?: boolean;
   /** Runtime facts pinned with this turn, for truthful tools such as sys_inspect. */
   runtimeInfo?: TurnRuntimeInfo | undefined;
   /**
@@ -584,6 +592,8 @@ export type RegisteredTool = {
 
 export type LoopDeps = {
   resolveProjectSelection?: (id: string) => ProjectSelection | undefined;
+  /** A surface may provide a reaction tool already bound to the claimed turn's message. */
+  reactionToolFor?: ((turn: TurnRecord) => RegisteredTool | undefined) | undefined;
   /** Telegram gateway's journaled progress delivery, addressed by the canonical turn. */
   sendWorkMessage?:
     | ((
@@ -901,6 +911,7 @@ export type TurnInput = {
    * ragionando, e una referenza a un file del vault non lo garantisce.
    */
   audios?: AudioBlock[];
+  privateVoiceEvidence?: PrivateVoiceEvidence;
   signal?: AbortSignal;
   /**
    * Le correzioni dell'owner arrivate mentre il turno gira (`/steer`,
@@ -1067,6 +1078,7 @@ export type TurnDelta =
  */
 export type TurnEvent =
   | { type: 'round'; n: number }
+  | { type: 'chatgpt_catalog'; checking: boolean }
   | {
       type: 'model_status';
       status: 'waiting_for_model' | 'thinking' | 'receiving' | 'stalled';

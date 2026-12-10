@@ -42,7 +42,7 @@ export type TurnStatus =
 /** How the turn itself ended. The `stopped` value of `TurnResult`, verbatim. */
 export type TurnOutcome = 'answered' | 'cap' | 'budget' | 'aborted' | 'error' | 'ask';
 
-export type HistoryTurnStop = 'error' | 'aborted' | 'interrupted';
+export type HistoryTurnStop = 'error' | 'aborted' | 'interrupted' | 'continuable';
 
 /**
  * How a *step* of a turn stopped — the outcomes above, plus the ones that are
@@ -1663,15 +1663,28 @@ export class TurnStore {
       newLeaseStartedAt: string;
       automatic?: boolean;
       activityExtension?: ActivityLimits;
+      /** Recheck the prepared revision and authority with the writer lock held. */
+      dispatchAdmission?: {
+        expected: Pick<TurnRecord, 'leaseIndex' | 'updatedAt'>;
+        authorize: () => void;
+      };
     },
     pid: number = process.pid,
   ): TurnRecord | null {
     const at = this.clock().toISOString();
-    const token = mintHolderId(this.db, pid);
+    const admission = patch.dispatchAdmission;
+    const token = admission === undefined ? mintHolderId(this.db, pid) : undefined;
     let record: TurnRecord | null = null;
     const tx = this.db.transaction(() => {
       const before = this.getStmt.get(id) as Row | undefined;
       if (before === undefined || before.status !== 'continuable') return;
+      if (admission !== undefined) {
+        if (
+          (before.lease_index ?? 0) !== admission.expected.leaseIndex ||
+          before.updated_at !== admission.expected.updatedAt
+        )
+          return;
+      }
       let allowance = toCounters(before.counters).activityAllowance;
       if (patch.automatic === true) {
         if (
@@ -1700,10 +1713,11 @@ export class TurnStore {
       if (allowance !== undefined) counters.activityAllowance = allowance;
       const leaseIndex =
         (Number.isFinite(before.lease_index) ? (before.lease_index as number) : 0) + 1;
+      admission?.authorize();
       const r = this.leaseArea().grant.run({
         id,
         pid,
-        token,
+        token: token ?? mintHolderId(this.db, pid),
         now: at,
         messages: serializzaCheckpoint(patch.messages),
         taint: patch.taint,
@@ -1720,7 +1734,8 @@ export class TurnStore {
       });
       record = this.get(id);
     });
-    tx();
+    if (admission === undefined) tx();
+    else tx.immediate();
     return record;
   }
 
@@ -2093,7 +2108,7 @@ export class TurnStore {
     return out;
   }
 
-  /** Resolve failures and interruptions only for the requests retained in this conversation. */
+  /** Resolve the current stopped or paused state of requests retained in this conversation. */
   historyStopsForIds(
     tenant: string,
     sessionId: string,
@@ -2104,9 +2119,9 @@ export class TurnStore {
     const placeholders = unique.map(() => '?').join(',');
     const rows = this.db
       .prepare(
-        `SELECT id, CASE WHEN status = 'interrupted' THEN 'interrupted' ELSE turn_outcome END AS stop
+        `SELECT id, CASE WHEN status IN ('interrupted', 'continuable') THEN status ELSE turn_outcome END AS stop
          FROM turns WHERE tenant = ? AND session_id = ? AND id IN (${placeholders})
-           AND (status = 'interrupted' OR (status = 'done' AND turn_outcome IN ('error', 'aborted')))`,
+           AND (status IN ('interrupted', 'continuable') OR (status = 'done' AND turn_outcome IN ('error', 'aborted')))`,
       )
       .all(tenant, sessionId, ...unique) as { id: string; stop: HistoryTurnStop }[];
     return new Map(rows.map(({ id, stop }) => [id, stop]));

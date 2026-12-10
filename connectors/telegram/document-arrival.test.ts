@@ -238,7 +238,7 @@ describe('a PDF sent to the bot', () => {
     }
   });
 
-  it('keeps attachment claims out of owner extraction across connector, router, durable episode, and ingestion', async () => {
+  it('keeps attachment claims out of owner extraction from a private conversation', async () => {
     const foreignCanary = 'ESTERNO_NON_OWNER_74c2 dice che il proprietario vive a Milano';
     const pdf = buildPdf({ title: 'Nota', pages: [[foreignCanary]] });
     const h = harness(pdf);
@@ -259,8 +259,23 @@ describe('a PDF sent to the bot', () => {
         .searchEpisodes('host', 'ESTERNO_NON_OWNER_74c2')
         .map((hit) => store.episodeById('host', hit.id))
         .find((episode) => episode?.role === 'user' && episode.kind === 'message');
-      expect(userEvidence?.content).toContain(foreignCanary);
-      expect(userEvidence?.content).toContain('tieni questo');
+      expect(userEvidence).toBeUndefined();
+      const sessions = h.runtime.deps.sessions;
+      const original = sessions.read(sessions.open('owner')).find((row) => row.role === 'user');
+      expect(original?.content).toContain(foreignCanary);
+      expect(original?.content).toContain('tieni questo');
+
+      const localStatement = 'La copertina ha un bordo azzurro.';
+      store.addEpisode({
+        tenantId: 'host',
+        connector: 'cli',
+        threadKey: 'fixture-local',
+        role: 'user',
+        kind: 'message',
+        content: localStatement,
+        trustTier: 0,
+        createdAt: RECEIVED_AT,
+      });
 
       await ingestPending(
         {
@@ -274,9 +289,8 @@ describe('a PDF sent to the bot', () => {
       );
 
       expect(extractionCalls.length).toBeGreaterThan(0);
-      expect(JSON.stringify(extractionCalls)).toContain('tieni questo');
+      expect(JSON.stringify(extractionCalls)).toContain(localStatement);
       expect(JSON.stringify(extractionCalls)).not.toContain(foreignCanary);
-      expect(store.episodeById('host', userEvidence!.id)?.content).toContain(foreignCanary);
     } finally {
       h.runtime.close();
     }

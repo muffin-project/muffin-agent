@@ -35,6 +35,8 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
+import { memoryProposeCapability } from '../tools/memory-propose.js';
+import { OPEN_VIEW_TOOL_NAME } from '../tools/open-view.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
 import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
@@ -45,11 +47,13 @@ import {
   finish,
   reconcile,
   releaseContinuable,
+  type TurnScope,
 } from './durability.js';
 import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import {
+  allowsSharedConversationMemory,
   openingPrivateHistoryAdmission,
   sessionHistoryForOwner,
   visiblePrivateHistoryScope,
@@ -111,6 +115,7 @@ export const PROJECT_CONTEXT_NOTE =
 export type DriveOptions = {
   signal?: AbortSignal | undefined;
   projectIsCurrent?: () => boolean;
+  admitContinuation?: TurnScope['admitContinuation'];
   resumed?: boolean;
   wokenFromWait?: boolean;
   /**
@@ -118,8 +123,8 @@ export type DriveOptions = {
    * to a crash/wait resume of the current one. Repair (`reconcile`) still
    * applies — the transcript may end mid-batch — but the crash-recovery
    * budget does not move (`TurnRun.continued`, `MAX_RESUMES` untouched).
-   * Set only by `continueTurn`, which already granted the lease and
-   * appended the grant message before `drive`.
+   * Set only by `continueTurn`. An explicit project note stages the grant
+   * in memory until the guarded inference dispatch.
    */
   continued?: boolean;
   /** La barriera com'era prima del claim: vedi `resumeTurn`. */
@@ -343,6 +348,12 @@ async function runClaimedTurn(
   const inputOrigin = input.inputOrigin ?? 'owner';
   snapshot.recordInput(input.authoredText ?? '', undefined, inputOrigin);
   const turnClass = tenantClass(input.principal, input.tenant);
+  const shareConversationMemory = allowsSharedConversationMemory(
+    deps,
+    input,
+    messages,
+    sourceHistoryScope,
+  );
 
   /**
    * The two doors the turn walks through without a tool — the reply and the
@@ -406,10 +417,11 @@ async function runClaimedTurn(
    * to see.
    */
   const memoryDoorOpen = (): boolean => {
+    if (!shareConversationMemory) return false;
     const refusal = doorRefusal(
       door(memoryWriteCapability.id, { kind: 'tenant', value: input.tenant }),
     );
-    if (refusal === undefined) return sourceHistoryScope !== null;
+    if (refusal === undefined) return true;
     turn.setAttributes({ 'muffin.memory.write_refused': refusalLabel(refusal) });
     return false;
   };
@@ -449,12 +461,25 @@ async function runClaimedTurn(
   const canWorkMessage =
     workMessagesAvailable(deps, input) &&
     snapshot.check(replyCapability.id, { kind: 'none' }, {}).effect === 'allow';
+  const reactionTool =
+    deps.reactionToolFor !== undefined &&
+    input.promptMode === 'interactive' &&
+    snapshot.check(replyCapability.id, { kind: 'none' }, {}).effect === 'allow'
+      ? deps.reactionToolFor(record)
+      : undefined;
+  // Project and execute against the same per-turn catalogue.
+  const turnDeps =
+    reactionTool === undefined ? deps : { ...deps, tools: [...deps.tools, reactionTool] };
   const principalVisibleTools = visibleTools(
-    deps.tools,
+    turnDeps.tools,
     input.principal,
     deps.capabilities,
     deps.grants?.get(input.tenant),
-  ).filter((tool) => tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage);
+  ).filter(
+    (tool) =>
+      (tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage) &&
+      (tool.capability !== memoryProposeCapability.id || shareConversationMemory),
+  );
   // Use the same kernel for categorical denials before preload, search or
   // flat projection. The placeholder request only classifies eligibility.
   // Keep it outside the execution snapshot's cache so real calls are checked
@@ -469,6 +494,7 @@ async function runClaimedTurn(
       taint: snapshot.currentTaint(),
     });
   const eligibleTools = principalVisibleTools.filter((tool) => {
+    if (tool.spec.name === OPEN_VIEW_TOOL_NAME && !canWorkMessage) return false;
     const decision = catalogueDecision(tool.capability);
     return (
       decision.effect !== 'deny' ||
@@ -517,6 +543,7 @@ async function runClaimedTurn(
     sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
+      ...(reactionTool === undefined ? [] : [reactionTool.spec.name]),
       ...initialTools,
       ...resumedToolNames,
     ],
@@ -580,6 +607,7 @@ async function runClaimedTurn(
     // counts it.
     ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
     sessionId: input.session.id,
+    shareConversationMemory,
     runtimeInfo: deps.runtimeInfo,
     capabilityExposure: capabilityExposure.snapshot,
     taint: () => snapshot.currentTaint(),
@@ -636,7 +664,7 @@ async function runClaimedTurn(
    * guardare due copie diverse dello stesso turno.
    */
   const scope: RoundScope = {
-    deps,
+    deps: turnDeps,
     record,
     turn,
     input,
@@ -655,6 +683,7 @@ async function runClaimedTurn(
     execution,
     toolMenu,
     projectIsCurrent: options.projectIsCurrent,
+    admitContinuation: options.admitContinuation,
     sourceHistoryScope,
   };
 
@@ -722,10 +751,10 @@ async function runClaimedTurn(
      * modello cio che ha appena detto come se qualcun altro l avesse
      * confermato.
      */
-    const turniInContesto = [
-      record.id,
-      ...spoken.kept.map((m) => m.traceId).filter((id): id is string => id !== undefined),
-    ];
+    const traceIdsInWindow = spoken.kept
+      .map((m) => m.traceId)
+      .filter((id): id is string => id !== undefined);
+    const turniInContesto = [record.id, ...traceIdsInWindow];
 
     // Evidence first: what was said is recorded before anything is generated, so
     // a crash mid-turn cannot lose the input that caused it.
@@ -763,6 +792,8 @@ async function runClaimedTurn(
     const recalled: ContentBlock[] = [];
     const creation = routineCreationBlock(deps, input);
     if (creation !== null) recalled.push(creation);
+    // Both local recall ranking and the transcript must know which effects undo put back.
+    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
     if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
@@ -778,8 +809,36 @@ async function runClaimedTurn(
         // worth that wait. Read at call time, so a hot-swapped reranker is
         // still excluded here.
         const { reranker: _deliberateOnly, ...automaticRecall } = deps.memory.recall;
+        const priorUserIndex = spoken.kept.findLastIndex((message) => message.role === 'user');
+        const priorUser = spoken.kept[priorUserIndex];
+        const priorId = priorUser?.traceId;
+        // A late correction can share the turn ID of a reply that preceded it.
+        const priorReply =
+          currentHistoryScope !== undefined &&
+          priorId !== undefined &&
+          priorId !== record.id &&
+          privateHistory.scopes.get(priorId) === currentHistoryScope &&
+          !undoneTraceIds.has(priorId) &&
+          record.taint === 0 &&
+          priorUser?.tier === 0
+            ? spoken.kept
+                .slice(priorUserIndex + 1)
+                .findLast(
+                  (message) =>
+                    message.traceId === priorId &&
+                    message.role === 'assistant' &&
+                    message.interim === undefined &&
+                    message.tier === 0,
+                )
+            : undefined;
         const result = await recall(automaticRecall, input.tenant, input.text, {
           excludeTurnIds: turniInContesto,
+          // This text can rank existing local matches only, under the same history scope.
+          ...(priorUser && priorReply
+            ? {
+                localEpisodeContext: `${priorUser.content.slice(0, 400)} ${priorReply.content.slice(0, 400)}`,
+              }
+            : {}),
           // Tenuto accanto al lineage e non sostituito da lui: e la garanzia
           // che non dipende dalla colonna nuova, quindi vale anche su una
           // riga che il lineage non ce l ha.
@@ -835,24 +894,12 @@ async function runClaimedTurn(
      * `check()` below — only the *stamp this turn leaves for the next one* no
      * longer inherits a tier this turn did not itself produce.
      */
-    const traceIdsInWindow = spoken.kept
-      .map((m) => m.traceId)
-      .filter((id): id is string => id !== undefined);
     const taintByTrace = deps.turns.taintForIds(traceIdsInWindow);
     snapshot.raiseCeiling(
       historyTaint(spoken.kept, taintByTrace),
       'la conversazione precedente, riletta in questo turno',
     );
 
-    /**
-     * D11's other half: which turns in this window `muffin undo` has already
-     * put back. Resolved through the same `traceId` join as `taintByTrace`
-     * immediately above, one query for the whole window, and read by
-     * `buildContext` so a turn re-reading its own past does not believe an
-     * effect that is no longer on disk (`docs/status/day1/critical-path.md`
-     * §"Chiudere la compensazione, non solo il restore").
-     */
-    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
     const historyStops = deps.turns.historyStopsForIds(
       input.tenant,
       input.session.id,
@@ -903,13 +950,22 @@ async function runClaimedTurn(
     // clean once a later turn in the same conversation reinjects it
     // (`agent/context/history-taint.ts`, ADR-0044 §"la history non lava la
     // provenienza").
+    const voiceEvidence = persistedInput?.privateVoiceEvidence;
+    const privateExcerpt =
+      typeof sourceHistoryScope === 'string' && voiceEvidence?.scope === sourceHistoryScope
+        ? voiceEvidence
+        : undefined;
     deps.sessions.appendTurnIngress(input.session, {
       role: 'user',
-      content: input.text,
+      content:
+        privateExcerpt === undefined ? input.text : `${input.text}\n\n${privateExcerpt.text}`,
       surface: input.surface,
       createdAt: now().toISOString(),
       traceId: turn.traceId,
-      tier: record.taint,
+      tier:
+        privateExcerpt !== undefined && privateExcerpt.tier > record.taint
+          ? privateExcerpt.tier
+          : record.taint,
       ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
     });
     // Marked before the first model call, so a crash inside recall replays the
@@ -923,7 +979,7 @@ async function runClaimedTurn(
     // write, finds the same fencing failure, and returns the honest
     // lost-claim result without pretending anything was said.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
-  } else if (options.resumed === true) {
+  } else if (options.resumed === true && options.admitContinuation === undefined) {
     // A resumed turn re-enters a transcript that a crash may have left with a
     // question and no answer. Repairing it is not optional: a `tool_use` block
     // without its `tool_result` is a malformed request, and the provider says

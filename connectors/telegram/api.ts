@@ -1,4 +1,4 @@
-import type { Message, Update, User } from '@grammyjs/types';
+import type { Message, ReactionTypeEmoji, Update, User } from '@grammyjs/types';
 import { causaDiRete } from '../../core/net/causa.js';
 import { sleep } from '../../core/net/sleep.js';
 import { isDirectChat } from './negoziazione.js';
@@ -126,6 +126,12 @@ export interface TelegramApiLike {
   ): Promise<T>;
   upload<T>(method: string, body: FormData): Promise<T>;
   getMe(): Promise<User>;
+  setMessageReaction?(
+    chatId: number,
+    messageId: number,
+    emoji: ReactionTypeEmoji['emoji'],
+    signal?: AbortSignal,
+  ): Promise<boolean>;
   getUpdates(offset: number, allowed?: string[], signal?: AbortSignal): Promise<Update[]>;
   sendMessage(chatId: number, html: string, options?: SendOptions): Promise<Message>;
   /**
@@ -176,7 +182,10 @@ export interface TelegramApiLike {
     options?: DraftOptions,
   ): Promise<boolean>;
   fileUrl(fileId: string): Promise<string>;
-  setMyCommands(commands: { command: string; description: string }[]): Promise<boolean>;
+  setMyCommands(
+    commands: { command: string; description: string }[],
+    privateChatId?: number,
+  ): Promise<boolean>;
   answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
   getChatMember(chatId: number, userId: number): Promise<{ status: string }>;
   leaveChat(chatId: number): Promise<boolean>;
@@ -394,6 +403,22 @@ export class TelegramApi implements TelegramApiLike {
   /** Who we are. Called once at startup, so a bad token fails at boot and not mid-conversation. */
   getMe(): Promise<User> {
     return this.call<User>('getMe');
+  }
+
+  setMessageReaction(
+    chatId: number,
+    messageId: number,
+    emoji: ReactionTypeEmoji['emoji'],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.request<boolean>(
+      'setMessageReaction',
+      { chat_id: chatId, message_id: messageId, reaction: [{ type: 'emoji', emoji }] },
+      false,
+      0,
+      signal,
+      true,
+    );
   }
 
   /**
@@ -716,10 +741,16 @@ export class TelegramApi implements TelegramApiLike {
    * comparire nel menu. Chi li chiama viene comunque ricontrollato — un menu
    * è un suggerimento, non un permesso.
    */
-  setMyCommands(commands: { command: string; description: string }[]): Promise<boolean> {
+  setMyCommands(
+    commands: { command: string; description: string }[],
+    privateChatId?: number,
+  ): Promise<boolean> {
     return this.call<boolean>('setMyCommands', {
       commands,
-      scope: { type: 'all_private_chats' },
+      scope:
+        privateChatId === undefined
+          ? { type: 'all_private_chats' }
+          : { type: 'chat', chat_id: privateChatId },
     });
   }
 

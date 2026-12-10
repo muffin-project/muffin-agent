@@ -6,15 +6,8 @@ import type { LoopDeps, TurnInput } from './types.js';
 
 type HistoryInput = Pick<
   TurnInput,
-  | 'principal'
-  | 'tenant'
-  | 'surface'
-  | 'session'
-  | 'jobId'
-  | 'promptMode'
-  | 'inputOrigin'
-  | 'replyTo'
->;
+  'principal' | 'tenant' | 'surface' | 'jobId' | 'promptMode' | 'inputOrigin' | 'replyTo'
+> & { session: Pick<TurnInput['session'], 'id'> };
 type HistoryDependencies = Pick<LoopDeps, 'workMessageOwner'>;
 
 /** The canonical owner session name is shared, including across pairing changes. */
@@ -92,6 +85,25 @@ export function openingPrivateHistoryAdmission(
       messages.find(
         (message) => message.role === 'user' && message.privateHistoryAdmission !== undefined,
       ),
+  );
+}
+
+/**
+ * Tenant memory has no association field. Preserve the conversation and its
+ * Work, but withhold its publication when the input or inherited history is
+ * bound to an association. 'local' is the unpaired Home's ordinary memory.
+ */
+export function allowsSharedConversationMemory(
+  deps: HistoryDependencies,
+  input: HistoryInput,
+  messages: readonly Message[],
+  source: string | null | undefined,
+): boolean {
+  const bound = (scope: string | null | undefined) => scope !== undefined && scope !== 'local';
+  return (
+    !bound(source) &&
+    !bound(privateHistoryAdmission(deps, input)) &&
+    !messages.some((message) => bound(message.privateHistoryScope))
   );
 }
 

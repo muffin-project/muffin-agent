@@ -1,0 +1,249 @@
+import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { install, until } from '../harness.js';
+import { callbackQuery, privateMessage, startFakeTelegram } from '../telegram.js';
+
+const OWNER = { id: 4242, name: 'Fixture owner' };
+
+describe('compiled Telegram · connection views', () => {
+  it('opens the same owner-DM view from the native menu and conversational intent', async () => {
+    const tg = await startFakeTelegram();
+    const networkDir = mkdtempSync(join(tmpdir(), 'muffin-connection-views-'));
+    const externalLog = join(networkDir, 'outbound.log');
+    const networkFixture = new URL('../fixtures/connection-views-network.mjs', import.meta.url);
+    const prompts = [
+      { text: 'Collega GitHub', provider: 'github' },
+      {
+        text: 'Vorrei collegare il mio account per consultare il repository GitHub.',
+        provider: 'github',
+      },
+      { text: 'Come posso abilitare la lettura dei metadati della mia Gmail?', provider: 'gmail' },
+    ];
+    const inst = await install({
+      compiled: true,
+      main: (request) => {
+        const latest = request.messages.findLast((message) => message.role === 'user');
+        const intent = prompts.find(({ text }) =>
+          JSON.stringify(latest?.content ?? null).includes(text),
+        );
+        if (!intent || request.messages.at(-1)?.role === 'tool')
+          return { text: 'Richiesta ricevuta.' };
+        if (!request.tools.includes('open_view')) return { text: 'Vista assente.' };
+        return {
+          tool: { name: 'open_view', args: { view: 'connections', provider: intent.provider } },
+        };
+      },
+      env: {
+        MUFFIN_GATEWAY_TICK_MS: '200',
+        MUFFIN_CONNECTION_VIEW_NETWORK_LOG: externalLog,
+        NODE_OPTIONS: `--import=${networkFixture.href}`,
+      },
+    });
+    try {
+      const secret = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fixture-only');
+      expect(secret.code, secret.err).toBe(0);
+      const setup = await inst.muffin(['surface', 'enable', 'telegram', '--api-base', tg.url]);
+      expect(setup.code, setup.err).toBe(0);
+      const code = /\n\s{6}([A-Z0-9-]{4,})\n/.exec(setup.err)?.[1];
+      if (!code) throw new Error('pairing code not displayed');
+      const gw = await inst.gateway();
+      try {
+        await gw.waitFor(/muffin gateway/, 20_000);
+        tg.deliver(privateMessage(OWNER, code));
+        await until(() => tg.messages().some((m) => m.text.includes('Sei tu.')), 20_000);
+        const menus = () => tg.sent().filter((call) => call.method === 'setMyCommands');
+        await until(() => menus().length >= 2, 5_000).catch(() => {
+          throw new Error(`native paired-DM Connections menu missing: ${JSON.stringify(menus())}`);
+        });
+        expect(
+          menus().find(({ payload }) => JSON.stringify(payload.scope).includes('all_private_chats'))
+            ?.payload.commands,
+        ).not.toEqual(expect.arrayContaining([expect.objectContaining({ command: 'connettori' })]));
+        expect(menus().at(-1)?.payload).toMatchObject({
+          scope: { type: 'chat', chat_id: OWNER.id },
+          commands: expect.arrayContaining([expect.objectContaining({ command: 'connettori' })]),
+        });
+
+        tg.deliver(privateMessage(OWNER, '/connettori'));
+        const hub = () =>
+          tg
+            .sent()
+            .find((call) =>
+              JSON.stringify(call.payload.reply_markup ?? null).includes('view:github'),
+            );
+        await until(() => hub() !== undefined, 10_000);
+        const hubId = hub()?.messageId;
+        if (!hubId) throw new Error('hub message has no confirmed message id');
+        tg.deliver(
+          callbackQuery(OWNER, 'view:github', {
+            chatId: OWNER.id,
+            messageId: hubId,
+            text: 'Connettori',
+          }),
+        );
+
+        const cards = () =>
+          tg
+            .sent()
+            .filter((call) => String(call.payload.text).includes('Collegamento da Telegram'));
+        await until(() => cards().length === 1, 10_000);
+        const menuCard = cards()[0]?.payload;
+        expect(menuCard).toMatchObject({
+          chat_id: OWNER.id,
+          text: expect.stringContaining('GitHub is not connected in this Muffin Home.'),
+        });
+        const callbackReply = (id: string) =>
+          tg
+            .sent()
+            .find(
+              ({ method, payload }) =>
+                method === 'answerCallbackQuery' && payload.callback_query_id === id,
+            )?.payload;
+        const pressStatus = (sender: { id: number; name: string }) => {
+          const update = callbackQuery(sender, 'svc:github:status', {
+            chatId: OWNER.id,
+            messageId: hubId,
+            text: 'GitHub',
+          });
+          const { id } = update.callback_query as { id: string };
+          tg.deliver(update);
+          return id;
+        };
+        const ownerStatus = pressStatus(OWNER);
+        await until(() => callbackReply(ownerStatus) !== undefined, 10_000);
+        expect(callbackReply(ownerStatus)?.text).toBe('Il servizio è scollegato da questa Home.');
+        expect(cards()).toHaveLength(1);
+        expect(inst.provider.main()).toHaveLength(0);
+        for (const [i, prompt] of prompts.entries()) {
+          tg.deliver(privateMessage(OWNER, prompt.text));
+          await until(() => cards().length === i + 2, 10_000);
+          const card = cards().at(-1)?.payload;
+          expect(card?.text).toContain(prompt.provider === 'github' ? 'GitHub' : 'Gmail');
+          if (prompt.provider === 'github') expect(card?.text).toBe(menuCard?.text);
+          else expect(card?.text).toContain('No Gmail account is selected');
+        }
+        expect(
+          cards().every(
+            ({ payload }) => !JSON.stringify(payload.reply_markup ?? '').includes('"url"'),
+          ),
+        ).toBe(true);
+        expect(inst.db((db) => db.prepare('SELECT count(*) AS n FROM approvals').get())).toEqual({
+          n: 0,
+        });
+
+        const foreign = { id: 9898, name: 'Other fixture user' };
+        const foreignStatus = pressStatus(foreign);
+        tg.deliver(privateMessage(foreign, '/connettori'));
+        const foreignNavigation = callbackQuery(foreign, 'view:github', {
+          chatId: foreign.id,
+          messageId: hubId,
+          text: 'Connettori',
+        });
+        tg.deliver(foreignNavigation);
+        const groupCallbacks = [
+          { id: 'fixture-group-navigation', data: 'view:github' },
+          { id: 'fixture-group-status', data: 'svc:github:status' },
+        ];
+        for (const callback of groupCallbacks) {
+          tg.deliver({
+            callback_query: {
+              ...callback,
+              from: { id: OWNER.id, is_bot: false, first_name: OWNER.name },
+              chat_instance: 'fixture-group',
+              message: {
+                message_id: hubId,
+                date: Math.floor(Date.now() / 1000),
+                chat: { id: -12345, type: 'supergroup', title: 'Fixture group' },
+                text: 'Connettori',
+              },
+            },
+          });
+        }
+        const rejectedCallbacks = [
+          foreignStatus,
+          (foreignNavigation.callback_query as { id: string }).id,
+          ...groupCallbacks.map(({ id }) => id),
+        ];
+        await until(() => rejectedCallbacks.every((id) => callbackReply(id)), 10_000);
+        for (const id of rejectedCallbacks) expect(callbackReply(id)?.text).toBeUndefined();
+        expect(cards()).toHaveLength(4);
+        expect(tg.messages().filter(({ chatId }) => chatId !== OWNER.id)).toEqual([]);
+
+        const groupText = '@muffin_test_bot Collega GitHub';
+        tg.deliver({
+          message: {
+            message_id: 7051,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: -100_705, type: 'supergroup', title: 'Fixture group' },
+            from: { id: OWNER.id, is_bot: false, first_name: OWNER.name },
+            text: groupText,
+          },
+        });
+        await until(
+          () =>
+            tg
+              .messages()
+              .some(({ chatId, text }) => chatId === -100_705 && text.includes('Vista assente.')),
+          10_000,
+        );
+        const groupRequest = inst.provider
+          .main()
+          .find((request) => request.transcript.includes(groupText));
+        expect(groupRequest?.tools).toBeDefined();
+        expect(groupRequest?.tools).not.toContain('open_view');
+        expect(cards()).toHaveLength(4);
+        expect(existsSync(externalLog)).toBe(false);
+
+        const legacyStart = tg.sent().length;
+        tg.guasta('sendMessage', 400, 'RICH_MESSAGE_INVALID');
+        tg.deliver(privateMessage(OWNER, '/connettori'));
+        const legacyHub = () =>
+          tg
+            .sent()
+            .slice(legacyStart)
+            .find(
+              ({ method, payload }) =>
+                method === 'sendMessage' &&
+                payload.rich_message === undefined &&
+                JSON.stringify(payload.reply_markup ?? null).includes('view:github'),
+            );
+        await until(() => legacyHub() !== undefined, 10_000);
+        expect(legacyHub()?.payload.text).toContain('Connettori\nScegli');
+        const legacyHubId = legacyHub()?.messageId;
+        if (legacyHubId === undefined) throw new Error('missing legacy hub message id');
+        tg.guasta('editMessageText', 400, 'RICH_MESSAGE_INVALID');
+        tg.deliver(
+          callbackQuery(OWNER, 'view:github', {
+            chatId: OWNER.id,
+            messageId: legacyHubId,
+            text: 'Connettori',
+          }),
+        );
+        const legacyCard = () =>
+          tg
+            .sent()
+            .slice(legacyStart)
+            .find(
+              ({ method, payload }) =>
+                method === 'editMessageText' &&
+                payload.message_id === legacyHubId &&
+                payload.rich_message === undefined &&
+                String(payload.text).includes('Collegamento da Telegram'),
+            );
+        await until(() => legacyCard() !== undefined, 10_000);
+        expect(legacyCard()?.payload.text).toContain('sola lettura\nGitHub is not connected');
+        expect(legacyCard()?.payload.reply_markup).toEqual({
+          inline_keyboard: [[{ text: 'Connettori', callback_data: 'view:connections' }]],
+        });
+      } finally {
+        await gw.stop();
+      }
+    } finally {
+      await inst.cleanup();
+      await tg.close();
+      rmSync(networkDir, { recursive: true, force: true });
+    }
+  }, 90_000);
+});

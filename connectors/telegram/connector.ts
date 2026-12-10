@@ -11,7 +11,10 @@ import type {
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
 import { COMANDI } from '../../agent/comandi.js';
-import { openingPrivateHistoryAdmission } from '../../agent/loop/private-history.js';
+import {
+  openingPrivateHistoryAdmission,
+  privateHistoryAdmission,
+} from '../../agent/loop/private-history.js';
 import { providerMessages } from '../../agent/loop/provider-checkpoint.js';
 import type {
   ApprovalRequest,
@@ -23,9 +26,12 @@ import type {
 } from '../../agent/loop.js';
 import { routeContinuationTarget } from '../../agent/loop.js';
 import { recoveredText } from '../../agent/recovered-text.js';
+import type { ConnectionProvider } from '../../agent/tools/open-view.js';
+import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
-import type { Voce } from '../../core/audio/voce.js';
+import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import type { ConnectionController } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
 import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
@@ -74,6 +80,15 @@ import {
 } from '../shared/ingress/types.js';
 import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
+import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
+import {
+  CONNECTIONS_CALLBACK,
+  CONNECTIONS_COMMAND,
+  type ConnectionStatus,
+  connectionProvider,
+  connectionView,
+  OPEN_CONNECTIONS_CALLBACK,
+} from './connection-views.js';
 import {
   deliverTelegram,
   type TelegramDeliveryOutcome,
@@ -89,7 +104,7 @@ import {
   safeVaultName,
   sendDocument,
 } from './media.js';
-import { telegramPort } from './surface.js';
+import { TELEGRAM_ID, telegramPort } from './surface.js';
 
 /**
  * Cosa e' arrivato con un allegato: la riga da raccontare al modello e, quando
@@ -142,6 +157,11 @@ import { startTranscript, type Transcript } from './transcript.js';
 const DEFAULT_STOP_BUDGET_MS = DRAIN_BUDGET_MS;
 
 import { present, presentationOf, presentationOfHtml, presentationOfPlainText } from './present.js';
+import {
+  isOriginalDirectReactionMessage,
+  telegramReactionTool,
+  verifiedReactionTarget,
+} from './reactions.js';
 import { escapeHtml, splitHtml, toTelegramHtml } from './render.js';
 import {
   normalizeInboundRich,
@@ -199,6 +219,7 @@ export type TelegramConfig = {
 };
 
 export type ConnectorDeps = {
+  connectionStatus?: ConnectionStatus;
   loop: LoopDeps;
   /**
    * Which messages ring the phone, read **at each send** so `/config set`
@@ -260,7 +281,7 @@ export type ConnectorDeps = {
    * giorno che una nota vocale arriva da un'altra superficie, quella non
    * riscrive la decisione, chiama la stessa funzione.
    */
-  voce?: (percorso: string) => Promise<Voce>;
+  voce?: VoiceReader;
   /**
    * Cosa fare di un'immagine — `core/vista/vista.ts`.
    *
@@ -279,6 +300,7 @@ export type ConnectorDeps = {
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
   comandi?: EseguiComando;
+  serviceConnections?: ConnectionController;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
    * in pausa, e `/pause` risponde che qui non può.
@@ -351,6 +373,8 @@ type ForwardedOrigin = { kind: 'user' | 'hidden_user' | 'chat' | 'channel'; labe
 export type Incoming = {
   updateId: number;
   chatId: number;
+  /** The Bot API attributes this new, non-forwarded message to its private sender. */
+  originalDirectMessage?: true;
   /** The sender's own words, typed in this chat. `''` when this message carries none of its own — a pure forward, or an attachment with no caption. */
   text: string;
   /** Set only when `text` comes from the wire's own, non-forwarded text field. */
@@ -447,6 +471,10 @@ export type Incoming = {
  * servirebbero a niente. Ogni altro comando resta nell'ordine dei messaggi.
  */
 const CONTROLLO: ReadonlySet<string> = new Set(['stop', 'steer', 'pause', 'resume']);
+const NATIVE_COMMANDS = COMANDI.filter((entry) => entry.soloTerminale !== true).map((entry) => ({
+  command: entry.nome,
+  description: entry.aiuto,
+}));
 
 /**
  * PRE-21 PILOT — PASSIVE GROUP OBSERVATION IS OFF (owner decision, 2026-09-18).
@@ -647,6 +675,7 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
   const base = {
     updateId: update.update_id,
     chatId: message.chat.id,
+    ...(isOriginalDirectReactionMessage(update) ? { originalDirectMessage: true as const } : {}),
     isPrivate: message.chat.type === 'private',
     // `from` is absent on channel posts and anonymous admins. Zero rather than
     // undefined so the field is always there to read, and zero is never a real
@@ -1326,6 +1355,30 @@ export class TelegramConnector {
     );
   }
 
+  reactionToolFor: NonNullable<LoopDeps['reactionToolFor']> = (turn) => {
+    const target = verifiedReactionTarget(turn.replyTo);
+    if (
+      this.stopping ||
+      turn.claimToken === null ||
+      target === undefined ||
+      this.workChat(turn) !== target.chatId
+    )
+      return undefined;
+
+    // Re-read the claim, pairing and origin on either side of the Bot API lookup.
+    return telegramReactionTool(this.deps.api, target, () => {
+      const current = this.deps.loop.turns.get(turn.id);
+      const origin = verifiedReactionTarget(current?.replyTo ?? null);
+      return (
+        current?.status === 'running' &&
+        current.claimToken === turn.claimToken &&
+        origin?.chatId === target.chatId &&
+        origin.messageId === target.messageId &&
+        this.canSendWork(current, target.chatId)
+      );
+    });
+  };
+
   /** Separate outbox identity: no access to the final delivery or its handoff. */
   sendWorkMessage = async (
     turnId: string,
@@ -1532,6 +1585,7 @@ export class TelegramConnector {
     )
       return false;
     const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (this.deps.connectionStatus !== undefined && command === CONNECTIONS_COMMAND) return false;
     if (COMANDI.some(({ nome, soloTerminale }) => nome === command && !soloTerminale)) return false;
     const prompt = update.message?.reply_to_message;
     if (
@@ -1873,18 +1927,59 @@ export class TelegramConnector {
    */
   private async publishCommands(log: (line: string) => void): Promise<void> {
     try {
-      await this.deps.api.setMyCommands(
-        COMANDI.filter((c) => c.soloTerminale !== true).map((c) => ({
-          command: c.nome,
-          description: c.aiuto,
-        })),
-      );
+      await this.deps.api.setMyCommands(NATIVE_COMMANDS);
     } catch (error) {
       log(
         `telegram: menu comandi non aggiornato — ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    await this.publishConnectionMenu(log);
   }
+
+  private async publishConnectionMenu(log: (line: string) => void): Promise<void> {
+    const chatId = this.currentOwnerChat();
+    if (chatId === null || this.deps.connectionStatus === undefined) return;
+    try {
+      await this.deps.api.setMyCommands(
+        [{ command: CONNECTIONS_COMMAND, description: 'Connettori' }, ...NATIVE_COMMANDS],
+        chatId,
+      );
+    } catch (error) {
+      log(`telegram: menu Connettori non aggiornato — ${String(error)}`);
+    }
+  }
+
+  private async showConnectionView(
+    chatId: number,
+    provider?: ConnectionProvider,
+    editMessageId?: number,
+  ): Promise<boolean> {
+    const status = this.deps.connectionStatus;
+    const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
+    if (status === undefined || !canAttempt()) return false;
+    const { text, keyboard } = connectionView(status, provider);
+    const outcome = await present(
+      this.deps.api,
+      {
+        chatId,
+        keyboard,
+        canAttempt,
+        ...(editMessageId === undefined ? {} : { editMessageId }),
+      },
+      presentationOfHtml(escapeHtml(text)),
+    );
+    return outcome !== 'deferred';
+  }
+
+  openConnectionView = async (turnId: string, provider?: ConnectionProvider): Promise<boolean> => {
+    const turn = this.deps.loop.turns.get(turnId);
+    if (turn?.status !== 'running') return false;
+    const chatId = this.workChat(turn);
+    if (chatId === null || !this.canSendWork(turn, chatId)) return false;
+    const source = { ...turn, messages: providerMessages(turn) };
+    if (authenticatedOwnerInput(source, turn.tenant, turn.id) === null) return false;
+    return this.showConnectionView(chatId, provider);
+  };
 
   /**
    * Send an answer for a turn **this call did not run** — the lane's door.
@@ -3011,10 +3106,12 @@ export class TelegramConnector {
       address: {
         channel: canaleDi(incoming),
         replyTo: String(incoming.messageId),
-        // The opaque durable record, unchanged: it is what `turns.replyTo`
-        // already holds on this installation, and this slice does not touch
-        // the durable schema (§4 invariant 2).
-        record: indirizzoDi(incoming),
+        record: {
+          ...indirizzoDi(incoming),
+          ...(incoming.originalDirectMessage === true && this.currentOwnerChat() === incoming.chatId
+            ? { reactionOrigin: { chatId: incoming.chatId, messageId: incoming.messageId } }
+            : {}),
+        },
       },
       addressing: {
         direct: incoming.isPrivate,
@@ -3091,8 +3188,18 @@ export class TelegramConnector {
       ...(spec === undefined
         ? {}
         : {
-            ingest: (ctx) =>
-              this.ingest(
+            ingest: (ctx) => {
+              const voiceScope =
+                spec.kind === 'voice' && incoming.forwarded === undefined
+                  ? privateHistoryAdmission(this.deps.loop, {
+                      principal: ctx.identity.principal,
+                      tenant: ctx.identity.tenant,
+                      surface: TELEGRAM_ID,
+                      session: { id: ctx.identity.sessionKey },
+                      replyTo: indirizzoDi(incoming),
+                    })
+                  : undefined;
+              return this.ingest(
                 incoming,
                 spec,
                 ctx.identity.tenant,
@@ -3101,7 +3208,9 @@ export class TelegramConnector {
                 // mittente da una chiamata mentre il turno parte a tier 2
                 // dall'altra (DAY-1 requirement B16, ADR-0044 amendment).
                 maxTier(tierOf(ctx.identity.principal), contentTaintOf(incoming)),
-              ),
+                typeof voiceScope === 'string' ? voiceScope : undefined,
+              );
+            },
           }),
       claim: async (ctx) => {
         // P0-B: an event naming previous work binds to that work's row
@@ -3403,7 +3512,8 @@ export class TelegramConnector {
    * `ownerChatId` Telegram alone persists on a match.
    */
   private async tryPair(incoming: Incoming): Promise<boolean> {
-    return sharedTryPair(
+    const pairedBefore = this.deps.config.ownerUserId !== undefined;
+    const consumed = await sharedTryPair(
       {
         ownerUserId: this.deps.config.ownerUserId,
         pairing: this.deps.config.pairing,
@@ -3441,6 +3551,10 @@ export class TelegramConnector {
       },
       new Date(this.now()),
     );
+    if (!pairedBefore && this.deps.config.ownerUserId !== undefined) {
+      await this.publishConnectionMenu(this.deps.log ?? (() => {}));
+    }
+    return consumed;
   }
 
   /**
@@ -3507,6 +3621,39 @@ export class TelegramConnector {
     if (owner === undefined || query.from.id !== owner) return rispondi();
     const chat = query.message?.chat;
     if (chat?.type === 'private' && this.staleOwnerDM(chat.id, query.from.id)) return rispondi();
+
+    if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
+      const messageId = query.message?.message_id;
+      const provider = connectionProvider(query.data);
+      if (
+        chat?.type !== 'private' ||
+        chat.id !== query.from.id ||
+        this.currentOwnerChat() !== chat.id ||
+        messageId === undefined ||
+        !Number.isSafeInteger(messageId) ||
+        messageId <= 0 ||
+        (provider === undefined && query.data !== OPEN_CONNECTIONS_CALLBACK)
+      )
+        return rispondi();
+      await rispondi();
+      await this.showConnectionView(chat.id, provider, messageId);
+      return;
+    }
+
+    const connection = parseConnectionAction(query.data ?? '');
+    if (connection) {
+      if (!this.deps.serviceConnections || chat?.type !== 'private' || query.from.id !== chat.id)
+        return rispondi();
+      const result = await this.deps.serviceConnections.handle(
+        {
+          key: `telegram:${chat.id}`,
+          isCurrentOwnerDm: () => this.currentOwnerChat() === chat.id,
+        },
+        connection.provider,
+        connection.action,
+      );
+      return rispondi(result ? connectionCallbackText(result, connection.action) : undefined);
+    }
 
     const parsed = /^(ok|no):([0-9a-f]+)$/.exec(query.data ?? '');
     if (parsed === null || this.deps.approvals === undefined) {
@@ -3627,6 +3774,17 @@ export class TelegramConnector {
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
     const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (command === CONNECTIONS_COMMAND && this.deps.connectionStatus !== undefined) {
+      if (!incoming.isPrivate) return false;
+      if (
+        incoming.fromId === incoming.chatId &&
+        incoming.threadId === undefined &&
+        incoming.forwarded === undefined &&
+        this.currentOwnerChat() === incoming.chatId
+      )
+        await this.showConnectionView(incoming.chatId);
+      return true;
+    }
     if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 
@@ -3751,6 +3909,7 @@ export class TelegramConnector {
     spec: MediaSpec,
     tenantId: string,
     tier: TrustTier,
+    voiceHistoryScope?: string,
   ): Promise<Arrivo> {
     // Gli sticker hanno tre formati e il messaggio non dice qual è: si
     // scaricano, si leggono i byte e si instradano — webp dritto dentro,
@@ -3767,6 +3926,7 @@ export class TelegramConnector {
       {
         ...(this.deps.vault === undefined ? {} : { vault: this.deps.vault }),
         ...(this.deps.voce === undefined ? {} : { voce: this.deps.voce }),
+        ...(voiceHistoryScope === undefined ? {} : { voiceHistoryScope }),
         ...(this.deps.vista === undefined ? {} : { vista: this.deps.vista }),
         // Un-prefixed on the shared side (§4 invariant 11); the port's own
         // name is added here, so the line in `gateway.err` is unchanged.
