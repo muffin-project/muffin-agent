@@ -417,6 +417,79 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      - name: Prove the private native update on an isolated user manager (#1195)
+        if: >-
+          matrix.shard == 1 &&
+          github.event_name == 'pull_request' &&
+          github.repository == 'muffin-project/muffin-agent' &&
+          github.repository_id == '1328296446' &&
+          github.event.pull_request.number == 1195 &&
+          github.event.pull_request.draft == false &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository &&
+          github.head_ref == 'slice/owner-update-surfaces' &&
+          github.base_ref == 'dev' &&
+          github.ref == 'refs/pull/1195/merge'
+        env:
+          PREFLIGHT_STATUS: ${{ steps.systemd-user-preflight.outputs.status }}
+        run: |
+          set -euo pipefail
+          if [[ "$PREFLIGHT_STATUS" != ATTESTED ]]; then
+            echo 'BLOCKED: the acceptance shard did not attest the existing user manager' >&2
+            exit 2
+          fi
+
+          product=3cdcdbf142fd2f2bb63eda642d809e21adf1892e
+          review_parent=4804f3918fce256a8019128aa4512006129a27ac
+          a0=7e96f29af468744f2e2d1914200f6dda800c56ea
+          pr_shas="$(jq -er '
+            select(.number == 1195 and .repository.id == 1328296446)
+            | .pull_request | [.head.sha, .base.sha]
+            | select(all(.[]; type == "string" and test("^[a-f0-9]{40}$"))) | @tsv
+          ' "$GITHUB_EVENT_PATH")"
+          IFS=$'\t' read -r PR_HEAD_SHA PR_BASE_SHA <<< "$pr_shas"
+          [[ "$PR_BASE_SHA" == 371eb5e3523a1f919c3ab27296f9eceec57f8bf2 ]]
+          event_commit="$(git rev-parse HEAD)"
+          deepen=()
+          if [[ "$(git rev-parse --is-shallow-repository)" == true ]]; then deepen=(--unshallow); fi
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= fetch "${deepen[@]}" \
+            --no-tags --no-recurse-submodules https://github.com/muffin-project/muffin-agent.git \
+            "$event_commit" "$PR_HEAD_SHA" "$a0"
+          [[ "$(git show -s --format=%P "$PR_HEAD_SHA")" == "$review_parent" ]]
+          [[ "$(git rev-parse HEAD^{tree})" == "$(git rev-parse "$PR_HEAD_SHA^{tree}")" ]]
+          git diff --quiet "$review_parent" "$PR_HEAD_SHA" -- . ':(exclude).github/workflows/ci.yml'
+          git merge-base --is-ancestor "$product" HEAD
+          [[ "$(git rev-parse "$product^{tree}")" == 6c1d5bff6a76e0b26f77a9774142b07f29483636 ]]
+          [[ "$(git rev-parse "$a0^{tree}")" == 481b931ae47701191750dec34a5e53d9cefccff1 ]]
+
+          fixture="$(mktemp -d "$RUNNER_TEMP/muffin-1195-ci.XXXXXXXX")"
+          checkout="$fixture/a0"
+          checkout_added=0
+          cleanup() {
+            local status=$?
+            if [[ "$checkout_added" == 1 ]]; then
+              if [[ -L "$checkout/node_modules" ]]; then unlink "$checkout/node_modules" || exit 1; fi
+              git worktree remove -- "$checkout" || exit 1
+            fi
+            rm -rf -- "$fixture" || exit 1
+            exit "$status"
+          }
+          trap cleanup EXIT
+          git worktree add --detach "$checkout" "$a0"
+          checkout_added=1
+          cmp -s package-lock.json "$checkout/package-lock.json"
+          ln -s "$PWD/node_modules" "$checkout/node_modules"
+          mkdir -m 700 "$fixture/npm-cache"
+          job_cache="$(npm config get cache)"
+          cp -a "$job_cache/_cacache" "$fixture/npm-cache/"
+
+          # Each invocation attests the manager again and owns a separate
+          # synthetic installation, request journal and runtime unit lease.
+          for scenario in success interrupted; do
+            node --import tsx evals/isolated/1195/run-update-proof.ts \
+              "$scenario" "$product" "$checkout" "$fixture/npm-cache"
+          done
+
   accettazione:
     needs: [dco, accettazione-plan, accettazione-shard]
     if: always()
