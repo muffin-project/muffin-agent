@@ -183,6 +183,12 @@ La lettura GitHub di #665 ha un grant di repository e una credenziale dedicati.
 La pubblicazione resta nella slice F10. La prova di autorizzazione reale resta
 aperta dopo l'accettazione con fixture.
 
+Per il collegamento da Telegram, la scheda usa un contratto unico per stato,
+consenso esterno, verifica e scollegamento. Il primo adapter riusa il grant
+GitHub in sola lettura. Il menu può renderizzare lo stato e inviare le azioni
+tipizzate. Il completamento nel browser richiede una GitHub App autorizzata e
+la verifica della sua installazione sul repository scelto.
+
 ## Workstream U — Stato dell'attività (ADR-0118)
 
 Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da

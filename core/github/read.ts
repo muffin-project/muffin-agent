@@ -152,18 +152,22 @@ function requireEgress(home: string): void {
 export function githubReadStatus(
   home: string,
   showRepository = false,
-): { detail: string; blocked: boolean } {
+):
+  | { state: 'configured'; detail: string; blocked: false; repository: string }
+  | { state: Failure; detail: string; blocked: boolean } {
   try {
     const grant = requireGrant(home);
     requireEgress(home);
     if (!locateSecret(CREDENTIAL, home)) throw new ReadError('credential');
     return {
+      state: 'configured',
+      repository: grant.repository,
       detail: `GitHub read configured${showRepository ? ` for ${grant.repository}` : ''}. Run muffin github status --verify to check access.`,
       blocked: false,
     };
   } catch (error) {
     const code = errorCode(error);
-    return { detail: githubReadMessages[code], blocked: code !== 'disconnected' };
+    return { state: code, detail: githubReadMessages[code], blocked: code !== 'disconnected' };
   }
 }
 
@@ -230,6 +234,7 @@ function storeGrant(
   home: string,
   grant: z.infer<typeof grantSchema> | null,
   previous?: string | null,
+  stillCurrent?: () => boolean,
 ): void {
   const unlock = acquireSqliteMutexSync(
     join(home, '.github-read-lock.sqlite'),
@@ -237,6 +242,7 @@ function storeGrant(
     3_000,
   );
   try {
+    if (stillCurrent && !stillCurrent()) throw new ReadError('changed');
     // The disconnect tombstone invalidates an in-flight connect even on a
     // previously disconnected Home. Hold the mutex across compare and replace.
     if (previous !== undefined && (loadState(home)?.revision ?? null) !== previous) {
@@ -258,18 +264,39 @@ function storeGrant(
   }
 }
 
+type ReadConnectionResult = { ok: true } | { ok: false; error: Failure };
+type VerifiedConsent = {
+  repositoryId: number;
+  signal: AbortSignal;
+  stillCurrent(): boolean;
+};
+
+/** Capture the grant revision when the owner starts consent, before waiting for the browser. */
+export function prepareGithubReadGrant(home: string, repository: string) {
+  const canonical = repositoryName.parse(repository);
+  const previous = loadState(home)?.revision ?? null;
+  const isCurrent = () => (loadState(home)?.revision ?? null) === previous;
+  const connect = async (consent?: VerifiedConsent): Promise<ReadConnectionResult> => {
+    try {
+      if (!isCurrent() || (consent && !consent.stillCurrent())) throw new ReadError('changed');
+      const { client } = adapter(home, undefined, consent?.signal);
+      const repoId = await verifyRepo(client, canonical, consent?.repositoryId);
+      requireEgress(home);
+      storeGrant(home, { repository: canonical, repoId }, previous, consent?.stillCurrent);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: errorCode(error) };
+    }
+  };
+  return { isCurrent, connect };
+}
+
 export async function connectGithubRead(
   home: string,
   repository: string,
-): Promise<{ ok: true } | { ok: false; error: Failure }> {
+): Promise<ReadConnectionResult> {
   try {
-    const canonical = repositoryName.parse(repository);
-    const previous = loadState(home)?.revision ?? null;
-    const { client } = adapter(home);
-    const repoId = await verifyRepo(client, canonical);
-    requireEgress(home);
-    storeGrant(home, { repository: canonical, repoId }, previous);
-    return { ok: true };
+    return await prepareGithubReadGrant(home, repository).connect();
   } catch (error) {
     return { ok: false, error: errorCode(error) };
   }
