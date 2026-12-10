@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { promisify } from 'node:util';
 import Database from 'better-sqlite3';
 import { readGatewayBoot } from '../../../core/gateway/control-socket.js';
 import {
@@ -40,6 +41,15 @@ type Installation = {
   env: NodeJS.ProcessEnv;
 };
 
+type UpdateAppMode =
+  | { kind: 'fallback' }
+  | { kind: 'success' | 'interrupted'; a0Checkout: string; supervisor: UpdateAppSupervisor };
+
+/** The invoking acceptance job must propagate this status without running or retrying a case. */
+export class UpdateAppBlocked extends Error {
+  readonly exitCode = 2;
+}
+
 type Receipt = {
   id: string;
   state: string;
@@ -53,6 +63,33 @@ type Receipt = {
 const owner = { id: 7001195, name: 'Fixture owner' };
 const successText = 'Aggiornamento completato. Muffin è ripartito con la nuova versione.';
 const marker = 'A marker from the pre-existing update Home.\n';
+
+async function attestNativeManager(a0Checkout: string, env: NodeJS.ProcessEnv): Promise<void> {
+  const cwd = realpathSync(a0Checkout);
+  const entry = join(cwd, 'evals', 'acceptance', 'native-systemd-fixture.ts');
+  const run = promisify(execFile);
+  let stdout: string;
+  try {
+    ({ stdout } = await run(process.execPath, ['--import', 'tsx', entry, 'native-attest'], {
+      cwd,
+      timeout: 30_000,
+    }));
+  } catch (error) {
+    const result = error as { code?: number; stderr?: string };
+    if (result.code === 2) {
+      throw new UpdateAppBlocked(result.stderr?.trim() || 'BLOCKED: A0 did not attest the manager');
+    }
+    throw error;
+  }
+  const uid = process.getuid?.();
+  assert.match(stdout, new RegExp(`^ATTESTED: manager_uid=${uid} manager_pid=[1-9][0-9]* `));
+  assert.equal(env.XDG_RUNTIME_DIR, `/run/user/${uid}`, 'Fixture must use the attested runtime');
+  assert.ok(
+    !env.DBUS_SESSION_BUS_ADDRESS && !env.SYSTEMCTL_FORCE_BUS,
+    'Fixture must use the attested direct manager transport',
+  );
+  process.stdout.write(stdout);
+}
 
 async function waitFor<T>(
   description: string,
@@ -99,10 +136,8 @@ function fixtureRow(file: string): Receipt | undefined {
   }
 }
 
-export async function runUpdateAppCase(
-  installation: Installation,
-  mode: { kind: 'fallback' } | { kind: 'success' | 'interrupted'; supervisor: UpdateAppSupervisor },
-) {
+export async function runUpdateAppCase(installation: Installation, mode: UpdateAppMode) {
+  if (mode.kind !== 'fallback') await attestNativeManager(mode.a0Checkout, installation.env);
   const root = realpathSync(installation.root);
   const home = join(root, 'muffin-home');
   const checkout = join(root, 'installed');
