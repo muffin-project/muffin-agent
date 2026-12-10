@@ -6,6 +6,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { z } from 'zod';
+import { OPERATING_PROMPT_VERSION } from '../../agent/context/assemble.js';
 import {
   type ApprovalRequest,
   type Approver,
@@ -48,7 +49,6 @@ const USAGE = `usage: tsx evals/character/run.ts [options]
   --api-key-env <VAR>                    env var holding the API key (never printed, never argv)
                                          default: LLM_API_KEY, else OPENROUTER_API_KEY
   --judge-model <id>                     judge model, same provider/base-url/api-key-env
-  --prompt-version <v1|v2>               which system prompt the model's home assembles (default: v1)
   --config <file.json>                   alternative to the flags above, outside any home — see README
   --probes <a,b,c>                       optional filter, default: all
   --out <dir>                            default: evals/character/out
@@ -91,18 +91,8 @@ const ModelTargetSchema = z.object({
   baseUrl: z.string().url().optional(),
   model: z.string().min(1),
   apiKeyEnv: z.string().min(1),
-  /**
-   * Quale system prompt la home di questo target deve assemblare
-   * (`config.prompt.version`, scritto da `runInit`). Assente = v1, il default
-   * di una config che non nomina la manopola.
-   *
-   * Per-probe-e-non-per-corsa di proposito: è ciò che rende possibile la sola
-   * misura che questo eval non sapeva fare — **lo stesso modello due volte**,
-   * una su v1 e una su v2, in un report solo. Etichette distinte
-   * (`m@v2`) perché il report raggruppa per etichetta, e due righe identiche
-   * che differiscono solo per la versione non si leggono.
-   */
-  promptVersion: z.enum(['v1', 'v2']).optional(),
+  /** The old v2 label still identifies the same text in saved eval configurations. */
+  promptVersion: z.literal(OPERATING_PROMPT_VERSION).optional(),
 });
 /** `z.infer`, not a hand-written interface — see `core/config/config.ts Config` for why: a parallel type only drifts from the schema it copies. */
 export type ModelTarget = z.infer<typeof ModelTargetSchema>;
@@ -111,14 +101,6 @@ const ConfigFileSchema = z.object({
   judge: ModelTargetSchema.optional(),
 });
 
-/**
- * L'etichetta che identifica un target in tutto l'output — cartella, righe del
- * report, token. Porta la versione del prompt **solo quando è dichiarata**:
- * due target dello stesso modello a versioni diverse devono produrre due
- * cartelle e due righe distinte, altrimenti la misura v1-vs-v2 si sovrascrive
- * da sola — un rischio che nessun test di questo file vedrebbe, perché ogni
- * corsa, presa da sola, sarebbe verde.
- */
 function effectiveLabel(target: ModelTarget): string {
   return target.promptVersion ? `${target.label}@${target.promptVersion}` : target.label;
 }
@@ -185,12 +167,13 @@ export function parseCli(argv: string[], defaultOutDir: string): RunConfig {
         .map((s) => s.trim())
         .filter((s) => s.length > 0)
     : null;
-  const promptVersionRaw = values['prompt-version'];
-  if (promptVersionRaw !== undefined && promptVersionRaw !== 'v1' && promptVersionRaw !== 'v2') {
-    throw new Error(`${USAGE}\n\n--prompt-version accetta v1 o v2`);
+  const requestedPrompt = values['prompt-version'];
+  if (requestedPrompt !== undefined && requestedPrompt !== OPERATING_PROMPT_VERSION) {
+    throw new Error(
+      `${USAGE}\n\nThe character eval only runs the shipping ${OPERATING_PROMPT_VERSION} prompt.`,
+    );
   }
-  const promptVersion: 'v1' | 'v2' | undefined = promptVersionRaw;
-  const pvSpread = promptVersion ? { promptVersion } : {};
+  const pvSpread = requestedPrompt ? { promptVersion: OPERATING_PROMPT_VERSION } : {};
 
   let models: ModelTarget[];
   let judge: ModelTarget | null;
@@ -947,7 +930,6 @@ export async function runEval(
         mainModel: target.model,
         lightModel: target.model,
         ...(baseUrl ? { baseUrl } : {}),
-        ...(target.promptVersion ? { promptVersion: target.promptVersion } : {}),
       });
 
       const runtime = buildRuntime(home, workspace, { extraDenyRead: [realHome] });

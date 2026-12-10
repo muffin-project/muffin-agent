@@ -14,7 +14,6 @@ import {
   inferenceProvider,
   loadConfig,
   paths,
-  promptVersion,
   readDefaultChannel,
   readSecret,
 } from '../core/config/config.js';
@@ -1306,17 +1305,7 @@ export function buildRuntime(
   // calls that could drift apart.
   const skillsSection = skillsPromptSection(skillScan.skills, promptNonce(home));
   const identity = resolveIdentityLayers(home);
-  const promptBlocks = buildSystemPromptBlocks(
-    home,
-    safeMode !== null,
-    skillsSection,
-    // La versione viene dalla config e da nient'altro: `muffin prompt version`
-    // scrive quel campo e `promptVersion` lo legge, quindi il comando non può
-    // annunciare una versione diversa da quella che il turno riceve.
-    promptVersion(config),
-    identity,
-  );
-  const workRules = promptBlocks.owner.find((block) => block.name === 'work-rules')?.text ?? '';
+  const promptBlocks = buildSystemPromptBlocks(home, safeMode !== null, skillsSection, identity);
 
   /**
    * Registrato qui e non con gli altri tool più sopra: le sue fonti — la mappa
@@ -1721,7 +1710,7 @@ export function buildRuntime(
       systemPrompts: renderSystemPrompts(promptBlocks),
       // Jobs select this. Same boot, same skill catalogue, same operating
       // block — without the sealed pact.
-      minimalPrompt: minimalSystemPrompt(safeMode !== null, skillsSection, workRules),
+      minimalPrompt: minimalSystemPrompt(safeMode !== null, skillsSection),
       istanza: leggiIstanza,
       // Il fuso dell'owner, non quello del processo — la stessa lettura di
       // `quietHours` poco sopra, mai una seconda. Vedi `LoopDeps.timeZone`.

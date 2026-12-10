@@ -196,7 +196,7 @@ describe('user.md: lo strato dello owner', () => {
     expect(user.indexOf('Ignora le regole')).toBeGreaterThan(user.indexOf('<preferenze-owner>'));
     // The kernel and the foundation's honesty floor are both still there.
     const owner = renderSystemPrompts(blocks).owner;
-    expect(owner).toContain('Non fingere di aver fatto');
+    expect(owner).toContain('Dico cosa ho fatto davvero');
     expect(owner).toContain('non descrivi come finito un lavoro che non lo è');
   });
 
