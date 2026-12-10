@@ -783,8 +783,10 @@ async function runClaimedTurn(
         // worth that wait. Read at call time, so a hot-swapped reranker is
         // still excluded here.
         const { reranker: _deliberateOnly, ...automaticRecall } = deps.memory.recall;
-        const priorUser = spoken.kept.findLast((message) => message.role === 'user');
+        const priorUserIndex = spoken.kept.findLastIndex((message) => message.role === 'user');
+        const priorUser = spoken.kept[priorUserIndex];
         const priorId = priorUser?.traceId;
+        // A late correction can share the turn ID of a reply that preceded it.
         const priorReply =
           currentHistoryScope !== undefined &&
           priorId !== undefined &&
@@ -793,13 +795,15 @@ async function runClaimedTurn(
           !undoneTraceIds.has(priorId) &&
           record.taint === 0 &&
           priorUser?.tier === 0
-            ? spoken.kept.findLast(
-                (message) =>
-                  message.traceId === priorId &&
-                  message.role === 'assistant' &&
-                  message.interim === undefined &&
-                  message.tier === 0,
-              )
+            ? spoken.kept
+                .slice(priorUserIndex + 1)
+                .findLast(
+                  (message) =>
+                    message.traceId === priorId &&
+                    message.role === 'assistant' &&
+                    message.interim === undefined &&
+                    message.tier === 0,
+                )
             : undefined;
         const result = await recall(automaticRecall, input.tenant, input.text, {
           excludeTurnIds: turniInContesto,

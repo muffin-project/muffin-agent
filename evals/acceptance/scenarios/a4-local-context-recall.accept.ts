@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { MemoryStore } from '../../../core/memory/store.js';
+import { SessionStore } from '../../../core/session/store.js';
 import { install } from '../harness.js';
 
 it('uses the admitted exchange to rank local recall without expanding the embedder query', async () => {
@@ -26,7 +27,14 @@ it('uses the admitted exchange to rank local recall without expanding the embedd
     const inst = await install({
       compiled: true,
       env: { MUFFIN_EXEC_LOCAL: '0' },
-      main: [{ text: reply }, { text: 'altro filo' }, { text: 'risposta' }, { text: 'salve' }],
+      main: [
+        { text: reply },
+        { text: 'altro filo' },
+        { text: 'risposta' },
+        { text: reply },
+        { text: 'correzione ricevuta' },
+        { text: 'salve' },
+      ],
     });
     try {
       const configPath = join(inst.home, 'config.json');
@@ -85,6 +93,27 @@ it('uses the admitted exchange to rank local recall without expanding the embedd
         expect(continued).not.toContain('soltanto contesto');
         expect(continued).not.toContain('riga ritirata');
         expect(continued).not.toContain('marcatore estraneo');
+
+        await turn('owner', previous);
+        const sessions = new SessionStore(inst.home);
+        const ownerSession = sessions.open('owner');
+        const final = sessions.read(ownerSession).at(-1);
+        expect(final).toMatchObject({ role: 'assistant', content: reply });
+        if (final?.traceId === undefined) throw new Error('missing final reply lineage');
+        // A correction can be appended after the reply while retaining the same turn ID.
+        sessions.append(ownerSession, {
+          role: 'user',
+          content: 'correzione sintetica ancora senza risposta',
+          createdAt: new Date().toISOString(),
+          surface: 'cli',
+          traceId: final.traceId,
+          tier: 0,
+        });
+        const afterCorrection = await turn('owner', followup);
+        expect(afterCorrection).toContain('correzione sintetica ancora senza risposta');
+        expect(afterCorrection).toContain('rifinitura nota');
+        expect(afterCorrection).not.toContain(relevant);
+
         const greeting = await turn('owner', 'buongiorno');
         expect(greeting).not.toContain(relevant);
         expect(greeting).not.toContain('soltanto contesto');
