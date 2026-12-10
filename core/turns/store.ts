@@ -42,7 +42,7 @@ export type TurnStatus =
 /** How the turn itself ended. The `stopped` value of `TurnResult`, verbatim. */
 export type TurnOutcome = 'answered' | 'cap' | 'budget' | 'aborted' | 'error' | 'ask';
 
-export type HistoryTurnStop = 'error' | 'aborted' | 'interrupted';
+export type HistoryTurnStop = 'error' | 'aborted' | 'interrupted' | 'continuable';
 
 /**
  * How a *step* of a turn stopped — the outcomes above, plus the ones that are
@@ -2108,7 +2108,7 @@ export class TurnStore {
     return out;
   }
 
-  /** Resolve failures and interruptions only for the requests retained in this conversation. */
+  /** Resolve the current stopped or paused state of requests retained in this conversation. */
   historyStopsForIds(
     tenant: string,
     sessionId: string,
@@ -2119,9 +2119,9 @@ export class TurnStore {
     const placeholders = unique.map(() => '?').join(',');
     const rows = this.db
       .prepare(
-        `SELECT id, CASE WHEN status = 'interrupted' THEN 'interrupted' ELSE turn_outcome END AS stop
+        `SELECT id, CASE WHEN status IN ('interrupted', 'continuable') THEN status ELSE turn_outcome END AS stop
          FROM turns WHERE tenant = ? AND session_id = ? AND id IN (${placeholders})
-           AND (status = 'interrupted' OR (status = 'done' AND turn_outcome IN ('error', 'aborted')))`,
+           AND (status IN ('interrupted', 'continuable') OR (status = 'done' AND turn_outcome IN ('error', 'aborted')))`,
       )
       .all(tenant, sessionId, ...unique) as { id: string; stop: HistoryTurnStop }[];
     return new Map(rows.map(({ id, stop }) => [id, stop]));
