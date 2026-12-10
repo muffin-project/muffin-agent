@@ -48,9 +48,15 @@ type Installation = {
   env: NodeJS.ProcessEnv;
 };
 
+export type AttestedUpdateManager = Readonly<{ uid: number; pid: number; runtime: string }>;
+
 type UpdateAppMode =
   | { kind: 'fallback' }
-  | { kind: 'success' | 'interrupted'; a0Checkout: string; supervisor: UpdateAppSupervisor };
+  | {
+      kind: 'success' | 'interrupted';
+      a0Checkout: string;
+      supervisor: (manager: AttestedUpdateManager) => UpdateAppSupervisor;
+    };
 
 /** The invoking acceptance job must propagate this status without running or retrying a case. */
 export class UpdateAppBlocked extends Error {
@@ -71,7 +77,10 @@ const owner = { id: 7001195, name: 'Fixture owner' };
 const successText = 'Aggiornamento completato. Muffin è ripartito con la nuova versione.';
 const marker = 'A marker from the pre-existing update Home.\n';
 
-async function attestNativeManager(a0Checkout: string, env: NodeJS.ProcessEnv): Promise<void> {
+async function attestNativeManager(
+  a0Checkout: string,
+  env: NodeJS.ProcessEnv,
+): Promise<AttestedUpdateManager> {
   const cwd = realpathSync(a0Checkout);
   const entry = join(cwd, 'evals', 'acceptance', 'native-systemd-fixture.ts');
   const run = promisify(execFile);
@@ -89,13 +98,21 @@ async function attestNativeManager(a0Checkout: string, env: NodeJS.ProcessEnv): 
     throw error;
   }
   const uid = process.getuid?.();
-  assert.match(stdout, new RegExp(`^ATTESTED: manager_uid=${uid} manager_pid=[1-9][0-9]* `));
-  assert.equal(env.XDG_RUNTIME_DIR, `/run/user/${uid}`, 'Fixture must use the attested runtime');
+  assert.ok(uid !== undefined && uid > 0);
+  const witness = new RegExp(`^ATTESTED: manager_uid=${uid} manager_pid=([1-9][0-9]*) `).exec(
+    stdout,
+  );
+  assert.ok(witness, 'A0 manager identity missing');
+  const pid = Number(witness[1]);
+  assert.ok(Number.isSafeInteger(pid) && pid > 1);
+  const runtime = `/run/user/${uid}`;
+  assert.equal(env.XDG_RUNTIME_DIR, runtime, 'Fixture must use the attested runtime');
   assert.ok(
     !env.DBUS_SESSION_BUS_ADDRESS && !env.SYSTEMCTL_FORCE_BUS,
     'Fixture must use the attested direct manager transport',
   );
   process.stdout.write(stdout);
+  return { uid, pid, runtime };
 }
 
 async function waitFor<T>(
@@ -144,7 +161,9 @@ function fixtureRow(file: string): Receipt | undefined {
 }
 
 export async function runUpdateAppCase(installation: Installation, mode: UpdateAppMode) {
-  if (mode.kind !== 'fallback') await attestNativeManager(mode.a0Checkout, installation.env);
+  const manager =
+    mode.kind === 'fallback' ? null : await attestNativeManager(mode.a0Checkout, installation.env);
+  const supervisor = manager !== null && mode.kind !== 'fallback' ? mode.supervisor(manager) : null;
   const root = realpathSync(installation.root);
   const home = join(root, 'muffin-home');
   const checkout = join(root, 'installed');
@@ -190,7 +209,7 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
     const note = join(home, 'update-app-marker.txt');
     writeFileSync(note, marker, { flag: 'wx', mode: 0o600 });
 
-    if (mode.kind === 'fallback') {
+    if (supervisor === null) {
       const child = spawn(launcher, ['gateway', 'run'], { cwd: checkout, env, stdio: 'ignore' });
       const exited = new Promise((resolve, reject) => {
         child.once('error', reject);
@@ -203,8 +222,8 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
         clearTimeout(timer);
       };
     } else {
-      stop = () => mode.supervisor.stop();
-      await mode.supervisor.startGateway({ launcher, home, env });
+      stop = () => supervisor.stop();
+      await supervisor.startGateway({ launcher, home, env });
     }
 
     const boot = await waitFor('initial compiled gateway readiness', 30_000, async () => {
@@ -247,7 +266,7 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
 
     const command = privateMessage(owner, '/update dev');
     const ownReplies = () => telegram.messages().filter(({ chatId }) => chatId === owner.id);
-    if (mode.kind === 'fallback') {
+    if (supervisor === null) {
       assert.notEqual(boot.managedUpdates, true);
       telegram.deliver(command);
       await waitFor('actual Telegram fallback', 20_000, () =>
@@ -263,7 +282,6 @@ export async function runUpdateAppCase(installation: Installation, mode: UpdateA
       };
     }
 
-    const supervisor = mode.supervisor;
     assert.ok(boot.managedUpdates, 'The fixture manager did not activate the update dispatcher');
     const firstGateway = await supervisor.gateway();
     assert.ok(firstGateway);
