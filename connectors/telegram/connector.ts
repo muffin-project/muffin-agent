@@ -23,6 +23,8 @@ import type {
 } from '../../agent/loop.js';
 import { routeContinuationTarget } from '../../agent/loop.js';
 import { recoveredText } from '../../agent/recovered-text.js';
+import type { ConnectionProvider } from '../../agent/tools/open-view.js';
+import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import type { Voce } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
@@ -76,6 +78,14 @@ import {
 import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
 import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
+import {
+  CONNECTIONS_CALLBACK,
+  CONNECTIONS_COMMAND,
+  type ConnectionStatus,
+  connectionProvider,
+  connectionView,
+  OPEN_CONNECTIONS_CALLBACK,
+} from './connection-views.js';
 import {
   deliverTelegram,
   type TelegramDeliveryOutcome,
@@ -206,6 +216,7 @@ export type TelegramConfig = {
 };
 
 export type ConnectorDeps = {
+  connectionStatus?: ConnectionStatus;
   loop: LoopDeps;
   /**
    * Which messages ring the phone, read **at each send** so `/config set`
@@ -457,6 +468,10 @@ export type Incoming = {
  * servirebbero a niente. Ogni altro comando resta nell'ordine dei messaggi.
  */
 const CONTROLLO: ReadonlySet<string> = new Set(['stop', 'steer', 'pause', 'resume']);
+const NATIVE_COMMANDS = COMANDI.filter((entry) => entry.soloTerminale !== true).map((entry) => ({
+  command: entry.nome,
+  description: entry.aiuto,
+}));
 
 /**
  * PRE-21 PILOT — PASSIVE GROUP OBSERVATION IS OFF (owner decision, 2026-09-18).
@@ -1567,6 +1582,7 @@ export class TelegramConnector {
     )
       return false;
     const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (this.deps.connectionStatus !== undefined && command === CONNECTIONS_COMMAND) return false;
     if (COMANDI.some(({ nome, soloTerminale }) => nome === command && !soloTerminale)) return false;
     const prompt = update.message?.reply_to_message;
     if (
@@ -1908,18 +1924,59 @@ export class TelegramConnector {
    */
   private async publishCommands(log: (line: string) => void): Promise<void> {
     try {
-      await this.deps.api.setMyCommands(
-        COMANDI.filter((c) => c.soloTerminale !== true).map((c) => ({
-          command: c.nome,
-          description: c.aiuto,
-        })),
-      );
+      await this.deps.api.setMyCommands(NATIVE_COMMANDS);
     } catch (error) {
       log(
         `telegram: menu comandi non aggiornato — ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    await this.publishConnectionMenu(log);
   }
+
+  private async publishConnectionMenu(log: (line: string) => void): Promise<void> {
+    const chatId = this.currentOwnerChat();
+    if (chatId === null || this.deps.connectionStatus === undefined) return;
+    try {
+      await this.deps.api.setMyCommands(
+        [{ command: CONNECTIONS_COMMAND, description: 'Connettori' }, ...NATIVE_COMMANDS],
+        chatId,
+      );
+    } catch (error) {
+      log(`telegram: menu Connettori non aggiornato — ${String(error)}`);
+    }
+  }
+
+  private async showConnectionView(
+    chatId: number,
+    provider?: ConnectionProvider,
+    editMessageId?: number,
+  ): Promise<boolean> {
+    const status = this.deps.connectionStatus;
+    const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
+    if (status === undefined || !canAttempt()) return false;
+    const { text, keyboard } = connectionView(status, provider);
+    const outcome = await present(
+      this.deps.api,
+      {
+        chatId,
+        keyboard,
+        canAttempt,
+        ...(editMessageId === undefined ? {} : { editMessageId }),
+      },
+      presentationOfHtml(escapeHtml(text)),
+    );
+    return outcome !== 'deferred';
+  }
+
+  openConnectionView = async (turnId: string, provider?: ConnectionProvider): Promise<boolean> => {
+    const turn = this.deps.loop.turns.get(turnId);
+    if (turn?.status !== 'running') return false;
+    const chatId = this.workChat(turn);
+    if (chatId === null || !this.canSendWork(turn, chatId)) return false;
+    const source = { ...turn, messages: providerMessages(turn) };
+    if (authenticatedOwnerInput(source, turn.tenant, turn.id) === null) return false;
+    return this.showConnectionView(chatId, provider);
+  };
 
   /**
    * Send an answer for a turn **this call did not run** — the lane's door.
@@ -3440,7 +3497,8 @@ export class TelegramConnector {
    * `ownerChatId` Telegram alone persists on a match.
    */
   private async tryPair(incoming: Incoming): Promise<boolean> {
-    return sharedTryPair(
+    const pairedBefore = this.deps.config.ownerUserId !== undefined;
+    const consumed = await sharedTryPair(
       {
         ownerUserId: this.deps.config.ownerUserId,
         pairing: this.deps.config.pairing,
@@ -3478,6 +3536,10 @@ export class TelegramConnector {
       },
       new Date(this.now()),
     );
+    if (!pairedBefore && this.deps.config.ownerUserId !== undefined) {
+      await this.publishConnectionMenu(this.deps.log ?? (() => {}));
+    }
+    return consumed;
   }
 
   /**
@@ -3544,6 +3606,24 @@ export class TelegramConnector {
     if (owner === undefined || query.from.id !== owner) return rispondi();
     const chat = query.message?.chat;
     if (chat?.type === 'private' && this.staleOwnerDM(chat.id, query.from.id)) return rispondi();
+
+    if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
+      const messageId = query.message?.message_id;
+      const provider = connectionProvider(query.data);
+      if (
+        chat?.type !== 'private' ||
+        chat.id !== query.from.id ||
+        this.currentOwnerChat() !== chat.id ||
+        messageId === undefined ||
+        !Number.isSafeInteger(messageId) ||
+        messageId <= 0 ||
+        (provider === undefined && query.data !== OPEN_CONNECTIONS_CALLBACK)
+      )
+        return rispondi();
+      await rispondi();
+      await this.showConnectionView(chat.id, provider, messageId);
+      return;
+    }
 
     const connection = parseConnectionAction(query.data ?? '');
     if (connection) {
@@ -3679,6 +3759,17 @@ export class TelegramConnector {
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
     const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (command === CONNECTIONS_COMMAND && this.deps.connectionStatus !== undefined) {
+      if (!incoming.isPrivate) return false;
+      if (
+        incoming.fromId === incoming.chatId &&
+        incoming.threadId === undefined &&
+        incoming.forwarded === undefined &&
+        this.currentOwnerChat() === incoming.chatId
+      )
+        await this.showConnectionView(incoming.chatId);
+      return true;
+    }
     if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 

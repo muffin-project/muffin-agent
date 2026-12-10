@@ -28,6 +28,7 @@ export const DEFAULT_CORE_TOOL_NAMES = [
   // core is how a "cerca sul web…" turn silently reaches for composed
   // `http_get` instead.
   'web_search',
+  'open_view',
 ] as const;
 
 type CapabilityTool = {

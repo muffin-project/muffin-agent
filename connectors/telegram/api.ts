@@ -182,7 +182,10 @@ export interface TelegramApiLike {
     options?: DraftOptions,
   ): Promise<boolean>;
   fileUrl(fileId: string): Promise<string>;
-  setMyCommands(commands: { command: string; description: string }[]): Promise<boolean>;
+  setMyCommands(
+    commands: { command: string; description: string }[],
+    privateChatId?: number,
+  ): Promise<boolean>;
   answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
   getChatMember(chatId: number, userId: number): Promise<{ status: string }>;
   leaveChat(chatId: number): Promise<boolean>;
@@ -738,10 +741,16 @@ export class TelegramApi implements TelegramApiLike {
    * comparire nel menu. Chi li chiama viene comunque ricontrollato — un menu
    * è un suggerimento, non un permesso.
    */
-  setMyCommands(commands: { command: string; description: string }[]): Promise<boolean> {
+  setMyCommands(
+    commands: { command: string; description: string }[],
+    privateChatId?: number,
+  ): Promise<boolean> {
     return this.call<boolean>('setMyCommands', {
       commands,
-      scope: { type: 'all_private_chats' },
+      scope:
+        privateChatId === undefined
+          ? { type: 'all_private_chats' }
+          : { type: 'chat', chat_id: privateChatId },
     });
   }
 
