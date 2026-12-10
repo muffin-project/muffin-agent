@@ -431,6 +431,16 @@ export function recover(scope: TurnScope, failure: RecoveryFailure): boolean {
   return true;
 }
 
+function isReceiptModelId(value: string): boolean {
+  // Compatible servers supply their own response.model; keep URLs, credential
+  // references, and secret-shaped values out of this optional audit field.
+  return (
+    /^[A-Za-z0-9._:@/+-]{1,512}$/.test(value) &&
+    !value.includes('://') &&
+    redactText(value) === value
+  );
+}
+
 function replyProviderReceipt(
   scope: RoundScope,
   result: ChatResult,
@@ -441,9 +451,8 @@ function replyProviderReceipt(
   if (
     route === undefined ||
     link === undefined ||
-    model.length === 0 ||
-    model.length > 512 ||
-    route.model.length > 512 ||
+    !isReceiptModelId(model) ||
+    !isReceiptModelId(route.model) ||
     typeof sourceHistoryScope !== 'string' ||
     visiblePrivateHistoryScope(deps, input, sourceHistoryScope) !== sourceHistoryScope
   )
@@ -457,8 +466,8 @@ function replyProviderReceipt(
   return {
     kind: route.kind,
     linkFingerprint: createHash('sha256').update(link).digest('hex'),
-    requestedModel: redactText(route.model),
-    reportedModel: redactText(model),
+    requestedModel: route.model,
+    reportedModel: model,
   };
 }
 

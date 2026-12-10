@@ -116,6 +116,30 @@ it('keeps the served provider receipt across restart within the original pairing
     expect(answerFrom(`telegram:${nextOwner}`)).toBeUndefined();
     expect(answerFrom(originalBinding)).toEqual(originalAnswer);
     expect(readFileSync(transcript).subarray(0, prefix.length)).toEqual(prefix);
+    // The compatible server echoes the requested model id. A misconfigured
+    // id must not turn an endpoint string into durable receipt metadata.
+    await stop();
+    const endpointShapedModel = 'https://fixture.invalid/v1';
+    const currentConfig = loadConfig(inst.home);
+    saveConfig(
+      {
+        ...currentConfig,
+        models: { ...currentConfig.models, main: endpointShapedModel },
+      },
+      inst.home,
+    );
+    await start();
+    const malformedInput = 'Controllo con identificatore di modello non valido.';
+    await ask(malformedInput, primaryAnswer);
+    expect(inst.provider.main().at(-1)?.model).toBe(endpointShapedModel);
+    const rows = read();
+    const ingress = rows.find((row) => row.role === 'user' && row.content === malformedInput);
+    expect(ingress?.traceId).toBeDefined();
+    const malformedReply = rows.find(
+      (row) => row.role === 'assistant' && row.traceId === ingress?.traceId,
+    );
+    expect(malformedReply?.content).toBe(primaryAnswer);
+    expect(malformedReply).not.toHaveProperty('providerReceipt');
     expect(telegram.messages()).toHaveLength(0);
   } finally {
     await gateway?.stop();
