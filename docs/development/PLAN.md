@@ -113,10 +113,11 @@ tool).
 | B1 | xAI con `reasoning_effort`, tool di sola lettura in parallelo, stato onesto su Telegram | — | su dev | #1050 |
 | B2 | Cache del prefisso: sono **A13, A11, A12** e **A2** (menu stabile, finestra a gradini, filo append-only) | A13 | proposta | — |
 | B4 | Latenza di `memory_search`: è **A14** | — | su dev | #1061 |
-| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | in revisione, L3 da fare | #1088 |
+| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | su dev | #1088 |
 
 La prova sintetica copre anello xAI sano, passaggio al fallback configurato,
 cache fredda e calda, ragionamento adattivo e richiesta esplicita del catalogo.
+Resta da verificare il giro sul bot di test (L3).
 
 ## Workstream C — Proattività e salienza (design in revisione)
 
