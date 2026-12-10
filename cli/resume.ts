@@ -8,8 +8,8 @@ import { paths } from '../core/config/config.js';
  * The conversational half ("riprendi") lives on the surfaces; this is the
  * recovery/debug half, and it reuses the exact same primitive
  * (`continueTurn`): same grant, same fresh lease, same refusals. The grant
- * message is the harness-marked resume marker rather than owner words —
- * this command carries no conversation, so it must not invent any.
+ * message is the harness-marked resume marker. An explicit note becomes owner
+ * text only for a project Work started by the local terminal owner.
  *
  * Local execution only (no gateway forwarding): the grant is claim-fenced,
  * so a racing gateway simply wins or loses the race out loud instead of
@@ -18,6 +18,7 @@ import { paths } from '../core/config/config.js';
 
 export type ResumeOptions = {
   turnId: string;
+  note?: string;
   json?: boolean;
   home?: string;
 };
@@ -37,6 +38,7 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
     result = await continueTurn(runtime.deps, options.turnId, {
       message: explicitResumeMessage(options.turnId),
       projectCaller: 'terminal',
+      ...(options.note === undefined ? {} : { projectNote: options.note }),
       viewer: {
         principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
         tenant: 'host',

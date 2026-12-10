@@ -15,6 +15,7 @@ import DatabaseCtor from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { serveControlSocket } from '../../../core/gateway/control-socket.js';
 import { STERILE_GIT_CONFIG_ENV } from '../../../core/sandbox/executor.js';
+import { SessionStore } from '../../../core/session/store.js';
 import { install } from '../harness.js';
 import { linkedWorktrees } from '../linked-worktrees.js';
 import type { ScriptedReply } from '../provider.js';
@@ -230,6 +231,99 @@ it('keeps an explicit linked-worktree Work conversational even with a write gran
   expect(
     inst.provider.main().every((request) => !request.transcript.includes(omittedReference)),
   ).toBe(true);
+}, 90_000);
+
+it('keeps a terminal resume note on the selected Work and out of later requests', async ({
+  onTestFinished,
+}) => {
+  const { worktree, other, assertSharedUnchanged } = linkedWorktrees(onTestFinished);
+  const inst = await install({
+    compiled: true,
+    env: { MUFFIN_EXEC_LOCAL: '', MUFFIN_WORKSPACE: '' },
+    main: () => ({ text: 'fixture partial', finishReason: 'length' }),
+  });
+  onTestFinished(() => inst.cleanup());
+  for (const [name, path] of Object.entries({
+    'first-fixture': worktree,
+    'second-fixture': other,
+  })) {
+    const grant = await inst.muffin(['progetto', 'aggiungi', path, '--nome', name]);
+    expect(grant.code, grant.err).toBe(0);
+  }
+  const guide = join(worktree, 'AGENTS.md');
+  const onDisk = 'reference that stays in the synthetic project';
+  writeFileSync(guide, onDisk);
+  const gateway = await inst.gateway();
+  await gateway.waitFor(/muffin gateway/, 20_000);
+
+  const rows = () =>
+    inst.db(
+      (db) =>
+        db.prepare('SELECT id, input_text, lease_index, messages FROM turns').all() as {
+          id: string;
+          input_text: string;
+          lease_index: number;
+          messages: string;
+        }[],
+    );
+  const run = async (goal: string, project?: string) => {
+    const result = await inst.muffin([
+      'run',
+      '--session',
+      'owner',
+      ...(project === undefined ? [] : ['--project', project]),
+      goal,
+    ]);
+    expect(result.code, result.err).toBe(7);
+    const row = rows().find((row) => row.input_text === goal);
+    if (row === undefined) throw new Error('Missing fixture Work');
+    return row;
+  };
+
+  const target = await run('Describe the first fixture.', 'first-fixture');
+  const note = 'The blue label describes the selected fixture.';
+  const beforeNote = inst.provider.main().length;
+  const resumed = await inst.muffin(['resume', target.id, '--note', note]);
+  expect(resumed.code, resumed.err).toBe(7);
+  expect(inst.provider.main()[beforeNote]?.transcript).toContain(note);
+  expect(rows()).toEqual([
+    { ...target, lease_index: target.lease_index + 1, messages: expect.stringContaining(note) },
+  ]);
+
+  const beforeResume = inst.provider.main().length;
+  const again = await inst.muffin(['resume', target.id]);
+  expect(again.code, again.err).toBe(7);
+  expect(inst.provider.main()[beforeResume]?.transcript).toContain(note);
+  const afterTarget = inst.provider.main().length;
+  const ordinary = await run('Describe an ordinary fixture.');
+  await run('Describe another Work for the first fixture.', 'first-fixture');
+  await run('Describe a separate project.', 'second-fixture');
+
+  const deniedNote = 'This is a separate synthetic note.';
+  const beforeRefusals = rows();
+  const calls = inst.provider.main();
+  const wrongWork = await inst.muffin(['resume', ordinary.id, '--note', deniedNote]);
+  expect(wrongWork.code, wrongWork.err).toBe(1);
+  const revoked = await inst.muffin(['progetto', 'revoca', 'first-fixture']);
+  expect(revoked.code, revoked.err).toBe(0);
+  const unavailable = await inst.muffin(['resume', target.id, '--note', deniedNote]);
+  expect(unavailable.code, unavailable.err).toBe(1);
+  expect(rows()).toEqual(beforeRefusals);
+  expect(inst.provider.main()).toEqual(calls);
+  for (const row of rows().filter(({ id }) => id !== target.id))
+    expect(row.messages).not.toContain(note);
+  expect(calls.slice(afterTarget).every(({ transcript }) => !transcript.includes(note))).toBe(true);
+  const sessions = new SessionStore(inst.home);
+  const shared = JSON.stringify(sessions.read(sessions.open('owner')));
+  expect(shared).toContain('Describe an ordinary fixture.');
+  expect(shared).not.toContain(note);
+  expect(shared).not.toContain(deniedNote);
+  expect(calls.every(({ transcript }) => !transcript.includes(onDisk))).toBe(true);
+  expect(calls.slice(0, afterTarget).every(({ tools }) => tools.length === 0)).toBe(true);
+  expect(inst.db((db) => db.prepare('SELECT capability FROM turn_tool_calls').all())).toEqual([]);
+  expect(inst.db((db) => db.prepare('SELECT capability FROM approvals').all())).toEqual([]);
+  expect(readFileSync(guide, 'utf8')).toBe(onDisk);
+  assertSharedUnchanged();
 }, 90_000);
 
 it('declines an older gateway from the compiled CLI without opening or migrating its schema', async ({

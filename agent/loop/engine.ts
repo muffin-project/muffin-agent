@@ -45,6 +45,7 @@ import {
   finish,
   reconcile,
   releaseContinuable,
+  type TurnScope,
 } from './durability.js';
 import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
@@ -111,6 +112,7 @@ export const PROJECT_CONTEXT_NOTE =
 export type DriveOptions = {
   signal?: AbortSignal | undefined;
   projectIsCurrent?: () => boolean;
+  admitContinuation?: TurnScope['admitContinuation'];
   resumed?: boolean;
   wokenFromWait?: boolean;
   /**
@@ -118,8 +120,8 @@ export type DriveOptions = {
    * to a crash/wait resume of the current one. Repair (`reconcile`) still
    * applies — the transcript may end mid-batch — but the crash-recovery
    * budget does not move (`TurnRun.continued`, `MAX_RESUMES` untouched).
-   * Set only by `continueTurn`, which already granted the lease and
-   * appended the grant message before `drive`.
+   * Set only by `continueTurn`. An explicit project note stages the grant
+   * in memory until the guarded inference dispatch.
    */
   continued?: boolean;
   /** La barriera com'era prima del claim: vedi `resumeTurn`. */
@@ -665,6 +667,7 @@ async function runClaimedTurn(
     execution,
     toolMenu,
     projectIsCurrent: options.projectIsCurrent,
+    admitContinuation: options.admitContinuation,
     sourceHistoryScope,
   };
 
@@ -933,7 +936,7 @@ async function runClaimedTurn(
     // write, finds the same fencing failure, and returns the honest
     // lost-claim result without pretending anything was said.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
-  } else if (options.resumed === true) {
+  } else if (options.resumed === true && options.admitContinuation === undefined) {
     // A resumed turn re-enters a transcript that a crash may have left with a
     // question and no answer. Repairing it is not optional: a `tool_use` block
     // without its `tool_result` is a malformed request, and the provider says
