@@ -66,6 +66,12 @@ describe('compiled Telegram · connection views', () => {
           commands: expect.arrayContaining([expect.objectContaining({ command: 'connettori' })]),
         });
 
+        tg.deliver(privateMessage(OWNER, '/help'));
+        const ownerHelp = () =>
+          tg.messages().find(({ chatId, text }) => chatId === OWNER.id && text.includes('/yolo'));
+        await until(() => ownerHelp() !== undefined, 10_000);
+        expect(ownerHelp()?.text).toContain('/connettori');
+
         tg.deliver(privateMessage(OWNER, '/connettori'));
         const hub = () =>
           tg
@@ -135,6 +141,7 @@ describe('compiled Telegram · connection views', () => {
 
         const foreign = { id: 9898, name: 'Other fixture user' };
         const foreignStatus = pressStatus(foreign);
+        tg.deliver(privateMessage(foreign, '/help'));
         tg.deliver(privateMessage(foreign, '/connettori'));
         const foreignNavigation = callbackQuery(foreign, 'view:github', {
           chatId: foreign.id,
@@ -172,6 +179,30 @@ describe('compiled Telegram · connection views', () => {
         expect(tg.messages().filter(({ chatId }) => chatId !== OWNER.id)).toEqual([]);
 
         const groupText = '@muffin_test_bot Collega GitHub';
+        tg.deliver({
+          message: {
+            message_id: 7050,
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: -100_705, type: 'supergroup', title: 'Fixture group' },
+            from: { id: OWNER.id, is_bot: false, first_name: OWNER.name },
+            text: '/help@muffin_test_bot',
+          },
+        });
+        await until(
+          () =>
+            tg
+              .messages()
+              .some(
+                ({ chatId, text }) => chatId === -100_705 && text.includes('Richiesta ricevuta.'),
+              ),
+          10_000,
+        );
+        expect(
+          tg
+            .messages()
+            .filter(({ chatId }) => chatId === -100_705)
+            .map(({ text }) => text),
+        ).not.toEqual(expect.arrayContaining([expect.stringContaining('/connettori')]));
         tg.deliver({
           message: {
             message_id: 7051,
