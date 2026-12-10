@@ -1,8 +1,9 @@
 # Verifica A0 del manager systemd utente
 
 La fixture usa il comando Muffin compilato, due Home temporanee, un provider
-finto su loopback e solo unità di prova. La modalità locale verifica il socket
-di controllo con processi figli effimeri.
+finto su loopback e solo unità di prova. `local-two` avvia due processi figli
+effimeri e verifica sul socket di controllo che A risponda ancora dopo lo
+stop di B. Questa modalità funziona fuori dal runner Actions.
 
 ```sh
 npm ci
@@ -19,9 +20,14 @@ runner fresco della PR. Usare il tree esatto del candidato per ogni scenario.
 Le modalità native eseguono il preflight a ogni invocazione. Richiedono il
 manager già attivo e attestato per lo stesso UID. Un prerequisito assente
 termina con `BLOCKED` e codice 2 prima delle operazioni della fixture. Il job
-deve propagare quel codice. Il
-[log di #1251](https://github.com/muffin-project/muffin-agent/actions/runs/48609860850/job/149387934338)
-attesta il manager di quel run, nel job `verifica`.
+deve propagare quel codice.
+
+Nel run 48609860850 di #1251, il job `accettazione-shard (1/3)` ha emesso
+`ATTESTED` per il manager di quel runner. La ricevuta copre il preflight.
+[Log del job 149387934338](https://github.com/muffin-project/muffin-agent/actions/runs/48609860850/job/149387934338)
+
+Le modalità `native-two` e `native-home-binding` richiedono ancora due prove
+distinte con un manager attestato sul runner di ciascuna esecuzione.
 
 ```sh
 node --import tsx evals/acceptance/native-systemd-fixture.ts native-two
