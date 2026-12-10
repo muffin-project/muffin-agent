@@ -19,7 +19,7 @@ import { z } from 'zod';
 import { secretDir } from '../config/config.js';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/private-fs.js';
 import { redactText } from '../tracing/redact.js';
-import { compareBoundWorkArtifact } from './compare-work-artifact.js';
+import { type ArtifactComparison, compareBoundWorkArtifact } from './compare-work-artifact.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const receipt = z.strictObject({
@@ -128,21 +128,25 @@ function hashFile(full: string): { sha256: string; bytes: number } {
 export function compareTerminalWorkArtifact(
   target: { root: string; path: string; workspace: string },
   saved: { sha256: string; bytes: number },
-): 'matches' | 'differs' | 'unavailable' {
+  tailBytes?: number,
+): ArtifactComparison {
   try {
     const { root, path, workspace } = target;
     const identity = workspaceIdentity(root);
-    if (identity === null || identity.fingerprint !== workspace) return 'unavailable';
-    return compareBoundWorkArtifact({
-      root,
-      path,
-      dev: identity.dev,
-      ino: identity.ino,
-      bytes: saved.bytes,
-      sha256: saved.sha256,
-    });
+    if (identity === null || identity.fingerprint !== workspace) return { status: 'unavailable' };
+    return compareBoundWorkArtifact(
+      {
+        root,
+        path,
+        dev: identity.dev,
+        ino: identity.ino,
+        bytes: saved.bytes,
+        sha256: saved.sha256,
+      },
+      tailBytes,
+    );
   } catch {
-    return 'unavailable';
+    return { status: 'unavailable' };
   }
 }
 

@@ -67,6 +67,17 @@ function cattura(): { out: string[]; err: string[] } {
 }
 
 describe('muffin effects', () => {
+  it('refuses invalid or conflicting private receipt tail options', () => {
+    const { out } = cattura();
+    const receipt = ['--artifacts', '--turn', 'work', '--session', 'session'];
+    for (const tail of ['0', '4097', '1.5', '1e2']) {
+      expect(cmdEffects([...receipt, '--tail-bytes', tail])).toBe(78);
+    }
+    expect(cmdEffects([...receipt, '--record', 'fixture.txt', '--tail-bytes', '1'])).toBe(78);
+    expect(cmdEffects(['--tail-bytes', '1'])).toBe(78);
+    expect(out).toEqual([]);
+  });
+
   it("«oggi» è la giornata dell'owner sigillata, non quella del processo", () => {
     // Le 23:30 UTC del 7 sono ancora il 07 nel RoT (`UTC`) ma l'08 a Roma.
     // Il fuso del processo è forzato su Europe/Rome, quindi i due non possono

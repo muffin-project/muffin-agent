@@ -12,6 +12,7 @@ import { isSafeControlToken } from '../core/gateway/control-socket.js';
 import { ProjectRegistry } from '../core/projects/registry.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
+import { MAX_ARTIFACT_TAIL_BYTES } from '../core/turns/compare-work-artifact.js';
 import { type EffectsFilter, formatEffects, localDay, readEffects } from '../core/turns/effects.js';
 import {
   ARTIFACTS_UNAVAILABLE,
@@ -44,7 +45,7 @@ import {
  * tra l'archivio privato della Home e il terminale.
  */
 export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM-DD | --today] [--db <path>]
-       muffin effects --artifacts --turn <id> --session <id> [--record <file>]
+       muffin effects --artifacts --turn <id> --session <id> [--record <file> | --tail-bytes <n>]
   cosa e' passato senza domanda, per turno o per giornata: capability, risorsa,
   riga della matrice che l'ha ammesso, classe di reversibilita'.
   --turn  un turno preciso (l'id che il turno stampa alla fine)
@@ -55,6 +56,7 @@ export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM
                usa la directory del REPL o il workspace configurato per il gateway
                confronta la ricevuta con il file corrente, se disponibile
   --record     registra o sostituisce la ricevuta di un file del Work
+  --tail-bytes legge fino a ${MAX_ARTIFACT_TAIL_BYTES} byte finali in JSON base64 se il file corrisponde
 `;
 
 function privateWorkArtifacts(
@@ -62,6 +64,7 @@ function privateWorkArtifacts(
   turnId: string,
   sessionId: string,
   selectedFile?: string,
+  tailBytes?: number,
 ): number {
   try {
     const configured = loadConfig(home).workspace;
@@ -109,12 +112,20 @@ function privateWorkArtifacts(
     if (receipt === null) throw new Error(ARTIFACTS_UNAVAILABLE);
     const target = findFile(receipt.path);
     if (target === null || target.path !== receipt.path) throw new Error(ARTIFACTS_UNAVAILABLE);
-    const status = compareTerminalWorkArtifact(target, receipt);
+    const comparison = compareTerminalWorkArtifact(target, receipt, tailBytes);
+    if (tailBytes !== undefined) {
+      if (comparison.status !== 'matches' || comparison.tail === undefined)
+        throw new Error(ARTIFACTS_UNAVAILABLE);
+      process.stdout.write(
+        `${JSON.stringify({ encoding: 'base64', tail: comparison.tail.toString('base64') })}\n`,
+      );
+      return 0;
+    }
     const statusText = {
       matches: 'Current workspace file matches the receipt.',
       differs: 'Current workspace file differs from the receipt.',
       unavailable: 'Current workspace file could not be checked.',
-    }[status];
+    }[comparison.status];
     process.stdout.write(
       `Private Work receipt (digest at recording time)\n` +
         `${JSON.stringify(receipt.path)} · ${receipt.bytes} bytes · SHA-256 ${receipt.sha256}\n` +
@@ -136,6 +147,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
     artifacts?: boolean;
     session?: string;
     record?: string;
+    'tail-bytes'?: string;
   };
   try {
     ({ values } = parseArgs({
@@ -148,6 +160,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
         artifacts: { type: 'boolean' },
         session: { type: 'string' },
         record: { type: 'string' },
+        'tail-bytes': { type: 'string' },
       },
       allowPositionals: false,
     }) as { values: typeof values });
@@ -158,13 +171,25 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
     return 78;
   }
 
-  if (values.artifacts || values.session !== undefined || values.record !== undefined) {
+  const tailValue = values['tail-bytes'];
+  if (
+    values.artifacts ||
+    values.session !== undefined ||
+    values.record !== undefined ||
+    tailValue !== undefined
+  ) {
     const { artifacts, turn, session, db, day, today, record } = values;
+    const tailBytes = tailValue === undefined ? undefined : Number(tailValue);
     if (
       artifacts !== true ||
       !isSafeControlToken(turn) ||
       !isSafeControlToken(session) ||
       record === '' ||
+      (tailBytes !== undefined &&
+        (record !== undefined ||
+          !/^[0-9]+$/.test(tailValue ?? '') ||
+          tailBytes < 1 ||
+          tailBytes > MAX_ARTIFACT_TAIL_BYTES)) ||
       db !== undefined ||
       day !== undefined ||
       today !== undefined
@@ -172,7 +197,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
       process.stderr.write(EFFECTS_USAGE);
       return 78;
     }
-    return privateWorkArtifacts(paths().home, turn, session, record);
+    return privateWorkArtifacts(paths().home, turn, session, record, tailBytes);
   }
 
   if (values.turn !== undefined && values.day !== undefined) {
