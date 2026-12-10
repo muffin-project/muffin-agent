@@ -83,7 +83,7 @@ verifica, scenario) è nell'ADR.
 | A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, deciso), recinto e taint | A1, A2, A4 | E7 | proposta | — |
 | A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
 | A7 | `auth:'none'` (#1071) e `fallback add local <modello> --url <endpoint>` (#1147) integrati. Restano connessioni con nome, opzioni generali per l'endpoint e un tetto in tempo per la catena | — | modello locale come ripiego di `main` | proposta | #1107 |
-| A8 | Strumento `react` e reazioni dell'owner come eventi tipizzati | — | reazione scelta dal modello, stessa chat | proposta | — |
+| A8 | Strumento `react` per il messaggio d'origine nel DM dell'owner associato. Restano gli eventi tipizzati in ingresso, le altre stanze e la chiusura con la sola reazione | — | emoji scelta dal modello nel DM d'origine, una chiamata anche con un update duplicato | proposta | #1080 |
 | A9 | Consegne tardive ancorate, contratto dei job, input segmentato | A5 | E3, E8, E10 | proposta | — |
 | A10 | xAI su Responses con reasoning cifrato | — | tracce prima e dopo | su dev | #1063 |
 
@@ -113,10 +113,11 @@ tool).
 | B1 | xAI con `reasoning_effort`, tool di sola lettura in parallelo, stato onesto su Telegram | — | su dev | #1050 |
 | B2 | Cache del prefisso: sono **A13, A11, A12** e **A2** (menu stabile, finestra a gradini, filo append-only) | A13 | proposta | — |
 | B4 | Latenza di `memory_search`: è **A14** | — | su dev | #1061 |
-| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | proposta | — |
+| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | su dev | #1088 |
 
-B3 va riverificato su `dev` prima di partire: #1050 potrebbe averlo già
-coperto.
+La prova sintetica copre anello xAI sano, passaggio al fallback configurato,
+cache fredda e calda, ragionamento adattivo e richiesta esplicita del catalogo.
+Resta da verificare il giro sul bot di test (L3).
 
 ## Workstream C — Proattività e salienza (design in revisione)
 

@@ -1453,6 +1453,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     log,
   });
   if (gatewayAtBoot === null && onWork !== undefined) {
+    runtime.deps.reactionToolFor = connector.reactionToolFor;
     runtime.deps.sendWorkMessage = connector.sendWorkMessage;
     runtime.deps.sendInterimMessage = connector.sendInterimMessage;
   }
