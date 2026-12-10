@@ -1928,7 +1928,7 @@ export class TelegramConnector {
         canAttempt,
         ...(editMessageId === undefined ? {} : { editMessageId }),
       },
-      presentationOfHtml(escapeHtml(text).replaceAll('\n', '<br>')),
+      presentationOfHtml(escapeHtml(text)),
     );
     return outcome !== 'deferred';
   }

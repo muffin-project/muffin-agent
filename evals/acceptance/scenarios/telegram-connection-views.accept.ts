@@ -121,13 +121,20 @@ describe('compiled Telegram · connection views', () => {
             text: 'Connettori',
           }),
         );
-        tg.deliver(
-          callbackQuery(OWNER, 'view:github', {
-            chatId: -12345,
-            messageId: hubId,
-            text: 'Connettori',
-          }),
-        );
+        tg.deliver({
+          callback_query: {
+            id: 'fixture-group-navigation',
+            from: { id: OWNER.id, is_bot: false, first_name: OWNER.name },
+            chat_instance: 'fixture-group',
+            data: 'view:github',
+            message: {
+              message_id: hubId,
+              date: Math.floor(Date.now() / 1000),
+              chat: { id: -12345, type: 'supergroup', title: 'Fixture group' },
+              text: 'Connettori',
+            },
+          },
+        });
         await until(
           () => tg.sent().filter((call) => call.method === 'answerCallbackQuery').length >= 3,
           10_000,
@@ -159,6 +166,48 @@ describe('compiled Telegram · connection views', () => {
         expect(groupRequest?.tools).not.toContain('open_view');
         expect(cards()).toHaveLength(4);
         expect(existsSync(externalLog)).toBe(false);
+
+        const legacyStart = tg.sent().length;
+        tg.guasta('sendMessage', 400, 'RICH_MESSAGE_INVALID');
+        tg.deliver(privateMessage(OWNER, '/connettori'));
+        const legacyHub = () =>
+          tg
+            .sent()
+            .slice(legacyStart)
+            .find(
+              ({ method, payload }) =>
+                method === 'sendMessage' &&
+                payload.rich_message === undefined &&
+                JSON.stringify(payload.reply_markup ?? null).includes('view:github'),
+            );
+        await until(() => legacyHub() !== undefined, 10_000);
+        expect(legacyHub()?.payload.text).toContain('Connettori\nScegli');
+        const legacyHubId = legacyHub()?.messageId;
+        if (legacyHubId === undefined) throw new Error('missing legacy hub message id');
+        tg.guasta('editMessageText', 400, 'RICH_MESSAGE_INVALID');
+        tg.deliver(
+          callbackQuery(OWNER, 'view:github', {
+            chatId: OWNER.id,
+            messageId: legacyHubId,
+            text: 'Connettori',
+          }),
+        );
+        const legacyCard = () =>
+          tg
+            .sent()
+            .slice(legacyStart)
+            .find(
+              ({ method, payload }) =>
+                method === 'editMessageText' &&
+                payload.message_id === legacyHubId &&
+                payload.rich_message === undefined &&
+                String(payload.text).includes('Collegamento da Telegram'),
+            );
+        await until(() => legacyCard() !== undefined, 10_000);
+        expect(legacyCard()?.payload.text).toContain('sola lettura\nGitHub is not connected');
+        expect(legacyCard()?.payload.reply_markup).toEqual({
+          inline_keyboard: [[{ text: 'Connettori', callback_data: 'view:connections' }]],
+        });
       } finally {
         await gw.stop();
       }
