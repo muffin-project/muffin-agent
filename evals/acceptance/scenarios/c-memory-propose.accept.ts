@@ -8,14 +8,14 @@ describe('acceptance · intentional memory', () => {
     { object: 'lilla', producer: 'owner-stated', origin: 'said' },
     { object: 'ambra', producer: 'agent-inference', origin: 'inferred' },
   ])(
-    'preserves the source and authority of a Telegram memory proposal ($producer)',
+    'preserves the source and authority of a local memory proposal ($producer)',
     async ({ object, producer, origin }) => {
-      const owner = { id: 424242, name: 'Synthetic owner' };
       const instruction = 'Ricorda che il mio colore per le etichette è lilla.';
       const reply = 'Memory request processed.';
       let searched = false;
       let proposed = false;
       const inst = await install({
+        compiled: true,
         main: (request) => {
           if (!proposed && request.tools.includes('memory_propose')) {
             proposed = true;
@@ -46,28 +46,15 @@ describe('acceptance · intentional memory', () => {
           return { text: reply };
         },
       });
-      const telegram = await startFakeTelegram();
       try {
         expect((await inst.muffin(['model', 'embed', 'off'])).code).toBe(0);
-        expect(
-          (await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only')).code,
-        ).toBe(0);
-        const enabled = await inst.muffin([
-          'surface',
-          'enable',
-          'telegram',
-          '--api-base',
-          telegram.url,
-          '--owner',
-          String(owner.id),
-        ]);
-        expect(enabled.code, enabled.err).toBe(0);
         seal(inst.home, '1', new Date());
 
         const gateway = await inst.gateway();
         await gateway.waitFor(/muffin gateway/, 15_000);
-        telegram.deliver(privateMessage(owner, instruction));
-        await until(() => telegram.messages().some((msg) => msg.text.includes(reply)), 15_000);
+        const result = await inst.muffin(['run', '--session', 'owner', instruction]);
+        expect(result.code, result.err).toBe(0);
+        expect(result.out).toContain(reply);
 
         const provider = inst.provider.main();
         expect(provider.some((request) => request.tools.includes('memory_propose'))).toBe(true);
@@ -98,7 +85,7 @@ describe('acceptance · intentional memory', () => {
             origin,
             status: 'accepted',
             tier: 0,
-            connector: 'telegram',
+            connector: 'cli',
             source: instruction,
             factOrigin: origin,
             value: object,
@@ -112,15 +99,72 @@ describe('acceptance · intentional memory', () => {
         const why = await inst.muffin(['memory', 'why', String(records[0]?.factId)]);
         expect(why.code, why.err).toBe(0);
         expect(why.out).toContain(instruction);
-        expect(why.out).toContain('telegram');
+        expect(why.out).toContain('cli');
         expect(inst.provider.main()).toHaveLength(provider.length);
-        expect(telegram.messages().filter((msg) => msg.text.includes(reply))).toHaveLength(1);
         await restarted.stop();
       } finally {
         await inst.cleanup();
-        await telegram.close();
       }
     },
     60_000,
   );
+
+  it('keeps a memory request in the paired private conversation', async () => {
+    const owner = { id: 424242 };
+    const instruction = 'Ricorda che il mio colore per le etichette è lilla.';
+    const reply = 'Resta in questa conversazione.';
+    let proposed = false;
+    const inst = await install({
+      compiled: true,
+      main: () => {
+        if (proposed) return { text: reply };
+        proposed = true;
+        return {
+          tool: {
+            name: 'memory_propose',
+            args: {
+              subject: 'owner',
+              predicate: 'colore per le etichette',
+              object: 'lilla',
+              instruction,
+            },
+          },
+        };
+      },
+    });
+    const telegram = await startFakeTelegram();
+    try {
+      const token = await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only');
+      expect(token.code, token.err).toBe(0);
+      const enabled = await inst.muffin([
+        'surface',
+        'enable',
+        'telegram',
+        '--api-base',
+        telegram.url,
+        '--owner',
+        String(owner.id),
+      ]);
+      expect(enabled.code, enabled.err).toBe(0);
+      seal(inst.home, '1', new Date());
+      const gateway = await inst.gateway();
+      try {
+        await gateway.waitFor(/telegram: connesso/, 15_000);
+        telegram.deliver(privateMessage(owner, instruction));
+        await until(
+          () => telegram.messages().some((message) => message.text.includes(reply)),
+          15_000,
+        );
+        const requests = inst.provider.main();
+        expect(requests.every((request) => !request.tools.includes('memory_propose'))).toBe(true);
+        expect(requests.at(-1)?.transcript).toContain('restano nella cronologia privata');
+        expect(inst.db((db) => db.prepare('SELECT id FROM memory_proposals').all())).toEqual([]);
+      } finally {
+        await gateway.stop();
+      }
+    } finally {
+      await inst.cleanup();
+      await telegram.close();
+    }
+  }, 60_000);
 });

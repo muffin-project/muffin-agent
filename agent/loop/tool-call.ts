@@ -15,6 +15,7 @@ import type { EffectDecision, EffectMetadata } from '../../core/turns/effects.js
 import type { WaitSpec } from '../../core/turns/wait.js';
 import { reserveActivityAttempt } from '../providers/activity-allowance.js';
 import type { ContentBlock } from '../providers/types.js';
+import { memoryProposeCapability } from '../tools/memory-propose.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { denyText, resourceFor } from './permissions.js';
 import {
@@ -254,6 +255,16 @@ export async function runTool(
       type: 'tool_result',
       toolCallId: call.id,
       content: `Tool "${call.name}" non esiste. Disponibili: ${exposed.map((t) => t.spec.name).join(', ')}.`,
+      isError: true,
+    };
+  }
+
+  if (tool.capability === memoryProposeCapability.id && ctx.shareConversationMemory === false) {
+    span.end({ status: 'error', error: 'private_conversation_memory' });
+    return {
+      type: 'tool_result',
+      toolCallId: call.id,
+      content: 'I contenuti di questa conversazione restano nella cronologia privata.',
       isError: true,
     };
   }

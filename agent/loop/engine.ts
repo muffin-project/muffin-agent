@@ -35,6 +35,7 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
+import { memoryProposeCapability } from '../tools/memory-propose.js';
 import { OPEN_VIEW_TOOL_NAME } from '../tools/open-view.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
@@ -52,6 +53,7 @@ import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import {
+  allowsSharedConversationMemory,
   openingPrivateHistoryAdmission,
   sessionHistoryForOwner,
   visiblePrivateHistoryScope,
@@ -346,6 +348,12 @@ async function runClaimedTurn(
   const inputOrigin = input.inputOrigin ?? 'owner';
   snapshot.recordInput(input.authoredText ?? '', undefined, inputOrigin);
   const turnClass = tenantClass(input.principal, input.tenant);
+  const shareConversationMemory = allowsSharedConversationMemory(
+    deps,
+    input,
+    messages,
+    sourceHistoryScope,
+  );
 
   /**
    * The two doors the turn walks through without a tool — the reply and the
@@ -409,10 +417,11 @@ async function runClaimedTurn(
    * to see.
    */
   const memoryDoorOpen = (): boolean => {
+    if (!shareConversationMemory) return false;
     const refusal = doorRefusal(
       door(memoryWriteCapability.id, { kind: 'tenant', value: input.tenant }),
     );
-    if (refusal === undefined) return sourceHistoryScope !== null;
+    if (refusal === undefined) return true;
     turn.setAttributes({ 'muffin.memory.write_refused': refusalLabel(refusal) });
     return false;
   };
@@ -466,7 +475,11 @@ async function runClaimedTurn(
     input.principal,
     deps.capabilities,
     deps.grants?.get(input.tenant),
-  ).filter((tool) => tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage);
+  ).filter(
+    (tool) =>
+      (tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage) &&
+      (tool.capability !== memoryProposeCapability.id || shareConversationMemory),
+  );
   // Use the same kernel for categorical denials before preload, search or
   // flat projection. The placeholder request only classifies eligibility.
   // Keep it outside the execution snapshot's cache so real calls are checked
@@ -594,6 +607,7 @@ async function runClaimedTurn(
     // counts it.
     ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
     sessionId: input.session.id,
+    shareConversationMemory,
     runtimeInfo: deps.runtimeInfo,
     capabilityExposure: capabilityExposure.snapshot,
     taint: () => snapshot.currentTaint(),
@@ -737,10 +751,10 @@ async function runClaimedTurn(
      * modello cio che ha appena detto come se qualcun altro l avesse
      * confermato.
      */
-    const turniInContesto = [
-      record.id,
-      ...spoken.kept.map((m) => m.traceId).filter((id): id is string => id !== undefined),
-    ];
+    const traceIdsInWindow = spoken.kept
+      .map((m) => m.traceId)
+      .filter((id): id is string => id !== undefined);
+    const turniInContesto = [record.id, ...traceIdsInWindow];
 
     // Evidence first: what was said is recorded before anything is generated, so
     // a crash mid-turn cannot lose the input that caused it.
@@ -778,6 +792,8 @@ async function runClaimedTurn(
     const recalled: ContentBlock[] = [];
     const creation = routineCreationBlock(deps, input);
     if (creation !== null) recalled.push(creation);
+    // Both local recall ranking and the transcript must know which effects undo put back.
+    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
     if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
@@ -793,8 +809,36 @@ async function runClaimedTurn(
         // worth that wait. Read at call time, so a hot-swapped reranker is
         // still excluded here.
         const { reranker: _deliberateOnly, ...automaticRecall } = deps.memory.recall;
+        const priorUserIndex = spoken.kept.findLastIndex((message) => message.role === 'user');
+        const priorUser = spoken.kept[priorUserIndex];
+        const priorId = priorUser?.traceId;
+        // A late correction can share the turn ID of a reply that preceded it.
+        const priorReply =
+          currentHistoryScope !== undefined &&
+          priorId !== undefined &&
+          priorId !== record.id &&
+          privateHistory.scopes.get(priorId) === currentHistoryScope &&
+          !undoneTraceIds.has(priorId) &&
+          record.taint === 0 &&
+          priorUser?.tier === 0
+            ? spoken.kept
+                .slice(priorUserIndex + 1)
+                .findLast(
+                  (message) =>
+                    message.traceId === priorId &&
+                    message.role === 'assistant' &&
+                    message.interim === undefined &&
+                    message.tier === 0,
+                )
+            : undefined;
         const result = await recall(automaticRecall, input.tenant, input.text, {
           excludeTurnIds: turniInContesto,
+          // This text can rank existing local matches only, under the same history scope.
+          ...(priorUser && priorReply
+            ? {
+                localEpisodeContext: `${priorUser.content.slice(0, 400)} ${priorReply.content.slice(0, 400)}`,
+              }
+            : {}),
           // Tenuto accanto al lineage e non sostituito da lui: e la garanzia
           // che non dipende dalla colonna nuova, quindi vale anche su una
           // riga che il lineage non ce l ha.
@@ -850,24 +894,12 @@ async function runClaimedTurn(
      * `check()` below — only the *stamp this turn leaves for the next one* no
      * longer inherits a tier this turn did not itself produce.
      */
-    const traceIdsInWindow = spoken.kept
-      .map((m) => m.traceId)
-      .filter((id): id is string => id !== undefined);
     const taintByTrace = deps.turns.taintForIds(traceIdsInWindow);
     snapshot.raiseCeiling(
       historyTaint(spoken.kept, taintByTrace),
       'la conversazione precedente, riletta in questo turno',
     );
 
-    /**
-     * D11's other half: which turns in this window `muffin undo` has already
-     * put back. Resolved through the same `traceId` join as `taintByTrace`
-     * immediately above, one query for the whole window, and read by
-     * `buildContext` so a turn re-reading its own past does not believe an
-     * effect that is no longer on disk (`docs/status/day1/critical-path.md`
-     * §"Chiudere la compensazione, non solo il restore").
-     */
-    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
     const historyStops = deps.turns.historyStopsForIds(
       input.tenant,
       input.session.id,

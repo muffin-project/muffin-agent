@@ -147,39 +147,18 @@ const testoDi = (c: { method: string; payload: Record<string, unknown> }): strin
 /** Un blocco `rich_message`: basta per leggere `details` e la risposta. */
 type Block = { type: string; summary?: string; blocks?: unknown[] };
 
-describe('acceptance · B1 telegram · un fatto detto su Telegram torna a un `run` usa e getta per memoria, non per sessione', () => {
-  /**
-   * **Aggiornato da ADR-0056 (03/09).** Questo scenario asseriva
-   * `session_id === 'telegram:<chatId>'` anche per la DM dell'owner, e quella
-   * frase è ora falsa: la chiave la decide `identify`, e per il principal owner
-   * è `owner` su ogni porta — è il fix del failure «non sembra lo stesso
-   * muffin» (`b-una-conversazione.accept.ts` lo prova). La claim che questo file
-   * porta **non cambia**: un processo che apre una sessione *diversa* non vede
-   * il trascritto dell'altra, e ciò che attraversa quel confine è la memoria
-   * scopata sul tenant, mai la sessione.
-   *
-   * Cambia solo quale porta incarna quel confine. Non più «Telegram contro la
-   * CLI» (che oggi condividono la conversazione dell'owner, di proposito) ma
-   * `muffin run` **senza `--session`**, che tiene un id per invocazione perché
-   * «a script run in a loop should not silently accumulate a conversation»
-   * (`cli/run.ts`) — l'unica porta che ADR-0056 lascia deliberatamente fuori
-   * dalla conversazione dell'owner.
-   *
-   * Falsifier: comment out `session: this.deps.sessions.open(…)` in
-   * `connector.ts` (or point it at a constant id) and the `session_id`
-   * assertion below breaks immediately. Comment out the tenant-scoped recall in
-   * `core/memory/recall.ts` and the *second* half breaks instead: the `run`
-   * process would ask about the fact and get nothing back, because nothing but
-   * memory carries it across this boundary.
-   */
+describe('acceptance · B1 Telegram · cronologia privata tra le superfici associate', () => {
+  // The paired terminal reads the owner conversation. A disposable run has
+  // its own session and receives no evidence from that conversation.
   it(
-    'la sessione della DM dell owner è "owner"; un `muffin run` usa e getta non la vede, ma la memoria del tenant sì',
+    'la cronologia del DM è disponibile nella sessione owner e separata dai run usa e getta',
     async () => {
       const tg = await startFakeTelegram();
       const inst = await install({
         main: [
           { text: 'certo, il tuo animale preferito da oggi è il tasso' },
           { text: 'sì, il tasso, me lo avevi detto tu su Telegram' },
+          { text: 'In questa sessione non ho un appunto.' },
         ],
         env: { MUFFIN_GATEWAY_TICK_MS: '200' },
       });
@@ -218,44 +197,25 @@ describe('acceptance · B1 telegram · un fatto detto su Telegram torna a un `ru
           await gw.stop();
         }
 
-        // A second, unrelated CLI process — its own fresh session id
-        // (`cli/run.ts`'s default, `run-<data>-<hex>`, never the owner's
-        // shared conversation), nothing shared with the Telegram chat but this
-        // tenant's memory. Dopo ADR-0056 è **questa** la porta che isola, ed è
-        // isolata di proposito: `--session owner` sarebbe la scelta esplicita
-        // di entrare nella conversazione.
-        const second = await inst.muffin([
-          'run',
-          '--timeout',
-          String(HEADLESS_TURN_TIMEOUT_SECONDS),
-          'qual è il mio animale preferito?',
-        ]);
-        if (second.code !== 0)
-          throw new Error(`secondo processo CLI: exit ${second.code}\n${second.err}`);
-        const sent = inst.provider.main().at(-1);
-        if (!sent) throw new Error('il secondo processo CLI non ha mai chiamato il modello');
-
-        // Sessions are distinct by construction: no literal `role: 'assistant'`
-        // turn from the Telegram exchange appears in this `run` process's own
-        // wire messages — the same shape `b-continuity.accept.ts`'s B1 checks
-        // for the CLI-only case, checked here for its absence instead.
-        const literalTelegramTurn = sent.messages.find(
-          (m) =>
-            m.role === 'assistant' && typeof m.content === 'string' && m.content.includes('tasso'),
+        const ask = (...session: string[]) =>
+          inst.muffin([
+            'run',
+            ...session,
+            '--timeout',
+            String(HEADLESS_TURN_TIMEOUT_SECONDS),
+            'qual è il mio animale preferito?',
+          ]);
+        const paired = await ask('--session', 'owner');
+        expect(paired.code, paired.err).toBe(0);
+        expect(inst.provider.main().at(-1)?.transcript).toContain(
+          'il mio animale preferito è il tasso',
         );
-        if (literalTelegramTurn) {
-          throw new Error(
-            `un \`muffin run\` senza \`--session\` ha visto la trascrizione letterale della conversazione ` +
-              `dell'owner: la sessione usa e getta di \`cli/run.ts\` non isola più niente:\n${JSON.stringify(sent.messages, null, 2)}`,
-          );
-        }
-        // And yet the fact crossed the boundary — through tenant-scoped
-        // memory, never through the session.
-        if (!sent.transcript.includes('tasso')) {
-          throw new Error(
-            `il fatto detto su Telegram non è arrivato al secondo processo CLI via memoria:\n${sent.transcript}`,
-          );
-        }
+
+        const separate = await ask();
+        expect(separate.code, separate.err).toBe(0);
+        const sent = inst.provider.main().at(-1);
+        expect(sent?.transcript).toContain('qual è il mio animale preferito?');
+        expect(sent?.transcript).not.toContain('tasso');
       } finally {
         await inst.cleanup();
         await tg.close();
