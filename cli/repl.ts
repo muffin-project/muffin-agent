@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import type { Controlli, Verbosity } from '../agent/comandi.js';
@@ -25,6 +26,11 @@ import {
   resolveExecutionOwner,
 } from '../core/gateway/ownership.js';
 import { TICK_MS } from '../core/gateway/service.js';
+import {
+  parseUpdateCommand,
+  type SubmitUpdate,
+  updateCommandReply,
+} from '../core/maintenance/update-requests.js';
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
 import { levaDelega } from '../core/runtime/delega.js';
@@ -37,10 +43,11 @@ import {
 } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
 import { formatFileReady } from '../core/surface/cli.js';
-import { OWNER_SESSION_KEY } from '../core/surface/types.js';
+import { DELIVERED, OWNER_SESSION_KEY } from '../core/surface/types.js';
 import { LANE_JOBS, LANE_TURNS, ModelLane } from '../core/turns/model-lane.js';
 import { describeAbort } from './abort/receipt.js';
 import { makeFondo } from './fondo.js';
+import { openManagedReplUpdates } from './managed-update.js';
 import { cmdModel } from './model.js';
 import { intestazione } from './riquadro.js';
 import { makeStatusLine, type StatusLine } from './status-line.js';
@@ -461,6 +468,7 @@ export async function runRepl(
      * `process.stdin` in a test process has no such ending.
      */
     stdin?: NodeJS.ReadableStream;
+    submitUpdate?: SubmitUpdate;
   } = {},
 ): Promise<number> {
   // Sopra `buildRuntime` e sopra `connectSurfaces`, non accanto agli altri
@@ -550,6 +558,23 @@ export async function runRepl(
    * i job senza cedere la bocca — che e' il difetto del 03/09.
    */
   const gateway = readGateway(runtime.db);
+  const managed =
+    opts.submitUpdate === undefined && gateway !== null
+      ? await openManagedReplUpdates(home).catch(() => null)
+      : null;
+  const submitUpdate = opts.submitUpdate ?? managed?.submit;
+  const noticeTimer =
+    managed === null
+      ? null
+      : setInterval(() => {
+          void managed
+            .results(async (_origin, text) => {
+              status.line(text);
+              return DELIVERED;
+            })
+            .catch(() => {});
+        }, 2_000);
+  noticeTimer?.unref();
   /**
    * L'unica ModelLane di questo processo (#533): lo scheduler che gira qui
    * (solo con gateway o hatch, vedi sotto) e i turni in arrivo dalle superfici
@@ -1051,6 +1076,22 @@ export async function runRepl(
       const line = esito.testo.trim();
       if (line === '') continue;
 
+      if (parseUpdateCommand(line) !== null) {
+        const reply = updateCommandReply(
+          line,
+          {
+            surface: 'cli',
+            principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+            eventId: randomUUID(),
+          },
+          submitUpdate,
+        );
+        if (reply !== null) {
+          status.line(reply);
+          continue;
+        }
+      }
+
       if (sembraComando(line)) {
         // Un posto solo per tutte le superfici (`agent/comandi.ts`): qui resta
         // solo ciò che è davvero del terminale — chiudere il processo, la
@@ -1331,6 +1372,8 @@ export async function runRepl(
     // `runtime.close()` on the very next line regardless of whether a
     // `getUpdates` or a drain was still going).
     await surfaces.stop();
+    if (noticeTimer !== null) clearInterval(noticeTimer);
+    managed?.close();
     runtime.close();
     // I margini tornano com'erano e il cursore scende sotto il riquadro,
     // che resta nello scrollback come l'ultima cosa scritta.
