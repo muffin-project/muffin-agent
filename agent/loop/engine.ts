@@ -35,6 +35,7 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
+import { memoryProposeCapability } from '../tools/memory-propose.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
 import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
@@ -51,6 +52,7 @@ import { ExecutionBudget } from './execution-budget.js';
 import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
 import {
+  allowsSharedConversationMemory,
   openingPrivateHistoryAdmission,
   sessionHistoryForOwner,
   visiblePrivateHistoryScope,
@@ -345,6 +347,12 @@ async function runClaimedTurn(
   const inputOrigin = input.inputOrigin ?? 'owner';
   snapshot.recordInput(input.authoredText ?? '', undefined, inputOrigin);
   const turnClass = tenantClass(input.principal, input.tenant);
+  const shareConversationMemory = allowsSharedConversationMemory(
+    deps,
+    input,
+    messages,
+    sourceHistoryScope,
+  );
 
   /**
    * The two doors the turn walks through without a tool — the reply and the
@@ -408,10 +416,11 @@ async function runClaimedTurn(
    * to see.
    */
   const memoryDoorOpen = (): boolean => {
+    if (!shareConversationMemory) return false;
     const refusal = doorRefusal(
       door(memoryWriteCapability.id, { kind: 'tenant', value: input.tenant }),
     );
-    if (refusal === undefined) return sourceHistoryScope !== null;
+    if (refusal === undefined) return true;
     turn.setAttributes({ 'muffin.memory.write_refused': refusalLabel(refusal) });
     return false;
   };
@@ -456,7 +465,11 @@ async function runClaimedTurn(
     input.principal,
     deps.capabilities,
     deps.grants?.get(input.tenant),
-  ).filter((tool) => tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage);
+  ).filter(
+    (tool) =>
+      (tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage) &&
+      (tool.capability !== memoryProposeCapability.id || shareConversationMemory),
+  );
   // Use the same kernel for categorical denials before preload, search or
   // flat projection. The placeholder request only classifies eligibility.
   // Keep it outside the execution snapshot's cache so real calls are checked
@@ -582,6 +595,7 @@ async function runClaimedTurn(
     // counts it.
     ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
     sessionId: input.session.id,
+    shareConversationMemory,
     runtimeInfo: deps.runtimeInfo,
     capabilityExposure: capabilityExposure.snapshot,
     taint: () => snapshot.currentTaint(),

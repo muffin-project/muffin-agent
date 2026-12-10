@@ -95,6 +95,22 @@ export function openingPrivateHistoryAdmission(
   );
 }
 
+/**
+ * Tenant memory has no association field. Preserve the conversation and its
+ * Work, but withhold its publication when the input or inherited history is
+ * bound to an association. 'local' is the unpaired Home's ordinary memory.
+ */
+export function allowsSharedConversationMemory(
+  deps: HistoryDependencies,
+  input: HistoryInput,
+  messages: readonly Message[],
+  source: string | null | undefined,
+): boolean {
+  const bound = (scope: string | null | undefined) => scope !== undefined && scope !== 'local';
+  const admission = source === undefined ? privateHistoryAdmission(deps, input) : source;
+  return !bound(admission) && !messages.some((message) => bound(message.privateHistoryScope));
+}
+
 export function visiblePrivateHistoryScope(
   deps: LoopDeps,
   input: TurnInput,
