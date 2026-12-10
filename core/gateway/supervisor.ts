@@ -1,8 +1,8 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { planUnit } from './unit.js';
+import { planUnit, type UnitPlan } from './unit.js';
 
 /**
  * "Is the supervisor actually holding this up" — `doctor`'s missing half.
@@ -181,6 +181,54 @@ export function readSystemdHome(
   } catch {
     return undefined;
   }
+}
+
+/** Only a stock unit with a matching, current manager definition can be started. */
+export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolean {
+  if (plan.kind !== 'systemd' || !isAbsolute(plan.path) || /[\r\n]/.test(plan.path)) return false;
+  try {
+    const file = lstatSync(plan.path);
+    const expectedFile = Buffer.from(plan.text);
+    if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o022) !== 0)
+      return false;
+    if (file.size !== expectedFile.length || !readFileSync(plan.path).equals(expectedFile))
+      return false;
+  } catch {
+    return false;
+  }
+
+  const environment = plan.text
+    .split('\n')
+    .filter((line) => line.startsWith('Environment='))
+    .map((line) => line.slice('Environment='.length));
+  const homes = environment.filter((assignment) => assignment.startsWith('MUFFIN_HOME='));
+  if (homes.length !== 1 || homes[0] !== `MUFFIN_HOME=${home}`) return false;
+  const required = {
+    Id: plan.serviceName,
+    LoadState: 'loaded',
+    FragmentPath: plan.path,
+    NeedDaemonReload: 'no',
+    DropInPaths: '',
+    WorkingDirectory: home,
+    Environment: environment.join(' '),
+    UnsetEnvironment: '',
+    PAMName: '',
+  };
+  const properties = [...Object.keys(required), 'EnvironmentFiles'];
+  const result = spawnSync(
+    'systemctl',
+    ['--user', 'show', '--all', `--property=${properties.join(',')}`, '--', plan.serviceName],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+  );
+  if (result.error || result.status !== 0) return false;
+  const lines = result.stdout.replace(/\n$/, '').split('\n');
+  // Some systemctl versions omit the empty array even with --all.
+  const emptyFiles = lines.indexOf('EnvironmentFiles=');
+  if (emptyFiles !== -1) lines.splice(emptyFiles, 1);
+  return (
+    lines.length === Object.keys(required).length &&
+    Object.entries(required).every(([key, value]) => lines.includes(`${key}=${value}`))
+  );
 }
 
 /**
