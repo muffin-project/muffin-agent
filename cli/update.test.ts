@@ -1054,6 +1054,39 @@ describe('offerGatewayRestart', () => {
     };
 
     it.runIf(process.platform === 'linux')(
+      'leaves a pending installation alone during update restart',
+      async () => {
+        const home = dir('muffin-update-home-');
+        registerSystemdIdentity(home, { kind: 'missing' }, (candidate) => ({
+          path: join(home, candidate.serviceName),
+          text: `WorkingDirectory=${candidate.home}\n`,
+        }));
+        const registry = join(home, 'gateway-service.json');
+        const pending = JSON.stringify({
+          ...JSON.parse(readFileSync(registry, 'utf8')),
+          phase: 'pending',
+        });
+        writeFileSync(registry, pending);
+
+        const unitFileExists = vi.fn(engaged.unitFileExists);
+        const restart = vi.fn();
+        const out = await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: true,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes: { ...engaged, unitFileExists },
+            restart,
+          }),
+        );
+        expect(out).toMatch(/nessun gateway supervisionato/);
+        expect(unitFileExists).not.toHaveBeenCalled();
+        expect(restart).not.toHaveBeenCalled();
+        expect(readFileSync(registry, 'utf8')).toBe(pending);
+      },
+    );
+
+    it.runIf(process.platform === 'linux')(
       'targets the registered Home during update restart',
       async () => {
         const home = dir('muffin-update-home-');
