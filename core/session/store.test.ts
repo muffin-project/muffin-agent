@@ -96,38 +96,6 @@ describe('session transcript', () => {
   });
 });
 
-describe('rotate: la conversazione di prima si chiude senza cambiare id', () => {
-  /**
-   * Serve a `/new` dove l'id non è libero — Telegram lo deriva dalla chat.
-   * Quello che deve valere è che l'id resti lo stesso (altrimenti sarebbe
-   * un'altra chat) e che la storia non venga distrutta: `/new` si scrive di
-   * fretta, e tre lettere non possono cancellare una conversazione.
-   */
-  it('mette il file da parte e riparte vuota, stesso id', () => {
-    const dir = home();
-    const store = new SessionStore(dir);
-    const s = store.open('telegram:123');
-    store.append(s, msg('user', 'ciao'));
-    expect(store.read(s)).toHaveLength(1);
-
-    const archivio = store.rotate(s, new Date('2026-08-28T10:00:00.000Z'));
-
-    expect(archivio).not.toBeNull();
-    expect(existsSync(archivio!)).toBe(true);
-    // Stesso id, stesso file: è la stessa chat che riparte, non un'altra.
-    expect(store.open('telegram:123').file).toBe(s.file);
-    expect(store.read(s)).toEqual([]);
-    // La storia esiste ancora, nel file messo da parte.
-    expect(readFileSync(archivio!, 'utf8')).toContain('ciao');
-  });
-
-  /** Una conversazione mai cominciata è già nuova: non è un errore, è `null`. */
-  it('e su una conversazione mai cominciata non archivia niente', () => {
-    const store = new SessionStore(home());
-    expect(store.rotate(store.open('telegram:123'))).toBeNull();
-  });
-});
-
 describe('conversation generation · principal != session != conversation != turn', () => {
   it('legacy senza sidecar: generation 0, e open() non scrive niente', () => {
     const dir = home();
@@ -184,19 +152,24 @@ describe('conversation generation · principal != session != conversation != tur
       }),
     ).toBeNull();
     expect(fired).toEqual([]);
-    expect(store.open('owner').generation).toBe(1);
+    expect(store.generationOf(ref)).toBe(1);
+    expect(readdirSync(join(dir, 'sessions'))).toEqual(['owner.conv.json']);
   });
 
-  it('quando il transcript esiste viene archiviato come prima, senza distruzione', () => {
+  it('archivia il transcript byte per byte e riapre vuota la stessa sessione', () => {
     const dir = home();
     const store = new SessionStore(dir);
-    const ref = store.open('owner');
+    const ref = store.open('telegram:123');
     store.append(ref, msg('user', 'ciao'));
-    const archivio = store.newConversation(ref);
-    expect(archivio).not.toBeNull();
-    expect(readFileSync(archivio!, 'utf8')).toContain('ciao');
-    expect(store.read(ref)).toEqual([]);
-    expect(store.open('owner').generation).toBe(1);
+    expect(store.read(ref)).toHaveLength(1);
+    const original = readFileSync(ref.file);
+
+    const archive = join(dir, 'sessions', 'telegram:123.g0.jsonl');
+    expect(store.newConversation(ref)).toBe(archive);
+    expect(readFileSync(archive)).toEqual(original);
+    const reopened = store.open(ref.id);
+    expect(reopened).toMatchObject({ id: ref.id, file: ref.file, generation: 1 });
+    expect(store.read(reopened)).toEqual([]);
   });
 
   it('sessioni diverse hanno generation indipendenti', () => {
