@@ -126,7 +126,12 @@ it('keeps private conversation replies in the conversation and resumes the same 
   }
 }, 150_000);
 
-it.each(['reply to A', 'generic within window', 'generic after window'] as const)(
+it.each([
+  'reply to A',
+  'reply to A after re-pair',
+  'generic within window',
+  'generic after window',
+] as const)(
   'characterizes Telegram continuation with two paused Work rows: %s',
   async (variant) => {
     const owner = { id: 4242 };
@@ -216,13 +221,13 @@ it.each(['reply to A', 'generic within window', 'generic after window'] as const
       const invitationId = invitation.messageId;
       const invitationText = String(invitation.payload.text);
       let replyMessageId = 200_000;
-      const replyToInvitation = (
+      const invitationReply = (
         senderId: number,
         chat = { id: senderId, type: 'private' },
         quotedId = invitationId,
       ) => {
         const date = Math.floor(Date.now() / 1000);
-        telegram.deliver({
+        return {
           message: {
             message_id: replyMessageId++,
             date,
@@ -237,8 +242,10 @@ it.each(['reply to A', 'generic within window', 'generic after window'] as const
               text: invitationText,
             },
           },
-        });
+        };
       };
+      const replyToInvitation = (...args: Parameters<typeof invitationReply>) =>
+        telegram.deliver(invitationReply(...args));
       const b = await prepare(taskB);
       expect(Date.parse(b.updated_at)).toBeGreaterThan(Date.parse(a.updated_at));
 
@@ -343,8 +350,95 @@ it.each(['reply to A', 'generic within window', 'generic after window'] as const
           .messages()
           .slice(beforeMessages)
           .map((m) => m.text);
-      if (variant === 'reply to A') replyToInvitation(owner.id);
-      else request(phrase);
+      if (variant === 'reply to A' || variant === 'reply to A after re-pair') {
+        await gateway?.stop();
+        gateway = undefined;
+        const updateId = inst.db(
+          (db) =>
+            (
+              db.prepare('SELECT MAX(update_id) AS latest FROM telegram_updates').get() as {
+                latest: number;
+              }
+            ).latest + 1,
+        );
+        const event = { update_id: updateId, ...invitationReply(owner.id) };
+        const incoming = (id: number) =>
+          inst.db(
+            (db) =>
+              db
+                .prepare(
+                  `SELECT u.processed_at, u.settled_at, u.payload, c.work_id
+           FROM telegram_updates u JOIN telegram_compositions c USING (composition_id)
+           WHERE u.update_id = ?`,
+                )
+                .get(id) as
+                | {
+                    processed_at: string | null;
+                    settled_at: string | null;
+                    payload: string;
+                    work_id: string | null;
+                  }
+                | undefined,
+          );
+        const victim = await inst.gateway({
+          MUFFIN_TELEGRAM_INBOUND_STALL_AFTER_BIND_MS: '60000',
+        });
+        try {
+          await victim.waitFor(/telegram: connesso/, 20_000);
+          telegram.deliver(event);
+          await until(() => incoming(updateId)?.work_id != null, 20_000);
+          expect(incoming(updateId)).toMatchObject({
+            processed_at: null,
+            settled_at: null,
+            work_id: a.id,
+          });
+          expect(rows()).toEqual(before);
+          expect(inst.provider.main()).toHaveLength(beforeModel);
+        } catch (error) {
+          throw new Error(
+            `Fixture reply bind failed: ${JSON.stringify(incoming(updateId))}\n${victim.stderr()}`,
+            { cause: error },
+          );
+        } finally {
+          await victim.kill();
+        }
+        const changedPairing = variant === 'reply to A after re-pair';
+        if (changedPairing) await pair(owner.id + 1);
+        telegram.deliver(event);
+        gateway = await start();
+        await until(() => incoming(updateId)?.processed_at != null, 20_000);
+        // A second native replay, followed by an unrelated DM as a drain barrier.
+        telegram.deliver(event);
+        telegram.deliver({
+          update_id: updateId + 1,
+          ...privateMessage({ id: owner.id + 2 }, 'Fixture barrier'),
+        });
+        await until(
+          () =>
+            inst.db((db) =>
+              db
+                .prepare(
+                  'SELECT 1 FROM telegram_updates WHERE update_id = ? AND processed_at IS NOT NULL',
+                )
+                .get(updateId + 1),
+            ) !== undefined,
+          20_000,
+        );
+        if (changedPairing) {
+          expect(incoming(updateId)).toMatchObject({
+            work_id: a.id,
+            settled_at: null,
+            payload: '{}',
+          });
+          expect(afterMessages()).toEqual([]);
+          expect(rows()).toEqual(before);
+          expect(inst.provider.main()).toHaveLength(beforeModel);
+          expect(toolCalls()).toBe(beforeTools);
+          return;
+        }
+        expect(incoming(updateId)?.settled_at).not.toBeNull();
+        expect(afterMessages()).toEqual([reply]);
+      } else request(phrase);
 
       const clarification = /Ho trovato 2 lavori/;
       await until(

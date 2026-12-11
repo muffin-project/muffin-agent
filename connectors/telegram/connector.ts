@@ -3226,6 +3226,33 @@ export class TelegramConnector {
   ): IngressHooks & RecoverHooks {
     const log = this.deps.log ?? (() => {});
     const spec = incoming.attachment;
+    const invitationFor = (ctx: Ingressing) => {
+      const identity = {
+        principal: ctx.identity.principal,
+        tenant: ctx.identity.tenant,
+        sessionId: ctx.identity.sessionKey,
+      };
+      const verify = () => this.invitedContinuation(incoming, quoted, identity);
+      const invitation = verify();
+      if (invitation === undefined) return undefined;
+      return {
+        workId: invitation.id,
+        resumeInvitation: {
+          leaseIndex: invitation.leaseIndex,
+          authorize: () => {
+            const bound = this.deps.inbox.get(stored.updateId);
+            if (
+              bound?.turnId !== invitation.id ||
+              bound.settledAt !== null ||
+              bound.payload !== stored.payload
+            )
+              return false;
+            const current = verify();
+            return current?.id === invitation.id && current.leaseIndex === invitation.leaseIndex;
+          },
+        },
+      };
+    };
     return {
       ownerId:
         this.deps.config.ownerUserId === undefined
@@ -3313,25 +3340,12 @@ export class TelegramConnector {
           text: ctx.text ?? '',
           hasAttachment: ctx.arrival !== null,
         };
-        const verifyInvitation = () => this.invitedContinuation(incoming, quoted, selection);
-        const invitation = ctx.projectSelection === undefined ? verifyInvitation() : undefined;
+        const invitation = ctx.projectSelection === undefined ? invitationFor(ctx) : undefined;
         const target =
-          invitation?.id ??
+          invitation?.workId ??
           (ctx.projectSelection === undefined
             ? routeContinuationTarget({ ...selection, nowMs: Date.parse(this.now()) })
             : null);
-        const resumeInvitation =
-          invitation === undefined
-            ? undefined
-            : {
-                leaseIndex: invitation.leaseIndex,
-                authorize: () => {
-                  const current = verifyInvitation();
-                  return (
-                    current?.id === invitation.id && current.leaseIndex === invitation.leaseIndex
-                  );
-                },
-              };
         const minted = target ?? randomBytes(16).toString('hex');
         const winner = this.deps.inbox.bind(stored.updateId, minted);
         // Fault point 2, made observable: a real crash here lands after `bind`
@@ -3343,9 +3357,15 @@ export class TelegramConnector {
           ? {
               kind: 'mine',
               workId: minted,
-              ...(resumeInvitation === undefined ? {} : { resumeInvitation }),
+              ...(invitation === undefined
+                ? {}
+                : { resumeInvitation: invitation.resumeInvitation }),
             }
           : { kind: 'taken', workId: winner };
+      },
+      resumeBoundInvitation: (ctx, workId) => {
+        const invitation = invitationFor(ctx);
+        return invitation?.workId === workId ? invitation.resumeInvitation : undefined;
       },
       work: { loop: this.deps.loop, sessions: this.deps.sessions, lane: this.deps.lane },
       // La stessa spinta del pulsante «consenti», per la stessa ragione: una
