@@ -232,38 +232,85 @@ export async function checkNativeReady(manager: InstallerManager, home: string) 
   throw new Error('legacy fixture did not become ready');
 }
 
+const teardownFields = [
+  'Id',
+  'LoadState',
+  'FragmentPath',
+  'ActiveState',
+  'SubState',
+  'MainPID',
+  'ControlPID',
+  'Job',
+  'ControlGroup',
+] as const;
+
+function teardownState(control: InstallerManager['control'], name: string) {
+  const output = control('show', '--all', `--property=${teardownFields.join(',')}`, '--', name);
+  const fields = new Map<string, string>();
+  for (const line of output.split('\n')) {
+    const separator = line.indexOf('=');
+    const key = line.slice(0, separator);
+    assert.ok(
+      separator > 0 && teardownFields.some((field) => field === key) && !fields.has(key),
+      `invalid teardown readback for ${name}`,
+    );
+    fields.set(key, line.slice(separator + 1));
+  }
+  assert.equal(fields.size, teardownFields.length, `incomplete teardown readback for ${name}`);
+  const get = (key: (typeof teardownFields)[number]) => {
+    const value = fields.get(key);
+    assert.ok(value !== undefined, `missing ${key} for ${name}`);
+    return value;
+  };
+  assert.equal(get('Id'), name);
+  const load = get('LoadState');
+  assert.ok(load === 'loaded' || load === 'not-found', `unknown load state for ${name}`);
+  const fragment = get('FragmentPath');
+  const group = get('ControlGroup');
+  const inactive =
+    get('ActiveState') === 'inactive' &&
+    get('SubState') === 'dead' &&
+    get('MainPID') === '0' &&
+    get('ControlPID') === '0' &&
+    get('Job') === '';
+  const running =
+    load === 'loaded' &&
+    get('ActiveState') === 'active' &&
+    get('SubState') === 'running' &&
+    /^[1-9][0-9]*$/.test(get('MainPID')) &&
+    get('ControlPID') === '0' &&
+    get('Job') === '' &&
+    group !== '';
+  assert.ok(inactive || running, `unverified process or activation state for ${name}`);
+  if (load === 'not-found')
+    assert.ok(inactive && !fragment && !group, `contradictory absent unit state for ${name}`);
+  return { loaded: load === 'loaded', fragment, group, inactive };
+}
+
 export function cleanupInstaller(
   manager: Pick<
     InstallerManager,
-    | 'units'
-    | 'unitA'
-    | 'linkA'
-    | 'wants'
-    | 'hadUnits'
-    | 'hadWants'
-    | 'owned'
-    | 'show'
-    | 'control'
-    | 'scoped'
+    'units' | 'unitA' | 'linkA' | 'wants' | 'hadUnits' | 'hadWants' | 'owned' | 'control' | 'scoped'
   >,
   a: string,
   b: string,
   expectedA: string,
   inode?: number,
 ) {
-  const { units, unitA, linkA, wants, hadUnits, hadWants, owned, show, control, scoped } = manager;
+  const { units, unitA, linkA, wants, hadUnits, hadWants, owned, control, scoped } = manager;
   owned(units, true);
   if (file(wants)) owned(wants, true);
   const stockFile = file(unitA);
   const link = file(linkA);
-  const loaded = show(stock, 'LoadState') !== 'not-found';
+  const first = teardownState(control, stock);
+  const { loaded } = first;
   assert.ok(!loaded || stockFile, 'loaded legacy unit has no verified fixture file');
   const checkStock = () => {
     assert.equal(owned(unitA)?.ino, inode ?? stockFile?.ino);
     assert.equal(readFileSync(unitA, 'utf8'), expectedA);
   };
   if (stockFile) checkStock();
-  if (loaded) assert.equal(show(stock, 'FragmentPath'), unitA);
+  if (loaded) assert.equal(first.fragment, unitA);
   if (link) {
     assert.ok(loaded && link.isSymbolicLink() && realpathSync(linkA) === unitA);
   }
@@ -271,18 +318,22 @@ export function cleanupInstaller(
   const removable = stockFile ? [unitA] : [];
   const verifyB: Array<() => void> = [];
   const identity = resolveSystemdIdentity(b, { kind: 'verified', home: a });
+  const assertAbsent = (name: string) => {
+    assert.ok(!teardownState(control, name).loaded, `fixture unit ${name} remains loaded`);
+    assert.ok(!file(join(wants, name)), `fixture enablement link for ${name} remains`);
+  };
   if (identity.kind === 'pending' || identity.kind === 'registered') {
     const record = JSON.parse(readFileSync(join(b, 'gateway-service.json'), 'utf8'));
     const unit = join(units, identity.serviceName);
     assert.equal(record.unitPath, unit);
-    assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
+    assertAbsent(identity.serviceName);
     for (const path of [unit, `${unit}.pending`]) {
       if (!file(path)) continue;
       const inodeB = owned(path)?.ino;
       const check = () => {
         assert.equal(owned(path)?.ino, inodeB);
         assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), record.digest);
-        assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
+        assertAbsent(identity.serviceName);
       };
       check();
       verifyB.push(check);
@@ -292,18 +343,14 @@ export function cleanupInstaller(
   assert.deepEqual(scoped().sort(), removable.map((path) => basename(path)).sort());
 
   if (loaded) {
-    const group = show(stock, 'ControlGroup');
+    const { group } = first;
     const groupPath = group ? controlGroupPath(group) : undefined;
-    const stopped = () =>
-      show(stock, 'ActiveState') === 'inactive' &&
-      show(stock, 'MainPID') === '0' &&
-      show(stock, 'ControlPID') === '0';
-    assert.ok(group || stopped(), 'fixture process group could not be identified');
     if (link) control('--runtime', 'disable', '--now', '--', stock);
-    else if (!stopped()) control('stop', '--', stock);
-    assert.ok(stopped(), 'fixture has not stopped');
-    const remaining = show(stock, 'ControlGroup');
-    assert.ok(!remaining || remaining === group, 'fixture process group changed');
+    else if (!first.inactive) control('stop', '--', stock);
+    const stopped = teardownState(control, stock);
+    assert.ok(stopped.inactive, 'fixture has not stopped');
+    if (stopped.loaded) assert.equal(stopped.fragment, unitA);
+    assert.ok(!stopped.group || stopped.group === group, 'fixture process group changed');
     if (groupPath && file(groupPath)) {
       assert.equal(realpathSync(groupPath), groupPath);
       assert.match(readFileSync(join(groupPath, 'cgroup.events'), 'utf8'), /^populated 0$/m);
@@ -315,10 +362,9 @@ export function cleanupInstaller(
   for (const path of removable) rmSync(path);
   assert.deepEqual(scoped(), []);
   control('daemon-reload');
-  assert.equal(show(stock, 'LoadState'), 'not-found');
+  assertAbsent(stock);
   if (identity.kind === 'pending' || identity.kind === 'registered')
-    assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
-  assert.ok(!file(linkA), 'fixture enablement link remains after reload');
+    assertAbsent(identity.serviceName);
   if (!hadWants && file(wants)) rmdirSync(wants);
   if (!hadUnits) rmdirSync(units);
 }

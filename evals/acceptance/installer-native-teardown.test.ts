@@ -16,9 +16,21 @@ import { cleanupInstaller, finishInstallerFixture } from './installer-native-ada
 
 const stock = 'muffin-gateway.service';
 
+type Readback = {
+  absent?: boolean;
+  inactive?: boolean;
+  afterReload?: boolean;
+  unitB?: boolean;
+  fail?: boolean;
+  fields?: Record<string, string | undefined>;
+  duplicate?: boolean;
+  linkAfterReload?: boolean;
+};
+
 function fixture(
   root: string,
   mode: 'ok' | 'stop-failed' | 'unverified' | 'still-active' | 'link-remains',
+  readback?: Readback,
 ) {
   const a = join(root, 'a');
   const b = join(root, 'b');
@@ -33,7 +45,9 @@ function fixture(
   const launcher = join(bin, 'launcher');
   for (const dir of [a, b, bin, wants]) mkdirSync(dir, { recursive: true });
   for (const path of [unitA, unitB, launcher]) writeFileSync(path, path);
-  const hasLink = mode === 'ok' || mode === 'link-remains';
+  if (readback?.absent) rmSync(unitA);
+  const inode = existsSync(unitA) ? lstatSync(unitA).ino : undefined;
+  const hasLink = !readback?.absent && (mode === 'ok' || mode === 'link-remains');
   if (hasLink) symlinkSync(unitA, linkA);
   writeFileSync(
     join(b, 'gateway-service.json'),
@@ -48,26 +62,50 @@ function fixture(
     { mode: 0o600 },
   );
 
-  let active = true;
-  let loaded = true;
+  let active = !readback?.inactive && !readback?.absent;
+  let loaded = !readback?.absent;
+  let reloaded = false;
   const control = vi.fn((...args: string[]) => {
+    if (args[0] === 'show') {
+      const name = args[4];
+      const isA = name === stock;
+      const props: Record<string, string | undefined> = {
+        Id: name,
+        LoadState: isA && loaded ? 'loaded' : 'not-found',
+        FragmentPath: isA && loaded ? unitA : '',
+        ActiveState: isA && active ? 'active' : 'inactive',
+        SubState: isA && active ? 'running' : 'dead',
+        MainPID: isA && active ? '42' : '0',
+        ControlPID: '0',
+        Job: '',
+        ControlGroup: isA && active ? `/fixture-teardown-simulation/${stock}` : '',
+      };
+      expect(args).toEqual([
+        'show',
+        '--all',
+        `--property=${Object.keys(props).join(',')}`,
+        '--',
+        name,
+      ]);
+      const override =
+        !!readback && !!readback.afterReload === reloaded && !!readback.unitB === !isA;
+      if (override && readback.fail) throw new Error('readback failed');
+      const lines = Object.entries({ ...props, ...(override ? readback.fields : {}) })
+        .filter(([, value]) => value !== undefined)
+        .map(([key, value]) => `${key}=${value}`);
+      if (override && readback.duplicate) lines.push('MainPID=0');
+      return lines.join('\n');
+    }
     if (args[0] === 'daemon-reload') {
       loaded = false;
+      reloaded = true;
+      if (readback?.linkAfterReload) symlinkSync(unitA, linkA);
       return '';
     }
     if (mode === 'stop-failed') throw new Error('stop failed');
     if (mode !== 'link-remains' && hasLink) rmSync(linkA);
     if (mode !== 'still-active') active = false;
     return '';
-  });
-  const show = vi.fn((name: string, prop: string) => {
-    if (prop === 'LoadState') return name === stock && loaded ? 'loaded' : 'not-found';
-    if (prop === 'FragmentPath') return unitA;
-    if (prop === 'MainPID') return active ? '42' : '0';
-    if (prop === 'ControlPID') return '0';
-    if (prop === 'ActiveState') return active ? 'active' : 'inactive';
-    if (prop === 'ControlGroup') return `/fixture-teardown-simulation/${stock}`;
-    throw new Error(`unexpected readback: ${name} ${prop}`);
   });
   const manager: Parameters<typeof cleanupInstaller>[0] = {
     units,
@@ -80,7 +118,6 @@ function fixture(
       if (mode === 'unverified' && path === unitB) throw new Error('ownership unknown');
       return lstatSync(path);
     },
-    show,
     control,
     scoped: () => readdirSync(units).filter((name) => name.startsWith('muffin-gateway')),
   };
@@ -90,11 +127,12 @@ function fixture(
   const close = vi.fn(async () => {});
   const finish = () =>
     finishInstallerFixture(
-      () => cleanupInstaller(manager, a, b, unitA, lstatSync(unitA).ino),
+      () => cleanupInstaller(manager, a, b, unitA, inode),
       { home: a, workspace: b, cleanup, provider: { close } },
       bin,
     );
-  return { a, b, bin, launcher, units, unitA, unitB, linkA, control, cleanup, close, finish };
+  const mutations = () => control.mock.calls.filter(([command]) => command !== 'show');
+  return { a, b, bin, launcher, units, unitA, unitB, linkA, mutations, cleanup, close, finish };
 }
 
 it('removes the fixture only after its runtime unit, link and processes are gone', async () => {
@@ -102,7 +140,7 @@ it('removes the fixture only after its runtime unit, link and processes are gone
   try {
     const f = fixture(root, 'ok');
     await f.finish();
-    expect(f.control.mock.calls).toEqual([
+    expect(f.mutations()).toEqual([
       ['--runtime', 'disable', '--now', '--', stock],
       ['daemon-reload'],
     ]);
@@ -122,9 +160,9 @@ it.each(['stop-failed', 'unverified', 'still-active', 'link-remains'] as const)(
       await expect(f.finish()).rejects.toThrow('preserved fixture');
       expect(f.cleanup).not.toHaveBeenCalled();
       expect(f.close).toHaveBeenCalledOnce();
-      if (mode === 'unverified') expect(f.control).not.toHaveBeenCalled();
+      if (mode === 'unverified') expect(f.mutations()).toEqual([]);
       else
-        expect(f.control.mock.calls).toEqual(
+        expect(f.mutations()).toEqual(
           mode === 'link-remains'
             ? [['--runtime', 'disable', '--now', '--', stock]]
             : [['stop', '--', stock]],
@@ -137,3 +175,86 @@ it.each(['stop-failed', 'unverified', 'still-active', 'link-remains'] as const)(
     }
   },
 );
+
+const readbacks: Array<[string, Readback, boolean]> = [
+  ['absent, inactive, no process or job', { absent: true }, true],
+  ['loaded but inactive, then conclusively absent', { inactive: true }, true],
+  [
+    'absent definition, but active and running',
+    {
+      absent: true,
+      fields: { ActiveState: 'active', SubState: 'running', MainPID: '42' },
+    },
+    false,
+  ],
+  ['absent definition with a main PID', { absent: true, fields: { MainPID: '42' } }, false],
+  ['absent definition with a control PID', { absent: true, fields: { ControlPID: '12' } }, false],
+  [
+    'absent definition without a PID readback',
+    { absent: true, fields: { MainPID: undefined } },
+    false,
+  ],
+  ['absent definition with malformed PID', { absent: true, fields: { MainPID: 'unknown' } }, false],
+  [
+    'absent definition in an activating substate',
+    { absent: true, fields: { SubState: 'start' } },
+    false,
+  ],
+  ['absent definition with a queued job', { absent: true, fields: { Job: '17' } }, false],
+  ['absent definition without job readback', { absent: true, fields: { Job: undefined } }, false],
+  [
+    'absent definition with residual control group',
+    { absent: true, fields: { ControlGroup: '/fixture/retained' } },
+    false,
+  ],
+  ['absent definition with duplicate PID readback', { absent: true, duplicate: true }, false],
+  ['absent definition but readback failed', { absent: true, fail: true }, false],
+  [
+    'absent B definition with active control PID',
+    { unitB: true, fields: { ControlPID: '12' } },
+    false,
+  ],
+  [
+    'definition still present after reload',
+    { afterReload: true, fields: { LoadState: 'loaded' } },
+    false,
+  ],
+  [
+    'absent after reload with a process remaining',
+    { afterReload: true, fields: { MainPID: '42' } },
+    false,
+  ],
+  [
+    'absent after reload with incomplete readback',
+    { afterReload: true, fields: { ControlPID: undefined } },
+    false,
+  ],
+  ['absent after reload but readback failed', { afterReload: true, fail: true }, false],
+  ['absent after reload with a dangling link', { afterReload: true, linkAfterReload: true }, false],
+];
+
+it.each(readbacks)('finalization matrix: %s', async (_label, readback, finalized) => {
+  const root = mkdtempSync(join(tmpdir(), 'muffin-teardown-'));
+  try {
+    const f = fixture(root, 'ok', readback);
+    if (finalized) {
+      await f.finish();
+      expect(f.cleanup).toHaveBeenCalledOnce();
+      for (const path of [f.a, f.b, f.launcher, f.units]) expect(existsSync(path)).toBe(false);
+      if (readback.absent) expect(f.mutations()).toEqual([['daemon-reload']]);
+    } else {
+      await expect(f.finish()).rejects.toThrow('preserved fixture');
+      expect(f.cleanup).not.toHaveBeenCalled();
+      expect(f.close).toHaveBeenCalledOnce();
+      for (const path of [f.a, f.b, f.launcher]) expect(existsSync(path)).toBe(true);
+      if (!readback.afterReload) {
+        expect(f.mutations()).toEqual([]);
+        expect(existsSync(f.unitB)).toBe(true);
+        expect(existsSync(f.unitA)).toBe(!readback.absent);
+      }
+      if (readback.linkAfterReload) expect(lstatSync(f.linkA).isSymbolicLink()).toBe(true);
+    }
+  } finally {
+    rmSync(root, { recursive: true });
+  }
+});
