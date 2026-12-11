@@ -169,7 +169,7 @@ export type Install = {
   /** The home database, read-only, for asserting state instead of prose. */
   db<T>(read: (db: DatabaseCtor.Database) => T): T;
   /** Starts `muffin gateway run` and waits for a line on stderr. */
-  gateway(): Promise<Gateway>;
+  gateway(overrides?: Record<string, string>): Promise<Gateway>;
   cleanup(): Promise<void>;
 };
 
@@ -180,6 +180,8 @@ type Gateway = {
   stdout(): string;
   /** SIGTERM and wait for the drain. */
   stop(): Promise<number>;
+  /** Abrupt exit for a fault-window fixture. */
+  kill(): Promise<void>;
 };
 
 export type InstallOptions = FakeProviderOptions & {
@@ -287,9 +289,9 @@ export async function install(options: InstallOptions): Promise<Install> {
         ),
       };
     },
-    gateway: async () => {
+    gateway: async (overrides) => {
       const child = spawn('node', [...cli, 'gateway', 'run'], {
-        env: { ...process.env, ...env },
+        env: { ...process.env, ...env, ...overrides },
         cwd: workspace,
       });
       children.push({ kill: () => child.kill('SIGKILL') });
@@ -325,6 +327,13 @@ export async function install(options: InstallOptions): Promise<Install> {
         waitFor,
         stderr: () => err,
         stdout: () => out,
+        kill: async () => {
+          if (child.exitCode !== null || child.signalCode !== null) return;
+          await new Promise<void>((resolveExit) => {
+            child.once('exit', () => resolveExit());
+            child.kill('SIGKILL');
+          });
+        },
         stop: () =>
           new Promise<number>((resolvePromise) => {
             child.on('exit', (code) => resolvePromise(code ?? -1));

@@ -11,6 +11,7 @@ import type {
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
 import { COMANDI } from '../../agent/comandi.js';
+import { isContinuationAsk } from '../../agent/loop/continuation.js';
 import {
   openingPrivateHistoryAdmission,
   privateHistoryAdmission,
@@ -24,7 +25,7 @@ import type {
   TurnDelta,
   TurnEvent,
 } from '../../agent/loop.js';
-import { routeContinuationTarget } from '../../agent/loop.js';
+import { CONTINUATION_TTL_MS, routeContinuationTarget } from '../../agent/loop.js';
 import { recoveredText } from '../../agent/recovered-text.js';
 import type { ConnectionProvider } from '../../agent/tools/open-view.js';
 import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
@@ -1364,6 +1365,81 @@ export class TelegramConnector {
         taint: turn.taint,
       }).effect === 'allow'
     );
+  }
+
+  private invitedContinuation(
+    incoming: Incoming,
+    quoted: Message | undefined,
+    identity: Pick<SurfaceIdentity, 'principal' | 'tenant'> & { sessionId: string },
+  ): TurnRecord | undefined {
+    const { chatId } = incoming;
+    if (
+      quoted?.chat?.type !== 'private' ||
+      incoming.originalDirectMessage !== true ||
+      incoming.textFromSender !== true ||
+      incoming.attachment !== undefined ||
+      incoming.posizione !== undefined ||
+      !this.isConnectionOwnerDm(incoming) ||
+      this.meId === undefined ||
+      quoted.chat.id !== chatId ||
+      quoted.from?.id !== this.meId ||
+      quoted.from.is_bot !== true ||
+      !Number.isSafeInteger(quoted.message_id) ||
+      quoted.message_id <= 0 ||
+      !isContinuationAsk(incoming.text)
+    )
+      return undefined;
+
+    const quotedText = quoted.text ?? normalizeInboundRich(quoted as { rich_message?: unknown });
+    if (quotedText === null) return undefined;
+    const quotedHtml = toTelegramHtml(quotedText);
+    const since = new Date(Date.parse(this.now()) - CONTINUATION_TTL_MS).toISOString();
+    const turns = this.deps.loop.turns;
+    let invitation: TurnRecord | undefined;
+    for (const { id } of turns.continuableFor(
+      identity.sessionId,
+      identity.principal,
+      since,
+      identity.tenant,
+    )) {
+      const turn = turns.get(id);
+      if (
+        turn === null ||
+        turn.status !== 'continuable' ||
+        turn.projectSelection !== undefined ||
+        turn.continuableReason?.lease !== turn.leaseIndex ||
+        !this.canSendWork(turn, chatId) ||
+        !Array.isArray(turn.providerLease.checkpoint) ||
+        openingPrivateHistoryAdmission(providerMessages(turn)) !== `telegram:${chatId}`
+      )
+        continue;
+
+      // The frozen outgoing payload and its confirmed send identify the yield
+      // notice. Telegram's quotation is corroboration, never a Work identifier.
+      const deliveredInvitation = this.deps.delivery.parts(id, turn.leaseIndex).some((part) => {
+        if (
+          part.status !== 'sent' ||
+          part.operation !== 'send' ||
+          part.chatId !== chatId ||
+          part.threadId !== null ||
+          part.telegramMessageId !== quoted.message_id
+        )
+          return false;
+        const delivered =
+          part.rich === null ? part.html : normalizeInboundRich({ rich_message: part.rich });
+        return (
+          delivered !== null &&
+          delivered.startsWith('Mi sono fermato qui (') &&
+          delivered.includes(`turno ${id.slice(0, 12)} (`) &&
+          delivered.endsWith('scrivi "riprendi" per continuarlo.') &&
+          delivered === (part.rich === null ? quotedHtml : quotedText)
+        );
+      });
+      if (!deliveredInvitation) continue;
+      if (invitation !== undefined) return undefined;
+      invitation = turn;
+    }
+    return invitation;
   }
 
   reactionToolFor: NonNullable<LoopDeps['reactionToolFor']> = (turn) => {
@@ -2861,7 +2937,7 @@ export class TelegramConnector {
           continue;
         }
         if (this.answerQuestion(stored, incoming, update)) continue;
-        await this.resolve(stored, incoming);
+        await this.resolve(stored, incoming, update.message?.reply_to_message);
         await this.publishQuestions();
       } catch (error) {
         // Stays pending: it may well work after a restart, and dropping it is
@@ -3018,10 +3094,10 @@ export class TelegramConnector {
    * it would have hidden this slice from the eight scenes that prove
    * exactly-once survives a crash at each of them.
    */
-  private async resolve(stored: StoredUpdate, incoming: Incoming): Promise<void> {
+  private async resolve(stored: StoredUpdate, incoming: Incoming, quoted?: Message): Promise<void> {
     const log = this.deps.log ?? (() => {});
     const evento = this.eventoDi(stored, incoming);
-    const ganci = this.ganci(stored, incoming);
+    const ganci = this.ganci(stored, incoming, quoted);
     const riga: StoredIngressEvent = {
       eventId: String(stored.updateId),
       settledAt: stored.settledAt,
@@ -3143,9 +3219,40 @@ export class TelegramConnector {
    * under 4096 characters, which table `bind` writes to. Nothing here decides
    * *order* — that is `INGRESS_STAGES`.
    */
-  private ganci(stored: StoredUpdate, incoming: Incoming): IngressHooks & RecoverHooks {
+  private ganci(
+    stored: StoredUpdate,
+    incoming: Incoming,
+    quoted?: Message,
+  ): IngressHooks & RecoverHooks {
     const log = this.deps.log ?? (() => {});
     const spec = incoming.attachment;
+    const invitationFor = (ctx: Ingressing) => {
+      const identity = {
+        principal: ctx.identity.principal,
+        tenant: ctx.identity.tenant,
+        sessionId: ctx.identity.sessionKey,
+      };
+      const verify = () => this.invitedContinuation(incoming, quoted, identity);
+      const invitation = verify();
+      if (invitation === undefined) return undefined;
+      return {
+        workId: invitation.id,
+        resumeInvitation: {
+          leaseIndex: invitation.leaseIndex,
+          authorize: () => {
+            const bound = this.deps.inbox.get(stored.updateId);
+            if (
+              bound?.turnId !== invitation.id ||
+              bound.settledAt !== null ||
+              bound.payload !== stored.payload
+            )
+              return false;
+            const current = verify();
+            return current?.id === invitation.id && current.leaseIndex === invitation.leaseIndex;
+          },
+        },
+      };
+    };
     return {
       ownerId:
         this.deps.config.ownerUserId === undefined
@@ -3225,18 +3332,20 @@ export class TelegramConnector {
         // instead of minting a competing identity. The resolver is shared
         // (`agent/loop/continuation.ts`) — this only invokes it, and `runWork`
         // re-verifies before executing anything.
+        const selection = {
+          turns: this.deps.loop.turns,
+          principal: ctx.identity.principal,
+          tenant: ctx.identity.tenant,
+          sessionId: ctx.identity.sessionKey,
+          text: ctx.text ?? '',
+          hasAttachment: ctx.arrival !== null,
+        };
+        const invitation = ctx.projectSelection === undefined ? invitationFor(ctx) : undefined;
         const target =
-          ctx.projectSelection === undefined
-            ? routeContinuationTarget({
-                turns: this.deps.loop.turns,
-                principal: ctx.identity.principal,
-                tenant: ctx.identity.tenant,
-                sessionId: ctx.identity.sessionKey,
-                text: ctx.text ?? '',
-                hasAttachment: ctx.arrival !== null,
-                nowMs: Date.parse(this.now()),
-              })
-            : null;
+          invitation?.workId ??
+          (ctx.projectSelection === undefined
+            ? routeContinuationTarget({ ...selection, nowMs: Date.parse(this.now()) })
+            : null);
         const minted = target ?? randomBytes(16).toString('hex');
         const winner = this.deps.inbox.bind(stored.updateId, minted);
         // Fault point 2, made observable: a real crash here lands after `bind`
@@ -3245,8 +3354,18 @@ export class TelegramConnector {
         // same window (`MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS`, #76).
         await testStall('MUFFIN_TELEGRAM_INBOUND_STALL_AFTER_BIND_MS');
         return winner === minted
-          ? { kind: 'mine', workId: minted }
+          ? {
+              kind: 'mine',
+              workId: minted,
+              ...(invitation === undefined
+                ? {}
+                : { resumeInvitation: invitation.resumeInvitation }),
+            }
           : { kind: 'taken', workId: winner };
+      },
+      resumeBoundInvitation: (ctx, workId) => {
+        const invitation = invitationFor(ctx);
+        return invitation?.workId === workId ? invitation.resumeInvitation : undefined;
       },
       work: { loop: this.deps.loop, sessions: this.deps.sessions, lane: this.deps.lane },
       // La stessa spinta del pulsante «consenti», per la stessa ragione: una

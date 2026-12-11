@@ -372,6 +372,8 @@ export async function startFakeTelegram(options?: {
         }
         const start = Date.now();
         const drain = (): void => {
+          // A poll from a killed gateway must leave the next update for its successor.
+          if (res.destroyed) return;
           if (queue.length > 0) {
             const batch = queue
               .splice(0, queue.length)

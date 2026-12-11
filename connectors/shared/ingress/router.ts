@@ -11,7 +11,7 @@ import { composeTurnText } from './compose.js';
 import type { Arrival } from './ingest.js';
 import type { LaneState, QueueNotices } from './lane.js';
 import { contentTierOf, type InboundEvent, type IngressPart, type IngressPort } from './types.js';
-import { runWork, type WorkDeps } from './work.js';
+import { runWork, type WorkDeps, type WorkRequest } from './work.js';
 
 /**
  * Slice 14 of the ingress decomposition
@@ -114,7 +114,11 @@ export type IngressOutcome =
 export type DeferralReason = 'bind-lost' | 'still-running' | 'delivery-deferred';
 
 /** What the port hands back from a claim: the durable work identity, and whether this call is the one that owns it. */
-export type Claim = { readonly kind: 'mine' | 'taken'; readonly workId: string };
+export type Claim = {
+  readonly kind: 'mine' | 'taken';
+  readonly workId: string;
+  readonly resumeInvitation?: WorkRequest['resumeInvitation'];
+};
 
 /**
  * The port's live sinks for one turn — presence, a streaming transcript, the
@@ -516,6 +520,9 @@ async function runStage(
       try {
         const result = await runWork(hooks.work, ctx.port, ctx.event, {
           workId: claim.workId,
+          ...(claim.resumeInvitation === undefined
+            ? {}
+            : { resumeInvitation: claim.resumeInvitation }),
           identity: ctx.identity,
           text: ctx.text,
           ...(ctx.projectSelection === undefined ? {} : { projectSelection: ctx.projectSelection }),
@@ -648,6 +655,11 @@ export type StoredIngressEvent = {
 export type RecoverHooks = {
   /** The turn row, read straight from `loop.turns` — never re-derived. */
   readonly turn: (workId: string) => TurnRecord | null;
+  /** Reattest an unsettled reply to the bound Work's current pause invitation. */
+  readonly resumeBoundInvitation?: (
+    ctx: Ingressing,
+    workId: string,
+  ) => WorkRequest['resumeInvitation'];
   /** The answer this turn already produced, recovered from its session rather than recomputed. */
   readonly recoveredText: (record: TurnRecord) => string;
   /** `true` when the port's write-ahead plan holds a part it could not confirm. */
@@ -670,9 +682,8 @@ export type RecoverHooks = {
  * This event is already bound to `workId` — from a previous pass of this same
  * drain, a crashed one before it, or a race with itself resolved a moment ago.
  *
- * **Never calls the model.** It only recovers or defers, and that is the whole
- * contract: the five branches below are the difference between an agent that
- * answers once and one that answers twice after every crash.
+ * Re-enters execution only when the bound event has not started its Work or
+ * its expressly requested continuation lease. Completed computation is never replayed.
  */
 export async function recover(
   port: IngressPort,
@@ -724,6 +735,17 @@ export async function recover(
     }
   }
   if (existing.status === 'continuable') {
+    const resumeInvitation =
+      stored.settledAt === null ? hooks.resumeBoundInvitation?.(ctx, workId) : undefined;
+    if (resumeInvitation !== undefined && resumeInvitation.leaseIndex === existing.leaseIndex) {
+      // The receipt covers the earlier lease's invitation. The unsettled
+      // native event is the reply, still waiting to acquire its next lease.
+      return walk(
+        ctx,
+        { ...hooks, claim: async () => ({ kind: 'mine', workId, resumeInvitation }) },
+        'compose',
+      );
+    }
     // A yielded lease is not "still running": the diagnostic it produced was
     // its own run's message, and the work being continued later is a new
     // lease with its own delivery. Waiting for `done` here deferred the
