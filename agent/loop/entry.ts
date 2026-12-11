@@ -797,6 +797,8 @@ export async function continueTurn(
     viewer?: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'replyTo'>;
     /** Runtime-owned renewal within the existing grant, never owner words. */
     automatic?: boolean;
+    /** Admission for a surface reply to the diagnostic from a particular lease. */
+    resumeInvitation?: { leaseIndex: number; authorize: () => boolean };
   },
 ): Promise<TurnResult | ContinuationRefusal> {
   deps.prepareTurn?.();
@@ -843,6 +845,10 @@ export async function continueTurn(
       why: 'not_continuable',
       detail: `il turno ${turnId} non è continuabile (stato ${existing.status})`,
     };
+  }
+  const invitation = opts.resumeInvitation;
+  if (invitation !== undefined && invitation.leaseIndex !== existing.leaseIndex) {
+    return { turnId, why: 'claimed', detail: '' };
   }
   if (existing.providerLease.model !== deps.model) {
     return {
@@ -937,7 +943,12 @@ export async function continueTurn(
         providerLease: { ...existing.providerLease, checkpoint: patch.messages },
         counters: patch.counters,
       }
-    : deps.turns.grantContinuation(turnId, patch);
+    : deps.turns.grantContinuation(turnId, {
+        ...patch,
+        ...(invitation === undefined
+          ? {}
+          : { dispatchAdmission: { expected: existing, authorize: invitation.authorize } }),
+      });
   if (granted === null) {
     return {
       turnId,

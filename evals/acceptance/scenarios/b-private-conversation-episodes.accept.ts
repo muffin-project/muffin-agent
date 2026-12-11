@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
 import { install, until } from '../harness.js';
 import { privateMessage, startFakeTelegram } from '../telegram.js';
@@ -124,3 +125,288 @@ it('keeps private conversation replies in the conversation and resumes the same 
     await telegram.close();
   }
 }, 150_000);
+
+it.each(['reply to A', 'generic within window', 'generic after window'] as const)(
+  'characterizes Telegram continuation with two paused Work rows: %s',
+  async (variant) => {
+    const owner = { id: 4242 };
+    const taskA = 'Prepare fixture index A';
+    const taskB = 'Prepare fixture index B';
+    const phrase = 'Riprendi da dove eravamo rimasti';
+    const reply = 'Risposta sintetica ricevuta.';
+    let answer = false;
+    const telegram = await startFakeTelegram();
+    const inst = await install({
+      compiled: true,
+      main: () => (answer ? { text: reply } : {}),
+      env: { MUFFIN_GATEWAY_TICK_MS: '200' },
+    });
+    let gateway: Awaited<ReturnType<typeof inst.gateway>> | undefined;
+    try {
+      const token = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fixture-only');
+      expect(token.code, token.err).toBe(0);
+      const pair = async (id: number) => {
+        const result = await inst.muffin([
+          'surface',
+          'enable',
+          'telegram',
+          '--api-base',
+          telegram.url,
+          '--owner',
+          String(id),
+        ]);
+        expect(result.code, result.err).toBe(0);
+      };
+      await pair(owner.id);
+      const start = async () => {
+        const ready = await inst.gateway();
+        await ready.waitFor(/telegram: connesso/, 20_000);
+        return ready;
+      };
+      const rows = () =>
+        inst.db(
+          (db) =>
+            db
+              .prepare(
+                'SELECT id, input_text, status, lease_index, delivery, updated_at, continuation_candidates FROM turns ORDER BY rowid',
+              )
+              .all() as {
+              id: string;
+              input_text: string;
+              status: string;
+              lease_index: number;
+              delivery: string;
+              updated_at: string;
+              continuation_candidates: string | null;
+            }[],
+        );
+      const toolCalls = () =>
+        inst.db(
+          (db) =>
+            (db.prepare('SELECT COUNT(*) AS count FROM turn_tool_calls').get() as { count: number })
+              .count,
+        );
+      const request = (text: string) => telegram.deliver(privateMessage(owner, text));
+      const prepare = async (task: string) => {
+        request(task);
+        await until(
+          () =>
+            rows().some(
+              (r) => r.input_text === task && r.status === 'continuable' && r.delivery === 'sent',
+            ),
+          30_000,
+        );
+        const row = rows().find((r) => r.input_text === task);
+        if (!row) throw new Error('Missing paused fixture Work');
+        return row;
+      };
+
+      gateway = await start();
+      const a = await prepare(taskA);
+      const invitation = telegram
+        .sent()
+        .find(
+          (call) =>
+            call.method === 'sendMessage' &&
+            Number(call.payload.chat_id) === owner.id &&
+            String(call.payload.text).includes(a.id.slice(0, 12)) &&
+            String(call.payload.text).includes('scrivi "riprendi"'),
+        );
+      if (invitation?.messageId === undefined) throw new Error('Missing A invitation in the DM');
+      const invitationId = invitation.messageId;
+      const invitationText = String(invitation.payload.text);
+      let replyMessageId = 200_000;
+      const replyToInvitation = (
+        senderId: number,
+        chat = { id: senderId, type: 'private' },
+        quotedId = invitationId,
+      ) => {
+        const date = Math.floor(Date.now() / 1000);
+        telegram.deliver({
+          message: {
+            message_id: replyMessageId++,
+            date,
+            chat,
+            from: { id: senderId, is_bot: false, first_name: 'Synthetic owner' },
+            text: phrase,
+            reply_to_message: {
+              message_id: quotedId,
+              date,
+              chat,
+              from: { id: 42, is_bot: true, first_name: 'Muffin' },
+              text: invitationText,
+            },
+          },
+        });
+      };
+      const b = await prepare(taskB);
+      expect(Date.parse(b.updated_at)).toBeGreaterThan(Date.parse(a.updated_at));
+
+      await gateway?.stop();
+      gateway = undefined;
+      if (variant === 'generic after window') {
+        // Only age these two synthetic rows. Both stay within the 24-hour eligibility window.
+        const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+        try {
+          const age = db.prepare('UPDATE turns SET updated_at = ? WHERE id = ?');
+          age.run(new Date(Date.now() - 4 * 3600_000).toISOString(), a.id);
+          age.run(new Date(Date.now() - 3 * 3600_000).toISOString(), b.id);
+        } finally {
+          db.close();
+        }
+      }
+      gateway = await start();
+      answer = true;
+      if (variant === 'reply to A') {
+        const expectPaused = () => {
+          expect(rows().find((row) => row.id === a.id)).toMatchObject({
+            status: 'continuable',
+            lease_index: a.lease_index,
+          });
+          expect(rows().find((row) => row.id === b.id)).toMatchObject({
+            status: 'continuable',
+            lease_index: b.lease_index,
+          });
+          expect(toolCalls()).toBe(0);
+        };
+        const processed = () =>
+          inst.db(
+            (db) =>
+              (
+                db
+                  .prepare(
+                    'SELECT COUNT(*) AS count FROM telegram_updates WHERE processed_at IS NOT NULL',
+                  )
+                  .get() as { count: number }
+              ).count,
+          );
+        const ignored = async (sender: number) => {
+          const beforeProcessed = processed();
+          const beforeRequests = inst.provider.main().length;
+          const beforeRows = rows();
+          const beforeReplies = telegram.messages().length;
+          replyToInvitation(sender);
+          await until(() => processed() > beforeProcessed, 30_000);
+          expect(inst.provider.main()).toHaveLength(beforeRequests);
+          expect(telegram.messages()).toHaveLength(beforeReplies);
+          expect(rows()).toEqual(beforeRows);
+          expectPaused();
+        };
+        const ordinary = async (
+          sender: number,
+          chat: { id: number; type: string },
+          quotedId = invitationId,
+        ) => {
+          const beforeReplies = telegram.messages().length;
+          const beforeRows = rows().length;
+          replyToInvitation(sender, chat, quotedId);
+          await until(
+            () =>
+              telegram
+                .messages()
+                .slice(beforeReplies)
+                .some((message) => message.text.includes(reply)),
+            30_000,
+          );
+          expect(rows()).toHaveLength(beforeRows + 1);
+          expectPaused();
+        };
+
+        await ignored(owner.id + 2);
+        await ordinary(owner.id, { id: -100_501, type: 'supergroup' });
+        expect(inst.provider.main().at(-1)?.transcript).not.toContain(taskA);
+        expect(inst.provider.main().at(-1)?.transcript).not.toContain(taskB);
+        await ordinary(owner.id, { id: owner.id, type: 'private' }, invitationId + 200_000);
+
+        await gateway?.stop();
+        gateway = undefined;
+        const nextOwner = owner.id + 1;
+        await pair(nextOwner);
+        gateway = await start();
+        await ignored(owner.id);
+        await ordinary(nextOwner, { id: nextOwner, type: 'private' });
+        expect(inst.provider.main().at(-1)?.transcript).not.toContain(taskA);
+        expect(inst.provider.main().at(-1)?.transcript).not.toContain(taskB);
+
+        await gateway?.stop();
+        gateway = undefined;
+        await pair(owner.id);
+        gateway = await start();
+      }
+      const before = rows();
+      const beforeTools = toolCalls();
+      const beforeModel = inst.provider.main().length;
+      const beforeMessages = telegram.messages().length;
+      const beforeCalls = telegram.sent().length;
+      const afterMessages = () =>
+        telegram
+          .messages()
+          .slice(beforeMessages)
+          .map((m) => m.text);
+      if (variant === 'reply to A') replyToInvitation(owner.id);
+      else request(phrase);
+
+      const clarification = /Ho trovato 2 lavori/;
+      await until(
+        () => afterMessages().some((text) => text.includes(reply) || clarification.test(text)),
+        30_000,
+      );
+      const after = rows();
+      const toolDelta = toolCalls() - beforeTools;
+      const clarified = afterMessages().some((text) => clarification.test(text));
+      const aAfter = after.find((r) => r.id === a.id);
+      const bAfter = after.find((r) => r.id === b.id);
+      const newRows = after.filter((r) => !before.some((previous) => previous.id === r.id));
+      console.info(
+        JSON.stringify({
+          variant,
+          a: [a.id, a.status, aAfter?.status, a.lease_index, aAfter?.lease_index],
+          b: [b.id, b.status, bAfter?.status, b.lease_index, bAfter?.lease_index],
+          clarified,
+          tools: [beforeTools, beforeTools + toolDelta],
+          modelCalls: inst.provider.main().length - beforeModel,
+          newRows: newRows.map(({ id, status }) => ({ id, status })),
+        }),
+      );
+      expect(beforeTools).toBe(0);
+      expect(toolDelta).toBe(0);
+      if (variant === 'reply to A') {
+        expect(aAfter).toMatchObject({ status: 'done', lease_index: a.lease_index + 1 });
+        expect(bAfter).toMatchObject({ status: 'continuable', lease_index: b.lease_index });
+        expect(newRows).toHaveLength(0);
+        expect(clarified).toBe(false);
+        expect(inst.provider.main()).toHaveLength(beforeModel + 1);
+        const grant = JSON.stringify(inst.provider.main().at(-1)?.messages.at(-1)?.content);
+        expect(grant).toContain(phrase);
+        expect(grant).not.toContain('Mi sono fermato qui');
+        return;
+      }
+      expect(aAfter).toMatchObject({ status: 'continuable', lease_index: a.lease_index });
+      if (variant === 'generic within window') {
+        expect(bAfter).toMatchObject({ status: 'done', lease_index: b.lease_index + 1 });
+        expect(newRows).toHaveLength(0);
+        expect(clarified).toBe(false);
+      } else {
+        expect(bAfter).toMatchObject({ status: 'continuable', lease_index: b.lease_index });
+        expect(newRows).toHaveLength(1);
+        expect(clarified).toBe(true);
+        expect(inst.provider.main()).toHaveLength(beforeModel);
+        expect(newRows[0]?.continuation_candidates).toBe(JSON.stringify({ ids: [b.id, a.id] }));
+        // The mock's plain-text projection omits the ordered rich list.
+        const wire = JSON.stringify(
+          telegram
+            .sent()
+            .slice(beforeCalls)
+            .filter((call) => call.method === 'sendMessage'),
+        );
+        expect(wire).toContain(a.id.slice(0, 12));
+        expect(wire).toContain(b.id.slice(0, 12));
+      }
+    } finally {
+      await gateway?.stop();
+      await inst.cleanup();
+      await telegram.close();
+    }
+  },
+  150_000,
+);

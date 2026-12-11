@@ -11,7 +11,7 @@ import { composeTurnText } from './compose.js';
 import type { Arrival } from './ingest.js';
 import type { LaneState, QueueNotices } from './lane.js';
 import { contentTierOf, type InboundEvent, type IngressPart, type IngressPort } from './types.js';
-import { runWork, type WorkDeps } from './work.js';
+import { runWork, type WorkDeps, type WorkRequest } from './work.js';
 
 /**
  * Slice 14 of the ingress decomposition
@@ -114,7 +114,11 @@ export type IngressOutcome =
 export type DeferralReason = 'bind-lost' | 'still-running' | 'delivery-deferred';
 
 /** What the port hands back from a claim: the durable work identity, and whether this call is the one that owns it. */
-export type Claim = { readonly kind: 'mine' | 'taken'; readonly workId: string };
+export type Claim = {
+  readonly kind: 'mine' | 'taken';
+  readonly workId: string;
+  readonly resumeInvitation?: WorkRequest['resumeInvitation'];
+};
 
 /**
  * The port's live sinks for one turn — presence, a streaming transcript, the
@@ -516,6 +520,9 @@ async function runStage(
       try {
         const result = await runWork(hooks.work, ctx.port, ctx.event, {
           workId: claim.workId,
+          ...(claim.resumeInvitation === undefined
+            ? {}
+            : { resumeInvitation: claim.resumeInvitation }),
           identity: ctx.identity,
           text: ctx.text,
           ...(ctx.projectSelection === undefined ? {} : { projectSelection: ctx.projectSelection }),
