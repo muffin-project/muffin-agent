@@ -25,6 +25,9 @@ type Readback = {
   fields?: Record<string, string | undefined>;
   duplicate?: boolean;
   linkAfterReload?: boolean;
+  linkB?: boolean;
+  wrongDigestB?: boolean;
+  unitBRemoved?: boolean;
 };
 
 function fixture(
@@ -46,9 +49,11 @@ function fixture(
   for (const dir of [a, b, bin, wants]) mkdirSync(dir, { recursive: true });
   for (const path of [unitA, unitB, launcher]) writeFileSync(path, path);
   if (readback?.absent) rmSync(unitA);
+  if (readback?.unitBRemoved) rmSync(unitB);
   const inode = existsSync(unitA) ? lstatSync(unitA).ino : undefined;
   const hasLink = !readback?.absent && (mode === 'ok' || mode === 'link-remains');
   if (hasLink) symlinkSync(unitA, linkA);
+  if (readback?.linkB) symlinkSync(unitB, join(wants, nameB));
   writeFileSync(
     join(b, 'gateway-service.json'),
     JSON.stringify({
@@ -57,22 +62,27 @@ function fixture(
       home: b,
       phase: 'committed',
       unitPath: unitB,
-      digest: createHash('sha256').update(unitB).digest('hex'),
+      digest: createHash('sha256')
+        .update(readback?.wrongDigestB ? 'unrelated bytes' : unitB)
+        .digest('hex'),
     }),
     { mode: 0o600 },
   );
 
   let active = !readback?.inactive && !readback?.absent;
   let loaded = !readback?.absent;
+  let loadedB = true;
   let reloaded = false;
   const control = vi.fn((...args: string[]) => {
     if (args[0] === 'show') {
       const name = args[4];
       const isA = name === stock;
+      expect(name).toBe(isA ? stock : nameB);
+      const fragment = isA ? (loaded ? unitA : '') : loadedB ? unitB : '';
       const props: Record<string, string | undefined> = {
         Id: name,
-        LoadState: isA && loaded ? 'loaded' : 'not-found',
-        FragmentPath: isA && loaded ? unitA : '',
+        LoadState: fragment ? 'loaded' : 'not-found',
+        FragmentPath: fragment,
         ActiveState: isA && active ? 'active' : 'inactive',
         SubState: isA && active ? 'running' : 'dead',
         MainPID: isA && active ? '42' : '0',
@@ -97,12 +107,14 @@ function fixture(
       return lines.join('\n');
     }
     if (args[0] === 'daemon-reload') {
-      loaded = false;
+      loaded = existsSync(unitA);
+      loadedB = existsSync(unitB);
       reloaded = true;
       if (readback?.linkAfterReload) symlinkSync(unitA, linkA);
       return '';
     }
     if (mode === 'stop-failed') throw new Error('stop failed');
+    expect(args.at(-1)).toBe(stock);
     if (mode !== 'link-remains' && hasLink) rmSync(linkA);
     if (mode !== 'still-active') active = false;
     return '';
@@ -135,7 +147,7 @@ function fixture(
   return { a, b, bin, launcher, units, unitA, unitB, linkA, mutations, cleanup, close, finish };
 }
 
-it('removes the fixture only after its runtime unit, link and processes are gone', async () => {
+it('cleans up owned, loaded but inactive B without starting or stopping B', async () => {
   const root = mkdtempSync(join(tmpdir(), 'muffin-teardown-'));
   try {
     const f = fixture(root, 'ok');
@@ -180,6 +192,11 @@ const readbacks: Array<[string, Readback, boolean]> = [
   ['absent, inactive, no process or job', { absent: true }, true],
   ['loaded but inactive, then conclusively absent', { inactive: true }, true],
   [
+    'owned B file with an explicitly absent manager definition',
+    { unitB: true, fields: { LoadState: 'not-found', FragmentPath: '' } },
+    true,
+  ],
+  [
     'absent definition, but active and running',
     {
       absent: true,
@@ -211,7 +228,35 @@ const readbacks: Array<[string, Readback, boolean]> = [
   ['absent definition but readback failed', { absent: true, fail: true }, false],
   [
     'absent B definition with active control PID',
-    { unitB: true, fields: { ControlPID: '12' } },
+    { unitB: true, fields: { LoadState: 'not-found', FragmentPath: '', ControlPID: '12' } },
+    false,
+  ],
+  [
+    'loaded inactive B points to an unrelated definition',
+    { unitB: true, fields: { FragmentPath: '/fixture-unrelated/muffin-gateway.service' } },
+    false,
+  ],
+  [
+    'loaded inactive B reports a missing fixture definition',
+    { unitB: true, unitBRemoved: true },
+    false,
+  ],
+  ['loaded inactive B has unverified file bytes', { wrongDigestB: true }, false],
+  ['loaded inactive B has an enablement link', { linkB: true }, false],
+  ['loaded inactive B has a queued job', { unitB: true, fields: { Job: '17' } }, false],
+  [
+    'loaded inactive B has a residual control group',
+    { unitB: true, fields: { ControlGroup: '/fixture/retained' } },
+    false,
+  ],
+  [
+    'loaded inactive B has a mismatched unit identity',
+    { unitB: true, fields: { Id: stock } },
+    false,
+  ],
+  [
+    'B definition still loaded after reload',
+    { unitB: true, afterReload: true, fields: { LoadState: 'loaded' } },
     false,
   ],
   [
@@ -249,7 +294,7 @@ it.each(readbacks)('finalization matrix: %s', async (_label, readback, finalized
       for (const path of [f.a, f.b, f.launcher]) expect(existsSync(path)).toBe(true);
       if (!readback.afterReload) {
         expect(f.mutations()).toEqual([]);
-        expect(existsSync(f.unitB)).toBe(true);
+        expect(existsSync(f.unitB)).toBe(!readback.unitBRemoved);
         expect(existsSync(f.unitA)).toBe(!readback.absent);
       }
       if (readback.linkAfterReload) expect(lstatSync(f.linkA).isSymbolicLink()).toBe(true);

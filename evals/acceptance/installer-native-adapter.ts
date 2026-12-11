@@ -318,27 +318,42 @@ export function cleanupInstaller(
   const removable = stockFile ? [unitA] : [];
   const verifyB: Array<() => void> = [];
   const identity = resolveSystemdIdentity(b, { kind: 'verified', home: a });
-  const assertAbsent = (name: string) => {
-    assert.ok(!teardownState(control, name).loaded, `fixture unit ${name} remains loaded`);
+  const assertNoLink = (name: string) => {
     assert.ok(!file(join(wants, name)), `fixture enablement link for ${name} remains`);
   };
+  const assertAbsent = (name: string) => {
+    assert.ok(!teardownState(control, name).loaded, `fixture unit ${name} remains loaded`);
+    assertNoLink(name);
+  };
   if (identity.kind === 'pending' || identity.kind === 'registered') {
+    const { serviceName } = identity;
     const record = JSON.parse(readFileSync(join(b, 'gateway-service.json'), 'utf8'));
-    const unit = join(units, identity.serviceName);
+    const unit = join(units, serviceName);
     assert.equal(record.unitPath, unit);
-    assertAbsent(identity.serviceName);
+    const inodes = new Map<string, number>();
     for (const path of [unit, `${unit}.pending`]) {
       if (!file(path)) continue;
-      const inodeB = owned(path)?.ino;
-      const check = () => {
+      const stat = owned(path);
+      assert.ok(stat, `unverified fixture path ${path}`);
+      inodes.set(path, stat.ino);
+    }
+    const check = () => {
+      for (const [path, inodeB] of inodes) {
         assert.equal(owned(path)?.ino, inodeB);
         assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), record.digest);
-        assertAbsent(identity.serviceName);
-      };
-      check();
-      verifyB.push(check);
-      removable.push(path);
-    }
+      }
+      const state = teardownState(control, serviceName);
+      assert.ok(state.inactive && !state.group, `fixture unit ${serviceName} is not quiescent`);
+      if (state.loaded)
+        assert.ok(
+          inodes.has(unit) && state.fragment === unit,
+          `unverified fragment for ${serviceName}`,
+        );
+      assertNoLink(serviceName);
+    };
+    check();
+    verifyB.push(check);
+    removable.push(...inodes.keys());
   }
   assert.deepEqual(scoped().sort(), removable.map((path) => basename(path)).sort());
 
