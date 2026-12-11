@@ -475,6 +475,7 @@ const NATIVE_COMMANDS = COMANDI.filter((entry) => entry.soloTerminale !== true).
   command: entry.nome,
   description: entry.aiuto,
 }));
+const CONNECTION_MENU_ENTRY = { command: CONNECTIONS_COMMAND, description: 'Connettori' };
 
 /**
  * PRE-21 PILOT — PASSIVE GROUP OBSERVATION IS OFF (owner decision, 2026-09-18).
@@ -1292,6 +1293,16 @@ export class TelegramConnector {
     this.sleep = deps.sleep ?? sleep;
   }
 
+  private isConnectionOwnerDm(incoming: Incoming): boolean {
+    return (
+      incoming.isPrivate &&
+      incoming.fromId === incoming.chatId &&
+      incoming.threadId === undefined &&
+      incoming.forwarded === undefined &&
+      this.currentOwnerChat() === incoming.chatId
+    );
+  }
+
   private currentOwnerChat(): number | null {
     let binding: ReturnType<NonNullable<LoopDeps['workMessageOwner']>> | undefined;
     try {
@@ -1940,10 +1951,7 @@ export class TelegramConnector {
     const chatId = this.currentOwnerChat();
     if (chatId === null || this.deps.connectionStatus === undefined) return;
     try {
-      await this.deps.api.setMyCommands(
-        [{ command: CONNECTIONS_COMMAND, description: 'Connettori' }, ...NATIVE_COMMANDS],
-        chatId,
-      );
+      await this.deps.api.setMyCommands([CONNECTION_MENU_ENTRY, ...NATIVE_COMMANDS], chatId);
     } catch (error) {
       log(`telegram: menu Connettori non aggiornato — ${String(error)}`);
     }
@@ -3776,13 +3784,7 @@ export class TelegramConnector {
     const command = comandoPerNoi(incoming.text, this.meUsername);
     if (command === CONNECTIONS_COMMAND && this.deps.connectionStatus !== undefined) {
       if (!incoming.isPrivate) return false;
-      if (
-        incoming.fromId === incoming.chatId &&
-        incoming.threadId === undefined &&
-        incoming.forwarded === undefined &&
-        this.currentOwnerChat() === incoming.chatId
-      )
-        await this.showConnectionView(incoming.chatId);
+      if (this.isConnectionOwnerDm(incoming)) await this.showConnectionView(incoming.chatId);
       return true;
     }
     if (!this.deps.comandi || command === '') return false;
@@ -3828,6 +3830,19 @@ export class TelegramConnector {
       rispondi: async (testo) => {
         const { chatId, fromId, threadId, messageId: replyTo } = incoming;
         const target = { chatId, replyTo, ...(threadId === undefined ? {} : { threadId }) };
+        if (
+          command === 'help' &&
+          this.deps.connectionStatus !== undefined &&
+          this.isConnectionOwnerDm(incoming)
+        ) {
+          const { command: name, description } = CONNECTION_MENU_ENTRY;
+          await present(
+            this.deps.api,
+            { ...target, canAttempt: () => this.isConnectionOwnerDm(incoming) },
+            presentationOf(`/${name} ${description}\n${testo}`),
+          );
+          return;
+        }
         if (command !== 'stato') {
           await present(this.deps.api, target, presentationOf(testo));
           return;
