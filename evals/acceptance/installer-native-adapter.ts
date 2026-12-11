@@ -13,7 +13,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { readGatewayBoot } from '../../core/gateway/control-socket.js';
@@ -233,42 +233,134 @@ export async function checkNativeReady(manager: InstallerManager, home: string) 
 }
 
 export function cleanupInstaller(
-  manager: InstallerManager,
+  manager: Pick<
+    InstallerManager,
+    | 'units'
+    | 'unitA'
+    | 'linkA'
+    | 'wants'
+    | 'hadUnits'
+    | 'hadWants'
+    | 'owned'
+    | 'show'
+    | 'control'
+    | 'scoped'
+  >,
   a: string,
   b: string,
   expectedA: string,
   inode?: number,
 ) {
   const { units, unitA, linkA, wants, hadUnits, hadWants, owned, show, control, scoped } = manager;
-  if (file(unitA)) {
-    const stat = owned(unitA);
-    if (inode !== undefined) assert.equal(stat?.ino, inode);
+  owned(units, true);
+  if (file(wants)) owned(wants, true);
+  const stockFile = file(unitA);
+  const link = file(linkA);
+  const loaded = show(stock, 'LoadState') !== 'not-found';
+  assert.ok(!loaded || stockFile, 'loaded legacy unit has no verified fixture file');
+  const checkStock = () => {
+    assert.equal(owned(unitA)?.ino, inode ?? stockFile?.ino);
     assert.equal(readFileSync(unitA, 'utf8'), expectedA);
-    const loaded = show(stock, 'LoadState') !== 'not-found';
-    if (loaded) assert.equal(show(stock, 'FragmentPath'), unitA);
-    if (file(linkA)) {
-      assert.ok(loaded);
-      assert.ok(lstatSync(linkA).isSymbolicLink() && realpathSync(linkA) === unitA);
-      control('--runtime', 'disable', '--now', '--', stock);
-    } else if (loaded && show(stock, 'MainPID') !== '0') control('stop', '--', stock);
-    rmSync(unitA);
+  };
+  if (stockFile) checkStock();
+  if (loaded) assert.equal(show(stock, 'FragmentPath'), unitA);
+  if (link) {
+    assert.ok(loaded && link.isSymbolicLink() && realpathSync(linkA) === unitA);
   }
+
+  const removable = stockFile ? [unitA] : [];
+  const verifyB: Array<() => void> = [];
   const identity = resolveSystemdIdentity(b, { kind: 'verified', home: a });
   if (identity.kind === 'pending' || identity.kind === 'registered') {
     const record = JSON.parse(readFileSync(join(b, 'gateway-service.json'), 'utf8'));
     const unit = join(units, identity.serviceName);
     assert.equal(record.unitPath, unit);
+    assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
     for (const path of [unit, `${unit}.pending`]) {
       if (!file(path)) continue;
-      owned(path);
-      assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), record.digest);
-      assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
-      rmSync(path);
+      const inodeB = owned(path)?.ino;
+      const check = () => {
+        assert.equal(owned(path)?.ino, inodeB);
+        assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), record.digest);
+        assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
+      };
+      check();
+      verifyB.push(check);
+      removable.push(path);
     }
   }
+  assert.deepEqual(scoped().sort(), removable.map((path) => basename(path)).sort());
+
+  if (loaded) {
+    const group = show(stock, 'ControlGroup');
+    const groupPath = group ? controlGroupPath(group) : undefined;
+    const stopped = () =>
+      show(stock, 'ActiveState') === 'inactive' &&
+      show(stock, 'MainPID') === '0' &&
+      show(stock, 'ControlPID') === '0';
+    assert.ok(group || stopped(), 'fixture process group could not be identified');
+    if (link) control('--runtime', 'disable', '--now', '--', stock);
+    else if (!stopped()) control('stop', '--', stock);
+    assert.ok(stopped(), 'fixture has not stopped');
+    const remaining = show(stock, 'ControlGroup');
+    assert.ok(!remaining || remaining === group, 'fixture process group changed');
+    if (groupPath && file(groupPath)) {
+      assert.equal(realpathSync(groupPath), groupPath);
+      assert.match(readFileSync(join(groupPath, 'cgroup.events'), 'utf8'), /^populated 0$/m);
+    }
+  }
+  assert.ok(!file(linkA), 'fixture enablement link remains');
+  if (stockFile) checkStock();
+  for (const verify of verifyB) verify();
+  for (const path of removable) rmSync(path);
   assert.deepEqual(scoped(), []);
   control('daemon-reload');
   assert.equal(show(stock, 'LoadState'), 'not-found');
+  if (identity.kind === 'pending' || identity.kind === 'registered')
+    assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
+  assert.ok(!file(linkA), 'fixture enablement link remains after reload');
   if (!hadWants && file(wants)) rmdirSync(wants);
   if (!hadUnits) rmdirSync(units);
+}
+
+function controlGroupPath(group: string) {
+  const parts = group.split('/');
+  assert.ok(parts.shift() === '' && parts.at(-1) === stock);
+  assert.ok(
+    parts.every((part) => /^[A-Za-z0-9_@.-]+$/.test(part) && part !== '.' && part !== '..'),
+  );
+  return join('/sys/fs/cgroup', ...parts);
+}
+
+export async function finishInstallerFixture(
+  verifyNative: (() => void) | undefined,
+  fixture:
+    | {
+        home: string;
+        workspace: string;
+        cleanup(): Promise<void>;
+        provider: { close(): Promise<void> };
+      }
+    | undefined,
+  bin: string,
+) {
+  try {
+    verifyNative?.();
+  } catch (error) {
+    const retained = new Error(
+      `Native teardown unverified; preserved fixture Home ${fixture?.home}, workspace ${fixture?.workspace} and launcher ${bin}`,
+      { cause: error },
+    );
+    try {
+      await fixture?.provider.close();
+    } catch (closeError) {
+      throw new AggregateError([retained, closeError], retained.message);
+    }
+    throw retained;
+  }
+  try {
+    await fixture?.cleanup();
+  } finally {
+    rmSync(bin, { recursive: true, force: true });
+  }
 }

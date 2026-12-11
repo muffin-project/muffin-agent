@@ -19,6 +19,7 @@ import {
   attestInstallerRunner,
   checkNativeReady,
   cleanupInstaller,
+  finishInstallerFixture,
   type InstallerManager,
   nativeCli,
   nativeTransport,
@@ -289,15 +290,7 @@ fi
       bin,
     });
   } finally {
-    try {
-      try {
-        cleanupNative?.();
-      } finally {
-        await inst?.cleanup();
-      }
-    } finally {
-      rmSync(bin, { recursive: true, force: true });
-    }
+    await finishInstallerFixture(cleanupNative, inst, bin);
   }
 }
 
@@ -313,6 +306,7 @@ it.runIf(process.env.MUFFIN_1259_TREE !== undefined)(
         const markerB = join(homeB, 'gateway.stopped');
         writeFileSync(markerB, 'fixture B stopped\n', { mode: 0o600 });
         writeFileSync(legacy, `${original}# staged fixture edit\n`);
+        const staged = snapshot(legacy);
         try {
           expect(manager.show(legacyName, 'NeedDaemonReload')).toBe('yes');
           const prior = [legacy, marker, markerB].map(snapshot);
@@ -329,6 +323,7 @@ it.runIf(process.env.MUFFIN_1259_TREE !== undefined)(
           expect(homeEntries(homeB)).toEqual(entriesB);
           expect(manager.scoped()).toEqual([legacyName]);
         } finally {
+          expect(snapshot(legacy)).toEqual(staged);
           writeFileSync(legacy, original);
           manager.control('daemon-reload');
         }
