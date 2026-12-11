@@ -90,6 +90,8 @@ export type WorkRequest = {
    * (`slice/inbound-unit`, ADR-0035 emendamento №6).
    */
   readonly workId: string;
+  /** A verified direct reply to a delivered invitation for this Work. */
+  readonly resumeInvitation?: { readonly leaseIndex: number; readonly authorize: () => boolean };
   /** `identify()`'s own answer, resolved once by the router. */
   readonly identity: SurfaceIdentity;
   readonly text: string;
@@ -189,7 +191,7 @@ async function runAgentWork(
    * sono le stesse che il ramo sincrono rifà sotto la corsia: qui servono solo
    * a non accodare un messaggio che appartiene a un turno già aperto.
    */
-  if (req.enqueueNow === true) {
+  if (req.enqueueNow === true && req.resumeInvitation === undefined) {
     const selectionAt = { ...selection, nowMs: Date.now() };
     const match =
       req.projectSelection !== undefined
@@ -245,9 +247,11 @@ async function runAgentWork(
     const session = deps.sessions.open(req.identity.sessionKey);
     const selectionAt = { ...selection, nowMs: Date.now() };
     const match =
-      req.projectSelection !== undefined
-        ? { kind: 'none' as const }
-        : resolveContinuation(selectionAt);
+      req.resumeInvitation !== undefined
+        ? { kind: 'single' as const, turnId: req.workId }
+        : req.projectSelection !== undefined
+          ? { kind: 'none' as const }
+          : resolveContinuation(selectionAt);
     if (match.kind === 'ambiguous') {
       return askWhichContinuation(
         {
@@ -283,7 +287,13 @@ async function runAgentWork(
       // defer and let `recover` resolve against the durable row.
       if (row === null || row.status !== 'continuable') throw new ContinuationGone(req.workId);
       const continued = await continueTurn(deps.loop, target, {
-        message: { role: 'user', content: [{ type: 'text', text: req.text }] },
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: req.resumeInvitation === undefined ? req.text : authoredText },
+          ],
+        },
+        ...(req.resumeInvitation === undefined ? {} : { resumeInvitation: req.resumeInvitation }),
         session,
         viewer: {
           principal: req.identity.principal,
