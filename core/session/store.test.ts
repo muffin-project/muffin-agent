@@ -70,7 +70,9 @@ describe('session transcript', () => {
       tier: 0,
     };
     expect(store.appendTurnIngress(ref, ingress)).toBe(true);
-    expect(store.appendTurnIngress(ref, { ...ingress, createdAt: '2026-08-05T00:00:00Z' })).toBe(false);
+    expect(store.appendTurnIngress(ref, { ...ingress, createdAt: '2026-08-05T00:00:00Z' })).toBe(
+      false,
+    );
     expect(store.read(ref)).toHaveLength(1);
     expect(() => store.appendTurnIngress(ref, { ...ingress, content: 'altro messaggio' })).toThrow(
       /conflicting ingress projection/,
