@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -10,10 +11,18 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { resolveSystemdIdentity } from '../../../core/gateway/systemd-identity.js';
 import { type Install, install } from '../harness.js';
+import {
+  attestInstallerRunner,
+  checkNativeReady,
+  cleanupInstaller,
+  type InstallerManager,
+  nativeCli,
+  nativeTransport,
+} from '../installer-native-adapter.js';
 
 function snapshot(path: string) {
   const { ino, mode, uid, mtimeMs } = statSync(path);
@@ -38,6 +47,53 @@ const write = ['gateway', 'install', '--write'];
 const plan = ['gateway', 'install'];
 const doctor = ['doctor', '--json'];
 
+async function interruptRegistration(
+  inst: Install,
+  home: string,
+  homeB: string,
+  units: string,
+  failure: string,
+) {
+  writeFileSync(failure, 'kill-once');
+  const killed = await inst.muffinAt(home, write);
+  expect(killed.code).toBe(-1);
+  expect(killed.err).toContain('[spawn] ucciso da SIGKILL');
+  const { id, home: recordedHome } = JSON.parse(readFileSync(`${failure}.killed`, 'utf8')) as {
+    id: string;
+    home: string;
+  };
+  expect(recordedHome).toBe(realpathSync(homeB));
+  expect(id).toMatch(/^[0-9a-f]{32}$/);
+  const binding = { kind: 'verified', home: inst.home } as const;
+  const pending = resolveSystemdIdentity(homeB, binding);
+  expect(pending).toEqual({
+    kind: 'pending',
+    home: recordedHome,
+    serviceName: `muffin-gateway-${id}.service`,
+  });
+  const path = join(units, `muffin-gateway-${id}.service`);
+  expect(readFileSync(path, 'utf8')).toContain(`WorkingDirectory=${recordedHome}\n`);
+  return { bindingBefore: pending, path, recordedHome };
+}
+
+async function retryRegistration(
+  inst: Install,
+  home: string,
+  homeB: string,
+  units: string,
+  path: string,
+) {
+  const published = snapshot(path);
+  const retry = await inst.muffinAt(home, write);
+  expect([0, 1], retry.err).toContain(retry.code);
+  const chosen = resolveSystemdIdentity(homeB, { kind: 'verified', home: inst.home });
+  if (chosen.kind !== 'registered') throw new Error('retry did not register Home B');
+  const chosenUnit = join(units, chosen.serviceName);
+  expect(chosenUnit).toBe(path);
+  expect(snapshot(chosenUnit)).toEqual(published);
+  return { chosen, chosenUnit };
+}
+
 async function withTwoHomes(
   check: (fixture: {
     inst: Install;
@@ -50,8 +106,10 @@ async function withTwoHomes(
     requests: string;
     readback: string;
     runtimePresent: string;
+    bin: string;
   }) => Promise<void>,
   recoverSession = false,
+  manager?: InstallerManager,
 ) {
   const bin = mkdtempSync(join(tmpdir(), 'muffin-legacy-and-second-home-'));
   const unexpected = join(bin, 'unexpected-supervisor-command');
@@ -150,12 +208,18 @@ fi
   );
 
   let inst: Install | undefined;
+  let cleanupNative: (() => void) | undefined;
+  let legacyInode: number | undefined;
   try {
+    const launcher = manager && nativeCli(bin);
+    if (manager) nativeTransport(bin, manager.runtime, requests);
     inst = await install({
-      compiled: true,
+      ...(launcher ? { fixtureEntry: launcher.compiled } : { compiled: true }),
       env: {
         MUFFIN_EXEC_LOCAL: '',
-        PATH: `${bin}${delimiter}${process.env.PATH ?? ''}`,
+        PATH: manager
+          ? `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`
+          : `${bin}${delimiter}${process.env.PATH ?? ''}`,
         XDG_RUNTIME_DIR: recoverSession ? '' : bin,
         ...(recoverSession ? { DBUS_SESSION_BUS_ADDRESS: '' } : {}),
         FIXTURE_UNEXPECTED_SUPERVISOR: unexpected,
@@ -168,11 +232,14 @@ fi
       },
       main: [],
     });
-    const units = join(inst.xdg, 'systemd', 'user');
+    const units = manager?.units ?? join(inst.xdg, 'systemd', 'user');
     const legacy = join(units, legacyName);
-    const first = await inst.muffin(write);
-    expect([0, 1], first.err).toContain(first.code);
-    expect(first.err).toContain(legacy);
+    const writeLegacy = async () => {
+      const first = await inst?.muffin(write);
+      expect([0, 1], first?.err).toContain(first?.code);
+      expect(first?.err).toContain(legacy);
+    };
+    if (!manager) await writeLegacy();
     const marker = join(inst.home, 'gateway.stopped');
     writeFileSync(marker, 'legacy fixture stopped\n', { mode: 0o600 });
     const homeB = join(inst.workspace, 'second-home');
@@ -182,6 +249,32 @@ fi
       'sk-acceptance-fake-key',
     );
     expect(init.code, init.err).toBe(0);
+    if (manager && launcher) {
+      const harness = inst;
+      launcher.bind(harness.home, harness.xdg);
+      const at = harness.muffinAt;
+      // Ordinary B writes use the attested manager. Activation calls explicitly
+      // remove the session variables below to exercise the CLI's own recovery.
+      harness.muffinAt = (home, args, stdin, env) =>
+        at(home, args, stdin, {
+          ...manager.manager,
+          PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
+          XDG_CONFIG_HOME: manager.runtime,
+          ...env,
+        });
+      harness.muffin = (args, stdin) => harness.muffinAt(harness.home, args, stdin);
+      const planned = (await harness.muffin(plan)).out;
+      expect(planned).toContain(`ExecStart=${launcher.entry} gateway run\n`);
+      expect(planned.split('\n[Install]\n').at(1)).toBe('WantedBy=default.target\n');
+      if (!manager.hadUnits) mkdirSync(units, { mode: 0o700 });
+      cleanupNative = () => cleanupInstaller(manager, harness.home, homeB, planned, legacyInode);
+    }
+    if (manager) {
+      await writeLegacy();
+      legacyInode = manager.owned(legacy)?.ino;
+      manager.control('daemon-reload');
+      expect(manager.show(legacyName, 'FragmentPath')).toBe(legacy);
+    }
     await check({
       inst,
       homeB,
@@ -193,15 +286,100 @@ fi
       requests,
       readback,
       runtimePresent,
+      bin,
     });
   } finally {
     try {
-      await inst?.cleanup();
+      try {
+        cleanupNative?.();
+      } finally {
+        await inst?.cleanup();
+      }
     } finally {
       rmSync(bin, { recursive: true, force: true });
     }
   }
 }
+
+it.runIf(process.env.MUFFIN_1259_TREE !== undefined)(
+  '#1259 native attested installer',
+  async () => {
+    const manager = attestInstallerRunner(process.env.MUFFIN_1259_TREE ?? '');
+    await withTwoHomes(
+      async ({ inst, homeB, units, legacy, marker, requests, failure, bin }) => {
+        const opts = { XDG_RUNTIME_DIR: undefined, DBUS_SESSION_BUS_ADDRESS: undefined };
+        const activate = [...write, '--start', '--force'];
+        const original = readFileSync(legacy, 'utf8');
+        const markerB = join(homeB, 'gateway.stopped');
+        writeFileSync(markerB, 'fixture B stopped\n', { mode: 0o600 });
+        writeFileSync(legacy, `${original}# staged fixture edit\n`);
+        try {
+          expect(manager.show(legacyName, 'NeedDaemonReload')).toBe('yes');
+          const prior = [legacy, marker, markerB].map(snapshot);
+          const entriesB = homeEntries(homeB);
+          const rejected = await inst.muffinAt(homeB, activate, '', opts);
+          expect(rejected.code, rejected.err).toBe(2);
+          expect(rejected.err).toContain('Home della unità');
+          expect(readFileSync(join(bin, 'native-reads'), 'utf8').trim()).toBe(
+            `--user show --property=WorkingDirectory --value ${legacyName}`,
+          );
+          expect(existsSync(requests)).toBe(false);
+          expect(manager.show(legacyName, 'MainPID')).toBe('0');
+          expect([legacy, marker, markerB].map(snapshot)).toEqual(prior);
+          expect(homeEntries(homeB)).toEqual(entriesB);
+          expect(manager.scoped()).toEqual([legacyName]);
+        } finally {
+          writeFileSync(legacy, original);
+          manager.control('daemon-reload');
+        }
+        console.log('PASS #1259 binding-refusal');
+
+        rmSync(marker);
+        const allow = join(bin, 'allow-runtime-enable');
+        writeFileSync(allow, '', { flag: 'wx' });
+        const trace = join(bin, 'native-reads');
+        const readsBefore = readFileSync(trace, 'utf8').length;
+        const accepted = await inst
+          .muffinAt(inst.home, activate, '', opts)
+          .finally(() => rmSync(allow));
+        expect(accepted.code, accepted.err).toBe(3); // Fixture refuses linger after native enable.
+        expect(accepted.err).toContain('questa shell non aveva XDG_RUNTIME_DIR');
+        expect(accepted.err).toMatch(/si è fermato qui: loginctl enable-linger/);
+        const reads = readFileSync(trace, 'utf8').slice(readsBefore).trim().split('\n');
+        expect(reads).toHaveLength(2);
+        expect(reads[0]).toBe(`--user show --property=WorkingDirectory --value ${legacyName}`);
+        expect(reads[1]).toMatch(/^--user show --all /);
+        expect(readFileSync(requests, 'utf8')).toBe(
+          `--user daemon-reload\n--user enable --now ${legacyName}\n`,
+        );
+        await checkNativeReady(manager, inst.home);
+        console.log('PASS #1259 session-recovery');
+
+        writeFileSync(marker, 'fixture A marker for retry\n', { mode: 0o600 });
+        const prior = [legacy, marker, markerB].map(snapshot);
+        const requestsBefore = readFileSync(requests, 'utf8');
+        const { path } = await interruptRegistration(inst, homeB, homeB, units, failure);
+        expect((await inst.muffinAt(homeB, ['gateway', 'start'])).code).toBe(1);
+        const first = await retryRegistration(inst, homeB, homeB, units, path);
+        const registry = join(homeB, 'gateway-service.json');
+        const saved = snapshot(registry);
+        expect(await retryRegistration(inst, homeB, homeB, units, path)).toEqual(first);
+        expect(snapshot(registry)).toEqual(saved);
+        expect([legacy, marker, markerB].map(snapshot)).toEqual(prior);
+        expect(manager.scoped().sort()).toEqual([legacyName, first.chosen.serviceName].sort());
+        expect(readdirSync(homeB).some((name) => name.startsWith('.gateway-service.json.'))).toBe(
+          false,
+        );
+        expect(readFileSync(requests, 'utf8')).toBe(requestsBefore);
+        console.log('PASS #1259 interrupted-B');
+      },
+      false,
+      manager,
+    );
+    console.log('CLEANUP #1259');
+  },
+  120_000,
+);
 
 it.runIf(process.platform === 'linux')(
   'recovers the user bus before attesting an existing legacy Home',
@@ -383,24 +561,11 @@ it.runIf(process.platform === 'linux')(
       const aliasB = join(inst.workspace, 'crash-home-alias');
       symlinkSync(homeB, aliasB);
 
-      writeFileSync(failure, 'kill-once');
-      const killed = await inst.muffinAt(aliasB, write);
-      expect(killed.code).toBe(-1);
-      expect(killed.err).toContain('[spawn] ucciso da SIGKILL');
-      const attempt = JSON.parse(readFileSync(`${failure}.killed`, 'utf8')) as {
-        id: string;
-        home: string;
-      };
-      expect(attempt.home).toBe(realpathSync(homeB));
-      expect(attempt.id).toMatch(/^[0-9a-f]{32}$/);
-      const pending = join(units, `muffin-gateway-${attempt.id}.service`);
-      expect(readFileSync(pending, 'utf8')).toContain(`WorkingDirectory=${attempt.home}\n`);
-      const bindingBefore = resolveSystemdIdentity(homeB, binding);
-      expect(bindingBefore).toEqual({
-        kind: 'pending',
-        home: attempt.home,
-        serviceName: `muffin-gateway-${attempt.id}.service`,
-      });
+      const {
+        path: pending,
+        bindingBefore,
+        recordedHome,
+      } = await interruptRegistration(inst, aliasB, homeB, units, failure);
       expect(supervisor((await inst.muffinAt(aliasB, doctor)).out)).toMatchObject({
         level: 'warn',
       });
@@ -425,17 +590,9 @@ it.runIf(process.platform === 'linux')(
       expect(resolveSystemdIdentity(homeB, binding)).toEqual(bindingBefore);
       expect([legacy, marker, markerB, foreignUnit].map(snapshot)).toEqual(prior);
       writeFileSync(pending, unitText);
-      const published = snapshot(pending);
-
-      const retry = await inst.muffinAt(aliasB, write);
-      expect([0, 1], retry.err).toContain(retry.code);
-      const chosen = resolveSystemdIdentity(homeB, binding);
-      if (chosen.kind !== 'registered') throw new Error('retry did not register Home B');
-      const chosenUnit = join(units, chosen.serviceName);
-      expect(chosenUnit).toBe(pending);
-      expect(snapshot(chosenUnit)).toEqual(published);
+      const { chosen, chosenUnit } = await retryRegistration(inst, aliasB, homeB, units, pending);
       expect(resolveSystemdIdentity(aliasB, binding)).toEqual(chosen);
-      expect(readFileSync(chosenUnit, 'utf8')).toContain(`WorkingDirectory=${attempt.home}\n`);
+      expect(readFileSync(chosenUnit, 'utf8')).toContain(`WorkingDirectory=${recordedHome}\n`);
       expect((await inst.muffinAt(aliasB, plan)).err).toContain(chosenUnit);
       expect(supervisor((await inst.muffinAt(aliasB, doctor)).out)).toMatchObject({
         level: 'ok',

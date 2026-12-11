@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  cpSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { readGatewayBoot } from '../../core/gateway/control-socket.js';
+import { EXIT_STOPPED } from '../../core/gateway/service.js';
+import { resolveSystemdIdentity } from '../../core/gateway/systemd-identity.js';
+
+const repo = fileURLToPath(new URL('../../', import.meta.url));
+const stock = 'muffin-gateway.service';
+const ctl = '/usr/bin/systemctl';
+const file = (path: string) => lstatSync(path, { throwIfNoEntry: false });
+
+const blocked = (why: string): never => {
+  throw new Error(`BLOCKED: ${why}`);
+};
+
+function pathForShell(path: string) {
+  if (!/^\/[A-Za-z0-9_./-]+$/.test(path)) blocked('unsupported fixture path');
+  return path;
+}
+
+export function attestInstallerRunner(expectedTree: string) {
+  const env = process.env;
+  const uid = process.getuid?.() ?? 0;
+  const runtime = `/run/user/${uid}`;
+  if (
+    process.platform !== 'linux' ||
+    uid <= 0 ||
+    env.GITHUB_ACTIONS !== 'true' ||
+    env.RUNNER_ENVIRONMENT !== 'github-hosted' ||
+    env.RUNNER_OS !== 'Linux' ||
+    env.GITHUB_REPOSITORY !== 'muffin-project/muffin-agent' ||
+    env.GITHUB_REPOSITORY_ID !== '1328296446' ||
+    env.GITHUB_JOB !== 'accettazione-shard' ||
+    env.GITHUB_EVENT_NAME !== 'pull_request' ||
+    env.GITHUB_RUN_ATTEMPT !== '1' ||
+    !/^[1-9][0-9]*$/.test(env.GITHUB_RUN_ID ?? '') ||
+    env.XDG_RUNTIME_DIR !== runtime ||
+    env.SYSTEMCTL_FORCE_BUS
+  )
+    blocked('requires a fresh GitHub-hosted Linux PR shard');
+  const git = (...args: string[]) =>
+    execFileSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).trim();
+  if (
+    !/^[a-f0-9]{40}$/.test(expectedTree) ||
+    git('rev-parse', 'HEAD^{tree}') !== expectedTree ||
+    git('diff', '--name-only', 'HEAD', '--')
+  )
+    blocked('checkout differs from the approved tree');
+  try {
+    const receipt = execFileSync(
+      '/usr/bin/python3',
+      ['-I', '-B', join(repo, 'scripts/ci/systemd_user_preflight.py')],
+      { encoding: 'utf8', timeout: 15_000 },
+    ).trim();
+    if (!receipt.startsWith(`ATTESTED: manager_uid=${uid} manager_pid=`))
+      blocked('invalid preflight receipt');
+    console.log(receipt);
+  } catch (error) {
+    const detail = (error as { stdout?: string }).stdout?.trim();
+    if (detail?.startsWith('BLOCKED:')) throw new Error(detail);
+    throw error;
+  }
+  console.log(
+    `CHECKOUT #1259: ${git('show', '-s', '--format=%H %P', 'HEAD')} tree=${expectedTree} run=${env.GITHUB_RUN_ID} job=${env.GITHUB_JOB}`,
+  );
+
+  const manager = {
+    PATH: '/usr/bin:/bin',
+    XDG_RUNTIME_DIR: runtime,
+    DBUS_SESSION_BUS_ADDRESS: `unix:path=${runtime}/bus`,
+  };
+  const control = (...args: string[]) =>
+    execFileSync(ctl, ['--user', ...args], {
+      env: manager,
+      encoding: 'utf8',
+      timeout: 5_000,
+    }).trim();
+  const show = (name: string, prop: string) => {
+    const args = ['show', `--property=${prop}`, '--value', '--', name];
+    try {
+      return control(...args);
+    } catch (error) {
+      // systemctl may return nonzero when querying LoadState of a missing unit.
+      if (prop === 'LoadState' && (error as { stdout?: string }).stdout?.trim() === 'not-found')
+        return 'not-found';
+      throw error;
+    }
+  };
+  const owned = (path: string, directory = false) => {
+    const stat = file(path);
+    if (
+      !stat ||
+      (directory ? !stat.isDirectory() : !stat.isFile()) ||
+      stat.uid !== uid ||
+      stat.mode & 0o022 ||
+      realpathSync(path) !== path
+    )
+      blocked(`unverified fixture path ${path}`);
+    return stat;
+  };
+  const units = join(runtime, 'systemd/user');
+  const unitA = join(units, stock);
+  const wants = join(units, 'default.target.wants');
+  const linkA = join(wants, stock);
+  owned(dirname(units), true);
+  const hadUnits = Boolean(file(units));
+  const hadWants = Boolean(file(wants));
+  if (hadUnits) owned(units, true);
+  if (hadWants) owned(wants, true);
+  const scoped = () => readdirSync(units).filter((name) => /^muffin-gateway[.-]/.test(name));
+  if (
+    (hadUnits && scoped().length) ||
+    file(linkA) ||
+    show(stock, 'LoadState') !== 'not-found' ||
+    control('list-unit-files', '--no-legend', 'muffin-gateway*.service') ||
+    control('list-units', '--all', '--plain', '--no-legend', 'muffin-gateway*.service')
+  ) {
+    blocked('fixture unit slots are not empty');
+  }
+  return {
+    runtime,
+    manager,
+    units,
+    unitA,
+    owned,
+    show,
+    control,
+    scoped,
+    hadUnits,
+    hadWants,
+    wants,
+    linkA,
+  };
+}
+
+export type InstallerManager = ReturnType<typeof attestInstallerRunner>;
+
+// Use the existing harness and its synthetic provider. Only the installed
+// executable is wrapped, to scrub the manager environment and bound its lifetime.
+export function nativeCli(bin: string) {
+  const node = pathForShell(process.execPath);
+  const entry = pathForShell(join(bin, 'dist/cli/main.js'));
+  const compiled = join(dirname(entry), 'fixture-real.js');
+  const deadline = join(bin, 'deadline.cjs');
+  cpSync(join(repo, 'dist'), join(bin, 'dist'), { recursive: true });
+  cpSync(join(repo, 'package.json'), join(bin, 'package.json'));
+  symlinkSync(join(repo, 'node_modules'), join(bin, 'node_modules'));
+  renameSync(entry, compiled);
+  writeFileSync(deadline, `setTimeout(() => process.exit(${EXIT_STOPPED}), 90000).unref();\n`);
+  const fixture = pathForShell(join(bin, 'gateway.env'));
+  writeFileSync(
+    entry,
+    `#!/bin/sh
+set -eu
+. '${fixture}'
+test "$MUFFIN_HOME" = "$fixture_home"
+exec /usr/bin/env -i HOME="$fixture_home" MUFFIN_HOME="$fixture_home" XDG_CONFIG_HOME="$fixture_config" \\
+ PATH='${dirname(node)}:/usr/bin:/bin' NOTIFY_SOCKET="\${NOTIFY_SOCKET:-}" WATCHDOG_USEC="\${WATCHDOG_USEC:-}" \\
+ '${node}' --require '${deadline}' '${compiled}' "$@"
+`,
+    { mode: 0o700 },
+  );
+  return {
+    entry,
+    compiled,
+    bind(home: string, config: string) {
+      writeFileSync(
+        fixture,
+        `fixture_home='${pathForShell(home)}'\nfixture_config='${pathForShell(config)}'\n`,
+        { mode: 0o600 },
+      );
+    },
+  };
+}
+
+export function nativeTransport(bin: string, runtime: string, requests: string, program = ctl) {
+  const trace = pathForShell(join(bin, 'native-reads'));
+  const activate = pathForShell(join(bin, 'allow-runtime-enable'));
+  pathForShell(runtime);
+  pathForShell(program);
+  writeFileSync(join(bin, 'loginctl'), '#!/bin/sh\nexit 42\n', { mode: 0o700 });
+  writeFileSync(
+    join(bin, 'systemctl'),
+    `#!/bin/sh
+test "$XDG_RUNTIME_DIR" = '${runtime}' || exit 91
+test "$DBUS_SESSION_BUS_ADDRESS" = 'unix:path=${runtime}/bus' || exit 91
+for arg do case "$arg" in ''|*[!A-Za-z0-9_.=,-]*) exit 92 ;; esac; done
+case "$# $*" in
+  '5 --user show --property=WorkingDirectory --value ${stock}'|'6 --user show --all --property=Id,LoadState,FragmentPath,NeedDaemonReload,DropInPaths,WorkingDirectory,Environment,UnsetEnvironment,PAMName,EnvironmentFiles -- ${stock}')
+    printf '%s\\n' "$*" >> '${trace}' || exit 90; exec ${program} "$@" ;;
+  '2 --user daemon-reload'|'4 --user enable --now ${stock}')
+    printf '%s\\n' "$*" >> '${pathForShell(requests)}' || exit 90
+    test -f '${activate}' || exit 92
+    if [ "$2" = enable ]; then exec ${program} --user --runtime enable --now -- ${stock}; fi
+    exec ${program} "$@" ;;
+  *) printf '%s\\n' "$*" >> '${requests}'; exit 92 ;;
+esac
+`,
+    { mode: 0o700 },
+  );
+  return { trace, activate };
+}
+
+export async function checkNativeReady(manager: InstallerManager, home: string) {
+  const deadline = Date.now() + 20_000;
+  do {
+    const boot = await readGatewayBoot(home, 250);
+    if (boot?.ready) {
+      assert.equal(boot.home, home);
+      assert.equal(manager.show(stock, 'MainPID'), String(boot.pid));
+      assert.equal(manager.show(stock, 'UnitFileState'), 'enabled-runtime');
+      return;
+    }
+    await pause(100);
+  } while (Date.now() < deadline);
+  throw new Error('legacy fixture did not become ready');
+}
+
+export function cleanupInstaller(
+  manager: InstallerManager,
+  a: string,
+  b: string,
+  expectedA: string,
+  inode?: number,
+) {
+  const { units, unitA, linkA, wants, hadUnits, hadWants, owned, show, control, scoped } = manager;
+  if (file(unitA)) {
+    const stat = owned(unitA);
+    if (inode !== undefined) assert.equal(stat?.ino, inode);
+    assert.equal(readFileSync(unitA, 'utf8'), expectedA);
+    const loaded = show(stock, 'LoadState') !== 'not-found';
+    if (loaded) assert.equal(show(stock, 'FragmentPath'), unitA);
+    if (file(linkA)) {
+      assert.ok(loaded);
+      assert.ok(lstatSync(linkA).isSymbolicLink() && realpathSync(linkA) === unitA);
+      control('--runtime', 'disable', '--now', '--', stock);
+    } else if (loaded && show(stock, 'MainPID') !== '0') control('stop', '--', stock);
+    rmSync(unitA);
+  }
+  const identity = resolveSystemdIdentity(b, { kind: 'verified', home: a });
+  if (identity.kind === 'pending' || identity.kind === 'registered') {
+    const record = JSON.parse(readFileSync(join(b, 'gateway-service.json'), 'utf8'));
+    const unit = join(units, identity.serviceName);
+    assert.equal(record.unitPath, unit);
+    for (const path of [unit, `${unit}.pending`]) {
+      if (!file(path)) continue;
+      owned(path);
+      assert.equal(createHash('sha256').update(readFileSync(path)).digest('hex'), record.digest);
+      assert.equal(show(identity.serviceName, 'LoadState'), 'not-found');
+      rmSync(path);
+    }
+  }
+  assert.deepEqual(scoped(), []);
+  control('daemon-reload');
+  assert.equal(show(stock, 'LoadState'), 'not-found');
+  if (!hadWants && file(wants)) rmdirSync(wants);
+  if (!hadUnits) rmdirSync(units);
+}
