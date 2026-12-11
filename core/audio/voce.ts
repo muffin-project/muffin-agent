@@ -20,38 +20,20 @@ import { prerequisitiTrascrizione, type TrascriviDeps, trascrivi } from './trasc
 export type Voce =
   /** Il modello ascolta: i byte vanno a lui. */
   | { modo: 'ascolta'; blocco: AudioBlock; privateHistoryExcerpt?: string }
-  /** Il modello non ascolta: la voce è diventata testo senza uscire di casa. */
-  | { modo: 'trascritto'; testo: string }
+  /** Il file è stato trascritto in casa. */
+  | { modo: 'trascritto'; testo: string; fallbackReason?: string }
   /** Né l'uno né l'altro, e si dice perché. */
   | { modo: 'no'; why: string; rimedio?: string };
 
 export type VoiceReader = (path: string, retainPrivateHistory?: boolean) => Promise<Voce>;
 
-/**
- * Come si misura se un modello accetta audio in ingresso. Firma identica a
- * `audioAccettato`, che il chiamante di produzione inietta: il nucleo
- * decide, non va in rete da sé.
- */
-export type MisuraAudio = (
-  baseUrl: string | undefined,
-  model: string,
-  domanda: { apiKey?: string | undefined; fetch?: typeof globalThis.fetch },
-) => Promise<boolean>;
+/** The surface supplies a capability check for the selected connection. */
+export type MisuraAudio = () => Promise<boolean | undefined>;
 
 export type VoceDeps = TrascriviDeps & {
-  /** `undefined` quando il provider è Anthropic: audio in ingresso non ne accetta. */
-  baseUrl?: string | undefined;
-  model: string;
-  apiKey?: string | undefined;
   /** The caller verified the private source and the local model was explicitly configured. */
   retainPrivateHistory?: boolean;
-  /** Solo per i test, come il `run` di `trascrivi`. */
-  fetch?: typeof globalThis.fetch;
-  /**
-   * Chi carica i byte e chi misura l'audio. Iniettati dal chiamante
-   * (produzione: `loadAudio` + `audioAccettato` via `voceFor`): questo modulo
-   * non importa comportamento da `agent/`, solo contratti di tipo.
-   */
+  /** The file loader and the capability check are supplied by the surface. */
   carica: (percorso: string) => AudioLoad;
   misuraAudio: MisuraAudio;
 };
@@ -89,11 +71,8 @@ async function localExcerpt(path: string, deps: TrascriviDeps): Promise<string |
  * senza traccia.
  */
 export async function decidiVoce(percorso: string, deps: VoceDeps): Promise<Voce> {
-  const chiedi = {
-    apiKey: deps.apiKey,
-    ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
-  };
-  if (await deps.misuraAudio(deps.baseUrl, deps.model, chiedi)) {
+  const acceptsAudio = await deps.misuraAudio();
+  if (acceptsAudio === true) {
     const caricato = deps.carica(percorso);
     // Il modello ascolterebbe, ma questi byte non glieli possiamo dare — troppo
     // grossi, o non un formato che sappiamo nominare. Non è la fine: la
@@ -108,11 +87,17 @@ export async function decidiVoce(percorso: string, deps: VoceDeps): Promise<Voce
       };
     }
   }
+  const fallbackReason =
+    acceptsAudio === undefined
+      ? 'capacità audio non verificata per la destinazione'
+      : acceptsAudio === false
+        ? 'il modello non accetta audio'
+        : 'formato, codec o dimensione del file non compatibile con il ramo diretto';
   const detto = await trascrivi(percorso, deps);
-  if (detto.ok) return { modo: 'trascritto', testo: detto.testo };
+  if (detto.ok) return { modo: 'trascritto', testo: detto.testo, fallbackReason };
   return {
     modo: 'no',
-    why: detto.why,
+    why: `${fallbackReason}; ${detto.why}`,
     ...(detto.rimedio === undefined ? {} : { rimedio: detto.rimedio }),
   };
 }

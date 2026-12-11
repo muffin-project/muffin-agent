@@ -14,26 +14,9 @@
  * cioe' oggi la voce dell'owner va trascritta in casa, e il ramo diretto si
  * accende da solo il giorno in cui il modello cambia.
  *
- * La stessa risposta dice anche la vista: `image` in elenco vuol dire che il
- * modello vede le immagini. Con una differenza che conta: per l'audio
- * l'incertezza cade sul ramo locale (whisper c'è sempre), quindi il default è
- * "no"; per le immagini non esiste un trascrittore locale — descrivere vuole
- * un altro modello che ci vede — quindi l'incertezza NON chiude la strada di
- * sempre (l'immagine va al modello, come prima che questa domanda esistesse).
- * Solo un "non vede" misurato gira il bivio verso la descrizione o il rifiuto
- * dichiarato. Ollama con un modello vision continua a funzionare esattamente
- * come prima: il suo `/models` non ha `architecture`, e non sapere resta
- * "manda".
- *
- * **Il default dell'audio e' "no", e non e' pigrizia.** Rete giu', endpoint
- * che non risponde, JSON di un'altra forma, modello che non compare
- * nell'elenco: tutti finiscono su `false`, cioe' su "trascrivi in casa". E'
- * l'unico dei due rami che non puo' fare danni quando la risposta e' incerta
- * — non manda niente fuori, e non trasforma un'incertezza in un 400 che
- * perde la nota vocale. ADR-0008 (degradare dichiarando) vale per cio' che si
- * dice all'owner; qui la scelta di quale ramo prendere non ha bisogno di
- * aspettare nessuno. (Per le immagini la regola è diversa ed è scritta sopra:
- * `immagineAccettata` distingue il non-misurato dal misurato-no.)
+ * Il catalogo dichiara anche le immagini. Quando il catalogo non permette di
+ * verificare una modalità, la risposta è `undefined`: per un vocale si usa
+ * il ramo locale, mentre la vista mantiene il comportamento storico.
  */
 
 /** Cio' che ci serve leggere della risposta, non cio' che contiene. */
@@ -63,7 +46,7 @@ export type ModalitaDeps = {
  * riavvio ridomanda, che e' la scadenza piu' semplice che esista e non lascia
  * in giro un formato su disco da mantenere.
  */
-const risposte = new Map<string, Promise<readonly string[] | null>>();
+const risposte = new Map<string, Promise<readonly unknown[] | null>>();
 
 /** Solo per i test: nessun processo vero ha ragione di dimenticare. */
 export function dimenticaModalita(): void {
@@ -71,20 +54,19 @@ export function dimenticaModalita(): void {
 }
 
 /**
- * Il modello accetta audio in ingresso?
- *
- * `baseUrl` assente vuol dire Anthropic (`core/config`), che audio in ingresso
- * non ne accetta in nessuna forma: si risponde senza chiamare nessuno.
- * Il resto è `false` quando non si sa: vedi il commento in testa sul perché
- * l'incertezza, per l'audio, cade sul ramo locale.
+ * `false` richiede una dichiarazione esplicita; senza un catalogo leggibile o
+ * una voce valida per il modello la capacità resta sconosciuta.
  */
 export async function audioAccettato(
   baseUrl: string | undefined,
   model: string,
   deps: ModalitaDeps = {},
-): Promise<boolean> {
-  if (baseUrl === undefined || baseUrl === '') return false;
-  return (await modalitaMisurate(baseUrl, model, deps))?.includes('audio') ?? false;
+): Promise<boolean | undefined> {
+  if (!baseUrl) return undefined;
+  const declaration = await modalitaMisurate(baseUrl, model, deps);
+  if (declaration === null || declaration.some((entry) => typeof entry !== 'string'))
+    return undefined;
+  return declaration.includes('audio');
 }
 
 /**
@@ -109,7 +91,7 @@ async function modalitaMisurate(
   baseUrl: string,
   model: string,
   deps: ModalitaDeps,
-): Promise<readonly string[] | null> {
+): Promise<readonly unknown[] | null> {
   const chiave = `${baseUrl} ${model}`;
   const gia = risposte.get(chiave);
   if (gia !== undefined) return gia;
@@ -118,10 +100,16 @@ async function modalitaMisurate(
   return domanda;
 }
 
-async function chiedi(baseUrl: string, model: string, deps: ModalitaDeps): Promise<readonly string[] | null> {
+async function chiedi(
+  baseUrl: string,
+  model: string,
+  deps: ModalitaDeps,
+): Promise<readonly unknown[] | null> {
   const doFetch = deps.fetch ?? globalThis.fetch;
   try {
     const res = await doFetch(`${baseUrl.replace(/\/+$/, '')}/models`, {
+      signal: AbortSignal.timeout(5_000),
+      redirect: 'error',
       headers: deps.apiKey === undefined ? {} : { Authorization: `Bearer ${deps.apiKey}` },
     });
     if (!res.ok) return null;
@@ -133,9 +121,7 @@ async function chiedi(baseUrl: string, model: string, deps: ModalitaDeps): Promi
     // provider che non sa rispondere a questa domanda. Per l'audio, non sapere
     // significa trascrivere in casa; per le immagini, chi chiama decide (una
     // risposta `null` non è un "no").
-    return Array.isArray(modalita)
-      ? modalita.filter((m): m is string => typeof m === 'string')
-      : null;
+    return Array.isArray(modalita) ? modalita : null;
   } catch {
     return null;
   }

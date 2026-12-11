@@ -4,7 +4,8 @@ import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
-import { audioAccettato, immagineAccettata } from '../agent/providers/modalita.js';
+import { configuredAudio } from '../agent/providers/configured.js';
+import { immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
 import { makeSendFileTool, sendFileCapability } from '../agent/tools/deliver.js';
@@ -652,19 +653,19 @@ export type SinkDiLog = (line: string) => void;
 export function voceFor(runtime: Runtime, home: string): VoiceReader {
   const audio = runtime.config.audio;
   const modello = audio?.whisperModel ?? paths(home).whisperModel;
-  return (percorso, retainPrivateHistory) =>
-    decidiVoce(percorso, {
-      baseUrl: inferenceProvider(runtime.config, 'main').baseUrl,
-      model: runtime.config.models.main,
+  return async (percorso, retainPrivateHistory) => {
+    const capability = await configuredAudio(runtime.config);
+    const result = await decidiVoce(percorso, {
       carica: loadAudio,
-      misuraAudio: audioAccettato,
+      misuraAudio: async () => capability.accepted,
       whisperModel: modello,
       retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
-      // Prepare the local model only for an attachment that needs local transcription.
-      provisiona: true,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
       ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
     });
+    if (result.modo !== 'ascolta' || capability.destination === undefined) return result;
+    return { ...result, blocco: { ...result.blocco, destination: capability.destination } };
+  };
 }
 
 /**

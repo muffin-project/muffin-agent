@@ -76,10 +76,8 @@ export type TrascriviDeps = {
   /** Solo per i test. */
   run?: (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string }>;
   /**
-   * Scarica il modello se manca, invece di fermarsi al rimedio. Solo il
-   * percorso di produzione (`voceFor`) lo accende: nei test, negli eval e
-   * nelle installazioni che non lo chiedono, un modello assente deve restare
-   * un `MODELLO_MANCANTE` misurabile — mai una richiesta di rete a sorpresa.
+   * Download a missing model only when requested explicitly by the caller.
+   * The voice reader requires an existing local model.
    */
   provisiona?: boolean;
   /** Solo per i test, come `run`. */
@@ -224,13 +222,12 @@ export async function trascrivi(
   if (deps.whisperModel === undefined || deps.whisperModel === '') {
     return {
       ok: false,
-      why: 'nessun modello whisper configurato: non so trascrivere in casa, e il modello a cui parlo non accetta audio',
+      why: 'nessun modello whisper configurato per la trascrizione in casa',
       rimedio: MODELLO_MANCANTE,
     };
   }
   if (!existsSync(deps.whisperModel)) {
-    // The live fallback prepares its model when an attachment needs it.
-    // Checking the file again also handles a failed download without losing the remedy.
+    // Checking again handles a failed explicit download without losing the remedy.
     if (deps.provisiona === true) {
       await assicuraModello(deps.whisperModel, {
         ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),

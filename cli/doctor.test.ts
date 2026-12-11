@@ -2379,11 +2379,11 @@ describe('doctor says whether a voice note would be understood, before the first
       voce: { accettaAudio: async () => false, path: bin },
     });
     expect(c?.level).toBe('ok');
-    expect(c?.detail).toMatch(/si trascrive in casa/);
+    expect(c?.detail).toMatch(/si trascrive in casa/i);
     expect(c?.detail).toContain(join(dir, 'models', 'ggml-base.bin'));
   });
 
-  it('describes the first-use download when only the local model is missing', async () => {
+  it('reports the missing local model without promising provisioning', async () => {
     const dir = conTelegram(home());
     const bin = join(dir, 'bin');
     mkdirSync(bin);
@@ -2392,9 +2392,9 @@ describe('doctor says whether a voice note would be understood, before the first
     const c = await checkWith(dir, 'note vocali', {
       voce: { accettaAudio: async () => false, path: bin },
     });
-    expect(c?.level).toBe('ok');
-    expect(c?.detail).toMatch(/scaricare il modello locale alla prima nota da trascrivere/);
-    expect(c?.remedy).toBeUndefined();
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toMatch(/modello whisper configurato non c'è/);
+    expect(c?.remedy).toContain('ggml-base.bin');
   });
 
   it('takes the transcription branch when the probe fails, like the runtime does', async () => {
@@ -2408,6 +2408,7 @@ describe('doctor says whether a voice note would be understood, before the first
       },
     });
     expect(c?.level).toBe('warn');
+    expect(c?.detail).toContain('capacità audio non verificata');
   });
 });
 

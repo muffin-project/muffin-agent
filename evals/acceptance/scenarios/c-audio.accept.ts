@@ -23,12 +23,9 @@ import { type FakeTelegram, privateMessage, startFakeTelegram, voiceMessage } fr
  * (issue #361) forbids real transcription binaries or paid calls in this
  * suite. Two things make that unnecessary here:
  *
- *  1. `agent/providers/modalita.ts#audioAccettato` asks the *provider*
- *     (`GET {baseUrl}/models`) whether the configured model accepts audio.
- *     `evals/acceptance/provider.ts` answers that with `{ data: [] }` (see
- *     that file's own comment), so `audioAccettato` finds no entry and
- *     returns `false` — the transcribe-in-house branch, deterministically,
- *     with no model list to keep in sync.
+ *  1. Production reads the configured model's declared input modalities
+ *     from the fake provider's `GET /models`. C8 explicitly declares a
+ *     text-only model, so the gateway uses local transcription.
  *  2. `core/audio/trascrivi.ts` finds its two binaries by **path**
  *     (`trovaBinario`: a name containing `/` is checked with `existsSync`,
  *     never searched on `$PATH`) and calls them with `execFile`. Nothing in
@@ -214,11 +211,13 @@ describe('acceptance · C8 · audio — nota vocale', () => {
     async () => {
       const tg = await startFakeTelegram();
       const inst = await install({
+        compiled: true,
+        nonAudioModel: 'fixture-text-main',
         main: [{ text: 'certo, te lo ricordo io — richiamo il corriere domani mattina' }],
         env: { MUFFIN_GATEWAY_TICK_MS: '200', FAKE_WHISPER_TEXT: TRANSCRIPT_TEXT },
       });
       try {
-        configureLocalAudio(inst);
+        configureLocalAudio(inst, 'fixture-text-main');
 
         const gw = await pairOwner(inst, tg, OWNER_ID);
         try {
@@ -245,7 +244,7 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           // "nessuna richiesta al modello…".
           const turn = readTurn(inst, `ORDER BY created_at DESC LIMIT 1`);
           if (!turn) throw new Error('nessun turno dopo la nota vocale');
-          if (!turn.messages.includes('nota vocale ricevuta')) {
+          if (!turn.messages.includes('il modello non accetta audio')) {
             throw new Error(`il turno non registra l'arrivo della nota vocale: ${turn.messages}`);
           }
           if (
