@@ -29,6 +29,31 @@ reminder, which it should deliver, from an optional ritual, which can adapt to
 the day. When the wording or the original destination cannot be verified,
 Muffin uses the scheduled task and its creation date.
 
+## One lesson per local day
+
+For a lesson that expires at the end of the day, ask “Send one lesson each
+day at 10:30 in Rome. Skip lessons from earlier days.” The recurring schedule
+tool has an optional `once_per_local_day` setting. The equivalent command is
+
+```sh
+muffin jobs add --cron '30 10 * * *' --tz Europe/Rome --once-per-local-day "Send today's lesson"
+```
+
+Check the choice with `muffin jobs list`. It applies to this recurring goal
+only. Existing jobs and ordinary reminders keep their usual catch-up.
+
+- If Muffin restarts on Monday at 10:15, Sunday's missed lesson expires.
+  Monday's lesson is still due at 10:30. A restart at 10:45 can still deliver
+  Monday's lesson. The job's time zone defines the date, including on days
+  when clocks change.
+- If the schedule has several slots in a day, the first eligible slot uses
+  that day. A job that already started can finish after a wait. A late
+  successful answer gets a silent receipt when its date has passed.
+  Questions and errors remain visible.
+- A message whose receipt was lost may already have arrived. Muffin keeps
+  that uncertainty in its delivery record and avoids replaying the message.
+  A remote service can still delay delivery.
+
 ## Size: `recentEvents`
 
 How many facts enter the block. It is prompt size, not a judgment of what

@@ -63,7 +63,7 @@ import {
   telegramOwner,
 } from '../core/rot/owner.js';
 import { Pausa } from '../core/runtime/pausa.js';
-import type { Deliver } from '../core/scheduler/scheduler.js';
+import type { Deliver, ScheduledDelivery } from '../core/scheduler/scheduler.js';
 import { adoptOwnerState } from '../core/surface/adopt-owner.js';
 import { type CliWriter, cliSurface } from '../core/surface/cli.js';
 import { SurfaceRegistry } from '../core/surface/registry.js';
@@ -75,6 +75,7 @@ import {
   type Surface,
 } from '../core/surface/types.js';
 import type { ModelLane } from '../core/turns/model-lane.js';
+import type { TurnRecord } from '../core/turns/store.js';
 import { decidiVista, type Vista } from '../core/vista/vista.js';
 import { cmdModel } from './model.js';
 import { secretStoreHint } from './prompt.js';
@@ -1117,19 +1118,44 @@ export function connectSurfaces(
 
   const isTelegramChannel = (channel: string): boolean =>
     channel === TELEGRAM_ID || telegramAddress(channel, undefined) !== null;
+  // Shared by the scheduler and Work resumed after a wait. Reconcile an
+  // existing effect first, even if the occurrence is now out of date.
+  function scheduledReceipt(
+    record: TurnRecord,
+    channel: string,
+    recovered?: true,
+  ): ScheduledDelivery | undefined {
+    if (record.jobId === null || record.replyTo?.channel !== channel) return;
+    const telegram = recovered && isTelegramChannel(channel) ? telegramDelivery() : undefined;
+    const receipt = telegram?.recordedOutcome(record.id, record.leaseIndex);
+    if (receipt !== undefined) return telegramDeliveryResult(receipt);
+    if (record.outcome !== 'answered' || record.delivery !== 'pending') return;
+    const job = runtime.jobs.get(record.jobId);
+    if (!job?.oncePerLocalDay || !runtime.jobFires.expiredAnswer(job, record.id)) return;
+    if (telegram) {
+      // A partially sent plan is neither a complete delivery nor silence.
+      const parts = telegram.parts(record.id, record.leaseIndex);
+      if (parts.some((p) => p.status === 'attempting')) return telegramDeliveryResult('deferred');
+      if (
+        parts.some((p) => p.status === 'sent' || p.status === 'possibly_sent') ||
+        record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
+      )
+        return telegramDeliveryResult('possibly_sent');
+    }
+    runtime.jobFires.silenceAnswer(job.id, record.id);
+    return { delivered: false, silent: true, why: 'Routine answer expired on its local date' };
+  }
   const deliverToChannel: Deliver = async (channel, text, turn) => {
-    if (turn?.recovered && isTelegramChannel(channel)) {
+    if (turn && !turn.singleAttempt) {
       try {
         const record = runtime.deps.turns.get(turn.id);
-        if (record !== null && record.jobId !== null && record.replyTo?.channel === channel) {
-          // A prior receipt can be reconciled even if Telegram lost its binding
-          // or credentials before startup. Reading it authorizes no new send.
-          const receipt = telegramDelivery().recordedOutcome(record.id, record.leaseIndex);
-          if (receipt !== undefined) return telegramDeliveryResult(receipt);
+        if (record) {
+          const receipt = scheduledReceipt(record, channel, turn.recovered);
+          if (receipt) return receipt;
         }
       } catch {
         // An unreadable receipt does not tell us that it is safe to send again.
-        return notDelivered('Telegram delivery receipt is unreadable');
+        return notDelivered('Scheduled delivery receipt is unreadable');
       }
     }
     return registry.deliver(channel, text, turn);
@@ -1167,8 +1193,13 @@ export function connectSurfaces(
           ...(recovered ? { recovered } : {}),
         });
         if (result.delivered) return;
+        if ('silent' in result) return 'silent';
         if (result.status !== undefined) return result.status;
         throw new Error(result.why);
+      }
+      if (typeof turn.jobId === 'string' && typeof channel === 'string') {
+        const receipt = scheduledReceipt(turn, channel, recovered);
+        if (receipt && 'silent' in receipt) return 'silent';
       }
       if (turn.surface === 'cli') {
         process.stdout.write(`↩︎ ${text}\n`);

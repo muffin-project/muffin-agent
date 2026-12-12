@@ -52,7 +52,7 @@ import { type HardeningCheck, hardeningHolds, verify } from '../core/rot/verify.
 import { Delega } from '../core/runtime/delega.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
-import { JobFireStore } from '../core/scheduler/job-fires.js';
+import type { JobFireStore } from '../core/scheduler/job-fires.js';
 import { JobStore } from '../core/scheduler/jobs.js';
 import type { QuietHours } from '../core/scheduler/proactivity.js';
 import { SessionStore } from '../core/session/store.js';
@@ -560,7 +560,7 @@ export function buildRuntime(
   // The identity/idempotency bridge from a due occurrence to a durable turn
   // (B7, ADR-0035 emendamento №5). Same connection as `jobs`/`turns`, same
   // `CREATE TABLE IF NOT EXISTS` additivity as every other store here.
-  const jobFires = new JobFireStore(db);
+  const jobFires = jobs.fires;
   // The plan, on the same connection as everything else (ADR-0022). Built here
   // rather than inside the loop because two things read it — the tool that
   // writes rows and `buildContext`, which shows them back on every turn — and a

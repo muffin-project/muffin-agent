@@ -1,0 +1,492 @@
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { seal } from '../../../core/rot/verify.js';
+import { type Install, install, until } from '../harness.js';
+import { type FakeTelegram, privateMessage, startFakeTelegram } from '../telegram.js';
+
+const owner = 424242;
+const env = {
+  TZ: 'Pacific/Honolulu',
+  NODE_OPTIONS: `--import=${new URL('../fixtures/routine-clock.mjs', import.meta.url).href}`,
+  ROUTINE_NOW: '2027-03-28T08:00:00Z',
+  MUFFIN_GATEWAY_TICK_MS: '200',
+};
+const sunday = '2027-03-28T08:30:00.000Z';
+const early = '2027-03-29T08:15:00.000Z';
+const monday = '2027-03-29T08:30:00.000Z';
+const tuesday = '2027-03-30T08:30:00.000Z';
+const schedule = [
+  'jobs',
+  'add',
+  '--cron',
+  '30 10 * * *',
+  '--tz',
+  'Europe/Rome',
+  '--channel',
+  `telegram:${owner}`,
+];
+
+async function pair(inst: Install, telegram: FakeTelegram) {
+  mkdirSync(join(inst.home, 'models'), { recursive: true });
+  writeFileSync(join(inst.home, 'models', 'ggml-base.bin'), 'unused text-only fixture');
+  expect((await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only')).code).toBe(0);
+  const enabled = await inst.muffin([
+    'surface',
+    'enable',
+    'telegram',
+    '--api-base',
+    telegram.url,
+    '--owner',
+    String(owner),
+  ]);
+  expect(enabled.code, enabled.err).toBe(0);
+  seal(inst.home, '1', new Date());
+}
+
+async function boot(inst: Install, at: string) {
+  const gateway = await inst.gateway({ ROUTINE_NOW: at });
+  await gateway.waitFor(/muffin gateway/, 15_000);
+  return gateway;
+}
+
+function receipts(inst: Install) {
+  return inst.db(
+    (db) =>
+      db
+        .prepare(`
+    SELECT f.scheduled_for AS slot, f.turn_id AS id, f.silent, t.status, t.delivery,
+           t.input_text AS goal, t.turn_outcome AS outcome
+    FROM job_fires f JOIN turns t ON t.id = f.turn_id
+    ORDER BY f.scheduled_for, t.input_text`)
+        .all() as {
+        slot: string;
+        id: string;
+        silent: number;
+        status: string;
+        delivery: string | null;
+        goal: string;
+        outcome: string | null;
+      }[],
+  );
+}
+
+function nextSlots(inst: Install) {
+  return inst.db((db) =>
+    db
+      .prepare('SELECT next_fire_at FROM jobs WHERE active = 1 ORDER BY next_fire_at')
+      .pluck()
+      .all(),
+  );
+}
+
+describe('acceptance · #1091 · one routine delivery per local day', () => {
+  it('arms from chat, expires Sunday before work and keeps the ordinary overdue reminder', async () => {
+    const goal = 'Mandami la lezione di oggi in italiano.';
+    const reminder = 'Ricordami di chiudere la serra.';
+    const lesson = 'Lezione di lunedì 29 marzo.';
+    const close = 'Chiudi la serra.';
+    const armed = 'Lezione programmata.';
+    let calls = 0;
+    const inst = await install({
+      compiled: true,
+      env,
+      main: (request) => {
+        calls++;
+        if (calls === 1)
+          return {
+            tool: {
+              name: 'capability_search',
+              args: { query: 'schedule_recurring', max_results: 3 },
+            },
+          };
+        if (calls === 2)
+          return {
+            tool: {
+              name: 'schedule_recurring',
+              args: {
+                goal,
+                cron: '30 10 * * *',
+                timezone: 'Europe/Rome',
+                once_per_local_day: true,
+              },
+            },
+          };
+        if (calls === 3) return { text: armed };
+        return {
+          text: JSON.stringify(request.messages.at(-1)).includes(reminder) ? close : lesson,
+        };
+      },
+    });
+    const telegram = await startFakeTelegram();
+    try {
+      await pair(inst, telegram);
+      const first = await boot(inst, env.ROUTINE_NOW);
+      telegram.deliver(
+        privateMessage(
+          { id: owner },
+          'Una lezione in italiano alle 10:30 di Roma, solo quella del giorno. Salta quelle dei giorni scorsi.',
+        ),
+      );
+      await until(() => telegram.messages().some((m) => m.text.includes(armed)));
+      await first.stop();
+      expect(inst.provider.main()[1]?.tools).toContain('schedule_recurring');
+      expect(nextSlots(inst)).toEqual([sunday]);
+      const added = await inst.muffin([...schedule, reminder]);
+      expect(added.code, added.err).toBe(0);
+      expect(nextSlots(inst)).toEqual([sunday, sunday]);
+
+      const before = await boot(inst, early);
+      await until(() => nextSlots(inst).every((slot) => slot === monday));
+      await before.stop();
+      const earlyCalls = inst.provider.main().slice(3);
+      const earlyReceipts = receipts(inst);
+      const regular = await boot(inst, monday);
+      await until(() => nextSlots(inst).every((slot) => slot === tuesday));
+      await regular.stop();
+      const again = await boot(inst, '2027-03-29T08:45:00Z');
+      await again.stop();
+
+      expect(telegram.messages().filter((m) => m.text.includes(lesson))).toEqual([
+        { chatId: owner, text: expect.stringContaining(lesson) },
+      ]);
+      expect(telegram.messages().filter((m) => m.text.includes(close))).toHaveLength(2);
+      expect(earlyCalls).toHaveLength(1);
+      expect(earlyCalls[0]?.transcript).toContain(reminder);
+      expect(earlyReceipts).toMatchObject([{ goal: reminder, slot: sunday, delivery: 'sent' }]);
+      expect(receipts(inst).filter((r) => r.goal === goal)).toMatchObject([
+        { slot: monday, delivery: 'sent', silent: 0, status: 'done' },
+      ]);
+      const lessonCalls = inst.provider
+        .main()
+        .slice(3)
+        .filter((call) => JSON.stringify(call.messages.at(-1)).includes(goal));
+      expect(lessonCalls).toHaveLength(1);
+      expect(lessonCalls[0]?.transcript).toMatch(/lunedì 29 marzo 2027.*10:30.*Europe\/Rome/);
+    } finally {
+      await inst.cleanup();
+      await telegram.close();
+    }
+  }, 60_000);
+
+  it.each([
+    { daily: true, resumeFirst: false },
+    { daily: true, resumeFirst: true },
+    { daily: false, resumeFirst: false },
+    { daily: false, resumeFirst: true },
+  ])(
+    'resumes Sunday once with daily=$daily and resumeFirst=$resumeFirst',
+    async ({ daily, resumeFirst }) => {
+      const old = 'Risposta della domenica.';
+      const fresh = 'Risposta del lunedì.';
+      const inst = await install({
+        compiled: true,
+        env,
+        main: [
+          {
+            tool: {
+              name: 'wait',
+              args: { seconds: resumeFirst ? 84_600 : 87_000, why: 'fixture dependency' },
+            },
+          },
+          { text: resumeFirst ? old : fresh },
+          { text: resumeFirst ? fresh : old },
+        ],
+      });
+      const telegram = await startFakeTelegram();
+      try {
+        await pair(inst, telegram);
+        const added = await inst.muffin([
+          ...schedule,
+          ...(daily ? ['--once-per-local-day'] : []),
+          'Verifica la serra.',
+        ]);
+        expect(added.code, added.err).toBe(0);
+        const first = await boot(inst, sunday);
+        await until(() => nextSlots(inst)[0] === monday);
+        const [paused] = receipts(inst);
+        expect(paused).toMatchObject({ slot: sunday, status: 'waiting', delivery: 'pending' });
+        await first.stop();
+        const second = await boot(inst, resumeFirst ? early : monday);
+        await until(() =>
+          resumeFirst ? receipts(inst)[0]?.status === 'done' : nextSlots(inst)[0] === tuesday,
+        );
+        await second.stop();
+        const third = await boot(inst, resumeFirst ? monday : '2027-03-29T08:45:00Z');
+        await until(() => nextSlots(inst)[0] === tuesday && receipts(inst)[0]?.status === 'done');
+        await third.stop();
+        const reopened = await boot(inst, '2027-03-29T09:00:00Z');
+        await reopened.stop();
+
+        expect(telegram.messages().filter((m) => m.text.includes(old))).toHaveLength(daily ? 0 : 1);
+        expect(telegram.messages().filter((m) => m.text.includes(fresh))).toEqual([
+          { chatId: owner, text: expect.stringContaining(fresh) },
+        ]);
+        const fires = receipts(inst);
+        expect(fires).toMatchObject([
+          {
+            slot: sunday,
+            id: paused?.id,
+            status: 'done',
+            outcome: 'answered',
+            silent: daily ? 1 : 0,
+            delivery: daily ? 'pending' : 'sent',
+          },
+          { slot: monday, status: 'done', outcome: 'answered', silent: 0, delivery: 'sent' },
+        ]);
+        expect(fires[0]?.id).not.toBe(fires[1]?.id);
+        expect(inst.provider.main()).toHaveLength(3);
+        expect(
+          inst.db((db) =>
+            db.prepare('SELECT count(*) FROM turn_tool_calls WHERE tool = ?').pluck().get('wait'),
+          ),
+        ).toBe(1);
+      } finally {
+        await inst.cleanup();
+        await telegram.close();
+      }
+    },
+    60_000,
+  );
+
+  it.each(['bound', 'answered', 'attempting', 'attempting after wait'] as const)(
+    'reconciles a Sunday crash at %s across two restarts without replaying Work',
+    async (point) => {
+      const resumed = point === 'attempting after wait';
+      const uncertain = point === 'attempting' || resumed;
+      const old = 'Lezione della domenica.';
+      const fresh = 'Lezione del lunedì.';
+      const inst = await install({
+        compiled: true,
+        env,
+        main: [
+          ...(resumed
+            ? [{ tool: { name: 'wait', args: { seconds: 120, why: 'fixture dependency' } } }]
+            : []),
+          ...(point === 'bound' ? [] : [{ text: old }]),
+          { text: fresh },
+        ],
+      });
+      const telegram = await startFakeTelegram();
+      try {
+        await pair(inst, telegram);
+        const added = await inst.muffin([
+          ...schedule,
+          '--once-per-local-day',
+          'La lezione di oggi.',
+        ]);
+        expect(added.code, added.err).toBe(0);
+        const binding = () =>
+          inst.db(
+            (db) =>
+              db
+                .prepare(
+                  'SELECT turn_id AS id, settled_at AS settled FROM job_fires WHERE scheduled_for = ?',
+                )
+                .get(sunday) as { id: string; settled: string | null } | undefined,
+          );
+        const parts = (id: string) =>
+          inst.db((db) =>
+            db
+              .prepare('SELECT status FROM telegram_delivery_parts WHERE turn_id = ?')
+              .pluck()
+              .all(id),
+          );
+        if (resumed) {
+          const paused = await boot(inst, sunday);
+          await until(() => nextSlots(inst)[0] === monday);
+          expect(receipts(inst)[0]?.status).toBe('waiting');
+          await paused.stop();
+        }
+        if (uncertain) telegram.withholdNextSendResponse();
+        const first = await inst.gateway({
+          ROUTINE_NOW: resumed ? '2027-03-28T08:35:00Z' : sunday,
+          ...(point === 'bound' ? { MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS: '15000' } : {}),
+          ...(point === 'answered' ? { MUFFIN_JOB_FIRES_STALL_AFTER_DONE_MS: '15000' } : {}),
+        });
+        await first.waitFor(/muffin gateway/, 15_000);
+        if (point === 'bound') await until(() => Boolean(binding()?.id));
+        else if (point === 'answered') await until(() => receipts(inst)[0]?.status === 'done');
+        else await until(() => telegram.messages().some((m) => m.text.includes(old)));
+        await first.kill();
+        const previous = binding();
+        if (!previous) throw new Error('Missing Sunday occurrence after crash');
+        expect(previous.settled !== null).toBe(resumed);
+        expect(nextSlots(inst)).toEqual([resumed ? monday : sunday]);
+        if (point === 'bound') expect(receipts(inst)).toEqual([]);
+        else expect(receipts(inst)[0]).toMatchObject({ id: previous.id, delivery: 'pending' });
+        if (uncertain) expect(parts(previous.id)).toEqual(['attempting']);
+
+        const second = await boot(inst, early);
+        await until(() => {
+          const old = receipts(inst)[0];
+          return (
+            nextSlots(inst)[0] === monday &&
+            (!resumed || old?.delivery !== 'pending' || old.silent === 1)
+          );
+        });
+        await second.stop();
+        expect(binding()?.id).toBe(previous.id);
+        expect(binding()?.settled).toBeTypeOf('string');
+        const calls = point === 'bound' ? 0 : resumed ? 2 : 1;
+        expect(inst.provider.main()).toHaveLength(calls);
+        if (point === 'bound') {
+          expect(receipts(inst)).toEqual([]);
+          expect(
+            inst.db((db) => db.prepare('SELECT last_run_at FROM jobs').pluck().get()),
+          ).toBeNull();
+        } else {
+          expect(receipts(inst)).toMatchObject([
+            {
+              id: previous.id,
+              status: 'done',
+              outcome: 'answered',
+              delivery: uncertain ? 'possibly_sent' : 'pending',
+              silent: uncertain ? 0 : 1,
+            },
+          ]);
+        }
+        const regular = await boot(inst, monday);
+        await until(() => nextSlots(inst)[0] === tuesday);
+        await regular.stop();
+        expect(telegram.messages().filter((m) => m.text.includes(old))).toHaveLength(
+          uncertain ? 1 : 0,
+        );
+        expect(telegram.messages().filter((m) => m.text.includes(fresh))).toHaveLength(1);
+        expect(inst.provider.main()).toHaveLength(calls + 1);
+        expect(receipts(inst).at(-1)).toMatchObject({ slot: monday, delivery: 'sent' });
+        expect(receipts(inst).at(-1)?.id).not.toBe(previous.id);
+        if (uncertain) {
+          expect(parts(previous.id)).toEqual(['possibly_sent']);
+          expect(receipts(inst)[0]).toMatchObject({
+            id: previous.id,
+            delivery: 'possibly_sent',
+            silent: 0,
+          });
+        }
+      } finally {
+        await inst.cleanup();
+        await telegram.close();
+      }
+    },
+    60_000,
+  );
+
+  it('keeps simultaneous local dates and recipients separate on a late start', async () => {
+    const east = 'Give me a daily lesson in English.';
+    const west = 'Scrivi in italiano la data locale.';
+    const lesson = 'Monday, November 1, 2027.';
+    const date = 'Domenica 31 ottobre 2027.';
+    const other = 737373;
+    const instant = '2027-10-31T10:30:00.000Z';
+    const inst = await install({
+      compiled: true,
+      env,
+      main: (request) => ({
+        text: JSON.stringify(request.messages.at(-1)).includes(east) ? lesson : date,
+      }),
+    });
+    const telegram = await startFakeTelegram();
+    try {
+      await pair(inst, telegram);
+      for (const [hour, zone, channel, goal] of [
+        ['0', 'Pacific/Kiritimati', 'cli', east],
+        ['3', 'America/Los_Angeles', `telegram:${other}`, west],
+      ] as const) {
+        const added = await inst.muffin([
+          'jobs',
+          'add',
+          '--once-per-local-day',
+          '--cron',
+          `30 ${hour} * * *`,
+          '--tz',
+          zone,
+          '--channel',
+          channel,
+          goal,
+        ]);
+        expect(added.code, added.err).toBe(0);
+        expect(added.out).toContain('una volta per giorno locale');
+      }
+      expect(nextSlots(inst)).toEqual(['2027-03-28T10:30:00.000Z', '2027-03-28T10:30:00.000Z']);
+      const late = await boot(inst, '2027-10-31T10:45:00Z');
+      await until(() => receipts(inst).filter((r) => r.delivery === 'sent').length === 2);
+      await late.stop();
+      expect(late.stdout()).toContain(`⏰ ${lesson}`);
+      expect(late.stdout()).not.toContain(date);
+      expect(telegram.messages()).toEqual([{ chatId: other, text: expect.stringContaining(date) }]);
+      expect(receipts(inst)).toMatchObject([
+        { goal: east, slot: instant },
+        { goal: west, slot: instant },
+      ]);
+      expect(inst.provider.main()).toHaveLength(2);
+      const context = (goal: string) =>
+        inst.provider.main().find((r) => JSON.stringify(r.messages.at(-1)).includes(goal))
+          ?.transcript;
+      expect(context(east)).toMatch(/lunedì 1 novembre 2027.*00:45.*Pacific\/Kiritimati/);
+      expect(context(west)).toMatch(/domenica 31 ottobre 2027.*03:45.*America\/Los_Angeles/);
+      expect(nextSlots(inst)).toEqual(['2027-11-01T10:30:00.000Z', '2027-11-01T10:30:00.000Z']);
+    } finally {
+      await inst.cleanup();
+      await telegram.close();
+    }
+  }, 60_000);
+
+  it.each([
+    [
+      'spring',
+      '2027-03-27T09:30:00.000Z',
+      sunday,
+      monday,
+      /domenica 28 marzo 2027.*10:30.*Europe\/Rome/,
+    ],
+    [
+      'autumn',
+      '2027-10-30T08:30:00.000Z',
+      '2027-10-31T09:30:00.000Z',
+      '2027-11-01T09:30:00.000Z',
+      /domenica 31 ottobre 2027.*10:30.*Europe\/Rome/,
+    ],
+  ] as const)(
+    'preserves Rome 10:30 through the %s clock change',
+    async (_, saturday, transition, next, local) => {
+      const inst = await install({
+        compiled: true,
+        env: { ...env, ROUTINE_NOW: new Date(Date.parse(saturday) - 60_000 * 30).toISOString() },
+        main: [{ text: 'Sabato.' }, { text: 'Domenica.' }],
+      });
+      try {
+        const added = await inst.muffin([
+          'jobs',
+          'add',
+          '--once-per-local-day',
+          '--cron',
+          '30 10 * * *',
+          '--tz',
+          'Europe/Rome',
+          '--channel',
+          'cli',
+          'Giorno della settimana.',
+        ]);
+        expect(added.code, added.err).toBe(0);
+        expect(nextSlots(inst)).toEqual([saturday]);
+        const first = await boot(inst, saturday);
+        await until(() => nextSlots(inst)[0] === transition);
+        await first.stop();
+        const second = await boot(inst, transition);
+        await until(() => nextSlots(inst)[0] === next);
+        await second.stop();
+        expect(receipts(inst)).toMatchObject([
+          { slot: saturday, delivery: 'sent' },
+          { slot: transition, delivery: 'sent' },
+        ]);
+        expect(inst.provider.main()).toHaveLength(2);
+        expect(inst.provider.main()[1]?.transcript).toMatch(local);
+        expect(second.stdout()).toContain('⏰ Domenica.');
+      } finally {
+        await inst.cleanup();
+      }
+    },
+    60_000,
+  );
+});

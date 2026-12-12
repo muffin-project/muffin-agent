@@ -65,6 +65,7 @@ import {
   recentEventsBlock,
   routineCreationBlock,
   routineMayRecallOwnerMemory,
+  routineTimeZone,
 } from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
@@ -790,6 +791,7 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
+    const timeZone = routineTimeZone(deps, input);
     const creation = routineCreationBlock(deps, input);
     if (creation !== null) recalled.push(creation);
     // Both local recall ranking and the transcript must know which effects undo put back.
@@ -863,7 +865,7 @@ async function runClaimedTurn(
         if (rendered !== '') recalled.push({ type: 'text', text: rendered });
         // Una routine all'owner riceve anche gli eventi importanti recenti, che il
         // recall (guidato dal testo del compito) non può vedere. Vedi routine-context.ts.
-        const events = await recentEventsBlock(deps, input, now());
+        const events = await recentEventsBlock(deps, input, now(), timeZone);
         if (events !== null) recalled.push(events);
         recallSpan.end();
       } catch (error) {
@@ -917,7 +919,7 @@ async function runClaimedTurn(
       deps.model,
       deps.profile.name,
       deps.istanza?.(),
-      deps.timeZone,
+      timeZone,
       undoneTraceIds,
       turnClass === 'owner' &&
         deps.memory !== undefined &&

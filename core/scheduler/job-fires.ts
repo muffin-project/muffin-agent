@@ -1,5 +1,7 @@
 import type Database from 'better-sqlite3';
+import { civilDay } from '../calendar/civil-day.js';
 import { ensureColumn } from '../lock/durable.js';
+import type { Job } from './jobs.js';
 
 /**
  * The identity/idempotency bridge from a due occurrence to a durable turn.
@@ -186,6 +188,49 @@ export class JobFireStore {
   get(jobId: string, scheduledFor: string): JobFire | null {
     const row = this.getStmt.get({ jobId, scheduledFor }) as Row | undefined;
     return row ? toFire(row) : null;
+  }
+
+  /** Called inside the job cursor transaction. A crash may have written a
+   * claim or binding but no Work. Leave any real Work to resolveBound. */
+  settleUnstarted(jobId: string, scheduledFor: string): boolean {
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire) return true;
+    if (
+      fire.turnId !== null &&
+      this.db.prepare('SELECT 1 FROM turns WHERE id = ?').get(fire.turnId)
+    )
+      return false;
+    this.settle(jobId, scheduledFor);
+    return true;
+  }
+
+  /** A wait may already have advanced jobs.next_fire_at. Only the binding
+   * identifies which local date this particular answer belongs to. */
+  expiredAnswer(job: Job, turnId: string): boolean {
+    if (!job.oncePerLocalDay) return false;
+    const fire = this.db
+      .prepare('SELECT scheduled_for, silent FROM job_fires WHERE job_id = ? AND turn_id = ?')
+      .get(job.id, turnId) as Pick<Row, 'scheduled_for' | 'silent'> | undefined;
+    if (!fire) throw new Error('Missing routine occurrence');
+    if (fire.silent === 1) return true;
+    const { start, end } = civilDay(this.clock().getTime(), job.timezone);
+    const at = Date.parse(fire.scheduled_for);
+    if (!Number.isFinite(at)) throw new Error('Invalid routine occurrence');
+    return at < start.toMillis() || at >= end.toMillis();
+  }
+
+  /** Record intentional silence after a wait without moving its settlement.
+   * Reconciliation of a prior send always precedes this write. */
+  silenceAnswer(jobId: string, turnId: string): void {
+    const result = this.db
+      .prepare(`
+      UPDATE job_fires SET silent = 1, settled_at = COALESCE(settled_at, @now)
+      WHERE job_id = @jobId AND turn_id = @turnId AND EXISTS (
+        SELECT 1 FROM turns WHERE id = @turnId AND job_id = @jobId
+          AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
+      )`)
+      .run({ jobId, turnId, now: this.clock().toISOString() });
+    if (result.changes !== 1) throw new Error('Cannot record routine silence');
   }
 
   /**
