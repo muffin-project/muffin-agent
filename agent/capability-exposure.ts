@@ -1,3 +1,5 @@
+import { PrefixTrace } from './context/prefix-trace.js';
+
 export const CAPABILITY_SEARCH_TOOL_NAME = 'capability_search';
 
 /**
@@ -94,6 +96,7 @@ export type CapabilityDiscoveryPort = {
  * cache miss) and the provider's own entry would be gone by then.
  */
 export class SessionToolMenu {
+  prefixTrace = new PrefixTrace();
   private readonly order: string[] = [];
   private lastRequest: readonly unknown[] | undefined;
 
@@ -114,6 +117,7 @@ export class SessionToolMenu {
   reset(): void {
     this.order.length = 0;
     this.lastRequest = undefined;
+    this.prefixTrace = new PrefixTrace();
   }
 
   /**

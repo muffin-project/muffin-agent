@@ -219,5 +219,17 @@ describe('the loop keeps one menu per session across turns', () => {
       .filter((s) => s.name === 'muffin.chat_call')
       .map((s) => s.attributes['muffin.chat_call.tool_menu_changed_vs_previous_request']);
     expect(flags).toEqual([undefined, true, false, false]);
+    const calls = spans.filter((s) => s.name === 'muffin.chat_call').map((s) => s.attributes);
+    const hashes = (part: string) => calls.map((a) => a[`muffin.chat_call.${part}_hash`]);
+    for (const part of ['tools', 'system', 'history']) {
+      for (const hash of hashes(part)) expect(hash).toMatch(/^[a-f0-9]{32}$/);
+    }
+    expect(hashes('tools')[0]).not.toBe(hashes('tools')[1]);
+    expect(new Set(hashes('tools').slice(1)).size).toBe(1);
+    expect(new Set(hashes('history')).size).toBe(4);
+    const estimates = calls.map((a) => a['muffin.chat_call.expected_prefix_tokens']);
+    expect(estimates[0]).toBeUndefined();
+    expect(estimates[1]).toBeGreaterThan(0); // unchanged tools before the appended one
+    expect(estimates[2]).toBeGreaterThan(estimates[1] as number);
   });
 });
