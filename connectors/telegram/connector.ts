@@ -1410,7 +1410,7 @@ export class TelegramConnector {
             return this.deps.api.sendMessage(chatId, escapeHtml(overview.text), {
               ...target,
               keyboard: activityKeyboard(overview.ids),
-              singleAttempt: true,
+              requirePrivateReceipt: true,
             });
           }
           const text =
@@ -1419,7 +1419,10 @@ export class TelegramConnector {
           const plain = presentationOfPlainText(text);
           const chunk = plain?.fallback.length === 1 ? plain.fallback[0] : undefined;
           if (chunk !== undefined) {
-            return this.deps.api.sendMessage(chatId, chunk, { ...target, singleAttempt: true });
+            return this.deps.api.sendMessage(chatId, chunk, {
+              ...target,
+              requirePrivateReceipt: true,
+            });
           }
           return sendDocumentWithReceipt(
             this.deps.api,

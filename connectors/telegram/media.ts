@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import type { Message } from '@grammyjs/types';
 import { causaDiRete } from '../../core/net/causa.js';
-import type { TelegramApiLike } from './api.js';
+import { matchesPrivateMessageReceipt, type TelegramApiLike } from './api.js';
 
 /**
  * Files in and files out.
@@ -258,16 +258,8 @@ export function sendDocumentWithReceipt(
   options: DocumentOptions,
 ): Promise<{ message_id: number }> {
   return api.upload('sendDocument', documentForm(chatId, source, options), (result) => {
-    if (result === null || typeof result !== 'object') return false;
-    const message = result as Partial<Message.DocumentMessage>;
-    return (
-      typeof message.message_id === 'number' &&
-      Number.isSafeInteger(message.message_id) &&
-      message.message_id > 0 &&
-      message.chat?.id === chatId &&
-      (message.message_thread_id === undefined || message.message_thread_id === options.threadId) &&
-      typeof message.document?.file_id === 'string' &&
-      message.document.file_id !== ''
-    );
+    if (!matchesPrivateMessageReceipt(result, chatId, options.threadId)) return false;
+    const document = (result as Partial<Message.DocumentMessage>).document;
+    return typeof document?.file_id === 'string' && document.file_id.trim() !== '';
   });
 }

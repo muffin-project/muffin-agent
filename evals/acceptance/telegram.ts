@@ -489,6 +489,9 @@ export async function startFakeTelegram(options?: {
           message_id: createdId ?? Number(payload['message_id'] ?? 0),
           date: Math.floor(Date.now() / 1000),
           chat: { id: Number(payload['chat_id'] ?? 0), type: 'private' },
+          ...(payload['message_thread_id'] === undefined
+            ? {}
+            : { message_thread_id: Number(payload['message_thread_id']), is_topic_message: true }),
           text: String(payload['text'] ?? ''),
           ...(payload['rich_message'] !== undefined
             ? { rich_message: payload['rich_message'] }

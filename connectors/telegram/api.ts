@@ -54,14 +54,14 @@ function attestEffect<T>(
   response: Response,
   body: BotResponse<T>,
   validReceipt: (result: T) => boolean,
-  requireMatchingCode = false,
+  strict = false,
 ): void {
   if (
     body?.ok === true &&
     response.ok &&
     body.result != null &&
     validReceipt(body.result) &&
-    (!requireMatchingCode || !('error_code' in body))
+    (!strict || (!('error_code' in body) && !('parameters' in body)))
   )
     return;
   if (
@@ -72,7 +72,7 @@ function attestEffect<T>(
   )
     throw new TelegramError(0, 'risposta Telegram non valida');
 
-  if (requireMatchingCode) {
+  if (strict) {
     const retryAfter = body.parameters?.retry_after;
     if (
       body.error_code !== response.status ||
@@ -82,10 +82,37 @@ function attestEffect<T>(
         (body.parameters === null ||
           typeof body.parameters !== 'object' ||
           Array.isArray(body.parameters))) ||
-      (retryAfter !== undefined && (!Number.isSafeInteger(retryAfter) || retryAfter < 0))
+      (retryAfter !== undefined &&
+        (!Number.isSafeInteger(retryAfter) ||
+          retryAfter < 0 ||
+          retryAfter > MAX_JOURNALED_RETRY_SECONDS))
     )
       throw new TelegramError(0, 'risposta Telegram non valida');
   }
+}
+
+// The journal adds one second before sleeping. Reject a delay that Node's
+// timer would overflow and schedule at once.
+const MAX_JOURNALED_RETRY_SECONDS = Math.floor(2_147_483_647 / 1000) - 1;
+
+/** Check the identity of a receipt for a message sent to a bound private address. */
+export function matchesPrivateMessageReceipt(
+  result: unknown,
+  chatId: number,
+  threadId?: number,
+): result is { message_id: number } {
+  if (typeof result !== 'object' || result === null) return false;
+  const message = result as Partial<Message>;
+  return (
+    typeof message.message_id === 'number' &&
+    Number.isSafeInteger(message.message_id) &&
+    message.message_id > 0 &&
+    message.chat?.id === chatId &&
+    message.chat.type === 'private' &&
+    message.message_thread_id === threadId &&
+    (message.is_topic_message === undefined ||
+      message.is_topic_message === (threadId !== undefined))
+  );
 }
 
 /** Long polling holds the connection open; the timeout has to outlast it. */
@@ -133,6 +160,8 @@ export type SendOptions = {
   threadId?: number;
   /** The delivery journal owns every attempt; do not retry a 429 in transport. */
   singleAttempt?: boolean;
+  /** Read-only activity presentation requires an addressed receipt for its journal. */
+  requirePrivateReceipt?: boolean;
   /**
    * `disable_notification`: the message arrives without sound or vibration
    * (Bot API `sendMessage`). For what is not the answer itself — a queue
@@ -305,8 +334,17 @@ export class TelegramApi implements TelegramApiLike {
     method: string,
     payload: Record<string, unknown>,
     singleAttempt = false,
+    validReceipt?: (result: unknown) => boolean,
   ): Promise<T> {
-    return this.request<T>(method, payload, false, 0, undefined, singleAttempt);
+    return this.request<T>(
+      method,
+      payload,
+      false,
+      0,
+      undefined,
+      singleAttempt || validReceipt !== undefined,
+      validReceipt,
+    );
   }
 
   private async request<T>(
@@ -316,6 +354,7 @@ export class TelegramApi implements TelegramApiLike {
     attempt: number,
     signal?: AbortSignal,
     singleAttempt = false,
+    validReceipt?: (result: unknown) => boolean,
   ): Promise<T> {
     // Re-read the binding for every request, including retries after an await.
     const verifiedPrivateChat = this.checkPrivateDestination(payload['chat_id']);
@@ -364,13 +403,15 @@ export class TelegramApi implements TelegramApiLike {
       attestEffect(
         response,
         body,
-        (result) =>
-          (method !== 'sendMessage' && method !== 'sendRichMessage') ||
-          (typeof result === 'object' &&
-            result !== null &&
-            'message_id' in result &&
-            typeof result.message_id === 'number' &&
-            Number.isInteger(result.message_id)),
+        validReceipt ??
+          ((result) =>
+            (method !== 'sendMessage' && method !== 'sendRichMessage') ||
+            (typeof result === 'object' &&
+              result !== null &&
+              'message_id' in result &&
+              typeof result.message_id === 'number' &&
+              Number.isInteger(result.message_id))),
+        validReceipt !== undefined,
       );
     }
 
@@ -409,7 +450,9 @@ export class TelegramApi implements TelegramApiLike {
       response = await fetch(`${this.baseUrl}/bot${this.token}/${method}`, {
         method: 'POST',
         body,
-        ...(verifiedPrivateChat ? { redirect: 'error' as const } : {}),
+        ...(verifiedPrivateChat || validReceipt !== undefined
+          ? { redirect: 'error' as const }
+          : {}),
         signal: AbortSignal.timeout(120_000),
       });
     } catch (error) {
@@ -503,6 +546,9 @@ export class TelegramApi implements TelegramApiLike {
         ...(options.keyboard ? { reply_markup: { inline_keyboard: options.keyboard } } : {}),
       },
       options.singleAttempt,
+      options.requirePrivateReceipt
+        ? (result) => matchesPrivateMessageReceipt(result, chatId, options.threadId)
+        : undefined,
     );
   }
 

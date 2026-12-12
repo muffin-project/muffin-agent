@@ -505,7 +505,7 @@ ptyIt(
       );
       expect(journal(105)?.status).toBe('possibly_sent');
 
-      const documentReceipt = {
+      const receipt = {
         message_id: 6789,
         chat: { id: owner.id, type: 'private' },
         document: { file_id: 'synthetic-file' },
@@ -515,7 +515,7 @@ ptyIt(
         [0, 'sendDocument', 'status-telegram', 'TG-END'],
         [1, 'sendMessage', 'status-resumable', 'RESUME-END'],
       ] as const) {
-        const firstId = 110 + index * 20;
+        const firstId = 110 + index * 24;
         const retry = click(firstId, `work:${id}`);
         const attemptsFrom = telegram.sent().length;
         let waited = 0;
@@ -545,18 +545,49 @@ ptyIt(
         expect(contents).toContain(marker);
 
         const uncertains: [number, unknown][] = [
+          [200, { ok: true, result: { ...receipt, message_thread_id: undefined } }],
           [200, { ok: true, result: {} }],
+          [200, { ok: true, result: { ...receipt, message_id: 0 } }],
+          [200, { ok: true, result: { ...receipt, chat: { id: owner.id + 1, type: 'private' } } }],
+          [200, { ok: true, result: { ...receipt, message_thread_id: threadId + 1 } }],
+          [200, { ok: true, result: { ...receipt, is_topic_message: false } }],
+          [200, { ok: true, result: receipt, error_code: 429 }],
+          [200, { ok: true, result: receipt, parameters: { retry_after: 1 } }],
           [429, { ok: false, error_code: 400, description: 'Fixture code mismatch' }],
+          [
+            429,
+            {
+              ok: false,
+              error_code: 429,
+              description: 'Fixture contradictory envelope',
+              result: receipt,
+            },
+          ],
+          [
+            429,
+            {
+              ok: false,
+              error_code: 429,
+              description: 'Fixture malformed parameters',
+              parameters: { retry_after: '1' },
+            },
+          ],
+          [
+            429,
+            {
+              ok: false,
+              error_code: 429,
+              description: 'Fixture unrepresentable delay',
+              parameters: { retry_after: 3_000_000 },
+            },
+          ],
+          [400, { ok: false, error_code: 403, description: 'Fixture code mismatch' }],
+          [403, { ok: true, result: receipt }],
+          [200, undefined],
           [502, { ok: false, error_code: 502, description: 'Fixture receipt missing' }],
         ];
         if (method === 'sendDocument')
-          uncertains.push(
-            [200, undefined],
-            [403, { ok: true, result: documentReceipt }],
-            [200, { ok: true, result: { ...documentReceipt, document: undefined } }],
-            [200, { ok: true, result: { ...documentReceipt, chat: { id: owner.id + 1 } } }],
-            [200, { ok: true, result: { ...documentReceipt, message_thread_id: threadId + 1 } }],
-          );
+          uncertains.push([200, { ok: true, result: { ...receipt, document: undefined } }]);
         const ambiguousFrom = telegram.sent().length;
         for (const [offset, [status, body]] of uncertains.entries()) {
           const updateId = firstId + offset + 1;
@@ -576,7 +607,51 @@ ptyIt(
         expect(deliveries(ambiguousFrom).map((send) => send.method)).toEqual(
           uncertains.map(() => method),
         );
+
+        const rejectedId = barrier + 1;
+        const rejected = click(rejectedId, `work:${id}`);
+        const rejectedFrom = telegram.sent().length;
+        telegram.guasta(method, 400, 'Fixture explicit rejection');
+        telegram.deliver(rejected);
+        await until(() => processed(rejectedId));
+        telegram.deliver(rejected);
+        telegram.deliver(click(rejectedId + 1, `work:${id}`, threadId + 1, owner.id + 1));
+        await until(() => processed(rejectedId + 1));
+        expect(deliveries(rejectedFrom).map((send) => send.method)).toEqual([method]);
+        expect(journal(rejectedId)).toMatchObject({
+          status: 'rejected',
+          telegram_message_id: null,
+        });
       }
+
+      const overviewFrom = telegram.sent().length;
+      telegram.respondOnce('sendMessage', 200, {
+        ok: true,
+        result: { ...receipt, message_thread_id: undefined },
+      });
+      telegram.deliver(request(160));
+      await until(() => processed(160));
+      telegram.deliver(request(160));
+      telegram.deliver(request(161));
+      await until(() => processed(161));
+      expect(deliveries(overviewFrom)).toHaveLength(2);
+      expect(journal(160)).toMatchObject({ status: 'possibly_sent', telegram_message_id: null });
+      expect(journal(161)).toMatchObject({
+        status: 'sent',
+        telegram_message_id: deliveries(overviewFrom)[1]?.messageId,
+      });
+      const directFrom = telegram.sent().length;
+      telegram.respondOnce('sendMessage', 200, { ok: true, result: receipt });
+      telegram.deliver({ ...privateMessage(owner, '/stato'), update_id: 162 });
+      await until(() => processed(162));
+      telegram.deliver({ ...privateMessage(owner, '/stato'), update_id: 163 });
+      await until(() => processed(163));
+      expect(deliveries(directFrom)).toHaveLength(2);
+      expect(journal(162)).toMatchObject({ status: 'possibly_sent', telegram_message_id: null });
+      expect(journal(163)).toMatchObject({
+        status: 'sent',
+        telegram_message_id: deliveries(directFrom)[1]?.messageId,
+      });
       await restarted.stop();
     } finally {
       await pty?.close();
