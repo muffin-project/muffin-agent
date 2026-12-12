@@ -319,6 +319,19 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(result).toMatchObject({ stopped: 'budget' });
   });
 
+  it('honors a cap committed while a bound routine still has no Work', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('stale budget')]);
+    const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+    const run = makeJobRunner({ ...deps, jobs }, fires, null, null, { jobMonthUsd: () => 0 });
+    const pending = run(job, undefined);
+    const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+    if (!id) throw new Error('Missing routine binding');
+    expect(deps.turns.get(id)).toBeNull();
+    expect(jobs.setPerJobUsd(job.id, 0)).toBe(true);
+    expect(await pending).toMatchObject({ stopped: 'budget', turnId: id });
+    expect(provider.calls).toBe(0);
+  });
+
   it('a fresh occurrence creates exactly one turn and binds the fire to it', async () => {
     const { deps, db, jobs, fires, provider } = fixture([answer('ecco il brief')]);
     const job = jobs.add(SPEC);

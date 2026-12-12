@@ -172,6 +172,67 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
     }
   }, 60_000);
 
+  it('rechecks a zero cap after binding today without losing the overdue one-shot', async () => {
+    const goal = 'La lezione di oggi.';
+    const reminder = 'Ricordami la serra.';
+    const cli = [...schedule.slice(0, -1), 'cli'];
+    const inst = await install({
+      compiled: true,
+      env,
+      main: [{ text: 'Chiudi la serra.' }, { text: 'Unexpected paid work.' }],
+    });
+    try {
+      for (const args of [
+        [...cli, '--once-per-local-day', goal],
+        [...cli, '--once', reminder],
+      ]) {
+        const added = await inst.muffin(args);
+        expect(added.code, added.err).toBe(0);
+      }
+      expect(nextSlots(inst)).toEqual([sunday, sunday]);
+      const catchup = await boot(inst, early);
+      await until(() => nextSlots(inst).length === 1 && nextSlots(inst)[0] === monday);
+      await catchup.stop();
+      expect(catchup.stdout()).toContain('Chiudi la serra.');
+      expect(receipts(inst)).toMatchObject([{ slot: sunday, goal: reminder, delivery: 'sent' }]);
+      expect(inst.provider.main()).toHaveLength(1);
+      expect(inst.provider.main()[0]?.transcript).toContain(reminder);
+      const calls = inst.provider.requests.length;
+
+      // Tighten the cap through the real CLI after selection and binding, while
+      // the same gateway is still between the binding and creation of the Work.
+      const regular = await inst.gateway({
+        ROUTINE_NOW: monday,
+        MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS: '8000',
+      });
+      const binding = () =>
+        inst.db(
+          (db) =>
+            db
+              .prepare(
+                'SELECT job_id AS jobId, turn_id AS id FROM job_fires WHERE scheduled_for = ? AND turn_id IS NOT NULL',
+              )
+              .get(monday) as { jobId: string; id: string } | undefined,
+        );
+      await until(() => Boolean(binding()));
+      const bound = binding();
+      if (!bound) throw new Error('Missing Monday binding');
+      const cap = await inst.muffin(['jobs', 'cap', bound.jobId, '0']);
+      expect(cap.code, cap.err).toBe(0);
+      expect(receipts(inst)).toHaveLength(1);
+      await until(() => nextSlots(inst)[0] === tuesday);
+      await regular.stop();
+      expect(inst.provider.requests).toHaveLength(calls);
+      expect(regular.stdout()).toContain('Il modello non è stato chiamato');
+      expect(receipts(inst)).toMatchObject([
+        { slot: sunday, goal: reminder, delivery: 'sent' },
+        { slot: monday, id: bound.id, goal, outcome: 'budget', delivery: 'sent' },
+      ]);
+    } finally {
+      await inst.cleanup();
+    }
+  }, 60_000);
+
   it.each([
     { daily: true, resumeFirst: false },
     { daily: true, resumeFirst: true },
