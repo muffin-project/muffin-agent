@@ -189,6 +189,76 @@ function fixture(
 }
 
 describe('makeJobRunner — B7 identity resolution', () => {
+  it.each(['fresh', 'bound without turn'])('uses only the revised goal: %s', async (path) => {
+    const { deps, db, jobs, fires, provider } = fixture([answer('checked')]);
+    const selected = jobs.addOnce({ channel: 'cli', goal: 'old threshold 1500' });
+    const other = jobs.addOnce({ channel: 'cli', goal: 'unrelated goal' });
+    const at = selected.nextFireAt.toISOString();
+    const revised = 'new threshold 1200';
+    // Simulate a committed owner edit after selection, before claim. No new
+    // editing authority is granted by the runner.
+    const claim = fires.claim.bind(fires);
+    vi.spyOn(fires, 'claim').mockImplementationOnce((id, scheduledFor) => {
+      db.prepare('UPDATE jobs SET goal = ? WHERE id = ?').run(revised, selected.id);
+      return claim(id, scheduledFor);
+    });
+    if (path === 'bound without turn') {
+      fires.claim(selected.id, at);
+      fires.bind(selected.id, at, 'before-crash');
+    }
+    const chat = vi.spyOn(provider, 'chat');
+    const run = makeJobRunner({ ...deps, jobs }, fires);
+    const result = await run(selected, undefined);
+    const id = fires.get(selected.id, at)?.turnId;
+    if (!id) throw new Error('missing bound turn');
+    if (path === 'bound without turn') expect(id).toBe('before-crash');
+    expect(result).toMatchObject({ stopped: 'answered', turnId: id });
+    expect(deps.turns.get(id)).toMatchObject({
+      jobId: selected.id,
+      principal: { kind: 'system', source: 'scheduler' },
+      inputText: revised,
+    });
+    const request = JSON.stringify(chat.mock.calls[0]?.[0]?.messages);
+    expect(request).toContain(revised);
+    expect(request).not.toContain('old threshold');
+    expect(request).not.toContain('unrelated goal');
+    expect(jobs.get(other.id)).toEqual(other);
+    await run(selected, undefined);
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not execute a withdrawn one-shot from an earlier selection', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('stale job')]);
+    const selected = jobs.addOnce({ channel: 'cli', goal: 'withdrawn' });
+    jobs.disable(selected.id);
+    const run = makeJobRunner({ ...deps, jobs }, fires);
+    expect(await run(selected, undefined)).toEqual({ deferred: true });
+    expect(provider.calls).toBe(0);
+    expect(fires.get(selected.id, selected.nextFireAt.toISOString())).toBeNull();
+  });
+
+  it('rejects a revised goal if the source tier has changed', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('wrong authority')]);
+    const selected = jobs.addOnce({ channel: 'cli', goal: 'original' });
+    if (selected.kind !== 'goal') throw new Error('expected a goal');
+    const changed: Job = { ...selected, goal: 'revised', tier: 2 };
+    const run = makeJobRunner({ ...deps, jobs: { get: () => changed } }, fires);
+    expect(await run(selected, undefined)).toEqual({ deferred: true });
+    expect(provider.calls).toBe(0);
+  });
+
+  it('honors a one-shot spending cap tightened after due selection but before claim', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('stale budget')]);
+    const job = jobs.addOnce({ channel: 'cli', goal: 'check the quote' });
+    const [selected] = jobs.due(job.nextFireAt);
+    if (!selected) throw new Error('one-shot not due');
+    expect(jobs.setPerJobUsd(job.id, 0)).toBe(true);
+    const run = makeJobRunner({ ...deps, jobs }, fires, null, null, { jobMonthUsd: () => 0 });
+    const result = await run(selected, undefined);
+    expect(provider.calls).toBe(0);
+    expect(result).toMatchObject({ stopped: 'budget' });
+  });
+
   it('a fresh occurrence creates exactly one turn and binds the fire to it', async () => {
     const { deps, db, jobs, fires, provider } = fixture([answer('ecco il brief')]);
     const job = jobs.add(SPEC);
