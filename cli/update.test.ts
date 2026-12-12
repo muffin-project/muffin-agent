@@ -597,6 +597,57 @@ describe('runUpdate — dry-run and already-updated', () => {
     expect(readFileSync(join(f.installed, 'version.txt'), 'utf8').trim()).toBe('v1');
   });
 
+  it('installs the previewed SHA and refuses a later tip before changing the installation', () => {
+    const f = makeFixture();
+    const { bindir } = seedLauncher(f.installed);
+    const home = dir('muffin-update-home-pinned-');
+    const npmCi = vi.fn(compiled);
+    const deps = {
+      moduleDir: join(f.installed, 'cli'),
+      home,
+      bindirs: [bindir],
+      npmCi,
+      smokeTest: ok,
+    };
+    const preview = (version: string) => {
+      pushNewVersion(f, version);
+      const sha = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+      const result = runUpdate({ ...deps, dryRun: true });
+      expect(result.code).toBe(0);
+      expect(result.steps.find((s) => s.name === 'target')?.detail).toContain(
+        `muffin update --channel main --expect-sha ${sha}`,
+      );
+      return sha;
+    };
+    expect(runUpdate({ ...deps, expectedTargetSha: preview('v2') })).toMatchObject({
+      code: 0,
+      activated: true,
+    });
+    const releases = join(f.installed, '.releases');
+    const launcher = join(bindir, 'muffin');
+    const before = {
+      markers: ['current', 'previous'].map((name) => readFileSync(join(releases, name))),
+      releases: readdirSync(releases),
+      launcher: readlinkSync(launcher),
+      home: readdirSync(home),
+    };
+    const expectedTargetSha = preview('v3');
+    pushNewVersion(f, 'v4');
+    const observed = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+    const rejected = runUpdate({ ...deps, expectedTargetSha });
+    expect(rejected).toMatchObject({ code: 1 });
+    expect(rejected.steps.at(-1)).toMatchObject({ name: 'target', done: false });
+    expect(rejected.steps.at(-1)?.detail).toContain(observed);
+    expect(sh('git', ['rev-parse', 'origin/main'], f.installed).trim()).toBe(observed);
+    expect(npmCi).toHaveBeenCalledTimes(1);
+    expect(['current', 'previous'].map((name) => readFileSync(join(releases, name)))).toEqual(
+      before.markers,
+    );
+    expect(readdirSync(releases)).toEqual(before.releases);
+    expect(readlinkSync(launcher)).toBe(before.launcher);
+    expect(readdirSync(home)).toEqual(before.home);
+  });
+
   it('reports already-updated and does nothing when there is nothing new on origin/main', () => {
     const f = makeFixture(); // never pushed a second commit
     const home = dir('muffin-update-home-');
@@ -1590,7 +1641,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
       {
         'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
         'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-        'rev-parse --short refs/remotes/origin/main': {
+        [`rev-parse --short ${MAIN}`]: {
           status: 0,
           stdout: `${MAIN.slice(0, 7)}\n`,
         },
@@ -1646,7 +1697,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
         {
           'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
           'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-          'rev-parse --short refs/remotes/origin/main': {
+          [`rev-parse --short ${MAIN}`]: {
             status: 0,
             stdout: `${MAIN.slice(0, 7)}\n`,
           },
@@ -1675,7 +1726,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
         {
           'fetch origin +refs/heads/dev:refs/remotes/origin/dev': { status: 0, stdout: '' },
           'rev-parse refs/remotes/origin/dev': { status: 0, stdout: `${MAIN}\n` },
-          'rev-parse --short refs/remotes/origin/dev': { status: 0, stdout: 'aaaaaaa\n' },
+          [`rev-parse --short ${MAIN}`]: { status: 0, stdout: 'aaaaaaa\n' },
           'rev-parse HEAD': { status: 0, stdout: `${MAIN}\n` },
           [`rev-list --count ${MAIN}..${MAIN}`]: { status: 0, stdout: '0\n' },
         },
