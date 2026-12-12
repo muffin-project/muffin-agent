@@ -261,6 +261,10 @@ export function collectActivity(
     audience?.owner.connector === 'telegram'
       ? telegramChannel(audience.owner.externalId, audience.threadId)
       : null;
+  // Keep explicit null distinct from an absent admission on older checkpoints.
+  const openingScope = `CASE WHEN json_type(value, '$.privateHistoryAdmission') IS NOT NULL
+    THEN json_extract(value, '$.privateHistoryAdmission')
+    ELSE json_extract(value, '$.privateHistoryScope') END`;
   const turns = all<TurnRow>(
     db,
     `SELECT id, surface, status, turn_outcome, delivery,
@@ -274,8 +278,11 @@ export function collectActivity(
             CASE WHEN @session IS NOT NULL AND (@private = 0 OR @id IS NOT NULL) THEN (
               SELECT CASE
                 WHEN json_extract(value, '$.origin') = 'owner'
-                  AND json_type(value, '$.authoredText') = 'text'
-                THEN json_extract(value, '$.authoredText')
+                  AND (@private = 0
+                    OR (@connector = 'cli' AND (${openingScope}) = @terminalScope)
+                    OR (@connector = 'telegram' AND json_extract(turns.reply_to, '$.channel') = @replyChannel))
+                THEN CASE WHEN json_type(value, '$.authoredText') = 'text'
+                  THEN json_extract(value, '$.authoredText') END
               END
               FROM json_each(CASE WHEN json_valid(turns.messages) THEN turns.messages END)
               WHERE type = 'object' AND json_extract(value, '$.role') = 'user'
@@ -283,9 +290,7 @@ export function collectActivity(
               ORDER BY key LIMIT 1
             ) END AS authored_text,
             CASE WHEN @terminalScope IS NOT NULL THEN (
-              SELECT CASE WHEN json_type(value, '$.privateHistoryAdmission') IS NOT NULL
-                THEN json_extract(value, '$.privateHistoryAdmission')
-                ELSE json_extract(value, '$.privateHistoryScope') END
+              SELECT ${openingScope}
               FROM json_each(CASE WHEN json_valid(turns.messages) THEN turns.messages END)
               WHERE type = 'object' AND json_extract(value, '$.role') = 'user'
                 AND json_extract(value, '$.origin') IN ('owner', 'external')

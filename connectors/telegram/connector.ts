@@ -648,9 +648,41 @@ function comandoPerNoi(testo: string, meUsername: string | undefined): string {
   return bersaglio.toLowerCase() === meUsername.toLowerCase() ? nome : '';
 }
 
+/** Classify the wire address for messages and for accessible callback messages. */
+function messageAddress(message: {
+  chat?: { id?: unknown; type?: unknown };
+  is_topic_message?: unknown;
+  message_thread_id?: unknown;
+}): { chatId: number; isPrivate: boolean; threadId?: number } | null {
+  const chatId = message.chat?.id;
+  if (typeof chatId !== 'number' || !Number.isSafeInteger(chatId) || chatId === 0) return null;
+  const chatType = message.chat?.type;
+  if (
+    chatType !== 'private' &&
+    chatType !== 'group' &&
+    chatType !== 'supergroup' &&
+    chatType !== 'channel'
+  ) {
+    return null;
+  }
+  const isPrivate = chatType === 'private';
+  const { is_topic_message: topic, message_thread_id: id } = message;
+  if (topic === true) {
+    return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+      ? { chatId, isPrivate, threadId: id }
+      : null;
+  }
+  // Group reply chains can carry a thread ID with no topic flag. A private
+  // address with inconsistent topic metadata cannot authorize an activity read.
+  if ((topic !== undefined && topic !== false) || (isPrivate && id !== undefined)) return null;
+  return { chatId, isPrivate };
+}
+
 export function parseUpdate(update: Update, botId?: number): Incoming | null {
   const message: Message | undefined = update.message ?? update.edited_message;
-  if (!message || typeof message.chat?.id !== 'number') return null;
+  if (!message) return null;
+  const address = messageAddress(message);
+  if (address === null) return null;
 
   const attachment = attachmentOf(message);
   // Mutually exclusive on the wire: a message carries `text` (no media) or
@@ -694,19 +726,13 @@ export function parseUpdate(update: Update, botId?: number): Incoming | null {
 
   const base = {
     updateId: update.update_id,
-    chatId: message.chat.id,
+    ...address,
     ...(isOriginalDirectReactionMessage(update) ? { originalDirectMessage: true as const } : {}),
-    isPrivate: message.chat.type === 'private',
     // `from` is absent on channel posts and anonymous admins. Zero rather than
     // undefined so the field is always there to read, and zero is never a real
     // Telegram user id — `principalFor` maps it to "the platform did not say".
     fromId: message.from?.id ?? 0,
     messageId: message.message_id,
-    // Vedi `Incoming.threadId`: `is_topic_message` è la condizione, non
-    // `message_thread_id` da solo.
-    ...(message.is_topic_message === true && typeof message.message_thread_id === 'number'
-      ? { threadId: message.message_thread_id }
-      : {}),
     ...(attachment ? { attachment } : {}),
     ...(citato ? { citato } : {}),
     ...(posizione ? { posizione } : {}),
@@ -1337,6 +1363,7 @@ export class TelegramConnector {
   }
 
   private async showActivity(
+    updateId: number,
     chatId: number,
     fromId: number,
     replyTo: number,
@@ -1346,42 +1373,88 @@ export class TelegramConnector {
     const audience = this.activityAudience(chatId, fromId, threadId);
     const activity = this.deps.activity;
     if (audience === null || activity === undefined) return;
+    const journalId = `activity-update:${updateId}`;
+    const activityId = id !== undefined && isActivityId(id) ? id : undefined;
+    const action =
+      id === undefined ? 'activity overview' : `activity detail ${activityId ?? '(invalid ID)'}`;
     const target = { replyTo, ...(threadId === undefined ? {} : { threadId }) };
-    if (id === undefined) {
-      const overview = activity.overview(audience);
-      await this.deps.api.sendMessage(chatId, escapeHtml(overview.text), {
-        ...target,
-        keyboard: activityKeyboard(overview.ids),
-        singleAttempt: true,
-      });
-      return;
-    }
-    const text = activity.detail(audience, id) ?? ACTIVITY_UNAVAILABLE;
-    try {
-      const plain = presentationOfPlainText(text);
-      const chunk = plain?.fallback.length === 1 ? plain.fallback[0] : undefined;
-      if (chunk !== undefined) {
-        await this.deps.api.sendMessage(chatId, chunk, { ...target, singleAttempt: true });
-      } else {
-        await sendDocument(
-          this.deps.api,
-          chatId,
-          new Blob([text], { type: 'text/plain;charset=utf-8' }),
+    const dispatch = () =>
+      deliverTelegram(
+        this.deps.delivery,
+        this.deps.api,
+        journalId,
+        [
           {
-            ...target,
-            filename: 'work-detail.txt',
-            caption: 'Dettaglio del lavoro.',
+            operation: 'send',
+            chatId,
+            threadId: threadId ?? null,
+            replyTo,
+            editMessageId: null,
+            html: action,
           },
-        );
+        ],
+        () => this.now(),
+        0,
+        (part) =>
+          !this.stopping &&
+          this.activityAudience(chatId, fromId, threadId) !== null &&
+          part.operation === 'send' &&
+          part.chatId === chatId &&
+          part.threadId === (threadId ?? null) &&
+          part.replyTo === replyTo &&
+          part.html === action,
+        false,
+        async () => {
+          if (id === undefined) {
+            const overview = activity.overview(audience);
+            return this.deps.api.sendMessage(chatId, escapeHtml(overview.text), {
+              ...target,
+              keyboard: activityKeyboard(overview.ids),
+              singleAttempt: true,
+            });
+          }
+          const text =
+            (activityId === undefined ? null : activity.detail(audience, activityId)) ??
+            ACTIVITY_UNAVAILABLE;
+          const plain = presentationOfPlainText(text);
+          const chunk = plain?.fallback.length === 1 ? plain.fallback[0] : undefined;
+          if (chunk !== undefined) {
+            return this.deps.api.sendMessage(chatId, chunk, { ...target, singleAttempt: true });
+          }
+          return sendDocument(
+            this.deps.api,
+            chatId,
+            new Blob([text], { type: 'text/plain;charset=utf-8' }),
+            { ...target, filename: 'work-detail.txt', caption: 'Dettaglio del lavoro.' },
+          );
+        },
+      );
+    // A terminal receipt can survive a crash before the inbox was marked.
+    if (this.deps.delivery.parts(journalId, 0).some((part) => part.status === 'rejected')) return;
+    const send = async () => {
+      try {
+        return await dispatch();
+      } catch (error) {
+        if (!(error instanceof TelegramError) || error.status !== 429) throw error;
+        // Telegram explicitly refused this request. Re-read authority before
+        // a new claim, and honor the same retry delay as final turn delivery.
+        await this.sleep(((error.retryAfter ?? 1) + 1) * 1000, this.abortController?.signal);
+        return dispatch();
       }
+    };
+    try {
+      const outcome = await send();
+      if (outcome === 'deferred' && this.stopping) throw new Error('Activity delivery deferred');
     } catch (error) {
-      // A lost receipt could mean Telegram accepted these bytes. Never resend.
-      if (!(error instanceof TelegramError) || error.status === 0 || error.status >= 500) return;
-      if (this.activityAudience(chatId, fromId, threadId) === null) return;
-      await this.deps.api.sendMessage(chatId, 'Invio del dettaglio non riuscito.', {
-        ...target,
-        singleAttempt: true,
-      });
+      if (
+        !(error instanceof TelegramError) ||
+        error.status < 400 ||
+        error.status >= 500 ||
+        error.status === 429
+      ) {
+        throw error;
+      }
+      // A deterministic rejection is already recorded by the journal.
     }
   }
 
@@ -2994,8 +3067,14 @@ export class TelegramConnector {
       const premuto = (update as { callback_query?: CallbackQuery }).callback_query;
       if (premuto !== undefined) {
         try {
-          await this.handleCallback(premuto);
+          await this.handleCallback(stored.updateId, premuto);
         } catch (error) {
+          if (premuto.data?.startsWith(ACTIVITY_CALLBACK)) {
+            const reason = 'Activity delivery failed';
+            if (!this.stopping) this.deps.inbox.markFailed(stored.updateId, reason);
+            log(`telegram: update ${stored.updateId} — ${reason}`);
+            continue;
+          }
           log(
             `telegram: pulsante non gestito — ${error instanceof Error ? error.message : String(error)}`,
           );
@@ -3861,7 +3940,7 @@ export class TelegramConnector {
    * ne preme uno riceve la stessa risposta vuota di un pulsante scaduto: non
    * gli si conferma che era una domanda vera, fatta a qualcun altro.
    */
-  private async handleCallback(query: CallbackQuery): Promise<void> {
+  private async handleCallback(updateId: number, query: CallbackQuery): Promise<void> {
     const rispondi = async (testo?: string): Promise<void> => {
       try {
         await this.deps.api.answerCallbackQuery(query.id, testo);
@@ -3883,7 +3962,6 @@ export class TelegramConnector {
       const message = query.message;
       const id = query.data.slice(ACTIVITY_CALLBACK.length);
       if (
-        chat?.type !== 'private' ||
         message === undefined ||
         !(message.date > 0) ||
         !Number.isSafeInteger(message.message_id) ||
@@ -3892,10 +3970,22 @@ export class TelegramConnector {
       ) {
         return rispondi();
       }
-      const threadId = 'message_thread_id' in message ? message.message_thread_id : undefined;
-      if (this.activityAudience(chat.id, query.from.id, threadId) === null) return rispondi();
+      const address = messageAddress(message);
+      if (
+        !address?.isPrivate ||
+        this.activityAudience(address.chatId, query.from.id, address.threadId) === null
+      ) {
+        return rispondi();
+      }
       await rispondi();
-      await this.showActivity(chat.id, query.from.id, message.message_id, threadId, id);
+      await this.showActivity(
+        updateId,
+        address.chatId,
+        query.from.id,
+        message.message_id,
+        address.threadId,
+        id,
+      );
       return;
     }
 
@@ -4056,6 +4146,7 @@ export class TelegramConnector {
       if (incoming.textFromSender) {
         const arg = incoming.text.trim().replace(/^\S+\s*/, '');
         await this.showActivity(
+          incoming.updateId,
           incoming.chatId,
           incoming.fromId,
           incoming.messageId,

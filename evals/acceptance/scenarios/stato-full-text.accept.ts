@@ -135,6 +135,17 @@ ptyIt(
               )
               .get(id) !== undefined,
         );
+      const journal = (id: number) =>
+        inst.db(
+          (db) =>
+            db
+              .prepare(
+                'SELECT status, attempt_id, html FROM telegram_delivery_parts WHERE turn_id = ?',
+              )
+              .get(`activity-update:${id}`) as
+              | { status: string; attempt_id: string; html: string }
+              | undefined,
+        );
       const token = await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only');
       expect(token.code, token.err).toBe(0);
       const enabled = await inst.muffin([
@@ -299,6 +310,7 @@ ptyIt(
         topic = threadId,
         fromId = owner.id,
         messageId = overview?.messageId,
+        topicFlag = true,
       ) {
         return {
           update_id: updateId,
@@ -311,12 +323,17 @@ ptyIt(
               chat: { id: owner.id, type: 'private' },
               date: 100,
               message_id: messageId,
+              is_topic_message: topicFlag,
               message_thread_id: topic,
             },
           },
         };
       }
       const detailsStart = telegram.sent().length;
+      let uploadAttempt: ReturnType<typeof journal>;
+      telegram.beforeNextResponse('sendDocument', () => {
+        uploadAttempt = journal(92);
+      });
       telegram.deliver(click(92, 'work:status-telegram'));
       await until(() => processed(92));
       const [detail, ...duplicates] = deliveries(detailsStart);
@@ -328,6 +345,11 @@ ptyIt(
         reply_parameters: JSON.stringify({ message_id: overview?.messageId }),
       });
       expect(detail?.files?.document?.filename).toBe('work-detail.txt');
+      expect(uploadAttempt).toMatchObject({
+        status: 'attempting',
+        html: 'activity detail status-telegram',
+      });
+      expect(journal(92)?.status).toBe('sent');
       const bytes = detail?.files?.document?.body.toString('utf8') ?? '';
       expect(bytes.slice(bytes.indexOf('\n\n') + 2)).toBe(redactText(telegramText));
       expect(bytes).not.toMatch(
@@ -363,6 +385,7 @@ ptyIt(
       expect(decodeMessage(String(attempts[0]?.payload.text))).toContain(
         `${shared}${resumableText}`,
       );
+      expect(journal(96)?.status).toBe('possibly_sent');
 
       const conversationalStart = telegram.sent().length;
       telegram.deliver(request(98, 'Ti resta ancora qualcosa da fare?'));
@@ -414,10 +437,69 @@ ptyIt(
       await until(() => processed(100));
       expect(JSON.stringify(deliveries(afterCompletion))).not.toContain('status-telegram');
 
-      await gateway.stop();
+      const malformedStart = telegram.sent().length;
+      const unmarked = click(
+        101,
+        'work:status-resumable',
+        threadId,
+        owner.id,
+        overview?.messageId,
+        false,
+      );
+      const incomplete = click(102, 'work:status-resumable');
+      const { message_thread_id: _, ...withoutThread } = incomplete.callback_query.message;
+      telegram.deliver(unmarked);
+      telegram.deliver({
+        ...incomplete,
+        callback_query: { ...incomplete.callback_query, message: withoutThread },
+      });
+      const invalidCommand = request(103, '/stato status-resumable');
+      telegram.deliver({
+        ...invalidCommand,
+        message: { ...invalidCommand.message, is_topic_message: false },
+      });
+      await until(() => [101, 102, 103].every(processed));
+      expect(deliveries(malformedStart)).toEqual([]);
+      for (const id of [101, 102, 103]) expect(journal(id)).toBeUndefined();
+
+      const limitedStart = telegram.sent().length;
+      const limited = click(104, 'work:status-resumable');
+      telegram.guasta('sendMessage', 429, 'fixture: rate limited before acceptance');
+      telegram.deliver(limited);
+      await until(() => processed(104));
+      expect(deliveries(limitedStart)).toHaveLength(2);
+      expect(journal(104)?.status).toBe('sent');
+      telegram.deliver(limited);
+
+      const crashStart = telegram.sent().length;
+      const lost = click(105, 'work:status-resumable');
+      telegram.withholdNextSendResponse();
+      telegram.deliver(lost);
+      await until(() => deliveries(crashStart).length === 1);
+      expect(journal(105)).toMatchObject({
+        status: 'attempting',
+        html: 'activity detail status-resumable',
+      });
+      expect(processed(105)).toBe(false);
+      await gateway.kill();
       expect(
         await pty.ask('/stato status-cli', 'Dettaglio del lavoro non disponibile qui.'),
       ).toContain('Dettaglio del lavoro non disponibile qui.');
+      const restarted = await inst.gateway();
+      await restarted.waitFor(/telegram: conness/);
+      telegram.deliver(lost);
+      await until(() => processed(105));
+      telegram.deliver(request(106));
+      await until(() => processed(106));
+      const afterCrash = deliveries(crashStart).filter(({ payload }) =>
+        String(payload.text).includes('RESUME-END'),
+      );
+      expect(afterCrash).toHaveLength(1);
+      expect(decodeMessage(String(afterCrash[0]?.payload.text))).toContain(
+        `${shared}${resumableText}`,
+      );
+      expect(journal(105)?.status).toBe('possibly_sent');
+      await restarted.stop();
     } finally {
       await pty?.close();
       await inst.cleanup();
