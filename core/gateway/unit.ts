@@ -115,6 +115,8 @@ export type UnitOptions = {
   exec: string[];
   configHome?: string;
   homeDir?: string;
+  /** Selected by the per-Home systemd identity resolver. */
+  systemdServiceName?: string;
   /**
    * Chi sta installando, per la forma eseguibile dell'attivazione.
    *
@@ -263,9 +265,10 @@ function systemdPlan({
   interpreterDir,
   toolBinDir,
   identity,
+  systemdServiceName,
 }: UnitOptions): UnitPlan {
   const dir = join(configHome ?? join(homeDir ?? homedir(), '.config'), 'systemd', 'user');
-  const serviceName = `${SERVICE_NAME}.service`;
+  const serviceName = systemdServiceName ?? `${SERVICE_NAME}.service`;
   const path = join(dir, serviceName);
   const supervision = systemdNotify
     ? `# notify e non simple: READY=1 distingue "il processo è partito" da "sta
