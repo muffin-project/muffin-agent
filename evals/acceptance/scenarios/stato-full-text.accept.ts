@@ -140,10 +140,15 @@ ptyIt(
           (db) =>
             db
               .prepare(
-                'SELECT status, attempt_id, html FROM telegram_delivery_parts WHERE turn_id = ?',
+                'SELECT status, attempt_id, html, telegram_message_id FROM telegram_delivery_parts WHERE turn_id = ?',
               )
               .get(`activity-update:${id}`) as
-              | { status: string; attempt_id: string; html: string }
+              | {
+                  status: string;
+                  attempt_id: string;
+                  html: string;
+                  telegram_message_id: number | null;
+                }
               | undefined,
         );
       const token = await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only');
@@ -499,6 +504,79 @@ ptyIt(
         `${shared}${resumableText}`,
       );
       expect(journal(105)?.status).toBe('possibly_sent');
+
+      const documentReceipt = {
+        message_id: 6789,
+        chat: { id: owner.id, type: 'private' },
+        document: { file_id: 'synthetic-file' },
+        message_thread_id: threadId,
+      };
+      for (const [index, method, id, marker] of [
+        [0, 'sendDocument', 'status-telegram', 'TG-END'],
+        [1, 'sendMessage', 'status-resumable', 'RESUME-END'],
+      ] as const) {
+        const firstId = 110 + index * 20;
+        const retry = click(firstId, `work:${id}`);
+        const attemptsFrom = telegram.sent().length;
+        let waited = 0;
+        telegram.beforeNextResponse(method, () => {
+          const rejectedAt = Date.now();
+          telegram.beforeNextResponse(method, () => {
+            waited = Date.now() - rejectedAt;
+          });
+        });
+        telegram.respondOnce(method, 429, {
+          ok: false,
+          error_code: 429,
+          description: 'Fixture flood control',
+          parameters: { retry_after: 2 },
+        });
+        telegram.deliver(retry);
+        await until(() => processed(firstId));
+        const sends = deliveries(attemptsFrom);
+        expect(sends.map((send) => send.method)).toEqual([method, method]);
+        expect(waited).toBeGreaterThanOrEqual(2800);
+        expect(journal(firstId)).toMatchObject({
+          status: 'sent',
+          telegram_message_id: sends[1]?.messageId,
+        });
+        const contents =
+          sends[1]?.files?.document?.body.toString('utf8') ?? String(sends[1]?.payload.text);
+        expect(contents).toContain(marker);
+
+        const uncertains: [number, unknown][] = [
+          [200, { ok: true, result: {} }],
+          [429, { ok: false, error_code: 400, description: 'Fixture code mismatch' }],
+          [502, { ok: false, error_code: 502, description: 'Fixture receipt missing' }],
+        ];
+        if (method === 'sendDocument')
+          uncertains.push(
+            [200, undefined],
+            [403, { ok: true, result: documentReceipt }],
+            [200, { ok: true, result: { ...documentReceipt, document: undefined } }],
+            [200, { ok: true, result: { ...documentReceipt, chat: { id: owner.id + 1 } } }],
+            [200, { ok: true, result: { ...documentReceipt, message_thread_id: threadId + 1 } }],
+          );
+        const ambiguousFrom = telegram.sent().length;
+        for (const [offset, [status, body]] of uncertains.entries()) {
+          const updateId = firstId + offset + 1;
+          const update = click(updateId, `work:${id}`);
+          telegram.respondOnce(method, status, body);
+          telegram.deliver(update);
+          await until(() => processed(updateId));
+          expect(journal(updateId), `${method} with HTTP ${status}`).toMatchObject({
+            status: 'possibly_sent',
+            telegram_message_id: null,
+          });
+          telegram.deliver(update);
+        }
+        const barrier = firstId + uncertains.length + 1;
+        telegram.deliver(click(barrier, 'work:status-resumable', threadId + 1, owner.id + 1));
+        await until(() => processed(barrier));
+        expect(deliveries(ambiguousFrom).map((send) => send.method)).toEqual(
+          uncertains.map(() => method),
+        );
+      }
       await restarted.stop();
     } finally {
       await pty?.close();
@@ -506,5 +584,5 @@ ptyIt(
       await telegram.close();
     }
   },
-  60_000,
+  75_000,
 );

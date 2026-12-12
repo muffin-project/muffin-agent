@@ -110,7 +110,7 @@ import {
   formatoSticker,
   type MediaSpec,
   safeVaultName,
-  sendDocument,
+  sendDocumentWithReceipt,
 } from './media.js';
 import { TELEGRAM_ID, telegramPort } from './surface.js';
 
@@ -1421,7 +1421,7 @@ export class TelegramConnector {
           if (chunk !== undefined) {
             return this.deps.api.sendMessage(chatId, chunk, { ...target, singleAttempt: true });
           }
-          return sendDocument(
+          return sendDocumentWithReceipt(
             this.deps.api,
             chatId,
             new Blob([text], { type: 'text/plain;charset=utf-8' }),

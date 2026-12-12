@@ -214,13 +214,9 @@ class MediaTooLarge extends Error {
   }
 }
 
-/** Sends a disk file or an in-memory Blob as multipart. */
-export async function sendDocument(
-  api: TelegramApiLike,
-  chatId: number,
-  source: string | Blob,
-  options: { caption?: string; filename?: string; threadId?: number; replyTo?: number } = {},
-): Promise<void> {
+type DocumentOptions = { caption?: string; filename?: string; threadId?: number; replyTo?: number };
+
+function documentForm(chatId: number, source: string | Blob, options: DocumentOptions): FormData {
   const body = new FormData();
   body.append('chat_id', String(chatId));
   // Stessa ragione di `SendOptions.threadId` (`api.ts`): in un topic
@@ -241,5 +237,37 @@ export async function sendDocument(
     body.append('caption', options.caption.slice(0, 1024));
     body.append('parse_mode', 'HTML');
   }
-  await api.upload('sendDocument', body);
+  return body;
+}
+
+/** Sends a disk file or an in-memory Blob as multipart. */
+export async function sendDocument(
+  api: TelegramApiLike,
+  chatId: number,
+  source: string | Blob,
+  options: DocumentOptions = {},
+): Promise<void> {
+  await api.upload('sendDocument', documentForm(chatId, source, options));
+}
+
+/** Checked multipart receipt for a journaled attachment. */
+export function sendDocumentWithReceipt(
+  api: TelegramApiLike,
+  chatId: number,
+  source: Blob,
+  options: DocumentOptions,
+): Promise<{ message_id: number }> {
+  return api.upload('sendDocument', documentForm(chatId, source, options), (result) => {
+    if (result === null || typeof result !== 'object') return false;
+    const message = result as Partial<Message.DocumentMessage>;
+    return (
+      typeof message.message_id === 'number' &&
+      Number.isSafeInteger(message.message_id) &&
+      message.message_id > 0 &&
+      message.chat?.id === chatId &&
+      (message.message_thread_id === undefined || message.message_thread_id === options.threadId) &&
+      typeof message.document?.file_id === 'string' &&
+      message.document.file_id !== ''
+    );
+  });
 }
