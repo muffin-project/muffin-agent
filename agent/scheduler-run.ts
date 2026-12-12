@@ -177,7 +177,15 @@ function currentOccurrence(deps: LoopDeps, selected: Job): Job | null {
   // Standalone callers can supply a fixed job. The gateway and REPL wire
   // the same live JobStore into both the scheduler and the loop.
   if (!deps.jobs) return selected;
-  const current = deps.jobs.get(selected.id);
+  let current: Job | null;
+  try {
+    current = deps.jobs.get(selected.id);
+  } catch {
+    // A failed read is not a failed run. Throwing here would make the
+    // scheduler deliver an error and consume the occurrence, even on replay.
+    process.emitWarning('Scheduler deferred an occurrence: job revalidation read failed.');
+    return null;
+  }
   if (
     !current?.active ||
     current.id !== selected.id ||

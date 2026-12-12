@@ -8,8 +8,11 @@ import { createDecide } from '../core/policy/decide.js';
 import { POLICY_FLOOR } from '../core/policy/matrix.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, JobStore, jobPayload } from '../core/scheduler/jobs.js';
+import { Scheduler, type SchedulerEvent } from '../core/scheduler/scheduler.js';
 import { SessionStore } from '../core/session/store.js';
+import { DELIVERED } from '../core/surface/types.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
+import { ModelLane } from '../core/turns/model-lane.js';
 import { CAPPED_MODEL, SCRIPT_MODEL, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
@@ -189,6 +192,63 @@ function fixture(
 }
 
 describe('makeJobRunner — B7 identity resolution', () => {
+  it.each(['before claim', 'after bind', 'delivered replay'])(
+    'defers a transient job read failure %s without consuming the occurrence',
+    async (phase) => {
+      const { deps, db, jobs, fires, provider } = fixture([answer('one answer')]);
+      const job = jobs.addOnce({ channel: 'cli', goal: 'check quotes' });
+      const at = job.nextFireAt.toISOString();
+      const run = makeJobRunner({ ...deps, jobs }, fires);
+      const replay = phase === 'delivered replay';
+      if (replay) {
+        const result = await run(job, undefined);
+        if (!('turnId' in result) || !result.turnId) throw new Error('expected finished turn');
+        deps.turns.delivered(result.turnId, 'sent');
+      }
+      const deliver = vi.fn(async () => DELIVERED);
+      const events: SchedulerEvent[] = [];
+      const scheduler = new Scheduler(
+        jobs,
+        run,
+        deliver,
+        undefined,
+        (event) => events.push(event),
+        () => job.nextFireAt,
+        undefined,
+        (id, state) => deps.turns.delivered(id, state),
+        new ModelLane(),
+        undefined,
+        (j, opts) => fires.settle(j.id, j.nextFireAt.toISOString(), opts),
+      );
+      const lookup = vi.spyOn(jobs, 'get');
+      if (phase === 'after bind') lookup.mockReturnValueOnce(job);
+      lookup.mockImplementationOnce(() => {
+        throw new Error('transient read failure');
+      });
+      scheduler.tick();
+      await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
+      expect(events[0]?.kind).toBe('deferred');
+      expect(deliver).not.toHaveBeenCalled();
+      expect(jobs.get(job.id)?.active).toBe(true);
+      const before = fires.get(job.id, at);
+      if (phase === 'before claim') expect(before).toBeNull();
+      else expect(before).toMatchObject({ turnId: expect.any(String), settledAt: null });
+      expect(provider.calls).toBe(replay ? 1 : 0);
+
+      db.prepare('UPDATE jobs SET goal = ? WHERE id = ?').run('updated quotes', job.id);
+      scheduler.tick();
+      await vi.waitFor(() => expect(events.some((e) => e.kind === 'ran')).toBe(true));
+      const after = fires.get(job.id, at);
+      expect(after?.settledAt).toEqual(expect.any(String));
+      if (!after?.turnId) throw new Error('missing turn after retry');
+      expect(deps.turns.get(after.turnId)?.inputText).toBe(replay ? job.goal : 'updated quotes');
+      if (before) expect(after?.turnId).toBe(before.turnId);
+      expect(jobs.get(job.id)?.active).toBe(false);
+      expect(deliver).toHaveBeenCalledTimes(replay ? 0 : 1);
+      expect(provider.calls).toBe(1);
+    },
+  );
+
   it.each(['fresh', 'bound without turn'])('uses only the revised goal: %s', async (path) => {
     const { deps, db, jobs, fires, provider } = fixture([answer('checked')]);
     const selected = jobs.addOnce({ channel: 'cli', goal: 'old threshold 1500' });
