@@ -877,6 +877,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
      * request that never finished, so what the surface already showed of it
      * is closed as `'superseded'` before the replacement starts arriving.
      */
+    let prefixTraced = false;
     const invoke = async (
       stream: boolean,
       reasoningResolution: ReasoningResolution | undefined,
@@ -899,6 +900,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           stream,
           signal: lease.signal,
         };
+        // A stream fallback shares this span: don't compare the retry to itself.
+        if (!prefixTraced) {
+          chatSpan.setAttributes(toolMenu.prefixTrace.observe(callWithBudget));
+          prefixTraced = true;
+        }
         if (!stream) return await deps.provider.chat(callWithBudget);
         // #615 streaming blocker: a continuation call already has a
         // structurally accepted previous chunk. While the new stream still
