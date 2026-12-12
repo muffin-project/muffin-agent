@@ -173,6 +173,41 @@ async function testStall(envVar: string): Promise<void> {
   if (Number.isFinite(ms) && ms > 0) await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function currentOccurrence(deps: LoopDeps, selected: Job): Job | null {
+  // Standalone callers can supply a fixed job. The gateway and REPL wire
+  // the same live JobStore into both the scheduler and the loop.
+  if (!deps.jobs) return selected;
+  let current: Job | null;
+  try {
+    current = deps.jobs.get(selected.id);
+  } catch {
+    // A failed read is not a failed run. Throwing here would make the
+    // scheduler deliver an error and consume the occurrence, even on replay.
+    process.emitWarning('Scheduler deferred an occurrence: job revalidation read failed.');
+    return null;
+  }
+  if (
+    !current?.active ||
+    current.id !== selected.id ||
+    current.nextFireAt.getTime() !== selected.nextFireAt.getTime() ||
+    current.kind !== selected.kind ||
+    current.channel !== selected.channel ||
+    current.once !== selected.once ||
+    current.tier !== selected.tier ||
+    current.delivery !== selected.delivery ||
+    current.delegation !== selected.delegation ||
+    current.origin.tenant !== selected.origin.tenant ||
+    current.origin.surface !== selected.origin.surface ||
+    current.origin.principal !== selected.origin.principal ||
+    current.origin.turnId !== selected.origin.turnId ||
+    current.script !== selected.script ||
+    (!selected.once && current.goal !== selected.goal)
+  ) {
+    return null;
+  }
+  return current;
+}
+
 /**
  * Create (or finish creating) the turn for an occurrence whose fire is
  * already bound to `turnId`, and run it. The only path in this file that ever
@@ -180,13 +215,18 @@ async function testStall(envVar: string): Promise<void> {
  */
 async function runFresh(
   deps: LoopDeps,
-  job: Job,
+  selected: Job,
   turnId: string,
   signal: AbortSignal | undefined,
   exec: JobExec | null,
   scope: ScriptScope | null,
   jobBudget: JobBudget | null,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
+  // due() precedes claim/bind. An owner may have changed the spending cap
+  // meanwhile. Both the winning bind and recovery before turn creation pass
+  // here; a turn that already exists must keep its own checkpoint instead.
+  const job = currentOccurrence(deps, selected);
+  if (!job) return { deferred: true };
   /**
    * **Il tetto per-job, e sta qui perché qui è l'unico punto che chiama il
    * modello** (DAY-1 E1, ADR-0035 emendamento №2).
@@ -495,6 +535,8 @@ export function makeJobRunner(
     // `job.nextFireAt` as `due()` returned it, read once here and never
     // recomputed later in this call.
     const scheduledFor = job.nextFireAt.toISOString();
+    // Avoid creating a phantom pending fire for an already retired job.
+    if (!currentOccurrence(deps, job)) return { deferred: true };
     const fire = fires.claim(job.id, scheduledFor);
     if (fire.turnId !== null)
       return resolveBound(deps, job, fire.turnId, signal, exec, scope, jobBudget);

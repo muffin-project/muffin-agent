@@ -179,6 +179,15 @@ describe('acceptance · #598 · deferred work delivery', () => {
       expect(inst.provider.main()[0]?.tools).not.toContain('schedule_once');
       expect(inst.provider.main()[1]?.tools).toContain('schedule_once');
 
+      // ADR-0054: a correction to the foreground turn must not silently
+      // retarget a pending job, even when it is the only one in this chat.
+      const correction = 'Use the revised threshold 7931 instead.';
+      telegram.deliver(privateMessage(owner, `/steer ${correction}`));
+      await until(
+        () => telegram.messages().some((m) => m.text.includes('nessun turno in corso')),
+        15_000,
+      );
+
       await gateway.stop();
       expect(readJobs()).toEqual([job]);
       const restarted = await inst.gateway();
@@ -251,6 +260,7 @@ describe('acceptance · #598 · deferred work delivery', () => {
       expect(requests[0]?.system).not.toContain('already scheduled job');
       expect(requests[3]?.system).toContain('already scheduled job');
       expect(requests[3]?.transcript).toContain(goal);
+      expect(requests[3]?.transcript).not.toContain(correction);
       expect(requests.slice(3).every((request) => !request.tools.includes('schedule_once'))).toBe(
         true,
       );
