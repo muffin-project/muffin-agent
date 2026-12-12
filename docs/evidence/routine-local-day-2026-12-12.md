@@ -1,7 +1,8 @@
 # Daily routine recovery after downtime
 
-Scope of [#1091](https://github.com/muffin-project/muffin-agent/issues/1091)
-on `92fc8bb4` (CRITICAL, restart and duplicate work). The broader personal
+The restart defect in [#1091](https://github.com/muffin-project/muffin-agent/issues/1091)
+was first reproduced on `92fc8bb4` (CRITICAL, restart and duplicate work).
+The Discord follow-up uses `fde404bb` on dev `41eeeeeb`. The broader personal
 routine preview and live check remain open.
 
 At 10:15 on Monday in Rome, `Scheduler.tick` selects Sunday's overdue 10:30
@@ -45,13 +46,22 @@ origin, audience and the normal occurrence key.
    `answered` outcome and its untouched `pending` delivery field. The
    pending-reply scan excludes such receipts. Owner questions and faults
    remain visible.
+4. Telegram's owner chat, explicit chat and topic use the existing part
+   journal. For the terminal, Discord owner DM and explicit Discord channel,
+   the surface claims the bound Work once before the first write. Discord
+   resolves the DM and rechecks the binding before the claim. Each part
+   requires a message ID for the resolved channel. A missing acknowledgement
+   stops the remaining parts. The Work stays `possibly_sent` until the whole
+   answer is acknowledged. A crash between claim and output can leave no
+   visible message. SQLite cannot commit atomically with stdout or HTTP.
+   The answer remains recoverable without automatic replay.
 
 ## Reproduction and checks
 
 Run `npm run build` and then
 `npm run test:acceptance -- evals/acceptance/scenarios/routine-local-day.accept.ts`.
 Each case boots the real binary in a disposable `.muffin` Home. Only the
-child's clock is offset. The provider and Telegram Bot API are local fakes.
+child's clock is offset. The provider, Telegram Bot API and Discord REST transport are local fakes.
 
 | Fault or control | Observation |
 | --- | --- |
@@ -59,6 +69,10 @@ child's clock is offset. The provider and Telegram Bot API are local fakes.
 | Sunday Work calls `wait`, gateway restarts, then the Work resumes before or after Monday's slot | Before the delivery check, both orders sent an extra Sunday reply. The expired answer now stays silent in both orders. The control without the policy still sends both. Two bound IDs, one wait and three provider calls in each case. |
 | Kill after binding, or after a finished answer before dispatch | The first case starts no expired Work. The second keeps the answer and records silence. Both preserve the binding and Monday's slot. |
 | Kill after fake Bot API acceptance but before acknowledgement, directly and after `wait` | Reopening SQLite reconciles `attempting` to `possibly_sent` on the part and Work. No replay and no false silent receipt. |
+| Discord DM or explicit channel, connection lost after POST or process killed before acknowledgement | The previous build posted twice. The routine now attempts the message once and retains the uncertain answer after restart. The overdue ordinary reminder still retries a lost connection. |
+| Discord reply without a message ID | The previous build reported success. The receipt now stays uncertain. |
+| Discord Work resumes after `wait` | The previous build skipped the send. Recovery before the message claim can still send the answer. A restart after the POST cannot replay it. |
+| Terminal interrupted before or after output | The same Work stays uncertain once claimed, including after a wait. A crash before the claim leaves the answer eligible. |
 | Rome on 28 March and 31 October 2027 | 10:30 local fires on the 23-hour and 25-hour days. |
 | Late start, same UTC slot in Kiritimati and Los Angeles, host in Honolulu | The terminal gets the English Monday fixture and a second Telegram address gets the Italian Sunday fixture. Each request contains its own local date and time. |
 

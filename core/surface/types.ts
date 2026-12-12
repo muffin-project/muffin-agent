@@ -49,7 +49,13 @@ export type DeliveryOutcome =
   | { delivered: true }
   | { delivered: false; why: string; status?: 'possibly_sent' | 'deferred' };
 
-export type DeliveryTurn = { id: string; recovered?: true; singleAttempt?: true };
+export type DeliveryTurn = {
+  id: string;
+  recovered?: true;
+  singleAttempt?: true;
+  /** Claim once, after address resolution and immediately before the first write. */
+  claimRoutine?: () => boolean;
+};
 
 /** The successful answer, named so call sites read as sentences. */
 export const DELIVERED: DeliveryOutcome = { delivered: true };

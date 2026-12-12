@@ -109,12 +109,18 @@ function fireTenant(job: Job): string {
 // A terminal row without this marker predates journaled scheduled delivery.
 export const SCHEDULED_DELIVERY_VERSION = 1;
 
+// Telegram journals individual parts. The other scheduled text surfaces
+// share the bound Work's receipt for a single attempt at the entire answer.
+export function usesRoutineWorkReceipt(channel: string): boolean {
+  return channel === 'cli' || channel === 'discord' || channel.startsWith('discord:');
+}
+
 function jobReplyTo(job: Job) {
   const { channel } = job;
   if (
     channel === 'telegram' ||
     channel.startsWith('telegram:') ||
-    (channel === 'cli' && job.oncePerLocalDay)
+    (job.oncePerLocalDay && usesRoutineWorkReceipt(channel))
   ) {
     return { channel, scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION };
   }

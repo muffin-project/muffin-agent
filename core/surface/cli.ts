@@ -123,6 +123,8 @@ export function cliSurface(
     handles: (channel) => channel === 'cli',
     deliver: async (_channel, text, turn): Promise<DeliveryOutcome> => {
       if (turn?.singleAttempt) {
+        if (turn.claimRoutine && !turn.claimRoutine())
+          return { delivered: false, status: 'deferred', why: 'Terminal attempt not claimed' };
         if ((await write(text, true)) !== 'written')
           return {
             delivered: false,

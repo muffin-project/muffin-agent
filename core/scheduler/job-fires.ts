@@ -260,8 +260,9 @@ export class JobFireStore {
         AND j.kind = 'goal'
         AND t.surface = j.channel
         AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*'
-          OR (j.channel = 'cli' AND j.once_per_local_day = 1 AND j.run_once = 0
-              AND t.turn_outcome = 'answered' AND json_extract(t.reply_to, '$.channel') = 'cli'))
+          OR ((j.channel IN ('cli', 'discord') OR j.channel GLOB 'discord:*')
+              AND j.once_per_local_day = 1 AND j.run_once = 0
+              AND t.turn_outcome = 'answered' AND json_extract(t.reply_to, '$.channel') = j.channel))
         AND NOT (j.delivery = 'silent' AND t.turn_outcome IS 'answered')
       ORDER BY f.settled_at, t.id
       LIMIT 1

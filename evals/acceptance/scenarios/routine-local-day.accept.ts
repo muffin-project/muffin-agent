@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
@@ -822,6 +822,130 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
           new TurnStore(db, undefined, undefined, { readOnly: true }).get(previous.id),
         );
         if (!work) throw new Error('Missing completed terminal Work');
+        expect(recoveredText(new SessionStore(inst.home), work)).toBe(answer);
+      } finally {
+        await inst.cleanup();
+      }
+    },
+    60_000,
+  );
+
+  it.each([
+    ['discord', 'ok', false],
+    ['discord:666666', 'hold', false],
+    ['discord', 'lost', false],
+    ['discord:666666', 'missing', false],
+    ['discord:666666', 'ok', true],
+    ['discord', 'hold', true],
+    ['discord', 'lookup', true],
+    ['discord:666666', 'legacy', false],
+    ['discord', 'reminder', false],
+  ] as const)(
+    'reopens Discord %s after %s (wait %s)',
+    async (channel, mode, resumed) => {
+      const answer = 'Lezione sul glicine.';
+      const daily = mode !== 'reminder';
+      const transport = new URL('../fixtures/routine-discord.mjs', import.meta.url).href;
+      const inst = await install({
+        compiled: true,
+        env: { ...env, NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${transport}` },
+        main: [
+          ...(resumed
+            ? [{ tool: { name: 'wait', args: { seconds: 120, why: 'fixture dependency' } } }]
+            : []),
+          { text: answer },
+        ],
+      });
+      try {
+        mkdirSync(join(inst.home, 'models'), { recursive: true });
+        writeFileSync(join(inst.home, 'models', 'ggml-base.bin'), 'unused text-only fixture');
+        expect((await inst.muffin(['secret', 'set', 'discord_token'], 'fixture-only')).code).toBe(
+          0,
+        );
+        const enabled = await inst.muffin([
+          'surface',
+          'enable',
+          'discord',
+          '--owner',
+          String(owner),
+        ]);
+        expect(enabled.code, enabled.err).toBe(0);
+        seal(inst.home, '1', new Date());
+        const added = await inst.muffin([
+          ...schedule.slice(0, -1),
+          channel,
+          ...(daily ? ['--once-per-local-day'] : []),
+          'Lezione di botanica.',
+        ]);
+        expect(added.code, added.err).toBe(0);
+        if (resumed) {
+          const paused = await boot(inst, sunday);
+          await until(() => nextSlots(inst)[0] === monday);
+          expect(receipts(inst)[0]?.status).toBe('waiting');
+          await paused.stop();
+        }
+        const file = join(inst.workspace, 'discord-out.jsonl');
+        const first = await inst.gateway({
+          ROUTINE_NOW: !daily ? early : resumed ? '2027-03-28T08:35:00Z' : sunday,
+          ROUTINE_DISCORD: !daily ? 'lost' : mode === 'legacy' ? 'hold' : mode,
+        });
+        await first.waitFor(/muffin gateway/, 15_000);
+        if (mode === 'lookup') {
+          await until(() => existsSync(join(inst.workspace, 'discord-lookup')));
+          await first.kill();
+          expect(existsSync(file)).toBe(false);
+        } else if (mode === 'hold' || mode === 'legacy') {
+          await until(() => existsSync(file));
+          await first.kill();
+          if (mode === 'legacy') {
+            // Simulate the pre-fence executable after POST, before settlement.
+            const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+            try {
+              db.exec(`UPDATE turns SET delivery = 'pending',
+                reply_to = json_remove(reply_to, '$.scheduledDeliveryVersion')
+                WHERE job_id IS NOT NULL`);
+            } finally {
+              db.close();
+            }
+          }
+        } else {
+          await until(
+            () =>
+              receipts(inst)[0]?.status === 'done' &&
+              receipts(inst)[0]?.delivery !== 'pending' &&
+              nextSlots(inst)[0] === monday,
+          );
+          await first.stop();
+        }
+        const previous = receipts(inst)[0];
+        if (!previous) throw new Error('Missing Discord Work');
+        const second = await boot(inst, daily ? '2027-03-28T08:45:00Z' : early);
+        await until(
+          () => nextSlots(inst)[0] === monday && receipts(inst)[0]?.delivery !== 'pending',
+        );
+        await second.stop();
+        expect(inst.provider.main()).toHaveLength(resumed ? 2 : 1);
+        const posts = readFileSync(file, 'utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line));
+        expect(posts).toHaveLength(daily ? 1 : 2);
+        for (const post of posts)
+          expect(post).toEqual({
+            channel: channel === 'discord' ? '555555' : '666666',
+            content: expect.stringContaining(answer),
+          });
+        const delivery = !daily || mode === 'ok' || mode === 'lookup' ? 'sent' : 'possibly_sent';
+        expect(previous.delivery).toBe(
+          mode === 'lookup' || mode === 'legacy' ? 'pending' : delivery,
+        );
+        expect(receipts(inst)).toMatchObject([
+          { id: previous.id, slot: sunday, status: 'done', delivery, silent: 0 },
+        ]);
+        const work = inst.db((db) =>
+          new TurnStore(db, undefined, undefined, { readOnly: true }).get(previous.id),
+        );
+        if (!work) throw new Error('Missing completed Discord Work');
         expect(recoveredText(new SessionStore(inst.home), work)).toBe(answer);
       } finally {
         await inst.cleanup();

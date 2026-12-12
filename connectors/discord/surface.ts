@@ -37,6 +37,10 @@ import { DISCORD_MAX, renderForDiscord } from './render.js';
  * multipart upload on a file the API is going to reject anyway.
  */
 
+function isSnowflake(value: unknown): value is string {
+  return typeof value === 'string' && /^[0-9]{5,25}$/.test(value);
+}
+
 /** `discord` or `discord:<channelId>` → the channel to send to, or null when it is neither. */
 function channelIdFor(channel: string, ownerUserId: string | undefined): string | null {
   if (channel === 'discord') return ownerUserId !== undefined ? DEFAULT_CHANNEL : null;
@@ -45,7 +49,7 @@ function channelIdFor(channel: string, ownerUserId: string | undefined): string 
   // A snowflake is digits only; anything else is a channel string that looks
   // almost right, which `handles` should refuse rather than pass to the API
   // and let Discord's own 400 stand in for this file's own validation.
-  return /^[0-9]{5,25}$/.test(id) ? id : null;
+  return isSnowflake(id) ? id : null;
 }
 
 /** Sentinel meaning "resolve the owner's DM lazily" — never sent to the API as a literal id. */
@@ -140,6 +144,8 @@ export function discordSurface(
         );
       }
 
+      if (turn?.claimRoutine && !isSnowflake(channelId))
+        return notDelivered('Indirizzo Discord non verificabile');
       const parts = renderForDiscord(text);
       for (const [i, part] of parts.entries()) {
         if (ownerChanged())
@@ -148,10 +154,25 @@ export function discordSurface(
             status: i === 0 ? 'deferred' : 'possibly_sent',
             why: 'binding Discord cambiato durante la consegna',
           };
+        if (i === 0 && turn?.claimRoutine && !turn.claimRoutine())
+          return { delivered: false, status: 'deferred', why: 'Discord attempt not claimed' };
         try {
-          if (turn?.singleAttempt) await api.sendMessage(channelId, part, { singleAttempt: true });
-          else await api.sendMessage(channelId, part);
+          const message =
+            turn?.singleAttempt || turn?.claimRoutine
+              ? await api.sendMessage(channelId, part, {
+                  singleAttempt: true,
+                  ...(turn.claimRoutine ? { redirect: 'error' } : {}),
+                })
+              : await api.sendMessage(channelId, part);
+          if (turn?.claimRoutine && (!isSnowflake(message?.id) || message.channel_id !== channelId))
+            return {
+              delivered: false,
+              status: 'possibly_sent',
+              why: 'Ricevuta Discord non verificabile',
+            };
         } catch (error) {
+          if (turn?.claimRoutine)
+            return { delivered: false, status: 'possibly_sent', why: 'Consegna Discord incerta' };
           const why = error instanceof Error ? error.message : String(error);
           return notDelivered(
             parts.length === 1

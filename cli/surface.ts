@@ -6,7 +6,7 @@ import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
 import { audioAccettato, immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
-import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
+import { SCHEDULED_DELIVERY_VERSION, usesRoutineWorkReceipt } from '../agent/scheduler-run.js';
 import { makeSendFileTool, sendFileCapability } from '../agent/tools/deliver.js';
 import type { FsScope } from '../agent/tools/fs.js';
 import { makeOpenViewTool } from '../agent/tools/open-view.js';
@@ -1135,20 +1135,29 @@ export function connectSurfaces(
     if (!job?.oncePerLocalDay) return;
     if (record.delivery !== 'pending')
       return { delivered: false, status: 'deferred', why: 'Routine attempt already claimed' };
-    // An older executable could have printed a pending answer. Reconcile
+    // An older executable could have exposed a pending answer. Reconcile
     // that uncertainty before deciding that yesterday's answer was silent.
+    const workReceipt = usesRoutineWorkReceipt(channel);
     if (
-      channel === 'cli' &&
+      workReceipt &&
       recovered &&
       record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
     )
-      return { delivered: false, status: 'possibly_sent', why: 'No terminal attempt receipt' };
+      return { delivered: false, status: 'possibly_sent', why: 'No routine attempt receipt' };
     if (!runtime.jobFires.expiredAnswer(job, record.id)) {
-      if (channel !== 'cli') return;
-      if (!runtime.deps.turns.claimRoutineTerminalDelivery(record.id, job.id))
-        return { delivered: false, status: 'deferred', why: 'Terminal attempt not claimed' };
-      const result = await registry.deliver(channel, text, { id: record.id, singleAttempt: true });
-      return result.delivered ? result : { ...result, status: 'possibly_sent' };
+      if (!workReceipt) return;
+      let claimed = false;
+      const result = await registry.deliver(channel, text, {
+        id: record.id,
+        singleAttempt: true,
+        claimRoutine: () => {
+          // Discord may have crossed midnight opening the owner's DM.
+          if (runtime.jobFires.expiredAnswer(job, record.id)) return false;
+          claimed = runtime.deps.turns.claimRoutineDelivery(record.id, job.id, channel);
+          return claimed;
+        },
+      });
+      return claimed && !result.delivered ? { ...result, status: 'possibly_sent' } : result;
     }
     if (telegram) {
       // A partially sent plan is neither a complete delivery nor silence.
