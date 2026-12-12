@@ -81,13 +81,14 @@ export type Run = { code: number; out: string; err: string };
  */
 function spawnAsync(
   args: string[],
-  env: Record<string, string>,
+  env: NodeJS.ProcessEnv,
   cwd: string,
   stdin: string,
+  isolated = false,
 ): Promise<Run> {
   return new Promise((resolvePromise) => {
     const child = spawn('node', args, {
-      env: { ...process.env, ...env },
+      env: isolated ? env : { ...process.env, ...env },
       cwd,
       timeout: 120_000,
     });
@@ -164,7 +165,7 @@ export type Install = {
    * would after `export MUFFIN_HOME=...` — never against this machine's real
    * `XDG_CONFIG_HOME`, which a plain ad-hoc spawn would fall back to.
    */
-  muffinAt(home: string, args: string[], stdin?: string): Promise<Run>;
+  muffinAt(home: string, args: string[], stdin?: string, env?: NodeJS.ProcessEnv): Promise<Run>;
   /** The home database, read-only, for asserting state instead of prose. */
   db<T>(read: (db: DatabaseCtor.Database) => T): T;
   /** Starts `muffin gateway run` and waits for a line on stderr. */
@@ -186,6 +187,8 @@ type Gateway = {
 export type InstallOptions = FakeProviderOptions & {
   /** Use the output of npm run build for every CLI and gateway process. */
   compiled?: boolean;
+  /** Isolated build entry for a fixture that owns its supervised executable. */
+  fixtureEntry?: string;
   /** Extra environment for every child — used by scenarios that need a clock or a flag. */
   env?: Record<string, string>;
 };
@@ -201,7 +204,11 @@ export async function install(options: InstallOptions): Promise<Install> {
   if (options.compiled && !existsSync(COMPILED_CLI)) {
     throw new Error('compiled CLI missing: run npm run build before acceptance');
   }
-  const cli = options.compiled ? [COMPILED_CLI] : ['--import', TSX, CLI];
+  const cli = options.fixtureEntry
+    ? [options.fixtureEntry]
+    : options.compiled
+      ? [COMPILED_CLI]
+      : ['--import', TSX, CLI];
   const root = mkdtempSync(join(tmpdir(), 'muffin-accept-'));
   // `.muffin`, not `home`: la home reale di un owner è `~/.muffin`, quindi ogni
   // percorso assoluto sotto di essa contiene un segmento che inizia con un
@@ -216,7 +223,7 @@ export async function install(options: InstallOptions): Promise<Install> {
   const provider = await startFakeProvider(options);
 
   const env: Record<string, string> = {
-    ...(options.compiled ? { HOME: root } : {}),
+    ...(options.compiled || options.fixtureEntry ? { HOME: root } : {}),
     MUFFIN_HOME: home,
     XDG_CONFIG_HOME: xdg,
     NO_COLOR: '1',
@@ -229,7 +236,7 @@ export async function install(options: InstallOptions): Promise<Install> {
   };
 
   const run = (args: string[], stdin = ''): Promise<Run> =>
-    spawnAsync([...cli, ...args], env, workspace, stdin);
+    spawnAsync([...cli, ...args], env, workspace, stdin, !!options.fixtureEntry);
 
   const init = await run(
     ['init', '--provider', 'openai-compat', '--base-url', provider.baseUrl],
@@ -248,8 +255,14 @@ export async function install(options: InstallOptions): Promise<Install> {
     workspace,
     provider,
     muffin: run,
-    muffinAt: (homeOverride, args, stdin = '') =>
-      spawnAsync([...cli, ...args], { ...env, MUFFIN_HOME: homeOverride }, workspace, stdin),
+    muffinAt: (homeOverride, args, stdin = '', overrides = {}) =>
+      spawnAsync(
+        [...cli, ...args],
+        { ...env, ...overrides, MUFFIN_HOME: homeOverride },
+        workspace,
+        stdin,
+        !!options.fixtureEntry,
+      ),
     db: (read) => {
       const db = new DatabaseCtor(join(home, 'muffin.db'), { readonly: true });
       try {

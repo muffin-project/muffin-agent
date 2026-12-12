@@ -2,7 +2,8 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { planUnit, type UnitPlan } from './unit.js';
+import { withSystemdIdentity } from './systemd-identity.js';
+import { planUnit, type UnitOptions, type UnitPlan } from './unit.js';
 
 /**
  * "Is the supervisor actually holding this up" — `doctor`'s missing half.
@@ -55,7 +56,7 @@ export type SupervisorProbes = {
 };
 
 export type SupervisorStatus =
-  | { engaged: true; detail: string }
+  | { engaged: true; detail: string; serviceName?: string }
   | { engaged: false; detail: string; remedy: string };
 
 /**
@@ -74,13 +75,23 @@ export function checkSupervisor(
   // `exec`'s content never reaches `.path` (systemdPlan/launchdPlan in
   // unit.ts compute it from platform/home/homeDir/configHome alone) — a
   // placeholder here cannot make this check look at the wrong file.
-  const plan = planUnit({
-    platform,
-    home,
-    exec: ['muffin', 'gateway', 'run'],
-    homeDir,
-    ...(configHome ? { configHome } : {}),
-  });
+  let options: UnitOptions;
+  try {
+    options = withSystemdIdentity({
+      platform,
+      home,
+      exec: ['muffin', 'gateway', 'run'],
+      homeDir,
+      ...(configHome ? { configHome } : {}),
+    });
+  } catch {
+    return {
+      engaged: false,
+      detail: `identità del servizio non verificabile per la Home ${home}`,
+      remedy: 'verifica il registro del servizio prima di riprovare',
+    };
+  }
+  const plan = planUnit(options);
 
   if (!probes.unitFileExists(plan.path)) {
     return gatewayRunning
@@ -159,18 +170,19 @@ export function checkSupervisor(
       remedy: 'loginctl enable-linger "$USER"',
     };
   }
-  return { engaged: true, detail: `${plan.path} — enabled, linger attivo` };
+  return { engaged: true, detail: `${plan.path} — enabled, linger attivo`, serviceName };
 }
 
 /** The generated Linux unit sets WorkingDirectory to its data Home. */
 export function readSystemdHome(
   home: string,
   unit: string,
+  env?: NodeJS.ProcessEnv,
 ): { directory: string; matches: boolean } | undefined {
   const result = spawnSync(
     'systemctl',
     ['--user', 'show', '--property=WorkingDirectory', '--value', unit],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env },
   );
   if (result.error || result.status !== 0) return undefined;
   const directory = result.stdout.replace(/\r?\n$/, '');
@@ -184,7 +196,11 @@ export function readSystemdHome(
 }
 
 /** Only a stock unit with a matching, current manager definition can be started. */
-export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolean {
+export function isPlannedSystemdUnitLoaded(
+  home: string,
+  plan: UnitPlan,
+  env?: NodeJS.ProcessEnv,
+): boolean {
   if (plan.kind !== 'systemd' || !isAbsolute(plan.path) || /[\r\n]/.test(plan.path)) return false;
   try {
     const file = lstatSync(plan.path);
@@ -218,7 +234,7 @@ export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolea
   const result = spawnSync(
     'systemctl',
     ['--user', 'show', '--all', `--property=${properties.join(',')}`, '--', plan.serviceName],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env },
   );
   if (result.error || result.status !== 0) return false;
   const lines = result.stdout.replace(/\n$/, '').split('\n');
@@ -251,6 +267,7 @@ export function realSupervisorProbes(): SupervisorProbes {
   };
   return {
     unitFileExists: (path) => existsSync(path),
+    systemdHome: readSystemdHome,
     systemdEnabled: (unit) => ok('systemctl', ['--user', 'is-enabled', '--quiet', unit]),
     // Polarità invertita rispetto a tutte le altre sonde: `is-failed` esce 0
     // **quando è fallito**. Quindi qui `ok(...) === true` significa "rotto", e
