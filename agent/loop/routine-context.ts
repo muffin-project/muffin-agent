@@ -77,6 +77,26 @@ const isOwnerRoutine = (input: Pick<TurnInput, 'principal' | 'jobId'>): boolean 
   input.principal.kind === 'system' &&
   input.principal.source === 'scheduler';
 
+/** "Today" for a date-bound goal is the date of its cron in the job's zone. */
+export function routineTimeZone(
+  deps: LoopDeps,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+): string | undefined {
+  if (!isOwnerRoutine(input) || input.jobId === undefined) return deps.timeZone;
+  try {
+    const job = deps.jobs?.get(input.jobId);
+    return job?.oncePerLocalDay &&
+      job.origin.tenant === input.tenant &&
+      job.channel === input.surface &&
+      job.channel === input.replyTo?.channel
+      ? job.timezone
+      : deps.timeZone;
+  } catch {
+    // An optional context lookup must not stop an existing reminder.
+    return deps.timeZone;
+  }
+}
+
 type RoutineCreation = { createdAt: string; excerpt: string | null };
 const MAX_CREATION_TEXT = 500;
 
@@ -215,6 +235,7 @@ export async function recentEventsBlock(
   deps: LoopDeps,
   input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
   now: Date,
+  timeZone = deps.timeZone,
 ): Promise<ContentBlock | null> {
   if (deps.memory === undefined) return null;
   // Solo una routine pianificata; il turno interattivo ha il suo recall.
@@ -228,8 +249,8 @@ export async function recentEventsBlock(
     const annotated =
       deps.eventSignals === undefined
         ? events
-        : await deps.eventSignals.annotate(input.tenant, events, now, deps.timeZone);
-    const text = renderRecentEvents(annotated, now, deps.timeZone);
+        : await deps.eventSignals.annotate(input.tenant, events, now, timeZone);
+    const text = renderRecentEvents(annotated, now, timeZone);
     return text === '' ? null : { type: 'text', text };
   } catch {
     return null;

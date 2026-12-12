@@ -130,7 +130,7 @@ sono in [proattività e salienza](../design/proactivity-salience-design.md#decis
 |---|---|---|---|---|
 | C1 | Eval harness con gli scenari di proattività e la baseline della fondazione v3 *prima* del meccanismo | A0 | proposta | — |
 | C2 | Segnali tipizzati per evento (routine/singolare, peso, delicato, filo aperto) in **shadow**, con la calibrazione per famiglia | C1; D1 dell'owner | proposta | #1090 |
-| C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | — |
+| C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | #1091 |
 | C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; applica D6 e D9 | proposta | — |
 | C5 | ADR «la proattività è una considerazione del modello, i rail sono invarianti»; aggiornamento H3/H5 in `docs/product/COGNITIVE-DESIGN.md` | C4 | proposta | — |
 
@@ -143,6 +143,12 @@ usa la data di creazione e le parole verificate del turno di origine per le
 routine private. La fixture L1 `evals/salience/routine-creation.test.ts` controlla
 il contesto ricevuto dal modello, la separazione tra destinatari e il ripiego
 per le righe senza testo verificabile.
+
+Per [#1091](https://github.com/muffin-project/muffin-agent/issues/1091) il
+[recupero delle routine giornaliere](../evidence/routine-local-day-2026-12-12.md)
+copre il vincolo esplicito di una consegna per giorno locale. La prova L1
+usa gateway compilato, provider e Bot API simulati. L'anteprima e la prova
+su una routine reale di C3 restano da fare.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 
