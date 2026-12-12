@@ -277,7 +277,7 @@ export async function install(options: InstallOptions): Promise<Install> {
       };
     },
     gateway: async (overrides) => {
-      const child = spawn('node', [...cli, 'gateway', 'run'], {
+      const child = spawn(process.execPath, [...cli, 'gateway', 'run'], {
         env: { ...process.env, ...env, ...overrides },
         cwd: workspace,
       });

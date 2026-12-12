@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { CheckpointStore, DEFAULT_LIMITS } from '../../../core/checkpoint/shadow.js';
 import { paths } from '../../../core/config/config.js';
@@ -14,6 +14,7 @@ const EXCLUDED = 'excluded.bin';
 const BEFORE = 'before\n';
 const AFTER = 'after\n';
 const OWNER_EDIT = 'owner edit after the checkpoint\n';
+const STANDARD_MAC_PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
 const EDIT_COVERED: ScriptedReply[] = [
   {
     tool: {
@@ -26,9 +27,10 @@ const EDIT_COVERED: ScriptedReply[] = [
 
 async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
   const tool = producer === 'shell' ? 'shell_run_write' : 'fs_edit';
+  const modified = producer === 'shell' ? BEFORE + AFTER : AFTER;
   const main: ScriptedReply[] =
     producer === 'shell'
-      ? [{ tool: { name: tool, args: { cwd: '.', command: "printf 'after\\n' > covered.txt" } } }]
+      ? [{ tool: { name: tool, args: { cwd: '.', command: "printf 'after\\n' >> covered.txt" } } }]
       : [...EDIT_COVERED];
   main.push({ text: 'Synthetic edit complete.' });
 
@@ -39,7 +41,12 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
     const oversized = Buffer.alloc(DEFAULT_LIMITS.maxFileBytes + 1, 65);
     writeFileSync(covered, BEFORE);
     writeFileSync(excluded, oversized);
-    const gateway = await inst.gateway();
+    // Exercise Apple's shim in the gateway, even when CI itself uses Homebrew Git.
+    const standardMac = producer === 'shell' && process.platform === 'darwin';
+    const tmp = join(dirname(inst.home), 'gateway-tmp');
+    if (standardMac) mkdirSync(tmp, { mode: 0o700 });
+    const gatewayEnv = standardMac ? { PATH: STANDARD_MAC_PATH, TMPDIR: tmp } : undefined;
+    const gateway = await inst.gateway(gatewayEnv);
     await gateway.waitFor(/muffin gateway/, 20_000);
     const run =
       producer === 'shell'
@@ -58,7 +65,7 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
     } else {
       expect(run.err).toContain('esecuzione sul gateway');
     }
-    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    expect(readFileSync(covered, 'utf8')).toBe(modified);
     const effect = () =>
       inst.db(
         (db) =>
@@ -79,6 +86,30 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
     expect(effects).toEqual([{ id: expect.any(String), error: 0, undoneAt: null, status: 'done' }]);
     const [turn] = effects;
     if (!turn) throw new Error('missing gateway effect');
+    if (gatewayEnv !== undefined) {
+      const approvals = inst.db((db) =>
+        db
+          .prepare('SELECT decision, decided_by, consumed_at FROM approvals WHERE turn_id = ?')
+          .all(turn.id),
+      );
+      expect(approvals).toEqual([
+        { decision: 'allow', decided_by: 'owner', consumed_at: expect.any(String) },
+      ]);
+      // Check the active selector after execution so this observation cannot warm its cache first.
+      const lookup = {
+        encoding: 'utf8',
+        env: { ...process.env, ...gatewayEnv, HOME: dirname(inst.home) },
+        timeout: 10_000,
+      } as const;
+      const shim = execFileSync('/usr/bin/which', ['git'], lookup).trim();
+      expect(shim).toBe('/usr/bin/git');
+      const selected = execFileSync('/usr/bin/xcrun', ['--find', 'git'], lookup).trim();
+      expect(isAbsolute(selected)).toBe(true);
+      expect(realpathSync(selected)).not.toBe(realpathSync(shim));
+      console.info(
+        `#1014: PATH=${gatewayEnv.PATH}; shim=${shim}; selected Git=${selected}; approved gateway effects=${effects.length}`,
+      );
+    }
     const undo = (...flags: string[]) => inst.muffin(['undo', turn.id, ...flags]);
     const catalog = () => inst.muffin(['undo']);
     const undoable = await catalog();
@@ -89,7 +120,7 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
     writeFileSync(excluded, OWNER_EDIT);
     const preview = await undo();
     expect(preview.code).toBe(1);
-    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    expect(readFileSync(covered, 'utf8')).toBe(modified);
     expect(readFileSync(excluded, 'utf8')).toBe(OWNER_EDIT);
     const refusal = await undo('--yes');
     expect({ code: refusal.code, preserved: existsSync(excluded) }, refusal.err).toEqual({
@@ -99,7 +130,7 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
     for (const result of [preview, refusal]) {
       expect(result.err).toContain(`il ripristino toccherebbe il percorso escluso ${EXCLUDED}`);
     }
-    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    expect(readFileSync(covered, 'utf8')).toBe(modified);
     expect(readFileSync(excluded, 'utf8')).toBe(OWNER_EDIT);
     expect(effect()).toEqual([turn]);
     expect((await catalog()).out).not.toContain(`annulla-${turn.id}`);
@@ -108,7 +139,7 @@ async function checkGatewayUndo(producer: 'editor' | 'shell'): Promise<void> {
     const ordinaryPreview = await undo();
     expect(ordinaryPreview.code).toBe(1);
     expect(ordinaryPreview.out).toContain(`ripristinato: ${COVERED}`);
-    expect(readFileSync(covered, 'utf8')).toBe(AFTER);
+    expect(readFileSync(covered, 'utf8')).toBe(modified);
     const restored = await undo('--yes');
     expect(restored.code, restored.err).toBe(0);
     expect(readFileSync(covered, 'utf8')).toBe(BEFORE);
@@ -228,7 +259,12 @@ it(
 
 const nativeShell = capability('shell-boundary');
 it.skipIf(!nativeShell.ok)(
-  withReason('undo follows a checkpoint before an approved native shell write', nativeShell),
+  withReason(
+    process.platform === 'darwin'
+      ? '#1014: the compiled gateway runs one approved native shell write with standard macOS PATH and can undo it'
+      : 'undo follows a checkpoint before an approved native shell write',
+    nativeShell,
+  ),
   () => checkGatewayUndo('shell'),
   headlessTestTimeoutMs(1),
 );
