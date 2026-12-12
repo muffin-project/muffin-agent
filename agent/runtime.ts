@@ -64,6 +64,7 @@ import { TodoStore } from '../core/turns/todo.js';
 import { workArtifactWorkspace } from '../core/turns/work-artifacts.js';
 import { UndoJournal } from '../core/undo/journal.js';
 import { Vault } from '../core/vault/vault.js';
+import { activityForTurn } from './activity.js';
 import {
   buildSystemPromptBlocks,
   type IstanzaFacts,
@@ -1306,6 +1307,8 @@ export function buildRuntime(
   const skillsSection = skillsPromptSection(skillScan.skills, promptNonce(home));
   const identity = resolveIdentityLayers(home);
   const promptBlocks = buildSystemPromptBlocks(home, safeMode !== null, skillsSection, identity);
+  const workMessageOwner = () =>
+    telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram);
 
   /**
    * Registrato qui e non con gli altri tool più sopra: le sue fonti — la mappa
@@ -1355,6 +1358,7 @@ export function buildRuntime(
        */
       doctor: async () => (await import('../cli/doctor.js')).runDoctor(home),
       turns: () => turns.health({ windowMs: 0 }),
+      activity: (turnId) => activityForTurn(db, turns.get(turnId), workMessageOwner),
       jobs: () => jobs.list(),
       // Fired autonomous runs with their 6-state answer (#598 S1): the same
       // read-only projection `sys.inspect` renders, over this same `db`.
@@ -1649,8 +1653,7 @@ export function buildRuntime(
       provider,
       profile,
       model: config.models.main,
-      workMessageOwner: () =>
-        telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram),
+      workMessageOwner,
       jobs,
       tools,
       decide,

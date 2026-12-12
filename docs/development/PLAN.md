@@ -198,6 +198,7 @@ alla chat di origine, notifiche quiete di default.
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
 | U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | su dev | #1072 |
+| U1, dettaglio | Riepilogo in chat e apertura del singolo Work per ID nella superficie autorizzata | U1 | deciso | #1110 |
 | U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
 | U3 | Registro del lavoro staccato e notifica di fine alla chat di origine | — | su dev | #1142 |
 | U4 | Contatore «N in corso · M aspetta te» al prompt successivo, dalla proiezione di U1 | U1 | su dev | #1143 |

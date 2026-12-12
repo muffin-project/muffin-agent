@@ -30,6 +30,11 @@ import { recoveredText } from '../../agent/recovered-text.js';
 import type { ConnectionProvider } from '../../agent/tools/open-view.js';
 import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
+import {
+  ACTIVITY_UNAVAILABLE,
+  type ActivityAudience,
+  isActivityId,
+} from '../../core/activity/snapshot.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
 import type { ConnectionController } from '../../core/connections/controller.js';
@@ -44,7 +49,9 @@ import type { SessionStore } from '../../core/session/store.js';
 import {
   type IncomingIdentity,
   identify,
+  OWNER_SESSION_KEY,
   type SurfaceIdentity,
+  telegramChannel,
   tierOf,
 } from '../../core/surface/types.js';
 import { redactText } from '../../core/tracing/redact.js';
@@ -301,6 +308,10 @@ export type ConnectorDeps = {
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
   comandi?: EseguiComando;
+  activity?: {
+    overview: (audience: ActivityAudience) => { text: string; ids: string[] };
+    detail: (audience: ActivityAudience, id: string) => string | null;
+  };
   serviceConnections?: ConnectionController;
   /**
    * La pausa durevole (ADR-0054 §4, `core/runtime/pausa.ts`). Assente = mai
@@ -477,6 +488,13 @@ const NATIVE_COMMANDS = COMANDI.filter((entry) => entry.soloTerminale !== true).
   description: entry.aiuto,
 }));
 const CONNECTION_MENU_ENTRY = { command: CONNECTIONS_COMMAND, description: 'Connettori' };
+const ACTIVITY_CALLBACK = 'work:';
+
+function activityKeyboard(ids: readonly string[]) {
+  return ids.map((id) => [
+    { text: `Dettagli · ${id}`, callback_data: `${ACTIVITY_CALLBACK}${id}` },
+  ]);
+}
 
 /**
  * PRE-21 PILOT — PASSIVE GROUP OBSERVATION IS OFF (owner decision, 2026-09-18).
@@ -873,9 +891,7 @@ export function indirizzoDi(incoming: Incoming): Record<string, unknown> {
  * dipende da quale dei due ha vinto la corsa.
  */
 export function canaleDi(incoming: Incoming): string {
-  return incoming.threadId === undefined
-    ? `telegram:${incoming.chatId}`
-    : `telegram:${incoming.chatId}#${incoming.threadId}`;
+  return telegramChannel(incoming.chatId, incoming.threadId);
 }
 
 /**
@@ -1289,6 +1305,8 @@ export class TelegramConnector {
     else this.transcriptHandoff.delete(turnId);
   }
 
+  private readonly activityButtons = new Map<string, readonly string[]>();
+
   constructor(private readonly deps: ConnectorDeps) {
     this.port = telegramPort(deps.api, deps.config.ownerChatId);
     this.sleep = deps.sleep ?? sleep;
@@ -1302,6 +1320,69 @@ export class TelegramConnector {
       incoming.forwarded === undefined &&
       this.currentOwnerChat() === incoming.chatId
     );
+  }
+
+  private activityAudience(
+    chatId: number,
+    fromId: number,
+    threadId?: number,
+  ): ActivityAudience | null {
+    if (fromId !== chatId || this.currentOwnerChat() !== chatId) return null;
+    if (threadId !== undefined && (!Number.isSafeInteger(threadId) || threadId <= 0)) return null;
+    return {
+      sessionId: OWNER_SESSION_KEY,
+      owner: { kind: 'owner', connector: 'telegram', externalId: String(fromId) },
+      ...(threadId === undefined ? {} : { threadId }),
+    };
+  }
+
+  private async showActivity(
+    chatId: number,
+    fromId: number,
+    replyTo: number,
+    threadId?: number,
+    id?: string,
+  ): Promise<void> {
+    const audience = this.activityAudience(chatId, fromId, threadId);
+    const activity = this.deps.activity;
+    if (audience === null || activity === undefined) return;
+    const target = { replyTo, ...(threadId === undefined ? {} : { threadId }) };
+    if (id === undefined) {
+      const overview = activity.overview(audience);
+      await this.deps.api.sendMessage(chatId, escapeHtml(overview.text), {
+        ...target,
+        keyboard: activityKeyboard(overview.ids),
+        singleAttempt: true,
+      });
+      return;
+    }
+    const text = activity.detail(audience, id) ?? ACTIVITY_UNAVAILABLE;
+    try {
+      const plain = presentationOfPlainText(text);
+      const chunk = plain?.fallback.length === 1 ? plain.fallback[0] : undefined;
+      if (chunk !== undefined) {
+        await this.deps.api.sendMessage(chatId, chunk, { ...target, singleAttempt: true });
+      } else {
+        await sendDocument(
+          this.deps.api,
+          chatId,
+          new Blob([text], { type: 'text/plain;charset=utf-8' }),
+          {
+            ...target,
+            filename: 'work-detail.txt',
+            caption: 'Dettaglio del lavoro.',
+          },
+        );
+      }
+    } catch (error) {
+      // A lost receipt could mean Telegram accepted these bytes. Never resend.
+      if (!(error instanceof TelegramError) || error.status === 0 || error.status >= 500) return;
+      if (this.activityAudience(chatId, fromId, threadId) === null) return;
+      await this.deps.api.sendMessage(chatId, 'Invio del dettaglio non riuscito.', {
+        ...target,
+        singleAttempt: true,
+      });
+    }
   }
 
   private currentOwnerChat(): number | null {
@@ -2179,6 +2260,8 @@ export class TelegramConnector {
 
     const handoff = this.transcriptHandoff.get(turnId);
     if (handoff) this.transcriptHandoff.delete(turnId);
+    const activityIds = this.activityButtons.get(turnId);
+    this.activityButtons.delete(turnId);
 
     // Only an approval message is handed off to the result writer.
     const editId = handoff?.messageId ?? editMessageId;
@@ -2222,7 +2305,7 @@ export class TelegramConnector {
         : undefined;
     const send = async (plan: TelegramDeliveryPlanPart[]) => {
       if (questionScope !== undefined && canAttempt?.({ chatId }) === false) return 'deferred';
-      return deliverTelegram(
+      const outcome = await deliverTelegram(
         this.deps.delivery,
         api,
         turnId,
@@ -2231,6 +2314,37 @@ export class TelegramConnector {
         leaseIndex,
         canAttempt,
       );
+      if (
+        activityIds !== undefined &&
+        outcome === 'sent' &&
+        record?.tenant === 'host' &&
+        record.principal.kind === 'owner' &&
+        record.principal.connector === 'telegram' &&
+        record.principal.externalId === String(chatId) &&
+        this.currentOwnerChat() === chatId
+      ) {
+        const receipt = this.deps.delivery
+          .parts(turnId, leaseIndex)
+          .find(
+            (part) =>
+              part.status === 'sent' &&
+              part.chatId === chatId &&
+              part.threadId === threadId &&
+              part.telegramMessageId !== null,
+          );
+        if (receipt?.telegramMessageId != null) {
+          try {
+            await api.editMessageReplyMarkup(
+              chatId,
+              receipt.telegramMessageId,
+              activityKeyboard(activityIds),
+            );
+          } catch {
+            // The answer is already delivered. A failed markup edit never resends it.
+          }
+        }
+      }
+      return outcome;
     };
     let plan = legacy;
     // In DMs, the answer uses the same blocks as the draft. A hosted approval
@@ -2383,7 +2497,12 @@ export class TelegramConnector {
       // expiring preview — see that file's docstring.
       transcript.live(deltaText);
     };
+    let activityIds: readonly string[] = [];
     const onProgress = (event: TurnEvent): void | Promise<void> => {
+      if (event.type === 'activity_overview') {
+        activityIds = event.ids;
+        return;
+      }
       const reported = transcript.report(event);
       if (event.type === 'interim') {
         return Promise.resolve(reported).then(() =>
@@ -2424,6 +2543,9 @@ export class TelegramConnector {
         // barriera `approval:<id>`. `makeLaneRunner` chiama `stop()` sempre,
         // anche sull'esito sospeso, quindi è qui che si decide di non chiudere.
         const dopo = this.deps.loop.turns.get(record.id);
+        if (dopo?.outcome === 'answered' && activityIds.length > 0) {
+          this.activityButtons.set(record.id, activityIds);
+        }
         if (
           dopo !== null &&
           dopo.status === 'waiting' &&
@@ -3530,6 +3652,7 @@ export class TelegramConnector {
     // is `result.text` byte for byte (`agent/loop/stream.ts`'s `edgeTrimmer`
     // is what makes that true).
     let deltaText = '';
+    let activityIds: readonly string[] = [];
     return {
       arm: () => {
         // ADR-0054: il turno vivo di questa chat, con la leva per fermarlo e
@@ -3559,6 +3682,10 @@ export class TelegramConnector {
       // only forwards, `transcript.ts`'s own `report` owns the rate limit, the
       // coalescing and the create-vs-edit choice.
       onProgress: (event: TurnEvent): void | Promise<void> => {
+        if (event.type === 'activity_overview') {
+          activityIds = event.ids;
+          return;
+        }
         const reported = transcript.report(event);
         if (event.type === 'interim') {
           return Promise.resolve(reported).then(() => presence.refresh());
@@ -3570,6 +3697,9 @@ export class TelegramConnector {
         // explicitly, before any finalisation network call — not only in
         // `close()` — because `stop()` is idempotent.
         await presence.stop();
+        if (result.stopped === 'answered' && activityIds.length > 0) {
+          this.activityButtons.set(result.turnId, activityIds);
+        }
         // `transcript` is different: a turn suspended **on an approval** keeps
         // its segment open, kept in `transcriptInSospeso`, so `resolveAsk` can
         // rewrite its `⏸ …` step in place the moment the owner answers, and so
@@ -3749,6 +3879,26 @@ export class TelegramConnector {
     const chat = query.message?.chat;
     if (chat?.type === 'private' && this.staleOwnerDM(chat.id, query.from.id)) return rispondi();
 
+    if (query.data?.startsWith(ACTIVITY_CALLBACK)) {
+      const message = query.message;
+      const id = query.data.slice(ACTIVITY_CALLBACK.length);
+      if (
+        chat?.type !== 'private' ||
+        message === undefined ||
+        !(message.date > 0) ||
+        !Number.isSafeInteger(message.message_id) ||
+        message.message_id <= 0 ||
+        !isActivityId(id)
+      ) {
+        return rispondi();
+      }
+      const threadId = 'message_thread_id' in message ? message.message_thread_id : undefined;
+      if (this.activityAudience(chat.id, query.from.id, threadId) === null) return rispondi();
+      await rispondi();
+      await this.showActivity(chat.id, query.from.id, message.message_id, threadId, id);
+      return;
+    }
+
     if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
       const messageId = query.message?.message_id;
       const provider = connectionProvider(query.data);
@@ -3901,6 +4051,20 @@ export class TelegramConnector {
    */
   private async tryCommand(incoming: Incoming): Promise<boolean> {
     const command = comandoPerNoi(incoming.text, this.meUsername);
+    if (command === 'stato' && this.deps.activity !== undefined) {
+      if (!incoming.isPrivate) return false;
+      if (incoming.textFromSender) {
+        const arg = incoming.text.trim().replace(/^\S+\s*/, '');
+        await this.showActivity(
+          incoming.chatId,
+          incoming.fromId,
+          incoming.messageId,
+          incoming.threadId,
+          arg || undefined,
+        );
+      }
+      return true;
+    }
     if (command === CONNECTIONS_COMMAND && this.deps.connectionStatus !== undefined) {
       if (!incoming.isPrivate) return false;
       if (this.isConnectionOwnerDm(incoming)) await this.showConnectionView(incoming.chatId);
@@ -3947,7 +4111,7 @@ export class TelegramConnector {
       // citazione sta sul primo pezzo — è lì che si vede a quale messaggio si
       // sta rispondendo.
       rispondi: async (testo) => {
-        const { chatId, fromId, threadId, messageId: replyTo } = incoming;
+        const { chatId, threadId, messageId: replyTo } = incoming;
         const target = { chatId, replyTo, ...(threadId === undefined ? {} : { threadId }) };
         if (
           command === 'help' &&
@@ -3962,40 +4126,7 @@ export class TelegramConnector {
           );
           return;
         }
-        if (command !== 'stato') {
-          await present(this.deps.api, target, presentationOf(testo));
-          return;
-        }
-        const canAttempt = () => fromId === chatId && this.currentOwnerChat() === chatId;
-        if (!canAttempt()) return;
-        const presentation = presentationOfPlainText(testo);
-        if (presentation !== null) {
-          await present(this.deps.api, { ...target, canAttempt }, presentation);
-          return;
-        }
-        try {
-          await sendDocument(
-            this.deps.api,
-            chatId,
-            new Blob([testo], { type: 'text/plain;charset=utf-8' }),
-            {
-              ...target,
-              filename: 'stato.txt',
-              caption: 'Testo completo di /stato.',
-            },
-          );
-        } catch {
-          if (canAttempt()) {
-            await this.deps.api.sendMessage(
-              chatId,
-              'Invio del testo completo di /stato non confermato.',
-              {
-                ...target,
-                singleAttempt: true,
-              },
-            );
-          }
-        }
+        await present(this.deps.api, target, presentationOf(testo));
       },
     });
   }

@@ -1,4 +1,5 @@
 import { join } from 'node:path';
+import { stripVTControlCharacters } from 'node:util';
 import type Database from 'better-sqlite3';
 import type { Controlli, Verbosity } from '../agent/comandi.js';
 import {
@@ -8,12 +9,19 @@ import {
   sembraComando,
 } from '../agent/comandi.js';
 import { makeCommitmentLane } from '../agent/commitment-run.js';
+import { privateHistoryAdmission } from '../agent/loop/private-history.js';
 import type { ApprovalRequest } from '../agent/loop.js';
 import { runTurn, type TurnDelta, type TurnEvent, type TurnResult } from '../agent/loop.js';
 import { attachMcp, buildRuntime, type Runtime } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import { toolLine, toolPhrase } from '../agent/tool-phrase.js';
-import { collectActivity, footerCounter, formatActivity } from '../core/activity/snapshot.js';
+import {
+  ACTIVITY_UNAVAILABLE,
+  collectActivity,
+  footerCounter,
+  readActivityDetail,
+  readActivityOverview,
+} from '../core/activity/snapshot.js';
 import { allowLabelFor, renderApprovalCardPlain, resolutionLine } from '../core/approvals/card.js';
 import { costUsd } from '../core/budget/pricing.js';
 import { paths } from '../core/config/config.js';
@@ -225,6 +233,7 @@ export function makeReplLog(
 const MAX_TOOL_RETRIES_MOSTRATI = 3;
 
 export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): string | null {
+  if (event.type === 'activity_overview') return null;
   if (verbosity === 'debug') {
     switch (event.type) {
       case 'chatgpt_catalog':
@@ -491,6 +500,11 @@ export async function runRepl(
    * hand for `isTTY`.
    */
   const progressEnabled = process.stderr.isTTY === true;
+  const interactive =
+    opts.stdin === undefined &&
+    process.stdin.isTTY === true &&
+    process.stdout.isTTY === true &&
+    process.stderr.isTTY === true;
 
   /**
    * La riga di stato viva, una per REPL e non una per turno: il timer che la
@@ -1070,15 +1084,36 @@ export async function runRepl(
             runtime.deps.profile.thinking = t;
           },
           budget: runtime.budget,
-          attivita: () => {
-            const adesso = new Date();
-            return formatActivity(
-              collectActivity(runtime.db, adesso, 'host', {
-                sessionId: session.id,
-                owner: { kind: 'owner', connector: 'cli', externalId: 'local' },
-              }),
-              adesso,
-            );
+          attivita: async (id) => {
+            const owner = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
+            const audience = { sessionId: session.id, owner };
+            if (id !== '') {
+              if (!interactive) return ACTIVITY_UNAVAILABLE;
+              // The live gateway and the actual REPL streams are checked here.
+              // A forwarded run has no private detail action on the socket.
+              if ((await resolveExecutionOwner(home, runtime.db)).kind !== 'gateway') {
+                return ACTIVITY_UNAVAILABLE;
+              }
+            }
+            const scope = privateHistoryAdmission(runtime.deps, {
+              session,
+              surface: 'cli',
+              tenant: 'host',
+              principal: owner,
+            });
+            const now = new Date();
+            if (id !== '') {
+              if (typeof scope !== 'string') return ACTIVITY_UNAVAILABLE;
+              return stripVTControlCharacters(
+                readActivityDetail(runtime.db, now, audience, id, scope) ?? ACTIVITY_UNAVAILABLE,
+              );
+            }
+            const overview = readActivityOverview(runtime.db, now, audience, {
+              ...(typeof scope === 'string' ? { terminalScope: scope } : {}),
+            });
+            return interactive && overview.ids.length > 0
+              ? `${overview.text}\nApri un lavoro con /stato ID.`
+              : overview.text;
           },
           sessionId: session.id,
           verbosity,
@@ -1112,6 +1147,7 @@ export async function runRepl(
       const iniziatoAlle = Date.now();
       controller = new AbortController();
       try {
+        let activityIds: readonly string[] = [];
         /**
          * B11: the leading `\n` moves here, written once, before the first
          * delta — so a streamed turn's stdout bytes are `\n` + every chunk in
@@ -1152,6 +1188,10 @@ export async function runRepl(
           : undefined;
         const onProgress = progressEnabled
           ? (event: TurnEvent): void => {
+              if (event.type === 'activity_overview') {
+                activityIds = event.ids;
+                return;
+              }
               const line = formatProgressLine(event, verbosity);
               if (line !== null) {
                 status.clear();
@@ -1257,6 +1297,9 @@ export async function runRepl(
         // la risposta.
         status.clear();
         process.stdout.write(streamedAnyText ? '\n\n' : `\n${result.text}\n\n`);
+        if (interactive && result.stopped === 'answered' && activityIds.length > 0) {
+          status.line(`Apri un lavoro con /stato ID. ID disponibili: ${activityIds.join(', ')}.`);
+        }
         // Su stderr, come tutto cio' che e' cornice: `muffin > risposte.txt`
         // raccoglie le risposte e lascia questa a schermo.
         if (progressEnabled) {

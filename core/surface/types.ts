@@ -480,6 +480,11 @@ export type SurfaceIdentity = {
  */
 export const OWNER_SESSION_KEY = 'owner';
 
+/** Canonical Telegram reply channel, including its topic when present. */
+export function telegramChannel(chatId: number | string, threadId?: number): string {
+  return threadId === undefined ? `telegram:${chatId}` : `telegram:${chatId}#${threadId}`;
+}
+
 /**
  * What a surface must know about an incoming message to answer "who is this".
  *
