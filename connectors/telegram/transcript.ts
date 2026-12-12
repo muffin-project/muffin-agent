@@ -849,6 +849,8 @@ export function startTranscript(
     report(event): void | Promise<void> {
       if (stopped || disabled) return;
       switch (event.type) {
+        case 'activity_overview':
+          return;
         case 'preparing_context':
           status = PREPARING_CONTEXT_STATUS;
           break;
