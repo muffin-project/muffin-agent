@@ -111,7 +111,11 @@ export const SCHEDULED_DELIVERY_VERSION = 1;
 
 function jobReplyTo(job: Job) {
   const { channel } = job;
-  if (channel === 'telegram' || channel.startsWith('telegram:')) {
+  if (
+    channel === 'telegram' ||
+    channel.startsWith('telegram:') ||
+    (channel === 'cli' && job.oncePerLocalDay)
+  ) {
     return { channel, scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION };
   }
   return { channel };

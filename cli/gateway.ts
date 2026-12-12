@@ -73,6 +73,7 @@ import { Pausa } from '../core/runtime/pausa.js';
 import { inQuietHours } from '../core/scheduler/proactivity.js';
 import { type Deliver, Scheduler } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
+import { writeCliLine } from '../core/surface/cli.js';
 import type { SaluteSuperfici } from '../core/surface/salute.js';
 import { notDelivered } from '../core/surface/types.js';
 import { type LaneEvent, TurnLane } from '../core/turns/lane.js';
@@ -1203,7 +1204,7 @@ export async function cmdGatewayRun(
   const turnLane = new TurnLane({
     turns: runtime.deps.turns,
     pendingReply: () =>
-      runtime.jobFires.pendingTelegramReply() ??
+      runtime.jobFires.pendingScheduledReply() ??
       runtime.deps.turns.pendingOwnerQuestionFinal()?.id ??
       (softwareUpdateDestination() === null
         ? undefined
@@ -1551,6 +1552,4 @@ export async function cmdGatewayRun(
  * not returns `{ delivered: false }` — a value, from one place, that the
  * scheduler cannot read as success.
  */
-const gatewayCliWrite = (text: string): void => {
-  process.stdout.write(`⏰ ${text}\n`);
-};
+const gatewayCliWrite = (text: string, confirm?: true) => writeCliLine(`⏰ ${text}\n`, confirm);

@@ -95,7 +95,7 @@ export class JobFireStore {
   private readonly getStmt: Database.Statement;
   private readonly bindStmt: Database.Statement;
   private readonly settleStmt: Database.Statement;
-  private pendingTelegramReplyStmt: Database.Statement | undefined;
+  private pendingScheduledReplyStmt: Database.Statement | undefined;
 
   constructor(
     private readonly db: Database.Database,
@@ -237,8 +237,8 @@ export class JobFireStore {
    * The scheduler already advanced this occurrence. Its Work can still owe
    * a reply if the turn lane finished after a wait and died during delivery.
    */
-  pendingTelegramReply(): string | undefined {
-    this.pendingTelegramReplyStmt ??= this.db
+  pendingScheduledReply(): string | undefined {
+    this.pendingScheduledReplyStmt ??= this.db
       .prepare(`
       SELECT t.id
       FROM job_fires f
@@ -248,12 +248,14 @@ export class JobFireStore {
         AND t.status = 'done' AND t.delivery = 'pending'
         AND j.kind = 'goal'
         AND t.surface = j.channel
-        AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*')
+        AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*'
+          OR (j.channel = 'cli' AND j.once_per_local_day = 1 AND j.run_once = 0
+              AND t.turn_outcome = 'answered' AND json_extract(t.reply_to, '$.channel') = 'cli'))
         AND NOT (j.delivery = 'silent' AND t.turn_outcome IS 'answered')
       ORDER BY f.settled_at, t.id
       LIMIT 1
     `)
       .pluck();
-    return this.pendingTelegramReplyStmt.get() as string | undefined;
+    return this.pendingScheduledReplyStmt.get() as string | undefined;
   }
 }

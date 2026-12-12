@@ -12,21 +12,31 @@ function memStore(now = NOW): { db: DatabaseCtor.Database; fires: JobFireStore }
   return { db, fires: new JobFireStore(db, () => now) };
 }
 
-it('selects only pending Telegram replies from settled goals that should speak', () => {
+it('recovers pending Telegram replies and only opted-in terminal answers from settled goals', () => {
   const { db, fires } = memStore();
   try {
     const jobs = new JobStore(db, () => NOW);
     const turns = new TurnStore(db, () => NOW);
-    for (const scene of ['quiet', 'cli', 'unsettled', 'uncertain', 'script', 'pending']) {
-      const channel = scene === 'cli' ? 'cli' : 'telegram:42';
+    for (const scene of [
+      'quiet',
+      'cli',
+      'unsettled',
+      'uncertain',
+      'script',
+      'pending',
+      'routine',
+    ]) {
+      const channel = scene === 'cli' || scene === 'routine' ? 'cli' : 'telegram:42';
       const job =
-        scene === 'script'
-          ? jobs.addOnce({ channel, kind: 'script', script: 'true' })
-          : jobs.addOnce({
-              channel,
-              goal: 'brief',
-              delivery: scene === 'quiet' ? 'silent' : 'deliver',
-            });
+        scene === 'routine'
+          ? jobs.add({ ...SPEC, oncePerLocalDay: true })
+          : scene === 'script'
+            ? jobs.addOnce({ channel, kind: 'script', script: 'true' })
+            : jobs.addOnce({
+                channel,
+                goal: 'brief',
+                delivery: scene === 'quiet' ? 'silent' : 'deliver',
+              });
       const scheduledFor = job.nextFireAt.toISOString();
       fires.claim(job.id, scheduledFor);
       const turn = turns.create({
@@ -68,9 +78,18 @@ it('selects only pending Telegram replies from settled goals that should speak',
       if (scene === 'uncertain') turns.delivered(turn.id, 'possibly_sent');
     }
 
-    expect(fires.pendingTelegramReply()).toBe('pending');
+    expect(fires.pendingScheduledReply()).toBe('pending');
     turns.delivered('pending', 'sent');
-    expect(fires.pendingTelegramReply()).toBeUndefined();
+    expect(fires.pendingScheduledReply()).toBe('routine');
+    const routine = turns.get('routine')?.jobId;
+    const ordinary = turns.get('cli')?.jobId;
+    if (!routine || !ordinary) throw new Error('Missing terminal jobs');
+    expect(turns.claimRoutineTerminalDelivery('cli', ordinary)).toBe(false);
+    expect(turns.claimRoutineTerminalDelivery('routine', ordinary)).toBe(false);
+    expect(turns.claimRoutineTerminalDelivery('routine', routine)).toBe(true);
+    expect(turns.claimRoutineTerminalDelivery('routine', routine)).toBe(false);
+    expect(turns.get('routine')?.delivery).toBe('possibly_sent');
+    expect(fires.pendingScheduledReply()).toBeUndefined();
   } finally {
     db.close();
   }

@@ -1,7 +1,10 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { recoveredText } from '../../../agent/recovered-text.js';
 import { seal } from '../../../core/rot/verify.js';
+import { SessionStore } from '../../../core/session/store.js';
+import { TurnStore } from '../../../core/turns/store.js';
 import { type Install, install, until } from '../harness.js';
 import { type FakeTelegram, privateMessage, startFakeTelegram } from '../telegram.js';
 
@@ -483,6 +486,185 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
         expect(inst.provider.main()).toHaveLength(2);
         expect(inst.provider.main()[1]?.transcript).toMatch(local);
         expect(second.stdout()).toContain('⏰ Domenica.');
+      } finally {
+        await inst.cleanup();
+      }
+    },
+    60_000,
+  );
+  it.each(['cli', 'chat'])(
+    'creates a Lord Howe routine via %s before the fractional rollback',
+    async (entry) => {
+      const at = '2027-04-03T14:00:00Z';
+      const due = '2027-04-03T23:30:00.000Z';
+      const goal = 'La prima lezione del giorno.';
+      const cron = '0 10,16 * * *';
+      const timezone = 'Australia/Lord_Howe';
+      const inst = await install({
+        compiled: true,
+        env: { ...env, ROUTINE_NOW: at },
+        main: [
+          ...(entry === 'chat'
+            ? [
+                {
+                  tool: {
+                    name: 'capability_search',
+                    args: { query: 'schedule_recurring', max_results: 3 },
+                  },
+                },
+                {
+                  tool: {
+                    name: 'schedule_recurring',
+                    args: { goal, cron, timezone, once_per_local_day: true },
+                  },
+                },
+                { text: 'Richiesta elaborata.' },
+              ]
+            : []),
+          { text: 'Prima lezione.' },
+        ],
+      });
+      const telegram = await startFakeTelegram();
+      try {
+        if (entry === 'chat') {
+          await pair(inst, telegram);
+          const gateway = await boot(inst, at);
+          telegram.deliver(
+            privateMessage(
+              { id: owner },
+              'A Lord Howe alle 10 e alle 16, solo la prima lezione del giorno.',
+            ),
+          );
+          await until(() =>
+            telegram.messages().some((m) => m.text.includes('Richiesta elaborata.')),
+          );
+          await gateway.stop();
+        } else {
+          const added = await inst.muffin([
+            'jobs',
+            'add',
+            '--once-per-local-day',
+            '--cron',
+            cron,
+            '--tz',
+            timezone,
+            '--channel',
+            'cli',
+            goal,
+          ]);
+          expect(added.code, added.err).toBe(0);
+        }
+        expect(nextSlots(inst)).toEqual([due]);
+        const first = await boot(inst, due);
+        await until(() => nextSlots(inst)[0] !== due);
+        await first.stop();
+        expect(nextSlots(inst)).toEqual(['2027-04-04T23:30:00.000Z']);
+        expect(receipts(inst)).toMatchObject([{ slot: due, goal, delivery: 'sent' }]);
+        expect(inst.provider.main().at(-1)?.transcript).toMatch(
+          /4 aprile 2027.*10:00.*Australia\/Lord_Howe/,
+        );
+      } finally {
+        await inst.cleanup();
+        await telegram.close();
+      }
+    },
+    60_000,
+  );
+
+  it.each([
+    ['before claim', true, false],
+    ['before output', true, false],
+    ['after output', true, false],
+    ['after output following wait', true, true],
+    ['after output with rejected callback', true, false],
+    ['ordinary reminder before output', false, false],
+  ] as const)(
+    'reopens the terminal Work %s',
+    async (point, daily, resumed) => {
+      const beforeClaim = point === 'before claim';
+      const visible = point.startsWith('after');
+      const rejected = point === 'after output with rejected callback';
+      const answer = 'Lezione sul glicine.';
+      const inst = await install({
+        compiled: true,
+        env,
+        main: [
+          ...(resumed
+            ? [{ tool: { name: 'wait', args: { seconds: 120, why: 'fixture dependency' } } }]
+            : []),
+          { text: answer },
+          { text: 'Lezione sul gelsomino.' },
+        ],
+      });
+      try {
+        const added = await inst.muffin([
+          ...schedule.slice(0, -1),
+          'cli',
+          ...(daily ? ['--once-per-local-day'] : []),
+          'Lezione di botanica.',
+        ]);
+        expect(added.code, added.err).toBe(0);
+        if (resumed) {
+          const paused = await boot(inst, sunday);
+          await until(() => nextSlots(inst)[0] === monday);
+          expect(receipts(inst)[0]?.status).toBe('waiting');
+          await paused.stop();
+        }
+        const marker = join(inst.workspace, 'terminal-attempt');
+        const fault = new URL('../fixtures/routine-output.mjs', import.meta.url).href;
+        const first = await inst.gateway({
+          ROUTINE_NOW: resumed ? '2027-03-28T08:35:00Z' : sunday,
+          ...(beforeClaim
+            ? { MUFFIN_JOB_FIRES_STALL_AFTER_DONE_MS: '15000' }
+            : {
+                NODE_OPTIONS: `${env.NODE_OPTIONS} --import=${fault}`,
+                ROUTINE_LINE: answer,
+                ROUTINE_MARKER: marker,
+                ROUTINE_OUTPUT: rejected ? 'error' : visible ? 'after' : 'before',
+              }),
+        });
+        await first.waitFor(/muffin gateway/, 15_000);
+        await until(() =>
+          beforeClaim ? receipts(inst)[0]?.status === 'done' : existsSync(marker),
+        );
+        if (visible) await until(() => first.stdout().includes(answer));
+        if (rejected) {
+          await until(() => nextSlots(inst)[0] === monday);
+          await first.stop();
+          expect(first.stderr()).toContain('consegna incerta');
+        } else await first.kill();
+        const previous = receipts(inst)[0];
+        if (!previous) throw new Error('Missing terminal receipt');
+        expect(previous).toMatchObject({ slot: sunday, status: 'done', outcome: 'answered' });
+        const second = await boot(inst, '2027-03-28T08:40:00Z');
+        await until(() => nextSlots(inst)[0] === monday);
+        await second.stop();
+        const replay = beforeClaim || !daily;
+        expect(inst.provider.main()).toHaveLength(resumed ? 2 : 1);
+        expect(first.stdout().includes(answer)).toBe(visible);
+        expect(second.stdout().includes(answer)).toBe(replay);
+        expect(previous.delivery).toBe(replay ? 'pending' : 'possibly_sent');
+        expect(receipts(inst)).toMatchObject([
+          { id: previous.id, delivery: replay ? 'sent' : 'possibly_sent', silent: 0 },
+        ]);
+        if (point === 'after output') {
+          const regular = await boot(inst, monday);
+          await until(() => nextSlots(inst)[0] === tuesday);
+          await regular.stop();
+          expect(regular.stdout()).not.toContain(answer);
+          expect(regular.stdout()).toContain('Lezione sul gelsomino.');
+          expect(inst.provider.main()).toHaveLength(2);
+          expect(receipts(inst)).toMatchObject([
+            { id: previous.id, delivery: 'possibly_sent' },
+            { slot: monday, delivery: 'sent' },
+          ]);
+          expect(receipts(inst)[1]?.id).not.toBe(previous.id);
+        }
+        const work = inst.db((db) =>
+          new TurnStore(db, undefined, undefined, { readOnly: true }).get(previous.id),
+        );
+        if (!work) throw new Error('Missing completed terminal Work');
+        expect(recoveredText(new SessionStore(inst.home), work)).toBe(answer);
       } finally {
         await inst.cleanup();
       }

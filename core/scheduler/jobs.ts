@@ -264,11 +264,19 @@ export function nextFire(cron: string, tz: string, after: Date): Date {
 /** The parser's forward iterator can exhaust its loop on a fractional
  * rollback (cron-parser 5.10, Lord Howe at 10:00). In that case only,
  * use its reverse iterator on the same local date, keeping the first slot. */
-function firstDailySlot(job: Job, after: Date): Date {
+function nextJobFire(
+  job: Pick<NewJob, 'cron' | 'timezone' | 'oncePerLocalDay'>,
+  after: Date,
+): Date {
   try {
     return nextFire(job.cron, job.timezone, after);
   } catch (error) {
-    if (!(error instanceof Error) || !error.message.includes('loop limit exceeded')) throw error;
+    if (
+      !job.oncePerLocalDay ||
+      !(error instanceof Error) ||
+      !error.message.includes('loop limit exceeded')
+    )
+      throw error;
     const { start, end } = civilDay(after.getTime() + 1, job.timezone);
     const rollbackMinutes = start.offset - end.offset;
     if (rollbackMinutes <= 0 || rollbackMinutes % 60 === 0) throw error;
@@ -508,7 +516,7 @@ export class JobStore {
       }
       assertTimezone(spec.timezone);
     }
-    const next = immediate ? now : nextFire(spec.cron, spec.timezone, now);
+    const next = immediate ? now : nextJobFire(spec, now);
     const origin = spec.origin;
     const common = {
       id: randomUUID(),
@@ -638,9 +646,7 @@ export class JobStore {
   }
 
   private advance(job: Job, after: Date, ranAt: Date | null): Job | null {
-    const next = job.oncePerLocalDay
-      ? firstDailySlot(job, after)
-      : nextFire(job.cron, job.timezone, after);
+    const next = nextJobFire(job, after);
     const result = this.advanceStmt.run({
       id: job.id,
       // Only date-bound jobs move a cursor without running. Older rows can

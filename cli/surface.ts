@@ -65,7 +65,7 @@ import {
 import { Pausa } from '../core/runtime/pausa.js';
 import type { Deliver, ScheduledDelivery } from '../core/scheduler/scheduler.js';
 import { adoptOwnerState } from '../core/surface/adopt-owner.js';
-import { type CliWriter, cliSurface } from '../core/surface/cli.js';
+import { type CliWriter, cliSurface, writeCliLine } from '../core/surface/cli.js';
 import { SurfaceRegistry } from '../core/surface/registry.js';
 import { SaluteSuperfici } from '../core/surface/salute.js';
 import {
@@ -836,7 +836,7 @@ export function connectSurfaces(
    * only the decision to *have* a CLI surface is made here (L0-1: it is the
    * surface of last resort and is never absent).
    */
-  cliWrite: CliWriter = (text) => process.stdout.write(`${text}\n`),
+  cliWrite: CliWriter = (text, confirm) => writeCliLine(`${text}\n`, confirm),
   /**
    * «C'è un turno pronto adesso»: una spinta alla corsia, non un secondo
    * esecutore.
@@ -1120,18 +1120,36 @@ export function connectSurfaces(
     channel === TELEGRAM_ID || telegramAddress(channel, undefined) !== null;
   // Shared by the scheduler and Work resumed after a wait. Reconcile an
   // existing effect first, even if the occurrence is now out of date.
-  function scheduledReceipt(
+  async function scheduledDelivery(
     record: TurnRecord,
     channel: string,
+    text: string,
     recovered?: true,
-  ): ScheduledDelivery | undefined {
+  ): Promise<ScheduledDelivery | undefined> {
     if (record.jobId === null || record.replyTo?.channel !== channel) return;
     const telegram = recovered && isTelegramChannel(channel) ? telegramDelivery() : undefined;
     const receipt = telegram?.recordedOutcome(record.id, record.leaseIndex);
     if (receipt !== undefined) return telegramDeliveryResult(receipt);
-    if (record.outcome !== 'answered' || record.delivery !== 'pending') return;
+    if (record.outcome !== 'answered') return;
     const job = runtime.jobs.get(record.jobId);
-    if (!job?.oncePerLocalDay || !runtime.jobFires.expiredAnswer(job, record.id)) return;
+    if (!job?.oncePerLocalDay) return;
+    if (record.delivery !== 'pending')
+      return { delivered: false, status: 'deferred', why: 'Routine attempt already claimed' };
+    // An older executable could have printed a pending answer. Reconcile
+    // that uncertainty before deciding that yesterday's answer was silent.
+    if (
+      channel === 'cli' &&
+      recovered &&
+      record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
+    )
+      return { delivered: false, status: 'possibly_sent', why: 'No terminal attempt receipt' };
+    if (!runtime.jobFires.expiredAnswer(job, record.id)) {
+      if (channel !== 'cli') return;
+      if (!runtime.deps.turns.claimRoutineTerminalDelivery(record.id, job.id))
+        return { delivered: false, status: 'deferred', why: 'Terminal attempt not claimed' };
+      const result = await registry.deliver(channel, text, { id: record.id, singleAttempt: true });
+      return result.delivered ? result : { ...result, status: 'possibly_sent' };
+    }
     if (telegram) {
       // A partially sent plan is neither a complete delivery nor silence.
       const parts = telegram.parts(record.id, record.leaseIndex);
@@ -1150,7 +1168,7 @@ export function connectSurfaces(
       try {
         const record = runtime.deps.turns.get(turn.id);
         if (record) {
-          const receipt = scheduledReceipt(record, channel, turn.recovered);
+          const receipt = await scheduledDelivery(record, channel, text, turn.recovered);
           if (receipt) return receipt;
         }
       } catch {
@@ -1183,23 +1201,19 @@ export function connectSurfaces(
      */
     deliver: async (turn, text, recovered) => {
       const channel = turn.replyTo?.channel;
-      if (
-        typeof turn.jobId === 'string' &&
-        typeof channel === 'string' &&
-        isTelegramChannel(channel)
-      ) {
-        const result = await deliverToChannel(channel, text, {
-          id: turn.id,
-          ...(recovered ? { recovered } : {}),
-        });
-        if (result.delivered) return;
-        if ('silent' in result) return 'silent';
-        if (result.status !== undefined) return result.status;
-        throw new Error(result.why);
-      }
       if (typeof turn.jobId === 'string' && typeof channel === 'string') {
-        const receipt = scheduledReceipt(turn, channel, recovered);
-        if (receipt && 'silent' in receipt) return 'silent';
+        const result = isTelegramChannel(channel)
+          ? await deliverToChannel(channel, text, {
+              id: turn.id,
+              ...(recovered ? { recovered } : {}),
+            })
+          : await scheduledDelivery(turn, channel, text, recovered);
+        if (result) {
+          if (result.delivered) return;
+          if ('silent' in result) return 'silent';
+          if (result.status !== undefined) return result.status;
+          throw new Error(result.why);
+        }
       }
       if (turn.surface === 'cli') {
         process.stdout.write(`↩︎ ${text}\n`);
