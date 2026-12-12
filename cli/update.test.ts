@@ -1278,6 +1278,27 @@ describe('update gateway readback', () => {
 });
 
 describe('cmdUpdate — argument parsing', () => {
+  it('rejects repeated preview pins in all accepted option forms', async () => {
+    const first = 'a'.repeat(40);
+    const second = 'b'.repeat(40);
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      for (const args of [
+        ['--expect-sha', first, '--expect-sha', second],
+        [`--expect-sha=${first}`, `--expect-sha=${first}`],
+        [`--expect-sha=${first}`, '--expect-sha', second],
+        ['--expect-sha', first, `--expect-sha=${second}`],
+      ]) {
+        expect(await cmdUpdate(args)).toBe(78);
+      }
+      expect(spy.mock.calls).toEqual(
+        Array.from({ length: 4 }, () => ['Indica `--expect-sha` una sola volta.\n']),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('returns 78 on an unrecognized flag, before touching anything', async () => {
     const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {

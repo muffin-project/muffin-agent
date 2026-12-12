@@ -1680,7 +1680,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     yes?: boolean;
     rollback?: boolean;
     channel?: string;
-    'expect-sha'?: string;
+    'expect-sha'?: string[];
   };
   try {
     ({ values } = parseArgs({
@@ -1690,7 +1690,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
         yes: { type: 'boolean' },
         rollback: { type: 'boolean' },
         channel: { type: 'string' },
-        'expect-sha': { type: 'string' },
+        'expect-sha': { type: 'string', multiple: true },
       },
       allowPositionals: false,
     }));
@@ -1698,6 +1698,13 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     process.stderr.write(UPDATE_USAGE);
     return 78;
   }
+
+  const pins = values['expect-sha'] ?? [];
+  if (pins.length > 1) {
+    process.stderr.write('Indica `--expect-sha` una sola volta.\n');
+    return 78;
+  }
+  const [expectedTargetSha] = pins;
 
   // Inside the experimental Docker image there is nothing to update in place:
   // the code tree is baked into the image and root-owned, and the gateway has
@@ -1743,7 +1750,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
   const result = runUpdate({
     home,
     channel: requested,
-    ...(values['expect-sha'] === undefined ? {} : { expectedTargetSha: values['expect-sha'] }),
+    ...(expectedTargetSha === undefined ? {} : { expectedTargetSha }),
     dryRun: values['dry-run'] ?? false,
     rollback: values.rollback ?? false,
     onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
