@@ -497,6 +497,72 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(outcome.turnId).toBe(turnId);
   });
 
+  it.each(['daily', 'ordinary', 'one-shot'])(
+    'repairs only a settled handoff and preserves the next slot for %s',
+    (kind) => {
+      const { deps, db } = fixture([]);
+      let now = new Date('2027-03-28T08:00:00Z');
+      const jobs = new JobStore(db, () => now);
+      const job = jobs.add({
+        ...SPEC,
+        cron: '30 10 * * *',
+        oncePerLocalDay: kind === 'daily',
+        once: kind === 'one-shot',
+      });
+      now = job.nextFireAt;
+      const at = now.toISOString();
+      jobs.fires.claim(job.id, at);
+      const id = jobs.fires.bind(job.id, at, 'sunday');
+      const turn = deps.turns.create({
+        id,
+        jobId: job.id,
+        principal: { kind: 'system', source: 'scheduler' },
+        tenant: 'host',
+        surface: 'cli',
+        sessionId: id,
+        model: 'fixture',
+        messages: [],
+        taint: 0,
+        counters: counters(),
+        replyTo: { channel: 'cli' },
+      });
+      expect(
+        deps.turns.suspend(
+          id,
+          {
+            messages: [],
+            taint: 0,
+            counters: turn.counters,
+            wakeAt: '2027-03-30T10:30:00Z',
+            waitFor: null,
+          },
+          turn.claimToken,
+        ),
+      ).toBe(true);
+      const waiting = deps.turns.get(id);
+      const monday = new Date('2027-03-29T08:30:00Z');
+      // A waiting turn alone is insufficient proof of scheduler settlement.
+      expect(jobs.prepareDue(job, monday)).toEqual(job);
+      jobs.fires.settle(job.id, at);
+      const fire = jobs.fires.get(job.id, at);
+      now = new Date('2027-03-29T08:45:00Z');
+      jobs.setPerJobUsd(job.id, 0);
+      expect(jobs.prepareDue(job, now)).toBeNull();
+      const repaired = jobs.get(job.id);
+      expect(repaired).toEqual({
+        ...job,
+        perJobUsd: 0,
+        lastRunAt: job.nextFireAt,
+        active: kind !== 'one-shot',
+        nextFireAt: kind === 'one-shot' ? job.nextFireAt : monday,
+      });
+      expect(jobs.prepareDue(job, now)).toBeNull();
+      expect(jobs.get(job.id)).toEqual(repaired);
+      expect(jobs.fires.get(job.id, at)).toEqual(fire);
+      expect(deps.turns.get(id)).toEqual(waiting);
+    },
+  );
+
   it.each(['running', 'interrupted', 'waiting'] as const)(
     "a fire bound to a turn that is still '%s' defers — belongs to the turn lane, not this call (fault point 4)",
     async (status) => {

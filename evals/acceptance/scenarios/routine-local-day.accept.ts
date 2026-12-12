@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { recoveredText } from '../../../agent/recovered-text.js';
 import { seal } from '../../../core/rot/verify.js';
@@ -230,6 +231,98 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
       ]);
     } finally {
       await inst.cleanup();
+    }
+  }, 60_000);
+
+  it('repairs a settled wait before it can strand the next routine and an overdue reminder', async () => {
+    const goal = 'Lezione di botanica.';
+    const reminder = 'Ricordami la serra.';
+    const late = 'Risposta tardiva di domenica.';
+    const inst = await install({
+      compiled: true,
+      env,
+      main: [
+        { tool: { name: 'wait', args: { seconds: 180_000, why: 'fixture dependency' } } },
+        { text: 'Primo avviso di lunedì.' },
+        { text: 'Secondo avviso di lunedì.' },
+        { text: 'Primo avviso di martedì.' },
+        { text: 'Secondo avviso di martedì.' },
+        { text: late },
+      ],
+    });
+    const telegram = await startFakeTelegram();
+    const settlement = () =>
+      inst.db((db) =>
+        db.prepare('SELECT settled_at FROM job_fires WHERE scheduled_for = ?').pluck().get(sunday),
+      );
+    try {
+      await pair(inst, telegram);
+      const added = await inst.muffin([...schedule, '--once-per-local-day', goal]);
+      expect(added.code, added.err).toBe(0);
+      // Only the second write fails. Preserve the exact committed handoff
+      // that the next process must distinguish from an unsettled binding.
+      const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+      try {
+        db.exec(`CREATE TRIGGER stop_cursor BEFORE UPDATE OF next_fire_at ON jobs
+          BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END;`);
+        const first = await boot(inst, sunday);
+        await until(() => typeof settlement() === 'string');
+        await first.kill();
+        db.exec('DROP TRIGGER stop_cursor');
+      } finally {
+        db.close();
+      }
+      const settled = settlement();
+      const paused = receipts(inst)[0];
+      expect(paused).toMatchObject({ slot: sunday, status: 'waiting', delivery: 'pending' });
+      expect(nextSlots(inst)).toEqual([sunday]);
+      const other = await inst.muffin([
+        ...schedule.map((arg) => (arg === '30 10 * * *' ? '35 10 * * *' : arg)),
+        reminder,
+      ]);
+      expect(other.code, other.err).toBe(0);
+      const second = await boot(inst, '2027-03-29T08:45:00Z');
+      await until(() => receipts(inst).filter((r) => r.delivery === 'sent').length === 2);
+      await second.stop();
+      expect(nextSlots(inst)).toEqual([tuesday, '2027-03-30T08:35:00.000Z']);
+      expect(receipts(inst)).toMatchObject([
+        { id: paused?.id, goal, status: 'waiting', delivery: 'pending' },
+        { slot: '2027-03-28T08:35:00.000Z', goal: reminder, delivery: 'sent' },
+        { slot: monday, goal, delivery: 'sent' },
+      ]);
+      expect(inst.provider.main()).toHaveLength(3);
+      expect(telegram.messages()).toHaveLength(2);
+
+      const third = await boot(inst, '2027-03-30T08:45:00Z');
+      await until(() => receipts(inst).filter((r) => r.delivery === 'sent').length === 4);
+      await third.stop();
+      expect(nextSlots(inst)).toEqual(['2027-03-31T08:30:00.000Z', '2027-03-31T08:35:00.000Z']);
+      const resume = await boot(inst, '2027-03-30T10:45:00Z');
+      await until(() => receipts(inst)[0]?.silent === 1);
+      await resume.stop();
+      const again = await boot(inst, '2027-03-30T11:00:00Z');
+      await again.stop();
+      const rows = receipts(inst);
+      expect(rows[0]).toMatchObject({
+        id: paused?.id,
+        status: 'done',
+        outcome: 'answered',
+        silent: 1,
+        delivery: 'pending',
+      });
+      expect(settlement()).toEqual(settled);
+      expect(new Set(rows.map((row) => row.id)).size).toBe(5);
+      expect(inst.provider.main()).toHaveLength(6);
+      expect(telegram.messages()).toHaveLength(4);
+      expect(telegram.messages().some((m) => m.text.includes(late))).toBe(false);
+      expect(
+        inst.db((db) =>
+          db.prepare("SELECT count(*) FROM turn_tool_calls WHERE tool = 'wait'").pluck().get(),
+        ),
+      ).toBe(1);
+    } finally {
+      await inst.cleanup();
+      await telegram.close();
     }
   }, 60_000);
 
@@ -553,10 +646,14 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
     },
     60_000,
   );
-  it.each(['cli', 'chat'])(
-    'creates a Lord Howe routine via %s before the fractional rollback',
-    async (entry) => {
-      const at = '2027-04-03T14:00:00Z';
+
+  it.each([
+    ['cli', '2027-04-03T13:15:00Z'],
+    ['cli', '2027-04-03T14:00:00Z'],
+    ['chat', '2027-04-03T14:00:00Z'],
+  ] as const)(
+    'creates a Lord Howe routine via %s at %s before the fractional rollback',
+    async (entry, at) => {
       const due = '2027-04-03T23:30:00.000Z';
       const goal = 'La prima lezione del giorno.';
       const cron = '0 10,16 * * *';

@@ -624,21 +624,34 @@ export class JobStore {
   }
 
   /**
-   * Expire only unstarted slots, under the same write lock as the cursor move.
-   * A bound Work still needs its normal recovery, including any send receipt.
+   * Repair a committed lane handoff or expire an unstarted daily slot under
+   * the same lock as the cursor move. All other bound Work still needs its
+   * normal recovery, including any send receipt.
    * Starting the search just before local midnight includes a due slot today,
    * even after days offline. Skipping never invents a last run.
    */
   prepareDue(job: Job, now: Date): Job | null {
-    if (!job.oncePerLocalDay) return job;
-    const start = civilDay(now.getTime(), job.timezone).start.toMillis();
-    if (job.nextFireAt.getTime() >= start) return job;
+    if (job.kind !== 'goal') return job;
+    const slot = job.nextFireAt.toISOString();
+    const start = job.oncePerLocalDay
+      ? civilDay(now.getTime(), job.timezone).start.toMillis()
+      : null;
+    const expired = start !== null && job.nextFireAt.getTime() < start;
+    if (!expired && !this.fires.get(job.id, slot)?.settledAt) return job;
     return this.db
       .transaction(() => {
         const cursor = this.get(job.id);
         if (!cursor?.active || cursor.nextFireAt.getTime() !== job.nextFireAt.getTime())
           return null;
-        if (!this.fires.settleUnstarted(job.id, job.nextFireAt.toISOString())) return cursor;
+        // A crash can commit the handoff but miss markRan. Finish only that
+        // cursor write, from the original settlement time. Let the next tick
+        // select the oldest due job and revalidate it before any new Work.
+        const handedOff = this.fires.handoffAt(cursor.id, slot);
+        if (handedOff) {
+          this.recordRun(cursor, handedOff);
+          return null;
+        }
+        if (!expired || !this.fires.settleUnstarted(cursor.id, slot)) return cursor;
         const next = this.advance(cursor, new Date(start - 1), null);
         return next && next.nextFireAt <= now ? next : null;
       })
@@ -674,9 +687,12 @@ export class JobStore {
     const job = this.get(id);
     if (!job?.active) return null;
     if (scheduledFor && scheduledFor.getTime() !== job.nextFireAt.getTime()) return null;
-    const now = this.clock();
+    return this.recordRun(job, this.clock());
+  }
+
+  private recordRun(job: Job, now: Date): Job | null {
     if (job.once) {
-      this.ranOnceStmt.run({ id, now: now.toISOString() });
+      this.ranOnceStmt.run({ id: job.id, now: now.toISOString() });
       return { ...job, lastRunAt: now, active: false };
     }
     if (!job.oncePerLocalDay) return this.advance(job, now, now);

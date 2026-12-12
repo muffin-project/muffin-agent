@@ -190,6 +190,17 @@ export class JobFireStore {
     return row ? toFire(row) : null;
   }
 
+  /** Under the cursor write lock, distinguish a settled lane handoff from
+   * a mere binding. Completed Work must still reconcile its own receipt. */
+  handoffAt(jobId: string, scheduledFor: string): Date | null {
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire?.settledAt || !fire.turnId || fire.silent) return null;
+    const pending = this.db
+      .prepare("SELECT 1 FROM turns WHERE id = ? AND job_id = ? AND status <> 'done'")
+      .get(fire.turnId, jobId);
+    return pending ? new Date(fire.settledAt) : null;
+  }
+
   /** Called inside the job cursor transaction. A crash may have written a
    * claim or binding but no Work. Leave any real Work to resolveBound. */
   settleUnstarted(jobId: string, scheduledFor: string): boolean {
