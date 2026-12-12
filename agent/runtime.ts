@@ -72,6 +72,10 @@ import {
   type SystemPromptBlocks,
 } from './context/assemble.js';
 import { resolveIdentityLayers } from './context/identity.js';
+import {
+  type EventIntelligenceLegacyStartupRefused,
+  isEventIntelligenceLegacyStartupRefusal,
+} from './event-intelligence-startup.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
 import type { Approver, LoopDeps, RegisteredTool, SpendEntry, TurnRuntimeInfo } from './loop.js';
 import {
@@ -101,7 +105,7 @@ import { githubReadCapability, makeGithubReadTool } from './tools/github-read.js
 import { gmailMetadataCapability, makeGmailMetadataTool } from './tools/gmail-metadata.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
-import { buildMcpTools } from './tools/mcp.js';
+import { buildMcpTools, type McpDeps } from './tools/mcp.js';
 import {
   memoryCapability,
   memorySearchSpec,
@@ -1744,10 +1748,14 @@ export function buildRuntime(
  * async, and a runtime for `muffin memory why` has no reason to pay it.
  * Returns the report lines for the surface to print.
  */
-export async function attachMcp(runtime: Runtime, home = paths().home): Promise<string[]> {
+export async function attachMcp(
+  runtime: Runtime,
+  home = paths().home,
+  mcp: McpDeps = {},
+): Promise<string[]> {
   const registry = loadMcpRegistry(home);
   if (Object.keys(registry.servers).length === 0) return [];
-  const attachment = await buildMcpTools(registry);
+  const attachment = await buildMcpTools(registry, mcp);
   // **Ordine deterministico, e non è pedanteria.** Nella gerarchia della cache
   // di prompt i `tools` vengono **prima** del `system` (documentazione
   // Anthropic sul prompt caching: «tools, system, then messages»), quindi un
@@ -1769,6 +1777,18 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
       const { attachEventIntelligence } = await import('./event-intelligence.js');
       report.push(...(await attachEventIntelligence(runtime, attachment.eventConnections, home)));
     } catch (error) {
+      // A populated 0.11 home fails the Pattern signature check before any
+      // watch is hydrated. Continuing here would leave chat up and those
+      // watches unwoken. Close the new MCP sessions and refuse startup.
+      // The legacy directory is not rewritten, paused, or replaced.
+      if (isEventIntelligenceLegacyStartupRefusal(error)) {
+        try {
+          await attachment.close();
+        } catch {
+          // The startup refusal stays authoritative.
+        }
+        throw error;
+      }
       report.push(
         `event-intelligence — unavailable: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1776,6 +1796,27 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
   }
   runtime.onClose(() => attachment.close());
   return report;
+}
+
+/**
+ * The startup seam gateway, REPL and headless run share.
+ * A legacy-home refusal is not an MCP report line: the process must stop
+ * before it serves a turn. Every other attachment failure stays a report line.
+ */
+export async function readMcpStartup(
+  runtime: Runtime,
+  home = paths().home,
+  mcp: McpDeps = {},
+): Promise<
+  { ok: true; lines: string[] } | { ok: false; refusal: EventIntelligenceLegacyStartupRefused }
+> {
+  try {
+    return { ok: true, lines: await attachMcp(runtime, home, mcp) };
+  } catch (error) {
+    if (isEventIntelligenceLegacyStartupRefusal(error)) return { ok: false, refusal: error };
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: true, lines: [`mcp: ${message}`] };
+  }
 }
 
 /**

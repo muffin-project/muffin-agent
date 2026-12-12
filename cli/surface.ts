@@ -899,6 +899,8 @@ export function connectSurfaces(
    * serve», che e' il caso del gateway stesso e di `observe`.
    */
   gatewayServes?: () => { pid: number } | null,
+  /** A local REPL may not start receiving until its EI startup gate succeeds. */
+  ingressReady: () => boolean = () => true,
 ): {
   lines: string[];
   /**
@@ -938,6 +940,7 @@ export function connectSurfaces(
    * sempre, l'hatch non serve.
    */
   const pollEnabled = gatewayServes === undefined || gatewayAtBoot !== null || localExecAllowed();
+  const shouldReceive = (served: boolean): boolean => pollEnabled && !served && ingressReady();
   /**
    * Chi è l'owner secondo il sigillo — letto una volta, per tutte le superfici.
    *
@@ -1052,7 +1055,7 @@ export function connectSurfaces(
       // superfici restano registrate send-only — Telegram tiene gli update
       // lato server, quindi è ritardo, non perdita — ma nessun polling
       // parte in questo processo.
-      if (pollEnabled && gatewayAtBoot === null) conn.start();
+      if (shouldReceive(gatewayAtBoot !== null)) conn.start();
       stops.push(conn.stop);
       lines.push(conn.line);
       if (!pollEnabled) {
@@ -1092,12 +1095,12 @@ export function connectSurfaces(
    * appeso a un intervallo di trenta secondi.
    */
   if (gatewayServes !== undefined && pollers.length > 0) {
-    let served = gatewayAtBoot !== null;
+    let receiving = shouldReceive(gatewayAtBoot !== null);
     const vigile = setInterval(() => {
-      const now = gatewayServes() !== null;
-      if (now === served) return;
-      served = now;
-      for (const p of pollers) (now || !pollEnabled ? p.stop : p.start)();
+      const next = shouldReceive(gatewayServes() !== null);
+      if (next === receiving) return;
+      receiving = next;
+      for (const p of pollers) (next ? p.start : p.stop)();
     }, HEARTBEAT_MS);
     vigile.unref();
     stops.push(async () => {
