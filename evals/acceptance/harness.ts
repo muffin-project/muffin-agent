@@ -186,6 +186,8 @@ type Gateway = {
 export type InstallOptions = FakeProviderOptions & {
   /** Use the output of npm run build for every CLI and gateway process. */
   compiled?: boolean;
+  /** A host that calls dist/cli/gateway.js with process-local dependencies. */
+  compiledGatewayEntry?: string;
   /** Extra environment for every child — used by scenarios that need a clock or a flag. */
   env?: Record<string, string>;
 };
@@ -277,7 +279,9 @@ export async function install(options: InstallOptions): Promise<Install> {
       };
     },
     gateway: async (overrides) => {
-      const child = spawn(process.execPath, [...cli, 'gateway', 'run'], {
+      const entry =
+        options.compiled && options.compiledGatewayEntry ? [options.compiledGatewayEntry] : cli;
+      const child = spawn(process.execPath, [...entry, 'gateway', 'run'], {
         env: { ...process.env, ...env, ...overrides },
         cwd: workspace,
       });

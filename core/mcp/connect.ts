@@ -129,7 +129,7 @@ export const resolveEnvForTest = resolveEnv;
  * no known field set collapses to `undefined`, so an empty object and an
  * absent one hash (and decide) the same.
  */
-function normalizzaAnnotazioni(raw: unknown): McpToolAnnotations | undefined {
+export function normalizzaAnnotazioni(raw: unknown): McpToolAnnotations | undefined {
   if (raw === undefined || raw === null || typeof raw !== 'object') return undefined;
   const obj = raw as { [k: string]: unknown };
   const out: McpToolAnnotations = {};

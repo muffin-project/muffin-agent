@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ServiceReader } from '../../core/connections/mcp-read.js';
 import { readGmailMetadata } from '../../core/gmail/metadata.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
@@ -17,7 +18,7 @@ export const gmailMetadataCapability: CapabilityDecl = {
 
 const argsSchema = z.strictObject({});
 
-export function makeGmailMetadataTool(home: string): RegisteredTool {
+export function makeGmailMetadataTool(source: string | ServiceReader<'gmail'>): RegisteredTool {
   return {
     capability: gmailMetadataCapability.id,
     spec: {
@@ -40,7 +41,10 @@ export function makeGmailMetadataTool(home: string): RegisteredTool {
       if (!argsSchema.safeParse(args).success) {
         return { content: 'Gmail metadata takes no arguments.', isError: true, tier: 0 };
       }
-      const result = await readGmailMetadata(home, ctx.signal);
+      const result =
+        typeof source === 'string'
+          ? await readGmailMetadata(source, ctx.signal)
+          : await source.read(ctx);
       if (!result.ok) return { content: result.message, isError: true, tier: 0 };
       return { content: fence('gmail', result.content, 'Gmail message metadata').block, tier: 3 };
     },
