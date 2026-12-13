@@ -61,7 +61,7 @@ describe("ogni forma di incertezza cade sul ramo che non fa uscire niente", () =
   /**
    * Ollama e vLLM parlano lo stesso protocollo ed elencano i modelli **senza**
    * `architecture`. Non è un guasto da segnalare: è un provider che non sa
-   * rispondere a questa domanda, e non sapere vuol dire trascrivere in casa.
+   * rispondere a questa domanda. Il vocale resta in attesa.
    */
   it('un endpoint compatibile che elenca i modelli senza architecture', async () => {
     const f = elenco([{ id: 'llama3', object: 'model', owned_by: 'library' }]);
@@ -115,6 +115,50 @@ describe('si chiede una volta sola', () => {
     expect([a, b]).toEqual([true, true]);
     expect(chiamate).toBe(1);
   });
+
+  it.each([
+    { name: 'outage', first: () => new Response(null, { status: 503 }) },
+    { name: 'missing', first: () => Response.json({ data: [] }) },
+    {
+      name: 'unrecognized inputs',
+      first: () =>
+        Response.json({ data: [{ id: 'x', architecture: { input_modalities: ['unknown'] } }] }),
+    },
+    {
+      name: 'malformed token',
+      first: () =>
+        Response.json({
+          data: [{ id: 'x', architecture: { input_modalities: ['text', ' audio '] } }],
+        }),
+    },
+    {
+      name: 'empty',
+      first: () => Response.json({ data: [{ id: 'x', architecture: { input_modalities: [] } }] }),
+    },
+    {
+      name: 'invalid',
+      first: () =>
+        Response.json({ data: [{ id: 'x', architecture: { input_modalities: ['audio', null] } }] }),
+    },
+  ])(
+    'retries a shared unknown probe after $name and reuses the verified result',
+    async ({ first }) => {
+      let requests = 0;
+      const fetch = async () => {
+        requests += 1;
+        if (requests === 1) return first();
+        return Response.json({
+          data: [{ id: 'x', architecture: { input_modalities: ['audio'] } }],
+        });
+      };
+      const measure = () => audioAccettato('https://fixture.invalid/v1', 'x', { fetch });
+      expect(await Promise.all([measure(), measure()])).toEqual([undefined, undefined]);
+      expect(requests).toBe(1);
+      expect(await measure()).toBe(true);
+      expect(await measure()).toBe(true);
+      expect(requests).toBe(2);
+    },
+  );
 
   it('e due modelli diversi non si scambiano la risposta', async () => {
     const f = elenco([SENZA_AUDIO, CON_AUDIO]);

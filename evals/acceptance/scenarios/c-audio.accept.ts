@@ -144,7 +144,8 @@ function readTurn(inst: Install, where: string, params: unknown[] = []): TurnRow
  */
 const FAKE_FFMPEG = [
   '#!/usr/bin/env node',
-  'import { writeFileSync } from "node:fs";',
+  'import { appendFileSync, writeFileSync } from "node:fs";',
+  'appendFileSync(new URL("./local-audio.log", import.meta.url), "ffmpeg\\n");',
   'const args = process.argv.slice(2);',
   'const out = args[args.length - 1];',
   'writeFileSync(out, Buffer.from("RIFF-fake-wav"));',
@@ -161,7 +162,8 @@ const FAKE_FFMPEG = [
  */
 const FAKE_WHISPER_CLI = [
   '#!/usr/bin/env node',
-  'import { writeFileSync } from "node:fs";',
+  'import { appendFileSync, writeFileSync } from "node:fs";',
+  'appendFileSync(new URL("./local-audio.log", import.meta.url), "whisper\\n");',
   'const args = process.argv.slice(2);',
   'const ofIndex = args.indexOf("-of");',
   'const prefix = args[ofIndex + 1];',
@@ -171,10 +173,13 @@ const FAKE_WHISPER_CLI = [
   '',
 ].join('\n');
 
-function configureLocalAudio(inst: Install, mainModel?: string): void {
+function configureLocalAudio(inst: Install, mainModel: string, useDefaultModelPath = false): void {
   const fakeFfmpeg = join(inst.workspace, 'fake-ffmpeg.mjs');
   const fakeWhisper = join(inst.workspace, 'fake-whisper-cli.mjs');
-  const fakeModel = join(inst.workspace, 'fake-whisper-model.bin');
+  const fakeModel = useDefaultModelPath
+    ? paths(inst.home).whisperModel
+    : join(inst.workspace, 'fake-whisper-model.bin');
+  mkdirSync(dirname(fakeModel), { recursive: true });
   writeFileSync(fakeFfmpeg, FAKE_FFMPEG);
   writeFileSync(fakeWhisper, FAKE_WHISPER_CLI);
   writeFileSync(fakeModel, 'not a real ggml model, existence is all that is checked');
@@ -183,8 +188,9 @@ function configureLocalAudio(inst: Install, mainModel?: string): void {
 
   const configPath = join(inst.home, 'config.json');
   const config = JSON.parse(readFileSync(configPath, 'utf8'));
-  config.audio = { whisperBin: fakeWhisper, ffmpegBin: fakeFfmpeg, whisperModel: fakeModel };
-  if (mainModel !== undefined) config.models.main = mainModel;
+  config.audio = { whisperBin: fakeWhisper, ffmpegBin: fakeFfmpeg };
+  if (!useDefaultModelPath) config.audio.whisperModel = fakeModel;
+  config.models.main = mainModel;
   writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
 }
 
@@ -337,6 +343,91 @@ describe('acceptance · C8 · audio — nota vocale', () => {
       }
     },
     60_000,
+  );
+
+  it.each(['audio', 'text'])(
+    'waits for verified capabilities and recovers on the next voice note (%s)',
+    async (mode) => {
+      const tg = await startFakeTelegram();
+      const model = 'fixture-recovery-main';
+      const probes: string[] = [];
+      const inst = await install({
+        compiled: true,
+        modelCatalogue: (body) => {
+          probes.push(body);
+          if (probes.length === 1) return [];
+          const inputs = mode === 'audio' ? ['text', 'audio'] : ['text'];
+          return [{ id: model, architecture: { input_modalities: inputs } }];
+        },
+        main: [1, 2, 3].map((i) => ({ text: `Ricevuto C8 numero ${i}.` })),
+        env: { MUFFIN_GATEWAY_TICK_MS: '200', FAKE_WHISPER_TEXT: TRANSCRIPT_TEXT },
+      });
+      let gw: Gw | undefined;
+      try {
+        // The local fallback is available without opting into private excerpts.
+        configureLocalAudio(inst, model, true);
+        const log = join(inst.workspace, 'local-audio.log');
+        writeFileSync(log, '');
+        gw = await pairOwner(inst, tg, OWNER_ID);
+        const voice = voceReale();
+        const sentAudio: number[] = [];
+        const transcripts: boolean[] = [];
+        const runs: string[] = [];
+        const requests: number[] = [];
+        for (const i of [1, 2, 3]) {
+          const fileId = `c8-recover-${i}`;
+          tg.plantFile(fileId, `voice/${fileId}.oga`, voice);
+          tg.deliver(voiceMessage({ id: OWNER_ID }, fileId, { bytes: voice.length }));
+          await until(
+            () =>
+              tg.sent().some((c) => String(c.payload['text']).includes(`Ricevuto C8 numero ${i}.`)),
+            20_000,
+          );
+          const request = inst.provider.main().at(-1);
+          if (!request) throw new Error('Missing voice response');
+          const latest = request.messages.at(-1)?.content;
+          const audio = Array.isArray(latest) ? latest.filter((b) => b.type === 'input_audio') : [];
+          for (const block of audio)
+            expect(block.input_audio.data === voice.toString('base64')).toBe(true);
+          sentAudio.push(audio.length);
+          transcripts.push(JSON.stringify(latest).includes(TRANSCRIPT_TEXT));
+          runs.push(readFileSync(log, 'utf8'));
+          requests.push(probes.length);
+          if (i === 1) {
+            expect(request.transcript).toContain('capacità audio non verificata');
+            const wire = JSON.stringify(inst.provider.requests);
+            expect(wire.includes(voice.toString('base64'))).toBe(false);
+            expect(wire).not.toContain('input_audio');
+            expect(wire).not.toContain(TRANSCRIPT_TEXT);
+            const original = /nota vocale ricevuta \(`([^`]+)`/.exec(request.transcript)?.[1];
+            if (!original) throw new Error('Missing vault path for unverified audio');
+            expect(readFileSync(join(paths(inst.home).vault, original)).equals(voice)).toBe(true);
+          }
+        }
+        const local = 'ffmpeg\nwhisper\n';
+        expect({ requests, sentAudio, transcripts, runs }).toEqual({
+          requests: [1, 2, 2],
+          sentAudio: mode === 'audio' ? [0, 1, 1] : [0, 0, 0],
+          transcripts: mode === 'audio' ? [false, false, false] : [false, true, true],
+          runs: mode === 'audio' ? ['', '', ''] : ['', local, local + local],
+        });
+        const allAudio = inst.provider.requests.flatMap((request) =>
+          request.messages.flatMap((message) =>
+            Array.isArray(message.content)
+              ? message.content.filter((part) => part.type === 'input_audio')
+              : [],
+          ),
+        );
+        expect(allAudio).toHaveLength(mode === 'audio' ? 2 : 0);
+        expect(probes).toEqual(['', '']);
+        expect(inst.provider.main()).toHaveLength(3);
+      } finally {
+        await gw?.stop();
+        await inst.cleanup();
+        await tg.close();
+      }
+    },
+    75_000,
   );
 
   it('retains derived evidence from a directly heard private voice note across a gateway restart', async () => {

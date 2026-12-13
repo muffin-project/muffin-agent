@@ -1771,11 +1771,14 @@ export async function runDoctor(
     );
   } else if (ascolta) {
     ok('note vocali', `${modello} accetta audio: le note vocali vanno al modello`);
+  } else if (ascolta === undefined) {
+    warn(
+      'note vocali',
+      `${modello}: capacità audio non verificata. Il vocale resta senza invio né trascrizione.`,
+      'Verifica la destinazione e le modalità di ingresso dichiarate dal modello.',
+    );
   } else {
-    const capability =
-      ascolta === false
-        ? `${modello} non accetta audio`
-        : `${modello}: capacità audio non verificata`;
+    const capability = `${modello} non accetta audio`;
     const audio = config.audio;
     const prerequisiti = prerequisitiTrascrizione(
       {
@@ -2294,9 +2297,7 @@ async function probeAudio(
 }
 
 /**
- * Il modello vede le immagini? Tri-stato come `immagineAccettata`: a
- * differenza dell'audio, "non so" non cade su un ramo locale ma sulla strada
- * di sempre — ed è una risposta onesta da riportare, non un buco da tappare.
+ * Il modello vede le immagini? Tri-stato come `immagineAccettata`.
  */
 async function probeVista(
   override: ((modello: string) => Promise<boolean | undefined>) | undefined,

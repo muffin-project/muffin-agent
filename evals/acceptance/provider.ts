@@ -84,6 +84,8 @@ export type FakeProviderOptions = {
   /** The advertised audio-capable model for scenarios that exercise direct listening. */
   audioModel?: string;
   nonAudioModel?: string;
+  /** Script changing capability declarations without restarting the gateway. */
+  modelCatalogue?: (requestBody: string) => unknown[];
   /**
    * HTTP-level failures for main-lane calls, consumed in order before the
    * scripted replies begin (#496: 429 + `Retry-After`). Each entry answers
@@ -287,7 +289,7 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
             ? []
             : [{ id: options.nonAudioModel, architecture: { input_modalities: ['text'] } }]),
         ];
-        res.end(JSON.stringify({ data }));
+        res.end(JSON.stringify({ data: options.modelCatalogue?.(raw) ?? data }));
         return;
       }
 

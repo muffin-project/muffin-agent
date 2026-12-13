@@ -15,8 +15,8 @@
  * accende da solo il giorno in cui il modello cambia.
  *
  * Il catalogo dichiara anche le immagini. Quando il catalogo non permette di
- * verificare una modalità, la risposta è `undefined`: per un vocale si usa
- * il ramo locale, mentre la vista mantiene il comportamento storico.
+ * verificare una modalità, la risposta è `undefined`. Un vocale attende una
+ * capacità verificata, mentre la vista mantiene il comportamento storico.
  */
 
 /** Cio' che ci serve leggere della risposta, non cio' che contiene. */
@@ -35,7 +35,7 @@ export type ModalitaDeps = {
 };
 
 /**
- * Le modalità dichiarate da un modello, una sola richiesta per
+ * Le modalità dichiarate da un modello, una sola risposta valida per
  * `(baseUrl, modello)`, per la vita del processo.
  *
  * Si memoizza la **promessa**, non il valore: due note vocali che arrivano
@@ -64,8 +64,7 @@ export async function audioAccettato(
 ): Promise<boolean | undefined> {
   if (!baseUrl) return undefined;
   const declaration = await modalitaMisurate(baseUrl, model, deps);
-  if (declaration === null || declaration.some((entry) => typeof entry !== 'string'))
-    return undefined;
+  if (!verifiedDeclaration(declaration)) return undefined;
   return declaration.includes('audio');
 }
 
@@ -87,6 +86,15 @@ export async function immagineAccettata(
   return modalita.includes('image');
 }
 
+function verifiedDeclaration(value: readonly unknown[] | null): value is readonly string[] {
+  return (
+    value !== null &&
+    // The local fallback needs a verified text input when audio is absent.
+    (value.includes('audio') || value.includes('text')) &&
+    value.every((entry) => typeof entry === 'string' && /^[a-z][a-z0-9_-]*$/.test(entry))
+  );
+}
+
 async function modalitaMisurate(
   baseUrl: string,
   model: string,
@@ -97,7 +105,11 @@ async function modalitaMisurate(
   if (gia !== undefined) return gia;
   const domanda = chiedi(baseUrl, model, deps);
   risposte.set(chiave, domanda);
-  return domanda;
+  const result = await domanda;
+  // Concurrent requests share the probe. A failed probe cannot pin the gateway
+  // to an unknown capability after the provider's catalogue recovers.
+  if (!verifiedDeclaration(result) && risposte.get(chiave) === domanda) risposte.delete(chiave);
+  return result;
 }
 
 async function chiedi(
@@ -116,11 +128,6 @@ async function chiedi(
     const body = (await res.json()) as ModelsPayload;
     const voce = body.data?.find((m) => m.id === model);
     const modalita = voce?.architecture?.input_modalities;
-    // Un endpoint compatibile che non e' OpenRouter — Ollama, vLLM — elenca i
-    // modelli senza `architecture`. Non e' un errore da segnalare: e' un
-    // provider che non sa rispondere a questa domanda. Per l'audio, non sapere
-    // significa trascrivere in casa; per le immagini, chi chiama decide (una
-    // risposta `null` non è un "no").
     return Array.isArray(modalita) ? modalita : null;
   } catch {
     return null;

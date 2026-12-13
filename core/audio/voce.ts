@@ -72,7 +72,14 @@ async function localExcerpt(path: string, deps: TrascriviDeps): Promise<string |
  */
 export async function decidiVoce(percorso: string, deps: VoceDeps): Promise<Voce> {
   const acceptsAudio = await deps.misuraAudio();
-  if (acceptsAudio === true) {
+  if (acceptsAudio === undefined) {
+    return {
+      modo: 'no',
+      why: 'capacità audio non verificata per la destinazione, vocale non inviato né trascritto',
+      rimedio: 'Riprova con il vocale quando la destinazione è verificabile.',
+    };
+  }
+  if (acceptsAudio) {
     const caricato = deps.carica(percorso);
     // Il modello ascolterebbe, ma questi byte non glieli possiamo dare — troppo
     // grossi, o non un formato che sappiamo nominare. Non è la fine: la
@@ -87,12 +94,9 @@ export async function decidiVoce(percorso: string, deps: VoceDeps): Promise<Voce
       };
     }
   }
-  const fallbackReason =
-    acceptsAudio === undefined
-      ? 'capacità audio non verificata per la destinazione'
-      : acceptsAudio === false
-        ? 'il modello non accetta audio'
-        : 'formato, codec o dimensione del file non compatibile con il ramo diretto';
+  const fallbackReason = acceptsAudio
+    ? 'formato, codec o dimensione del file non compatibile con il ramo diretto'
+    : 'il modello non accetta audio';
   const detto = await trascrivi(percorso, deps);
   if (detto.ok) return { modo: 'trascritto', testo: detto.testo, fallbackReason };
   return {

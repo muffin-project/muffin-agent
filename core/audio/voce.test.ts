@@ -143,23 +143,23 @@ describe('chi non ascolta, legge', () => {
     });
   });
 
-  it('keeps unverified distinct and transcribes exactly once without loading original bytes', async () => {
+  it('holds unverified audio even when private history and local transcription are available', async () => {
     const carica = vi.fn(caricaOk);
     const whisper = conWhisper();
     const run = vi.fn(whisper.run);
     const esito = await decidiVoce(audio, {
       carica,
       misuraAudio: async () => undefined,
+      retainPrivateHistory: true,
       ...whisper,
       run,
     });
-    expect(esito).toEqual({
-      modo: 'trascritto',
-      testo: 'ciao, è una nota vocale',
-      fallbackReason: 'capacità audio non verificata per la destinazione',
+    expect(esito).toMatchObject({
+      modo: 'no',
+      why: expect.stringContaining('capacità audio non verificata'),
     });
     expect(carica).not.toHaveBeenCalled();
-    expect(run.mock.calls.map(([bin]) => bin)).toEqual(['ffmpeg', 'whisper-cli']);
+    expect(run).not.toHaveBeenCalled();
   });
 });
 

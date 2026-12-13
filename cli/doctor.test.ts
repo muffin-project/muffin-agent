@@ -2397,18 +2397,25 @@ describe('doctor says whether a voice note would be understood, before the first
     expect(c?.remedy).toContain('ggml-base.bin');
   });
 
-  it('takes the transcription branch when the probe fails, like the runtime does', async () => {
+  it('reports the hold when the probe fails, even with a configured local transcriber', async () => {
     const dir = conTelegram(home());
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ffmpeg'), '');
+    writeFileSync(join(bin, 'whisper-cli'), '');
+    mkdirSync(join(dir, 'models'));
+    writeFileSync(join(dir, 'models', 'ggml-base.bin'), '');
     const c = await checkWith(dir, 'note vocali', {
       voce: {
         accettaAudio: async () => {
           throw new Error('rete giù');
         },
-        path: join(dir, 'vuota'),
+        path: bin,
       },
     });
     expect(c?.level).toBe('warn');
     expect(c?.detail).toContain('capacità audio non verificata');
+    expect(c?.detail).toContain('senza invio né trascrizione');
   });
 });
 
