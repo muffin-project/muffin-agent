@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { delimiter, dirname, join } from 'node:path';
+import { delimiter, dirname, join, sep } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig, paths } from '../core/config/config.js';
@@ -1024,29 +1024,46 @@ describe('muffin gateway install', () => {
     expect(readFileSync(path!, 'utf8')).toBe(printed);
   });
 
-  it('refuses to clobber a unit the owner has edited', () => {
-    // These are meant to be hand-tuned (a different WatchdogSec, an extra
-    // Environment line). Regenerating over the top would eat the edit silently
-    // and the owner would find out at the next restart.
+  // Seed a fresh unit in process. Each decision still goes through the real
+  // CLI, without paying for three cold CLI starts in one test.
+  async function editedUnit() {
     const dir = home();
-    const path = /scritto (.+)/.exec(muffin(dir, ['gateway', 'install', '--write']).err)?.[1];
-    expect(path).toBeTruthy();
-    writeFileSync(path!, '# mio\n');
+    const stderr = vi.spyOn(process.stderr, 'write').mockReturnValue(true);
+    try {
+      await cmdGatewayInstall(dir, ['--write'], {
+        homeDir: dir,
+        configHome: join(dir, '.config'),
+      });
+      const output = stderr.mock.calls.map(([chunk]) => String(chunk)).join('');
+      const path = /scritto (.+)/.exec(output)?.[1] ?? '';
+      expect(path).toBeTruthy();
+      expect(path.startsWith(dir + sep)).toBe(true);
+      writeFileSync(path, '# mio\n');
+      return { dir, path };
+    } finally {
+      stderr.mockRestore();
+    }
+  }
 
+  it('refuses to clobber a unit the owner has edited', async () => {
+    const { dir, path } = await editedUnit();
     const again = muffin(dir, ['gateway', 'install', '--write']);
     // 2, the "I did not do it" code — distinct from the 1 the command returns
     // when it wrote the unit but had a caveat about ExecStart.
     expect(again.code).toBe(2);
-    expect(readFileSync(path!, 'utf8')).toBe('# mio\n');
+    expect(readFileSync(path, 'utf8')).toBe('# mio\n');
+  });
 
+  it('requires a verified Linux Home even with explicit --force', async () => {
+    const { dir, path } = await editedUnit();
     const forced = muffin(dir, ['gateway', 'install', '--write', '--force']);
     if (process.platform === 'linux') {
       expect(forced.code).toBe(2);
       expect(forced.err).toContain('Home della unità');
-      expect(readFileSync(path!, 'utf8')).toBe('# mio\n');
+      expect(readFileSync(path, 'utf8')).toBe('# mio\n');
     } else {
       expect(forced.code).not.toBe(2);
-      expect(readFileSync(path!, 'utf8')).not.toBe('# mio\n');
+      expect(readFileSync(path, 'utf8')).not.toBe('# mio\n');
     }
   });
 });
