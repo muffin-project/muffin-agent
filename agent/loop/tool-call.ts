@@ -6,6 +6,7 @@ import {
   type ApprovalStore,
 } from '../../core/approvals/store.js';
 import { sleep } from '../../core/net/sleep.js';
+import { armsReminder } from '../../core/policy/decide.js';
 import type { Decision, PermissionSnapshot, TrustTier } from '../../core/policy/types.js';
 import type { SessionMessage } from '../../core/session/store.js';
 import { redactText } from '../../core/tracing/redact.js';
@@ -16,6 +17,7 @@ import type { WaitSpec } from '../../core/turns/wait.js';
 import { reserveActivityAttempt } from '../providers/activity-allowance.js';
 import type { ContentBlock } from '../providers/types.js';
 import { memoryProposeCapability } from '../tools/memory-propose.js';
+import { reminderScope } from '../tools/todo.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { denyText, resourceFor } from './permissions.js';
 import {
@@ -271,7 +273,10 @@ export async function runTool(
 
   let args = (call.args ?? {}) as Record<string, unknown>;
   let displayArgs = args;
-  if (tool.approvalScope !== undefined) {
+  const approvalScope = armsReminder(tool.capability, args)
+    ? (value: unknown) => reminderScope(deps.todos, ctx.tenant, ctx.sessionId, value)
+    : tool.approvalScope;
+  if (approvalScope !== undefined) {
     const subject = summarizeCallArgs(args) ?? '';
     const description = descriptionOf(args) ?? '';
     const serialized = JSON.stringify(args);
@@ -509,7 +514,7 @@ export async function runTool(
       let preparedScope: PreparedApprovalScope | undefined;
       let preparedInvocation: ApprovalInvocation | undefined;
       try {
-        preparedScope = tool.approvalScope?.(call.args);
+        preparedScope = approvalScope?.(call.args);
         if (preparedScope !== undefined) {
           const details = preparedScope.context ?? '';
           if (redactText(details) !== details) {
@@ -800,7 +805,7 @@ export async function runTool(
         if (preparedScope !== undefined) {
           let sameInvocation = false;
           try {
-            const current = tool.approvalScope?.(call.args);
+            const current = approvalScope?.(call.args);
             if (
               current?.binding === preparedScope.binding &&
               approvalInvocation(call, current.binding).digest === preparedInvocation?.digest

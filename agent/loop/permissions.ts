@@ -1,5 +1,15 @@
-import type { Decide, DecisionRequest, Decision, PermissionSnapshot, Principal, TenantId, TrustTier } from '../../core/policy/types.js';
-import type { CapabilityDecl, CapabilityId } from '../../core/policy/types.js';
+import { armsReminder } from '../../core/policy/decide.js';
+import type {
+  CapabilityDecl,
+  CapabilityId,
+  Decide,
+  Decision,
+  DecisionRequest,
+  PermissionSnapshot,
+  Principal,
+  TenantId,
+  TrustTier,
+} from '../../core/policy/types.js';
 import { tierOf } from '../../core/surface/types.js';
 import type { TurnInput } from './types.js';
 
@@ -264,9 +274,10 @@ export function makeSnapshot(
       // that exception. Tool results can quote only when their capability is
       // one of the open-web readers. Other ingress still raises taint without
       // making a URL "quoted".
-      const citabile = toolCapability === undefined
-        ? inputOrigin === 'owner'
-        : QUOTABLE_TOOL_CAPABILITIES.has(toolCapability);
+      const citabile =
+        toolCapability === undefined
+          ? inputOrigin === 'owner'
+          : QUOTABLE_TOOL_CAPABILITIES.has(toolCapability);
       ingressi.push({ testo: text, citabile });
     },
     check(capability, resource, args) {
@@ -275,6 +286,9 @@ export function makeSnapshot(
       // un turno, quindi una decisione presa quando quei byte non erano
       // ancora arrivati non deve sopravvivere al momento in cui arrivano.
       const key = `${capability}:${resource.kind}:${'value' in resource ? resource.value : ''}:${taint}:${quoted}`;
+      // List, arm and cancel share a resource but require different decisions.
+      if (armsReminder(capability, args))
+        return decide({ principal, tenant, capability, resource, args, taint, quoted });
       const cached = cache.get(key);
       if (cached) return cached;
       const decision = decide({ principal, tenant, capability, resource, args, taint, quoted });

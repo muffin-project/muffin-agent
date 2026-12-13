@@ -51,7 +51,7 @@ export const todoCapability: CapabilityDecl = {
    * and, at its moment, makes Muffin speak first on the owner's channel. A row
    * is still never *executed* — the message is the row's own text, no tool runs,
    * nothing on the host changes — which is why the effect row stays `context`
-   * and the kernel's decision for this capability is unchanged.
+   * while the kernel requires owner authorization to arm a future message.
    *
    * What guards the new consumer is not this declaration and could not be: the
    * policy kernel decides what a *turn* may do, and the promise is delivered a
@@ -137,7 +137,7 @@ const todoSpec: ToolSpec = {
     'For a requested reminder use the matching step number and the time chosen by the owner, ' +
     'in the same turn if both are clear. Otherwise ask. A list alone sets no alerts; ' +
     'if a reminder could help, offer it and leave the choice to the owner. ' +
-    'Confirm the saved item and time only after success. A late reminder says when it was due. ' +
+    'Setting or changing a reminder requires owner authorization. Confirm only after success. A late reminder says when it was due. ' +
     '`at` is an absolute ISO 8601 instant and must carry an offset or Z (2026-10-03T09:00:00+02:00), ' +
     'because a naked local time means a different moment on every machine that reads it back; ' +
     '`at: null` cancels the reminder without deleting or completing the item.',
@@ -196,6 +196,30 @@ const dueArgs = z.object({
   at: z.union([z.string().regex(ISO_INSTANT).max(40), z.null()]),
 });
 const todoArgs = z.discriminatedUnion('action', [planArgs, setArgs, listArgs, dueArgs]);
+
+// A Date alone would silently roll February 30 into March.
+function validInstant(at: string): boolean {
+  return calendarDate.safeParse(at.slice(0, 10)).success && !Number.isNaN(Date.parse(at));
+}
+
+// Bind the approval to the resolved item, including any date it replaces.
+// The approval store separately binds the exact arguments and call id.
+export function reminderScope(todos: TodoStore, tenant: string, sessionId: string, args: unknown) {
+  const parsed = dueArgs.safeParse(args);
+  if (!parsed.success || parsed.data.at === null) throw new Error('Scadenza non valida.');
+  const { step, at } = parsed.data;
+  if (!validInstant(at)) {
+    throw new Error(`\`${at}\` non è un istante reale — usa ISO 8601 con offset.`);
+  }
+  const item = todos.list(tenant, sessionId).find((row) => row.seq === step);
+  if (!item || item.state === 'done') throw new Error('Voce non disponibile o già completata.');
+  return {
+    binding: JSON.stringify([tenant, sessionId, item, at]),
+    context:
+      `Promemoria sul canale predefinito per ${at}: ${JSON.stringify(item.text)}` +
+      (item.dueAt ? `\nSostituisce la scadenza ${item.dueAt}.` : ''),
+  };
+}
 
 export function makeTodoTool(todos: TodoStore): RegisteredTool {
   return {
@@ -306,11 +330,7 @@ export function makeTodoTool(todos: TodoStore): RegisteredTool {
         }
         case 'due': {
           const { step, at } = parsed.data;
-          const when = at === null ? null : new Date(at);
-          // Date silently rolls February 30 into March. Validate the local
-          // calendar day as written, before the UTC conversion can hide it.
-          const invalidDay = at !== null && !calendarDate.safeParse(at.slice(0, 10)).success;
-          if (invalidDay || (when !== null && Number.isNaN(when.getTime()))) {
+          if (at !== null && !validInstant(at)) {
             return {
               content: `\`${at}\` non è un istante reale — usa ISO 8601 con offset, per esempio 2026-10-03T09:00:00+02:00`,
               isError: true,
@@ -334,6 +354,17 @@ export function makeTodoTool(todos: TodoStore): RegisteredTool {
            * and a spelled-out `max` does not depend on that staying true.
            */
           const arming = armingTier(ctx.taint(), tier);
+          if (
+            ctx.approvedScope !== undefined &&
+            reminderScope(todos, tenant, sessionId, args).binding !== ctx.approvedScope
+          ) {
+            return {
+              content: 'La voce è cambiata. Promemoria non impostato.',
+              isError: true,
+              tier: CLEAN,
+            };
+          }
+          const when = at === null ? null : new Date(at);
           const dated = todos.setDue(tenant, sessionId, step, when, { intrinsic: tier, arming });
           if (!dated) {
             return {
