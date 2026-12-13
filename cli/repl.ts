@@ -35,7 +35,6 @@ import {
 import { TICK_MS } from '../core/gateway/service.js';
 import { CONSOLIDATION_TENANT, consolidationBootLine } from '../core/memory/consolidator.js';
 import { reviewBootLine } from '../core/memory/maintenance.js';
-import { levaDelega } from '../core/runtime/delega.js';
 import { Pausa } from '../core/runtime/pausa.js';
 import {
   type Deliver,
@@ -860,21 +859,6 @@ export async function runRepl(
     },
     steer: () => false,
     pausa: { attiva: () => pausa.attiva(), metti: () => pausa.metti(), togli: () => pausa.togli() },
-    // La delega sul lavoro di questa sessione (issue #740). Senza spinta alla
-    // corsia: il REPL cede i turni al gateway (ADR-0035) e non riprende mai un
-    // turno da sé — la riga risvegliata la raccoglie la corsia al battito, o
-    // `muffin resume` a mano. La sessione si legge a ogni comando perché `/new`
-    // la ruota senza ricostruire le leve.
-    ...(runtime.deps.delega === undefined || runtime.deps.approvals === undefined
-      ? {}
-      : {
-          delega: levaDelega({
-            delega: runtime.deps.delega,
-            approvals: runtime.deps.approvals,
-            turns: runtime.deps.turns,
-            sessionId: () => session.id,
-          }),
-        }),
   };
 
   /**

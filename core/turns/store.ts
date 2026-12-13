@@ -1002,13 +1002,6 @@ export class TurnStore {
                @replyTo, @jobId, @status, @pid, @claimedAt, @claimToken, @delivery, @now, @now)`,
           );
     this.getStmt = db.prepare(`SELECT * FROM turns WHERE id = ?`);
-    /**
-     * L'ultimo lavoro attivo di una conversazione, per la delega (issue #740).
-     *
-     * Attivo = non finito: in coda, in corso, sospeso, interrotto o
-     * continuabile. Un lavoro `done` è finito e non si delega più — la delega
-     * vale per il lavoro a cui la si dà, non per «questa chat da ora in poi».
-     */
     this.latestActiveOfSessionStmt = db.prepare(
       `SELECT * FROM turns
         WHERE session_id = ? AND status IN ('runnable','running','waiting','interrupted','continuable')
@@ -2072,12 +2065,7 @@ export class TurnStore {
     }
   }
 
-  /**
-   * L'ultimo lavoro non finito di una conversazione — vedi
-   * `latestActiveOfSessionStmt`. È il lavoro a cui `/yolo` e soci si legano:
-   * quello che l'owner vede in flight (o in attesa di continuazione), mai uno
-   * `done`.
-   */
+  /** Latest unfinished Work in this session. */
   latestActiveOfSession(sessionId: string): TurnRecord | null {
     const row = this.latestActiveOfSessionStmt.get(sessionId) as Row | undefined;
     return row ? toRecord(row) : null;

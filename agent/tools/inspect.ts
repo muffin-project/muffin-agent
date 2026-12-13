@@ -4,7 +4,6 @@ import type { BuildStamp } from '../../cli/update.js';
 import { formatRunStatus, type RunStatus } from '../../core/autonomy/run-status.js';
 import type { Config } from '../../core/config/config.js';
 import type { CapabilityDecl, CapabilityId, Principal } from '../../core/policy/types.js';
-import type { DelegationMode } from '../../core/runtime/delega.js';
 import { type Job, jobPayload } from '../../core/scheduler/jobs.js';
 import type { TurnHealth } from '../../core/turns/store.js';
 import { CAPABILITY_SEARCH_TOOL_NAME, createCapabilityExposure } from '../capability-exposure.js';
@@ -114,13 +113,6 @@ export type InspectSources = {
    * non compare, non compare come «off» — il silenzio è il default onesto.
    */
   judgment?: (() => { provider: string; model: string }) | undefined;
-  /**
-   * La postura di delega di **questo** lavoro (issue #740): `manual`, `auto`
-   * o `yolo`, e da quando. Letta dal registro durevole — `ctx.turnId`, mai
-   * una copia — così il modello vede la stessa modalità che il loop applicherà
-   * al prossimo ask.
-   */
-  delega?: ((turnId: string) => { modo: DelegationMode; dal: string | null }) | undefined;
   /**
    * Ogni capacità che questo assemblaggio ha spento o tagliato, dalla stessa
    * lista che produce le `bootLines` e che `muffin doctor` legge (E7, la
@@ -257,17 +249,6 @@ export function makeInspectTool(sources: InspectSources): RegisteredTool {
         `# Questo turno`,
         `surface: ${surfaceOf(principal)} · principal: ${principal.kind} · tenant: ${ctx.tenant} · classe prompt: ${cls}`,
         `taint corrente: ${ctx.taint()}`,
-        // La postura che il loop applicherà al prossimo ask (issue #740):
-        // `manual` chiede, `yolo` ha pre-approvato, `auto` chiede finché il
-        // giudizio non è calibrato. Letta adesso, non ricordata.
-        `delega: ${(() => {
-          const d = sources.delega?.(ctx.turnId);
-          if (d === undefined || d.modo === 'manual')
-            return "manual — ogni conferma arriva all'owner";
-          if (d.modo === 'yolo')
-            return `yolo — ask pre-approvati per delega${d.dal === null ? '' : ` dal ${d.dal}`}`;
-          return `auto — chiede finché il giudizio non è calibrato${d.dal === null ? '' : ` (attiva dal ${d.dal})`}`;
-        })()}`,
         `capability esposte: ${esposti.sort().join(', ')}`,
         sources.tools.length === exposure.eligibleCount
           ? ''
