@@ -129,7 +129,7 @@ const todoSpec: ToolSpec = {
     'Read it on demand with `list` before changing an existing item, including after a restart. ' +
     '`plan` writes the steps (restate the whole list — repeating a step you ' +
     'already wrote does not duplicate it); `set` moves one step to ' +
-    `${TODO_STATES.join(' | ')}; \`list\` shows the rows. Use it for work that takes more than one turn. ` +
+    `${TODO_STATES.join(' | ')}; \`list\` shows the rows. Use it when work takes more than one turn. ` +
     'When the owner changes topic, close or block obsolete work steps. Keep personal list items until the owner changes them. ' +
     'Not for a single step you are about to do right now — planning what you will do in the next call adds ' +
     'bookkeeping with no benefit; just do it. Nothing here executes anything: it records what you intend to do. ' +
