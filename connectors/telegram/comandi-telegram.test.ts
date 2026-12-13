@@ -1,19 +1,19 @@
-import type { Update } from '@grammyjs/types';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
 import { describe, expect, it } from 'vitest';
 import { COMANDI } from '../../agent/comandi.js';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatResult, Provider } from '../../agent/providers/types.js';
 import { buildRuntime } from '../../agent/runtime.js';
 import { runInit } from '../../cli/init.js';
+import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
 import { TelegramError } from './api.js';
-import { TELEGRAM_MAX } from './render.js';
 import { TelegramConnector } from './connector.js';
-import { ModelLane } from '../../core/turns/model-lane.js';
 import { TelegramDeliveryStore } from './delivery.js';
+import { TELEGRAM_MAX } from './render.js';
 import { UpdateInbox } from './updates.js';
 
 /**
@@ -30,7 +30,10 @@ import { UpdateInbox } from './updates.js';
 const OWNER = 555001;
 const STRANGER = 555002;
 
-const msg = (id: number, over: { chatId: number; fromId: number; text: string; type?: string }): Update =>
+const msg = (
+  id: number,
+  over: { chatId: number; fromId: number; text: string; type?: string },
+): Update =>
   ({
     update_id: id,
     message: {
@@ -67,14 +70,28 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
       return true;
     },
     sendMessage: async (chatId: number, text: string, options?: { replyTo?: number }) => {
-      sent.push({ method: 'sendMessage', chatId, text, ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+      sent.push({
+        method: 'sendMessage',
+        chatId,
+        text,
+        ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
+      });
       return {} as never;
     },
     // La lane rich si registra come il suo gemello legacy; con `failRich` il
     // rifiuto è deterministico e `present` scende ai pezzi sotto il limite.
-    sendRichMessage: async (chatId: number, rich: { html?: string; blocks?: unknown[] }, options?: { replyTo?: number }) => {
+    sendRichMessage: async (
+      chatId: number,
+      rich: { html?: string; blocks?: unknown[] },
+      options?: { replyTo?: number },
+    ) => {
       if (failRich.value) throw new TelegramError(400, 'Bad Request: ricco rifiutato (simulato)');
-      sent.push({ method: 'sendRichMessage', chatId, text: rich.html ?? JSON.stringify(rich.blocks ?? []), ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+      sent.push({
+        method: 'sendRichMessage',
+        chatId,
+        text: rich.html ?? JSON.stringify(rich.blocks ?? []),
+        ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
+      });
       return {} as never;
     },
     sendChatAction: async () => true,
@@ -159,7 +176,10 @@ describe('un comando dell owner non passa dal modello', () => {
    * supera — scende ai pezzi legacy, mai troncata.
    */
   it('e una risposta lunga arriva tutta — ricca in un messaggio, o a pezzi sotto il limite', async () => {
-    const lunga = Array.from({ length: 150 }, (_, i) => `riga numero ${i} del catalogo dei modelli`).join('\n');
+    const lunga = Array.from(
+      { length: 150 },
+      (_, i) => `riga numero ${i} del catalogo dei modelli`,
+    ).join('\n');
     const h = harness(async () => ({ testo: lunga }));
 
     await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/model --list' })]);
@@ -198,7 +218,9 @@ describe('un comando che non è dell owner non è un comando', () => {
       return { testo: 'segreto' };
     });
 
-    await deliver(h, [msg(1, { chatId: -900, fromId: STRANGER, text: '/spend', type: 'supergroup' })]);
+    await deliver(h, [
+      msg(1, { chatId: -900, fromId: STRANGER, text: '/spend', type: 'supergroup' }),
+    ]);
 
     expect(chiamato).toBe(false);
     expect(h.turns).toEqual(['turn ran']);

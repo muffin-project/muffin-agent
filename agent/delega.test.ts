@@ -20,8 +20,8 @@ import {
   type RegisteredTool,
   resumeTurn,
 } from './loop.js';
-import type { ChatResult, Provider } from './providers/types.js';
 import { CONSERVATIVE } from './profiles/profile.js';
+import type { ChatResult, Provider } from './providers/types.js';
 import { fsCapabilities, makeFsTools } from './tools/fs.js';
 
 class Scripted implements Provider {

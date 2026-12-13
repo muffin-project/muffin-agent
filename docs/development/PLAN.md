@@ -150,7 +150,9 @@ Per #740 la prova locale in `agent/delega.test.ts` riprende lo stesso Work
 interattivo con una concessione di lettura, verifica la richiesta di conferma
 per un nuovo effetto e riprova la lettura dopo la revoca. La regola per le
 approvazioni dei job (#1231) vale anche in presenza di una modalità storica.
-La rimozione di `/new` resta in A6.
+L1 in `interactive-work-740.accept.ts` verifica sul gateway compilato che il
+consenso dell’owner dopo il riavvio valga una volta e che la CLI e Telegram
+lascino aperta la domanda successiva. La rimozione di `/new` resta in A6.
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
 coding su un progetto, poi pubblicazione. L'ADR-0117 supera ADR-0027 e aggiorna

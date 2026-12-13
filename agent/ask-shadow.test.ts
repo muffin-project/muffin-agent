@@ -279,10 +279,7 @@ describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
 
   it('historical yolo cannot bypass a new owner question or its shadow judgment', async () => {
     const p = porto(['ok']);
-    const h = harness(
-      [chiamata('c1', 'stampa la parola ciao'), chiamata('c2'), chiamata('c3')],
-      p,
-    );
+    const h = harness([chiamata('c1', 'stampa la parola ciao'), chiamata('c2'), chiamata('c3')], p);
     const primo = await h.parti();
     expect(primo.stopped).toBe('suspended');
 
