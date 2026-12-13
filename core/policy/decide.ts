@@ -109,6 +109,10 @@ function ask(prompt: string): Decision {
   return { effect: 'ask', ask: { audience: 'owner', prompt } };
 }
 
+export function armsReminder(capability: CapabilityId, args: DecisionRequest['args']): boolean {
+  return capability === 'turn.todo' && args['action'] === 'due' && args['at'] !== null;
+}
+
 export function createDecide(ctx: PolicyContext): Decide {
   /**
    * The kernel's own vocabulary, consulted **under** whatever the runtime
@@ -396,6 +400,15 @@ export function createDecide(ctx: PolicyContext): Decide {
         false,
       );
       if (gated) return gated;
+    }
+
+    // A plan edit stores context. Arming a reminder also authorizes a future
+    // message. Neither authorship of a list nor its taint proves that choice.
+    if (armsReminder(capability, req.args)) {
+      if (!isOwnerPrincipal(principal)) {
+        return { effect: 'deny', code: 'principal_forbidden', detail: 'owner reminder' };
+      }
+      return ask('Impostare un promemoria sul canale predefinito?');
     }
 
     // Autonomous principals never auto-approve what a human would be asked for:
