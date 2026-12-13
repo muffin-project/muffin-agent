@@ -1208,6 +1208,8 @@ export class TelegramConnector {
   /** Lo svuotamento in corso, se c'è: uno solo alla volta, e chi arriva dopo lo rimette in coda. */
   private draining: Promise<void> | null = null;
   private drainAgain = false;
+  /** Serialize live overview replies without holding the next poll (including /stop). */
+  private statusReplies: Promise<void> = Promise.resolve();
   /** Gli update già serviti dal poller (i comandi di controllo): il drain li salta. */
   private readonly gestiti = new Set<number>();
   /** Gli update a cui è già stato detto «in coda» o «in pausa»: una volta sola, **per update** e non per drain. */
@@ -2010,7 +2012,7 @@ export class TelegramConnector {
               // non veniva chiamato: un `/stop` arrivava a turno finito. Ora i
               // comandi di controllo si servono **qui**, subito, e il resto va
               // in coda — con una conferma, così l'owner sa che è arrivato.
-              await this.controlla(updates.filter((u) => nuovi.has(u.update_id)));
+              await this.controlla(updates.filter((u) => nuovi.delete(u.update_id)));
               this.scheduleDrain();
             }
           }
@@ -2136,6 +2138,9 @@ export class TelegramConnector {
     // snapshotting a single promise that could be stale by the time it settles.
     while (finished && this.draining !== null) {
       finished = await awaitWithBudget(this.draining, Math.max(0, deadline - Date.now()));
+    }
+    if (finished) {
+      finished = await awaitWithBudget(this.statusReplies, Math.max(0, deadline - Date.now()));
     }
     if (!finished) {
       log(
@@ -2823,9 +2828,21 @@ export class TelegramConnector {
       if (!incoming) continue;
       const { principal } = principalFor(incoming, this.deps.config.ownerUserId);
       if (principal.kind !== 'owner') continue;
-      if (CONTROLLO.has(comandoPerNoi(incoming.text, this.meUsername))) {
+      const command = comandoPerNoi(incoming.text, this.meUsername);
+      if (CONTROLLO.has(command)) {
         this.gestiti.add(incoming.updateId);
         controlli.push(incoming);
+      } else if (
+        command === 'stato' &&
+        this.deps.activity !== undefined &&
+        incoming.isPrivate &&
+        incoming.textFromSender &&
+        !/\s/.test(incoming.text.trim()) &&
+        this.corsie.isLive(this.corsia(incoming.chatId))
+      ) {
+        // Reserve only the bare shortcut. Details keep their ordinary ingress.
+        this.gestiti.add(incoming.updateId);
+        this.statusReplies = this.statusReplies.then(() => this.replyToLiveStatus(incoming));
       }
     }
 
@@ -2893,6 +2910,26 @@ export class TelegramConnector {
       if (principal.kind !== 'owner') continue;
       if (comandoPerNoi(incoming.text, this.meUsername) !== '') continue;
       await this.avvisa(incoming);
+    }
+  }
+
+  private async replyToLiveStatus(incoming: Incoming): Promise<void> {
+    const log = this.deps.log ?? (() => {});
+    const { updateId } = incoming;
+    try {
+      if (this.stopping) return;
+      if (this.staleOwnerDM(incoming.chatId, incoming.fromId)) {
+        this.discardPrivateDM(updateId, log);
+        return;
+      }
+      // The ordinary command checks the current audience and journals the
+      // attempt. Only consume the inbox row once delivery has settled.
+      if (await this.tryCommand(incoming)) this.markProcessedQuietly(updateId, log);
+    } catch {
+      // Leave it pending for normal drain/recovery using the same journal key.
+      log(`telegram: update ${updateId} — consegna dello stato non confermata`);
+    } finally {
+      this.gestiti.delete(updateId);
     }
   }
 
