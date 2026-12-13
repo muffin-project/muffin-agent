@@ -354,6 +354,21 @@ jobs:
         with:
           persist-credentials: false
 
+      # Receipt for this runner only. A blocked native prerequisite preserves
+      # its status while the existing synthetic acceptance checks still run.
+      - name: Attest the existing systemd user manager
+        id: systemd-user-preflight
+        if: matrix.shard == 1 && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+        run: |
+          /usr/bin/python3 -I -B -m unittest discover -s scripts/ci -p test_systemd_user_preflight.py
+          preflight_status=0
+          /usr/bin/python3 -I -B scripts/ci/systemd_user_preflight.py || preflight_status=$?
+          case "$preflight_status" in
+            0) echo 'status=ATTESTED' >> "$GITHUB_OUTPUT" ;;
+            2) echo 'status=BLOCKED' >> "$GITHUB_OUTPUT" ;;
+            *) exit "$preflight_status" ;;
+          esac
+
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'

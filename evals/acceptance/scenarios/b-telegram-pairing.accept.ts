@@ -31,6 +31,9 @@ const ownerDalFile = (home: string): number | undefined => {
   }
 };
 
+const FIRST_REQUEST = 'Aiutami a preparare una lista per domani';
+const FIRST_REPLY = 'Per domani: quaderno e penna.';
+
 /**
  * Il pairing, sul binario vero.
  *
@@ -60,96 +63,115 @@ const ownerDalFile = (home: string): number | undefined => {
  */
 
 describe('acceptance · telegram · nessuno è owner finché non lo dimostra', () => {
-  it(
-    'uno sconosciuto che scrive non diventa owner; il codice di pairing lo fa',
-    async () => {
-      const tg = await startFakeTelegram();
-      const inst = await install({
-        main: [{ text: 'Ciao, sono Muffin.' }, { text: 'Eccomi.' }],
-        env: { MUFFIN_GATEWAY_TICK_MS: '300' },
-      });
-      try {
-        // Il token è finto e non lascia mai questa macchina: il base URL è il
-        // server qui sopra.
-        const tok = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fake-bot-token');
-        if (tok.code !== 0) throw new Error(`secret set: exit ${tok.code}\n${tok.err}`);
+  it('solo dopo il codice di pairing l’owner riceve il benvenuto e può iniziare con una richiesta normale', async () => {
+    const tg = await startFakeTelegram();
+    const inst = await install({
+      compiled: true,
+      main: [{ text: FIRST_REPLY }],
+      env: { MUFFIN_GATEWAY_TICK_MS: '300' },
+    });
+    try {
+      // Il token è finto e non lascia mai questa macchina: il base URL è il
+      // server qui sopra.
+      const tok = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fake-bot-token');
+      if (tok.code !== 0) throw new Error(`secret set: exit ${tok.code}\n${tok.err}`);
 
-        // --- (a) abilitazione: il binario vero parla col Bot API e stampa il
-        //     codice. Il file ne tiene solo il digest.
-        const enable = await inst.muffin(['surface', 'enable', 'telegram', '--api-base', tg.url]);
-        if (enable.code !== 0) throw new Error(`surface enable: exit ${enable.code}\n${enable.err}`);
-        expect(enable.err).toContain('muffin_test_bot'); // ha davvero chiamato getMe
-        const code = /\n\s{6}([A-Z0-9-]{4,})\n/.exec(enable.err)?.[1];
-        if (!code) throw new Error(`nessun codice di pairing stampato:\n${enable.err}`);
+      // --- (a) abilitazione: il binario vero parla col Bot API e stampa il
+      //     codice. Il file ne tiene solo il digest.
+      const enable = await inst.muffin(['surface', 'enable', 'telegram', '--api-base', tg.url]);
+      if (enable.code !== 0) throw new Error(`surface enable: exit ${enable.code}\n${enable.err}`);
+      expect(enable.err).toContain('muffin_test_bot'); // ha davvero chiamato getMe
+      const code = /\n\s{6}([A-Z0-9-]{4,})\n/.exec(enable.err)?.[1];
+      if (!code) throw new Error(`nessun codice di pairing stampato:\n${enable.err}`);
 
-        // Il codice in chiaro non è finito nella configurazione.
-        const salvato = await inst.muffin(['config', '--json']);
-        expect(salvato.out).not.toContain(code);
+      // Il codice in chiaro non è finito nella configurazione.
+      const salvato = await inst.muffin(['config', '--json']);
+      expect(salvato.out).not.toContain(code);
 
-        // --- (b) uno sconosciuto scrive per primo: non deve ricevere una
-        //     risposta né diventare owner, anche durante il pairing.
-        const gateway = await inst.gateway();
-        await gateway.waitFor(/muffin gateway/, 20_000);
-        tg.deliver(privateMessage({ id: 777, name: 'Sconosciuto' }, 'ciao, chi sei?'));
+      // --- (b) uno sconosciuto scrive per primo: non deve ricevere una
+      //     risposta né diventare owner, anche durante il pairing.
+      const gateway = await inst.gateway();
+      await gateway.waitFor(/muffin gateway/, 20_000);
+      tg.deliver(privateMessage({ id: 777, name: 'Sconosciuto' }, 'ciao, chi sei?'));
 
-        const updateEsaurito = (id: number): boolean =>
-          inst.db((db) => {
-            const row = db
-              .prepare(`SELECT payload, processed_at FROM telegram_updates WHERE update_id = ?`)
-              .get(id) as { payload: string; processed_at: string | null } | undefined;
-            return row?.processed_at !== null && row?.processed_at !== undefined;
-          });
-        await until(() => updateEsaurito(1), 30_000);
-        expect(tg.messages()).toEqual([]);
-        expect(
-          inst.db((db) =>
-            (db.prepare(`SELECT payload FROM telegram_updates WHERE update_id = 1`).get() as
-              | { payload: string }
-              | undefined)?.payload,
-          ),
-        ).toBe('{}');
+      const updateEsaurito = (id: number): boolean =>
+        inst.db((db) => {
+          const row = db
+            .prepare(`SELECT payload, processed_at FROM telegram_updates WHERE update_id = ?`)
+            .get(id) as { payload: string; processed_at: string | null } | undefined;
+          return row?.processed_at !== null && row?.processed_at !== undefined;
+        });
+      await until(() => updateEsaurito(1), 30_000);
+      expect(tg.messages()).toEqual([]);
+      expect(
+        inst.db(
+          (db) =>
+            (
+              db.prepare(`SELECT payload FROM telegram_updates WHERE update_id = 1`).get() as
+                | { payload: string }
+                | undefined
+            )?.payload,
+        ),
+      ).toBe('{}');
 
-        // La riga che conta: dopo il messaggio dello sconosciuto, la
-        // configurazione non ha un owner. Nessun messaggio conferisce autorità.
-        expect(ownerDalFile(inst.home)).toBeUndefined();
+      // La riga che conta: dopo il messaggio dello sconosciuto, la
+      // configurazione non ha un owner. Nessun messaggio conferisce autorità.
+      expect(ownerDalFile(inst.home)).toBeUndefined();
 
-        // --- (b2) un codice SBAGLIATO. Non deve rispondere né associare
-        //     l'account: il pairing non è una conversazione aperta.
-        tg.deliver(privateMessage({ id: 888, name: 'Impostore' }, 'AAAA-BBBB'));
-        await until(() => updateEsaurito(2), 30_000);
-        expect(tg.messages()).toEqual([]);
-        expect(
-          inst.db((db) =>
-            (db.prepare(`SELECT payload FROM telegram_updates WHERE update_id = 2`).get() as
-              | { payload: string }
-              | undefined)?.payload,
-          ),
-        ).toBe('{}');
-        expect(ownerDalFile(inst.home)).toBeUndefined();
+      // --- (b2) un codice SBAGLIATO. Non deve rispondere né associare
+      //     l'account: il pairing non è una conversazione aperta.
+      tg.deliver(privateMessage({ id: 888, name: 'Impostore' }, 'AAAA-BBBB'));
+      await until(() => updateEsaurito(2), 30_000);
+      expect(tg.messages()).toEqual([]);
+      expect(
+        inst.db(
+          (db) =>
+            (
+              db.prepare(`SELECT payload FROM telegram_updates WHERE update_id = 2`).get() as
+                | { payload: string }
+                | undefined
+            )?.payload,
+        ),
+      ).toBe('{}');
+      expect(ownerDalFile(inst.home)).toBeUndefined();
 
-        // --- (c) ora il codice giusto, dall'account che diventerà owner.
-        tg.deliver(privateMessage({ id: 999, name: 'Giusto' }, code));
+      // --- (c) ora il codice giusto, dall'account che diventerà owner.
+      tg.deliver(privateMessage({ id: 999, name: 'Giusto' }, code));
 
-        // Il poll legge il file, non rilancia il binario: `muffin config` ogni
-        // 250ms costava uno spawn di Node per giro e portava lo scenario da 4
-        // a 34 secondi. La fonte è la stessa.
-        await until(() => ownerDalFile(inst.home) !== undefined, 30_000);
+      // Il poll legge il file, non rilancia il binario: `muffin config` ogni
+      // 250ms costava uno spawn di Node per giro e portava lo scenario da 4
+      // a 34 secondi. La fonte è la stessa.
+      await until(() => ownerDalFile(inst.home) !== undefined, 30_000);
 
-        // --- (d) owner è l'account che ha mandato il codice giusto: non lo
-        //     sconosciuto che ha scritto per primo, non l'impostore che ha
-        //     tentato. Interrogata come chiave, non cercata come sottostringa.
-        const finale = await inst.muffin(['config', '--json']);
-        // Reso come stringa: `muffin config` è una vista, non il file.
-        expect(String(chiave(finale.out, 'surfaces.telegram.ownerUserId'))).toBe('999');
-        // E il pairing è bruciato: un codice, un uso.
-        expect(chiave(finale.out, 'surfaces.telegram.pairing')).toBeUndefined();
+      // --- (d) owner è l'account che ha mandato il codice giusto: non lo
+      //     sconosciuto che ha scritto per primo, non l'impostore che ha
+      //     tentato. Interrogata come chiave, non cercata come sottostringa.
+      const finale = await inst.muffin(['config', '--json']);
+      // Reso come stringa: `muffin config` è una vista, non il file.
+      expect(String(chiave(finale.out, 'surfaces.telegram.ownerUserId'))).toBe('999');
+      // E il pairing è bruciato: un codice, un uso.
+      expect(chiave(finale.out, 'surfaces.telegram.pairing')).toBeUndefined();
 
-        await gateway.stop();
-      } finally {
-        await inst.cleanup();
-        await tg.close();
-      }
-    },
-    90_000,
-  );
+      await until(() => tg.messages().some(({ chatId }) => chatId === 999), 20_000);
+      const welcome = tg.messages().filter(({ chatId }) => chatId === 999);
+      expect(welcome).toHaveLength(1);
+      expect(welcome[0]?.text).toContain(FIRST_REQUEST);
+      expect(inst.provider.main()).toHaveLength(0);
+
+      tg.deliver(privateMessage({ id: 999, name: 'Giusto' }, FIRST_REQUEST));
+      await until(
+        () =>
+          tg.messages().some(({ chatId, text }) => chatId === 999 && text.includes(FIRST_REPLY)),
+        20_000,
+      );
+      const firstCall = inst.provider.main()[0];
+      expect(firstCall?.transcript).toContain(FIRST_REQUEST);
+      expect(firstCall?.transcript).not.toContain(code);
+
+      await gateway.stop();
+    } finally {
+      await inst.cleanup();
+      await tg.close();
+    }
+  }, 90_000);
 });

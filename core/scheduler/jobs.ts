@@ -76,11 +76,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   -- per_job_usd: nullable-additiva via ensureColumn, mai un default che
   -- cambia righe esistenti).
   run_once         INTEGER NOT NULL DEFAULT 0,
-  -- Postura pre-delegata per il futuro turno di fire (#598 S3, #740): quale
-  -- ask il fire puo consumare senza una nuova domanda. Default manual:
-  -- le righe legacy chiedono come oggi. Solo yolo consuma (stesso registro,
-  -- decided_by delegation); auto resta in escalation finche la busta di
-  -- System One e vuota — nessuna soglia inventata qui.
+  -- Historical job mode. Kept for compatibility with stored jobs.
   delegation       TEXT NOT NULL DEFAULT 'manual' CHECK (delegation IN ('manual','auto','yolo')),
   -- Consegna dell'esito di routine (#598 S4, proprietà 9): 'deliver' manda il
   -- testo sul canale del job come oggi, 'silent' chiude il successo ordinario
@@ -142,13 +138,7 @@ type JobCommon = {
    * senza `once`: ricorrente come oggi.
    */
   once: boolean;
-  /**
-   * Postura pre-delegata per il futuro turno di fire (#598 S3, #740), letta
-   * da `Delega.modo` via `turns.job_id` quando il turno non ha una propria
-   * riga. `'manual'` sulle righe legacy e quando l'owner non la nomina: chiede
-   * come oggi. Nessuna soglia inventata: `auto` escala, `yolo` consuma via
-   * stesso registro, `deny` resta `deny` nel kernel.
-   */
+  /** Stored legacy mode, retained as history. A fire cannot inherit approval from it. */
   delegation: DelegationMode;
   /**
    * Consegna dell'esito di routine (#598 S4): `'deliver'` parla come oggi,

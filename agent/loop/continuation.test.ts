@@ -6,17 +6,16 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import type { Principal } from '../../core/policy/types.js';
 import { SessionStore } from '../../core/session/store.js';
-import { TurnStore, type ContinuableReason, type TurnCounters } from '../../core/turns/store.js';
+import { type ContinuableReason, type TurnCounters, TurnStore } from '../../core/turns/store.js';
 import {
-  CONTINUATION_TTL_MS,
-  INVITATION_WINDOW_MS,
   askWhichContinuation,
   buildFreshCounters,
+  CONTINUATION_TTL_MS,
+  INVITATION_WINDOW_MS,
   isContinuationAsk,
   resolveContinuation,
   resolveFollowup,
   routeContinuationTarget,
-  type ContinuationCandidate,
 } from './continuation.js';
 
 const owner: Principal = { kind: 'owner', connector: 'telegram', externalId: '987654321' };
@@ -34,19 +33,30 @@ function rowsFor(ids: string[]) {
     // Like the store: only rows newer than `since` are eligible, newest first.
     continuableFor: (_session: string, _principal: Principal, since: string) =>
       ids
-        .map((id, i) => ({ id, updatedAt: `2026-09-18T17:1${i}:00.000Z`, reason: reason(), inputText: null }))
+        .map((id, i) => ({
+          id,
+          updatedAt: `2026-09-18T17:1${i}:00.000Z`,
+          reason: reason(),
+          inputText: null,
+        }))
         .filter((r) => r.updatedAt >= since)
         .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
     // These rows carry no pending ambiguity question: the followup layer reads
     // none, so only `single`/`none`/`ambiguous` remain for the bind-time test.
     latestContinuationQuestion: () => null,
+    ownsContinuationChoice: () => false,
   };
 }
 
-const ask = (text: string, ids: string[], extra: { hasAttachment?: boolean; nowMs?: number } = {}) =>
+const ask = (
+  text: string,
+  ids: string[],
+  extra: { hasAttachment?: boolean; nowMs?: number } = {},
+) =>
   resolveContinuation({
     turns: rowsFor(ids),
     principal: owner,
+    tenant: 'host',
     sessionId: 'owner',
     text,
     hasAttachment: extra.hasAttachment ?? false,
@@ -111,27 +121,32 @@ describe('resolveContinuation · 0 / 1 / N candidates', () => {
     const match = ask('riprendi', ['aaa', 'bbb'], { nowMs: NOW + INVITATION_WINDOW_MS + 1000 });
     expect(match.kind).toBe('ambiguous');
     if (match.kind !== 'ambiguous') throw new Error('unreachable');
-    expect(match.candidates.map((c) => c.id)).toEqual(['bbb', 'aaa']);
+    expect(match.candidateIds).toEqual(['bbb', 'aaa']);
   });
 
-  it('the ambiguity question carries the request that opened each work', () => {
+  it('routing returns only ids even if its rows carry descriptions', () => {
     const rows = {
       continuableFor: () => [
-        { id: 'bbb', updatedAt: '2026-09-18T17:11:00.000Z', reason: reason(), inputText: 'scrivimi una storia lunga' },
+        {
+          id: 'bbb',
+          updatedAt: '2026-09-18T17:11:00.000Z',
+          reason: reason(),
+          inputText: 'scrivimi una storia lunga',
+        },
         { id: 'aaa', updatedAt: '2026-09-18T17:10:00.000Z', reason: reason(), inputText: null },
       ],
     };
     const match = resolveContinuation({
       turns: rows,
       principal: owner,
+      tenant: 'host',
       sessionId: 'owner',
       text: 'riprendi',
       hasAttachment: false,
       nowMs: NOW + INVITATION_WINDOW_MS + 1000,
     });
     if (match.kind !== 'ambiguous') throw new Error('unreachable');
-    expect(match.candidates[0]?.summary).toContain('scrivimi una storia lunga');
-    expect(match.candidates[1]?.summary).not.toContain('«');
+    expect(match).toEqual({ kind: 'ambiguous', candidateIds: ['bbb', 'aaa'] });
   });
 
   it('attachments carry new content: never a grant', () => {
@@ -139,15 +154,14 @@ describe('resolveContinuation · 0 / 1 / N candidates', () => {
   });
 
   it('rows older than the TTL are not eligible', () => {
-    expect(ask('riprendi', ['abc123'], { nowMs: NOW + CONTINUATION_TTL_MS + 1000 })).toEqual({ kind: 'none' });
+    expect(ask('riprendi', ['abc123'], { nowMs: NOW + CONTINUATION_TTL_MS + 1000 })).toEqual({
+      kind: 'none',
+    });
   });
 });
 
 describe('ambiguity followups · durable, positional or by id', () => {
-  const candidates: ContinuationCandidate[] = [
-    { id: 'aaa111aaa111', updatedAt: '2026-09-18T17:10:00.000Z', summary: 'turno provider_empty' },
-    { id: 'bbb222bbb222', updatedAt: '2026-09-18T17:12:00.000Z', summary: 'turno provider_empty' },
-  ];
+  const candidateIds = ['aaa111aaa111', 'bbb222bbb222'];
 
   const counters: TurnCounters = {
     iterations: 0,
@@ -162,6 +176,45 @@ describe('ambiguity followups · durable, positional or by id', () => {
     contextBuilt: false,
     activeModelMs: 0,
   };
+
+  function storeCandidates(store: TurnStore, sessionId = 'owner') {
+    for (const id of candidateIds) {
+      const row = store.create({
+        id,
+        principal: owner,
+        tenant: 'host',
+        surface: 'telegram',
+        sessionId,
+        model: 'test-model',
+        messages: [],
+        taint: 0,
+        counters,
+      });
+      store.releaseContinuable(
+        id,
+        { messages: [], taint: 0, counters, reason: reason() },
+        row.claimToken,
+      );
+    }
+  }
+
+  function follow(
+    turns: TurnStore,
+    text: string,
+    nowMs = NOW + 1000,
+    principal = owner,
+    tenant = 'host',
+  ) {
+    return resolveFollowup({
+      turns,
+      sessionId: 'owner',
+      principal,
+      tenant,
+      text,
+      nowMs,
+      hasAttachment: false,
+    });
+  }
 
   /**
    * Un vero `TurnStore` su un database SQLite in memoria, orologio fissato a
@@ -182,33 +235,36 @@ describe('ambiguity followups · durable, positional or by id', () => {
       taint: 0,
       counters,
     });
-    store.setContinuationCandidates(record.id, candidates);
+    storeCandidates(store, sessionId);
+    store.setContinuationCandidates(record.id, candidateIds);
     return store;
   }
 
-  it.each([['il primo', 'aaa111aaa111'], ['1', 'aaa111aaa111'], ['il secondo', 'bbb222bbb222'], ['2', 'bbb222bbb222']])(
-    'positional: %s',
-    (text, id) => {
-      expect(resolveFollowup(questionAt(NOW), 'owner', text, NOW + 1000)?.turnId).toBe(id);
-    },
-  );
+  it.each([
+    ['il primo', 'aaa111aaa111'],
+    ['1', 'aaa111aaa111'],
+    ['il secondo', 'bbb222bbb222'],
+    ['2', 'bbb222bbb222'],
+  ])('positional: %s', (text, id) => {
+    expect(follow(questionAt(NOW), text)?.turnId).toBe(id);
+  });
 
   it('id prefix resolves', () => {
-    expect(resolveFollowup(questionAt(NOW), 'owner', 'bbb222', NOW + 1000)?.turnId).toBe('bbb222bbb222');
+    expect(follow(questionAt(NOW), 'bbb222')?.turnId).toBe('bbb222bbb222');
   });
 
   it('anything else is ordinary conversation and keeps the question pending', () => {
     const store = questionAt(NOW);
-    expect(resolveFollowup(store, 'owner', 'lascia stare', NOW + 1000)).toBeNull();
-    expect(resolveFollowup(store, 'owner', 'il primo', NOW + 1000)?.turnId).toBe('aaa111aaa111');
+    expect(follow(store, 'lascia stare')).toBeNull();
+    expect(follow(store, 'il primo')?.turnId).toBe('aaa111aaa111');
   });
 
   it('a question older than the TTL resolves nothing', () => {
-    expect(resolveFollowup(questionAt(NOW), 'owner', 'il primo', NOW + 11 * 60 * 1000)).toBeNull();
+    expect(follow(questionAt(NOW), 'il primo', NOW + 11 * 60 * 1000)).toBeNull();
   });
 
   it('no question resolves nothing', () => {
-    expect(resolveFollowup(new TurnStore(new Database(':memory:')), 'owner', 'il primo', NOW)).toBeNull();
+    expect(follow(new TurnStore(new Database(':memory:')), 'il primo', NOW)).toBeNull();
   });
 
   /**
@@ -233,10 +289,11 @@ describe('ambiguity followups · durable, positional or by id', () => {
       taint: 0,
       counters,
     });
-    writer.setContinuationCandidates(record.id, candidates);
+    storeCandidates(writer);
+    writer.setContinuationCandidates(record.id, candidateIds);
 
     const reader = new TurnStore(db, () => new Date(NOW + 1000));
-    expect(resolveFollowup(reader, 'owner', 'il secondo', NOW + 1000)?.turnId).toBe('bbb222bbb222');
+    expect(follow(reader, 'il secondo')?.turnId).toBe('bbb222bbb222');
   });
 
   /**
@@ -255,6 +312,7 @@ describe('ambiguity followups · durable, positional or by id', () => {
       const writerDb = new Database(dbPath);
       const writer = new TurnStore(writerDb, () => new Date(NOW));
       const sessions = new SessionStore(dir);
+      storeCandidates(writer);
       await askWhichContinuation(
         { turns: writer, sessions, model: 'test-model', now: () => new Date(NOW) },
         {
@@ -262,16 +320,15 @@ describe('ambiguity followups · durable, positional or by id', () => {
           principal: owner,
           tenant: 'host',
           surface: 'telegram',
-          sessionId: 'owner',
           session: sessions.open('owner'),
           text: 'riprendi',
-          candidates,
+          candidateIds,
         },
       );
       writerDb.close();
 
       const reader = new TurnStore(new Database(dbPath), () => new Date(NOW + 1000));
-      expect(resolveFollowup(reader, 'owner', 'il secondo', NOW + 1000)?.turnId).toBe('bbb222bbb222');
+      expect(follow(reader, 'il secondo')?.turnId).toBe('bbb222bbb222');
       // The question row is the id the ingress already committed: composition,
       // delivery and recovery point at it.
       expect(reader.get('aafed38233dbaf265cf44b6d298dc73f')?.status).toBe('done');
@@ -283,7 +340,14 @@ describe('ambiguity followups · durable, positional or by id', () => {
 
 describe('routeContinuationTarget · the bind-time answer', () => {
   it('single and followup route, ambiguity and none do not', () => {
-    const base = { turns: rowsFor(['abc123']), principal: owner, sessionId: 'owner', hasAttachment: false, nowMs: NOW };
+    const base = {
+      turns: rowsFor(['abc123']),
+      principal: owner,
+      tenant: 'host',
+      sessionId: 'owner',
+      hasAttachment: false,
+      nowMs: NOW,
+    };
     expect(routeContinuationTarget({ ...base, text: 'riprendi' })).toBe('abc123');
     expect(routeContinuationTarget({ ...base, turns: rowsFor([]), text: 'riprendi' })).toBeNull();
     // Ambiguity is the stale case now: beyond the invitation window the newest

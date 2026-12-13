@@ -71,19 +71,19 @@ verifica, scenario) è nell'ADR.
 
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
-| A13 | Traccia del cambio di menu rispetto all'ultima richiesta **della sessione** integrata (#1058). Restano hash per segmento e token attesi nel prefisso | — | due turni con menu diverso → la traccia lo dice | proposta | #1084 |
+| A13 | Cambio di menu rispetto all'ultima richiesta della sessione (#1058), impronte di strumenti, sistema e cronologia e stima dei token del prefisso comune | — | `agent/session-tool-menu.test.ts`: quattro turni distinguono menu stabile e ampliato; `agent/context/prefix-trace.test.ts`: la stima si ferma alla prima differenza | su dev | #1084 |
 | A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 (traccia del menu) | E12 | su dev | #1058 |
 | A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
 | A0 | Livelli di test e istanze: scenari E1…E11 come fixture; etichetta di servizio per istanza | — | un secondo servizio con home diversa parte senza toccare il primo | proposta | — |
-| A1 | Esiti e tempo nella storia | A12 | E1, E2 | proposta | — |
+| A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno ed estratti vocali locali confinati alla cronologia privata associata | A12 | E1, E2 | proposta | #1074 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
-| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | — |
+| A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | #1077 |
 | A5 | Riassunto e compattazione con flush, `compaction.model` configurabile (default `main`, deciso), recinto e taint | A1, A2, A4 | E7 | proposta | — |
 | A6 | Via `/new`, CLI e DM nello stesso filo, topic come agenti, `solo-topic` | A5 | topic con filo e riassunto propri | proposta | — |
 | A7 | `auth:'none'` (#1071) e `fallback add local <modello> --url <endpoint>` (#1147) integrati. Restano connessioni con nome, opzioni generali per l'endpoint e un tetto in tempo per la catena | — | modello locale come ripiego di `main` | proposta | #1107 |
-| A8 | Strumento `react` e reazioni dell'owner come eventi tipizzati | — | reazione scelta dal modello, stessa chat | proposta | — |
+| A8 | Strumento `react` per il messaggio d'origine nel DM dell'owner associato. Restano gli eventi tipizzati in ingresso, le altre stanze e la chiusura con la sola reazione | — | emoji scelta dal modello nel DM d'origine, una chiamata anche con un update duplicato | proposta | #1080 |
 | A9 | Consegne tardive ancorate, contratto dei job, input segmentato | A5 | E3, E8, E10 | proposta | — |
 | A10 | xAI su Responses con reasoning cifrato | — | tracce prima e dopo | su dev | #1063 |
 
@@ -113,10 +113,11 @@ tool).
 | B1 | xAI con `reasoning_effort`, tool di sola lettura in parallelo, stato onesto su Telegram | — | su dev | #1050 |
 | B2 | Cache del prefisso: sono **A13, A11, A12** e **A2** (menu stabile, finestra a gradini, filo append-only) | A13 | proposta | — |
 | B4 | Latenza di `memory_search`: è **A14** | — | su dev | #1061 |
-| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | proposta | — |
+| B3 | Il catalogo ChatGPT non si interroga sotto l'etichetta «preparando» né quando l'anello attivo è xAI | — | su dev | #1088 |
 
-B3 va riverificato su `dev` prima di partire: #1050 potrebbe averlo già
-coperto.
+La prova sintetica copre anello xAI sano, passaggio al fallback configurato,
+cache fredda e calda, ragionamento adattivo e richiesta esplicita del catalogo.
+Resta da verificare il giro sul bot di test (L3).
 
 ## Workstream C — Proattività e salienza (design in revisione)
 
@@ -137,6 +138,11 @@ Il calcolo dei segnali per le routine private e le fixture di salienza di
 #1060 sono su `dev`. Restano la baseline complessiva di C1 (#1089) e la
 calibrazione per famiglia di C2 (#1157). La routine al risveglio segue il
 supporto ai trigger a evento ([#1183](https://github.com/muffin-project/muffin-agent/issues/1183)).
+Il seguito D4 [#1160](https://github.com/muffin-project/muffin-agent/issues/1160)
+usa la data di creazione e le parole verificate del turno di origine per le
+routine private. La fixture L1 `evals/salience/routine-creation.test.ts` controlla
+il contesto ricevuto dal modello, la separazione tra destinatari e il ripiego
+per le righe senza testo verificabile.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 
@@ -154,17 +160,19 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F0 | ADR «Muffin vive nel computer» con threat model | — | su dev | #1064 |
 | F1 | Progetti e grant, diagnosi delle concessioni indisponibili (#1188) | F0 | su dev | #1065 |
 | F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
+| F2 follow-up | [Costo dei checkpoint su workspace sintetici](../evidence/checkpoint-cost-1122.md) | F2 | misurato su Cloud, L3 aperto | [#1122](https://github.com/muffin-project/muffin-agent/issues/1122) |
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
 | F4 | Rete per progetto | F3 | deciso | #1148 |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
-| F6 | Note, piano, `AGENTS.md` del progetto | F1 | proposta | — |
-| F7 | Git host e worktree. I Work conversazionali rifiutano la scelta dei depositi Git bare riconoscibili. La CLI indica come scegliere un checkout già esistente. La creazione di un worktree per Work resta aperta | F1 | deciso | #1102 |
+| F6 | Contesto isolato e nota esplicita alla ripresa di un Work di progetto dal terminale. Gli appunti condivisi tra Work richiedono una decisione su lettura, identità e concessione. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. La modalità piano dipende dal passaggio autorizzato da sola lettura a esecuzione (F3) | F1 | proposta | #1101 |
+| F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
-| F9 | Artefatti | F1 | proposta | — |
+| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
+| F2, seguito | [Copertura dei repository Git annidati](../architecture/MUFFIN-HOME.md#h-effect-recovery--undo). La verifica con fixture sintetica controlla il gitlink, l'omissione e il ripristino dei soli percorsi dichiarati. L3 resta da verificare | F2 | aperto | #1121 |
 
 Ordine consigliato dal design: F0 → F1 → F2 → F3 → F5 → F6 → F7 → F9 → F8 → F4
 → F10 → F11 → F12 → F13. F2, F5, F6 e F9 sono indipendenti fra loro dopo F1 e
@@ -175,6 +183,12 @@ La lettura GitHub di #665 ha un grant di repository e una credenziale dedicati.
 La pubblicazione resta nella slice F10. La prova di autorizzazione reale resta
 aperta dopo l'accettazione con fixture.
 
+Per il collegamento da Telegram, la scheda usa un contratto unico per stato,
+consenso esterno, verifica e scollegamento. Il primo adapter riusa il grant
+GitHub in sola lettura. Il menu può renderizzare lo stato e inviare le azioni
+tipizzate. Il completamento nel browser richiede una GitHub App autorizzata e
+la verifica della sua installazione sul repository scelto.
+
 ## Workstream U — Stato dell'attività (ADR-0118)
 
 Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da
@@ -184,10 +198,15 @@ alla chat di origine, notifiche quiete di default.
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
 | U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | su dev | #1072 |
+| U1, dettaglio | Riepilogo in chat e apertura del singolo Work per ID nella superficie autorizzata | U1 | deciso | #1110 |
 | U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
 | U3 | Registro del lavoro staccato e notifica di fine alla chat di origine | — | su dev | #1142 |
 | U4 | Contatore «N in corso · M aspetta te» al prompt successivo, dalla proiezione di U1 | U1 | su dev | #1143 |
 | U5 | Coda e preamboli Telegram silenziosi con `notifications: important\|all` (default `important`) | — | su dev | #1141 |
+
+Per #1110 resta separata la prova L3 su installazione e client reali, da
+eseguire dopo la review e la CI del candidato. Copre domanda naturale, apertura
+del singolo Work e aggiornamento dello stato su terminale e Telegram.
 
 Per completare il percorso del lavoro staccato restano i produttori F8/F12
 e la lettura del registro nelle viste di attività (#1112, #1113).
@@ -223,6 +242,8 @@ Le scelte di deployment, integrazione e autorizzazione della voce sono in
    conserva l'esito durante il riavvio del gateway. I gruppi e gli altri
    utenti restano fuori da questa autorità. Il deployment Docker segue il
    contratto di [#765](https://github.com/muffin-project/muffin-agent/issues/765).
+   Dopo S1, il [fixture S2 di identità e ripristino](../evidence/docker-s2-image-activation-2026-12-04.md)
+   è ripetibile offline. Attivazione e rollback su Docker restano `NOT_RUN`.
 2. [#602](https://github.com/muffin-project/muffin-agent/issues/602) usa il
    percorso degli eventi di [#605](https://github.com/muffin-project/muffin-agent/issues/605).
    Dopo il primo avvio verificato della nuova versione, Muffin invia un breve
@@ -239,6 +260,14 @@ prima fetta locale legge un campione dei metadati Gmail da una sola casella
 selezionata. Il consenso è manuale. La [guida Gmail](../user/GMAIL.md)
 descrive il contratto. Ricerca e lettura dei thread restano aperte; il
 trasporto MCP remoto segue [#673](https://github.com/muffin-project/muffin-agent/issues/673).
+
+## Risultati MCP
+
+La prima slice di [#725](https://github.com/muffin-project/muffin-agent/issues/725)
+conserva i tipi restituiti dal server stdio e mostra al modello testo limitato
+e indicatori per i contenuti ricchi, nello stesso recinto di provenienza. La
+prova usa un server locale sintetico. Il collegamento ai Work Artifact segue
+la slice F9 ([#1104](https://github.com/muffin-project/muffin-agent/issues/1104)).
 
 ## Il resto del lavoro
 

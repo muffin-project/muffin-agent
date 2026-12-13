@@ -251,7 +251,8 @@ export class ApprovalStore {
         WHERE turn_id = @turnId AND capability = @capability
           AND resource IS @resource
           AND tool_call_id IS NULL AND decision IS NOT NULL AND consumed_at IS NULL
-        ORDER BY decided_at ASC LIMIT 1`,
+          AND (@ownerOnly = 0 OR (decided_by = 'owner' AND withdrawn_at IS NULL))
+        ORDER BY decided_at ASC`,
     );
     this.consumeStmt = db.prepare(
       `UPDATE approvals SET consumed_at = @at WHERE id = @id AND consumed_at IS NULL
@@ -509,9 +510,10 @@ export class ApprovalStore {
   ): 'allow' | 'deny' | 'expired' | null {
     return this.db
       .transaction(() => {
-        const row = this.get(expected.id);
+        const raw = this.getStmt.get(expected.id) as Raw | undefined;
+        if (raw === undefined) return null;
+        const row = read(raw);
         if (
-          row === null ||
           row.turnId !== expected.turnId ||
           row.capability !== expected.capability ||
           row.resource !== (expected.resource ?? null) ||
@@ -523,13 +525,24 @@ export class ApprovalStore {
         ) {
           return null;
         }
-        const owns = this.db
-          .prepare("SELECT 1 FROM turns WHERE id = ? AND status = 'running' AND claim_token = ?")
-          .get(expected.turnId, expected.claimToken);
-        if (owns === undefined || row.decidedAt === null) return null;
+        const turn = this.db
+          .prepare(
+            "SELECT job_id FROM turns WHERE id = ? AND status = 'running' AND claim_token = ?",
+          )
+          .get(expected.turnId, expected.claimToken) as { job_id: string | null } | undefined;
+        if (turn === undefined || row.decidedAt === null) return null;
 
-        const validUntil = Date.parse(row.askedAt) + APPROVAL_WINDOW_MS;
+        const askedAt = Date.parse(row.askedAt);
+        const validUntil = askedAt + APPROVAL_WINDOW_MS;
         const decidedAt = Date.parse(row.decidedAt);
+        // The reader's legacy "owner" fallback is for display, never proof
+        // that a scheduled operation was explicitly approved.
+        if (
+          turn.job_id !== null &&
+          (raw.decided_by !== 'owner' || decidedAt < askedAt || decidedAt > now.getTime())
+        ) {
+          return null;
+        }
         if (!Number.isFinite(validUntil) || !Number.isFinite(decidedAt) || decidedAt > validUntil) {
           return 'expired';
         }
@@ -557,14 +570,32 @@ export class ApprovalStore {
    * ha letto sul pulsante.
    */
   take(
-    match: { turnId: string; capability: string; resource?: string | undefined },
+    match: {
+      turnId: string;
+      capability: string;
+      resource?: string | undefined;
+      requireExplicitOwner?: boolean;
+    },
     now: Date,
   ): 'allow' | 'deny' | null {
-    const row = this.matchStmt.get({
+    const ownerOnly = match.requireExplicitOwner === true;
+    const params = {
       turnId: match.turnId,
       capability: match.capability,
       resource: match.resource ?? null,
-    }) as Raw | undefined;
+      ownerOnly: ownerOnly ? 1 : 0,
+    };
+    const row = ownerOnly
+      ? (this.matchStmt.all(params) as Raw[]).find((candidate) => {
+          const askedAt = Date.parse(candidate.asked_at);
+          const decidedAt = Date.parse(candidate.decided_at ?? '');
+          return (
+            decidedAt >= askedAt &&
+            decidedAt <= askedAt + APPROVAL_WINDOW_MS &&
+            decidedAt <= now.getTime()
+          );
+        })
+      : (this.matchStmt.get(params) as Raw | undefined);
     if (row === undefined) return null;
     // Guardato dalla `WHERE`, non da una lettura precedente: due riprese dello
     // stesso turno in corsa sono possibili, e solo una può consumare.

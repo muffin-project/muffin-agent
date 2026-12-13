@@ -23,8 +23,8 @@ import type { ActionSource } from './actions-types.js';
  *
  * Perché questo modulo vive in `core/` e non in `cli/` o `agent/`: la regola di
  * casa è che una manopola gira da una funzione sola chiamata da più porte
- * (`docs/decisions/`, il pattern di `promptVersion`/`cmdPromptVersion` e di
- * `cmdSurfaceDefault`). `cli/config.ts` la chiama per `muffin config set`,
+ * (`docs/decisions/`, il pattern di `cmdSurfaceDefault`).
+ * `cli/config.ts` la chiama per `muffin config set`,
  * `agent/comandi.ts` la chiama per `/config set` — e `agent/` non deve mai
  * importare da `cli/` (`agent/comandi.ts`, in testa al file, lo dice del
  * perché `muffin model` è iniettato invece che importato). Un core comune è

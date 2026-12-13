@@ -2,9 +2,10 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { capability, withReason } from '../../test-support/requires.js';
 import { DRAIN_BUDGET_MS, EXIT_STOPPED } from './service.js';
+import { checkSupervisor } from './supervisor.js';
 import {
   EXIT_PERMANENT,
   type InterpreterProbes,
@@ -37,6 +38,52 @@ const plan = (over: Parameters<typeof planUnit>[0] extends infer T ? Partial<T> 
     configHome: '/home/g/.config',
     ...over,
   });
+
+it.each([
+  ['linux', 'muffin-gateway.service'],
+  ['darwin', 'ai.muffin.gateway'],
+] as const)(
+  'checks the configured service from the install plan on %s',
+  (platform, serviceName) => {
+    const homeDir = join(tmpdir(), 'muffin-fixture-owner');
+    const configHome = join(homeDir, 'xdg');
+    const planned = plan({ platform, homeDir, configHome });
+    const unitFileExists = vi.fn(() => true);
+    const systemdHome = vi.fn(() => ({ directory: DATA_HOME, matches: true }));
+    const systemdEnabled = vi.fn(() => true);
+    const systemdFailed = vi.fn(() => false);
+    const launchdLoaded = vi.fn(() => true);
+
+    const status = checkSupervisor(
+      platform,
+      DATA_HOME,
+      false,
+      {
+        unitFileExists,
+        systemdHome,
+        systemdEnabled,
+        systemdFailed,
+        launchdLoaded,
+        lingerEnabled: () => true,
+      },
+      homeDir,
+      configHome,
+    );
+
+    expect(planned.serviceName).toBe(serviceName);
+    expect(unitFileExists).toHaveBeenCalledExactlyOnceWith(planned.path);
+    expect(status.engaged).toBe(true);
+    if (platform === 'linux') {
+      expect(systemdHome).toHaveBeenCalledExactlyOnceWith(DATA_HOME, serviceName);
+      expect(systemdEnabled).toHaveBeenCalledExactlyOnceWith(serviceName);
+      expect(systemdFailed).toHaveBeenCalledExactlyOnceWith(serviceName);
+      expect(launchdLoaded).not.toHaveBeenCalled();
+    } else {
+      expect(launchdLoaded).toHaveBeenCalledExactlyOnceWith(serviceName);
+      expect(systemdHome).not.toHaveBeenCalled();
+    }
+  },
+);
 
 /**
  * Does the supervisor bring it back after *this* exit code?

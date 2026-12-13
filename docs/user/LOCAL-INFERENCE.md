@@ -7,9 +7,29 @@ or started for you.
 
 ## Connect a local server
 
-- `muffin init` looks for a server on its default loopback port (Ollama 11434,
-  LM Studio 1234, llama.cpp 8080, vLLM 8000) and offers it. Set
-  `MUFFIN_LOCAL_RUNTIME_URL` to look only at one URL.
+1. **Choose a chat model that supports tool calls.** Start your server with
+   that model available, then run `muffin init` in a terminal. Setup offers
+   a model from the server it finds on loopback (Ollama 11434, LM Studio 1234,
+   llama.cpp 8080, vLLM 8000). Set `MUFFIN_LOCAL_RUNTIME_URL` to look only at
+   your server's API base URL.
+2. **Finish setup on the same Muffin home.** The model list shows what the
+   server advertises. Setup verifies the route with a tool call. If the
+   inference check fails after saving the route, fix the model or server and
+   run `muffin doctor --online` on the same Muffin home. Look for
+   `probe tool call pass` in the inference result.
+   If you skipped provider setup or need to change the saved endpoint, use
+   `muffin model`.
+   For a server without authentication, use the explicit form below and
+   replace the example URL and model ID with yours.
+3. **Check the first reply.** With the gateway running, try
+   `muffin run "Reply with OK."`. A reply confirms the route can answer a
+   conversation. If it fails, check that the server is reachable and that
+   the selected model can generate a reply.
+
+```sh
+muffin model main --endpoint http://127.0.0.1:11434/v1 --no-auth qwen3:8b
+```
+
 - A connection that needs no key says so explicitly:
   `{ "kind": "openai-compat", "baseUrl": "http://127.0.0.1:11434/v1", "auth": "none" }`.
   Muffin never infers this from the address, and `muffin doctor` warns when

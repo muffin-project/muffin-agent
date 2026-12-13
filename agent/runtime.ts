@@ -14,7 +14,6 @@ import {
   inferenceProvider,
   loadConfig,
   paths,
-  promptVersion,
   readDefaultChannel,
   readSecret,
 } from '../core/config/config.js';
@@ -62,8 +61,10 @@ import { discoverSkills, skillsPromptSection } from '../core/skills/skills.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import { describeInterrupted, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
+import { workArtifactWorkspace } from '../core/turns/work-artifacts.js';
 import { UndoJournal } from '../core/undo/journal.js';
 import { Vault } from '../core/vault/vault.js';
+import { activityForTurn } from './activity.js';
 import {
   buildSystemPromptBlocks,
   type IstanzaFacts,
@@ -549,7 +550,9 @@ export function buildRuntime(
   // Non-time automation definitions live beside jobs/turns on the one runtime
   // connection, but own neither clock nor execution state (#605).
   const automationRules = new AutomationRuleStore(db);
-  const turns = new TurnStore(db);
+  const turns = new TurnStore(db, undefined, undefined, {
+    artifactWorkspace: () => workArtifactWorkspace(workspace),
+  });
   const forgetSource = (turnId: string): ForgetSource | null => {
     const turn = turns.get(turnId);
     if (!turn || turn.status !== 'running') return null;
@@ -1307,17 +1310,9 @@ export function buildRuntime(
   // calls that could drift apart.
   const skillsSection = skillsPromptSection(skillScan.skills, promptNonce(home));
   const identity = resolveIdentityLayers(home);
-  const promptBlocks = buildSystemPromptBlocks(
-    home,
-    safeMode !== null,
-    skillsSection,
-    // La versione viene dalla config e da nient'altro: `muffin prompt version`
-    // scrive quel campo e `promptVersion` lo legge, quindi il comando non può
-    // annunciare una versione diversa da quella che il turno riceve.
-    promptVersion(config),
-    identity,
-  );
-  const workRules = promptBlocks.owner.find((block) => block.name === 'work-rules')?.text ?? '';
+  const promptBlocks = buildSystemPromptBlocks(home, safeMode !== null, skillsSection, identity);
+  const workMessageOwner = () =>
+    telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram);
 
   /**
    * Registrato qui e non con gli altri tool più sopra: le sue fonti — la mappa
@@ -1367,6 +1362,7 @@ export function buildRuntime(
        */
       doctor: async () => (await import('../cli/doctor.js')).runDoctor(home),
       turns: () => turns.health({ windowMs: 0 }),
+      activity: (turnId) => activityForTurn(db, turns.get(turnId), workMessageOwner),
       jobs: () => jobs.list(),
       // Fired autonomous runs with their 6-state answer (#598 S1): the same
       // read-only projection `sys.inspect` renders, over this same `db`.
@@ -1661,8 +1657,8 @@ export function buildRuntime(
       provider,
       profile,
       model: config.models.main,
-      workMessageOwner: () =>
-        telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram),
+      workMessageOwner,
+      jobs,
       tools,
       decide,
       // The declarations, so the loop derives the policy resource from
@@ -1721,7 +1717,7 @@ export function buildRuntime(
       systemPrompts: renderSystemPrompts(promptBlocks),
       // Jobs select this. Same boot, same skill catalogue, same operating
       // block — without the sealed pact.
-      minimalPrompt: minimalSystemPrompt(safeMode !== null, skillsSection, workRules),
+      minimalPrompt: minimalSystemPrompt(safeMode !== null, skillsSection),
       istanza: leggiIstanza,
       // Il fuso dell'owner, non quello del processo — la stessa lettura di
       // `quietHours` poco sopra, mai una seconda. Vedi `LoopDeps.timeZone`.

@@ -100,6 +100,22 @@ function run(
 }
 
 describe('muffin <command> --help', () => {
+  it('shows ordinary requests before the command list without touching Home', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'muffin-help-conversation-'));
+    dirs.push(root);
+    const cwd = mkdtempSync(join(process.cwd(), 'muffin-test-cwd-'));
+    dirs.push(cwd);
+    const home = join(root, 'home');
+    const xdg = join(root, 'xdg');
+    const help = await run(['--help'], home, xdg, cwd);
+
+    expect({ code: help.code, err: help.err }).toEqual({ code: 0, err: '' });
+    expect(help.out).toMatch(/riassumi questo file[\s\S]*correggi questo refuso[\s\S]*muffin init/);
+    expect(help.out).toContain('muffin help --all');
+    expect(existsSync(home)).toBe(false);
+    expect(existsSync(xdg)).toBe(false);
+  });
+
   it('every command answers --help on stdout, exit 0, and touches nothing', async () => {
     const root = mkdtempSync(join(tmpdir(), 'muffin-help-'));
     dirs.push(root);

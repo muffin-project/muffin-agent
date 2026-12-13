@@ -23,6 +23,8 @@ import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import type { ScopeRoot } from '../../core/projects/registry.js';
 import { isSensitivePath } from '../../core/projects/sensitive.js';
+import { redactText } from '../../core/tracing/redact.js';
+import { workArtifactWorkspace } from '../../core/turns/work-artifacts.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { diffIsModelAuthored, unifiedDiff } from './fs-diff.js';
@@ -1613,6 +1615,33 @@ export function resolveInScope(scope: FsScope, requested: string, forWrite: bool
   }
 
   return target;
+}
+
+export function artifactWorkspacePath(
+  scope: FsScope,
+  requested: string,
+  expectedWorkspace: string,
+) {
+  try {
+    const root = realpathSync(scope.root);
+    // A receipt path is only interpreted inside its recorded workspace.
+    if (workArtifactWorkspace(root) !== expectedWorkspace) return null;
+    // Apply the same path guards as a workspace output, without opening it for writing.
+    const full = resolveInScope({ ...scope, root, roots: [] }, requested, true);
+    const path = relative(root, full);
+    if (
+      path === '' ||
+      path.length > 1024 ||
+      full !== resolve(root, requested) ||
+      redactText(path) !== path ||
+      grantedRootOf(scope, full) !== undefined
+    )
+      return null;
+    if (workArtifactWorkspace(root) !== expectedWorkspace) return null;
+    return { root, full, path, workspace: expectedWorkspace };
+  } catch {
+    return null;
+  }
 }
 
 export function fsRead(

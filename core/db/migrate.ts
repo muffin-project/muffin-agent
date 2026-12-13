@@ -417,6 +417,14 @@ const MIGRATIONS: Migration[] = [
         ensureColumn(db, 'turns', 'project_selection', 'project_selection TEXT');
     },
   },
+  {
+    version: 14,
+    description: 'turns.artifact_workspace — private terminal receipt workspace binding',
+    up: (db) => {
+      if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'").get())
+        ensureColumn(db, 'turns', 'artifact_workspace', 'artifact_workspace TEXT');
+    },
+  },
 ];
 
 const BASELINE_VERSION = 1;

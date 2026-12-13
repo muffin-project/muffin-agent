@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import OpenAI from 'openai';
 import type { ReasoningDialect } from '../../core/config/thinking.js';
 import { compileForOpenAI } from './compile.js';
+import { clientForDispatch } from './dispatch-guard.js';
 import {
   type OpenRouterDiscoveryResult,
   OpenRouterReasoningDiscovery,
@@ -352,6 +353,7 @@ export function conversationCacheKey(conversation: string): string {
 export class OpenAICompatProvider implements Provider {
   readonly kind = 'openai-compat' as const;
   private readonly client: OpenAI;
+  private readonly transport: typeof globalThis.fetch | undefined;
   /** Public because the wiring is the part of this feature that must be provable. */
   readonly explicitCache: boolean;
   /** Se mandare `session_id` per tenere la conversazione sullo stesso provider a monte. */
@@ -402,6 +404,7 @@ export class OpenAICompatProvider implements Provider {
       routerMetadata?: boolean;
     } = {},
   ) {
+    this.transport = opts.fetch;
     this.baseURL = baseURL;
     this.xaiEndpoint = speaksXai(baseURL);
     // An explicit dialect wins over the inferred OpenRouter shape: no metadata
@@ -521,10 +524,11 @@ export class OpenAICompatProvider implements Provider {
   async chat(call: ChatCall): Promise<ChatResult> {
     try {
       await this.discoverReasoning(call.model);
-      const response = await this.client.chat.completions.create(
-        this.requestBody(call),
-        this.requestOptions(call),
-      );
+      const response = await clientForDispatch(
+        this.client,
+        call,
+        this.transport,
+      ).chat.completions.create(this.requestBody(call), this.requestOptions(call));
 
       const choice = response.choices[0];
       if (!choice) throw new ProviderError('provider returned no choices', true);
@@ -591,7 +595,7 @@ export class OpenAICompatProvider implements Provider {
     await this.discoverReasoning(call.model);
     let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
     try {
-      stream = await this.client.chat.completions.create(
+      stream = await clientForDispatch(this.client, call, this.transport).chat.completions.create(
         { ...this.requestBody(call), stream: true, stream_options: { include_usage: true } },
         this.requestOptions(call),
       );

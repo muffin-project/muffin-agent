@@ -497,7 +497,7 @@ it.each(['workspace changed', 'cancelled'] as const)(
         { root: workspace },
       );
       const args = { command: 'printf 42', cwd: '.' };
-      const approvedScope = tool.approvalScope?.(args);
+      const approvedScope = tool.approvalScope?.(args).binding;
       if (approvedScope === undefined)
         throw new Error('expected the shell to pin its approval scope');
       const outcome = await tool.handler(args, {

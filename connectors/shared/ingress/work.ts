@@ -90,6 +90,8 @@ export type WorkRequest = {
    * (`slice/inbound-unit`, ADR-0035 emendamento №6).
    */
   readonly workId: string;
+  /** A verified direct reply to a delivered invitation for this Work. */
+  readonly resumeInvitation?: { readonly leaseIndex: number; readonly authorize: () => boolean };
   /** `identify()`'s own answer, resolved once by the router. */
   readonly identity: SurfaceIdentity;
   readonly text: string;
@@ -111,6 +113,7 @@ export type WorkRequest = {
   readonly steer: () => string[];
   readonly images?: readonly ImageBlock[] | undefined;
   readonly audios?: readonly AudioBlock[] | undefined;
+  readonly privateVoiceEvidence?: TurnInput['privateVoiceEvidence'];
   readonly onDelta?: ((delta: TurnDelta) => void) | undefined;
   readonly onProgress?: ((event: TurnEvent) => void) | undefined;
   /**
@@ -173,6 +176,14 @@ async function runAgentWork(
   const hasVerifiedInputText = authoredParts.some(
     (part) => part.verifiedSenderText === true && part.text.trim() !== '',
   );
+  const selection = {
+    turns: deps.loop.turns,
+    principal: req.identity.principal,
+    tenant: req.identity.tenant,
+    sessionId: req.identity.sessionKey,
+    text: req.text,
+    hasAttachment: req.images !== undefined || req.audios !== undefined,
+  };
   /**
    * L'accodamento va deciso **prima** di aspettare la corsia, o non è un
    * accodamento: la corsia occupata è proprio la condizione che qui non deve
@@ -180,21 +191,15 @@ async function runAgentWork(
    * sono le stesse che il ramo sincrono rifà sotto la corsia: qui servono solo
    * a non accodare un messaggio che appartiene a un turno già aperto.
    */
-  if (req.enqueueNow === true) {
+  if (req.enqueueNow === true && req.resumeInvitation === undefined) {
+    const selectionAt = { ...selection, nowMs: Date.now() };
     const match =
       req.projectSelection !== undefined
         ? { kind: 'none' as const }
-        : resolveContinuation({
-            turns: deps.loop.turns,
-            principal: req.identity.principal,
-            sessionId: req.identity.sessionKey,
-            text: req.text,
-            hasAttachment: req.images !== undefined || req.audios !== undefined,
-            nowMs: Date.now(),
-          });
+        : resolveContinuation(selectionAt);
     const follow =
       req.projectSelection === undefined && match.kind === 'none'
-        ? resolveFollowup(deps.loop.turns, req.identity.sessionKey, req.text, Date.now())
+        ? resolveFollowup(selectionAt)
         : null;
     if (match.kind === 'none' && follow === null && deps.loop.turns.get(req.workId) === null) {
       const session = deps.sessions.open(req.identity.sessionKey);
@@ -210,6 +215,9 @@ async function runAgentWork(
         contentTaint: req.contentTaint,
         ...(req.images === undefined ? {} : { images: [...req.images] }),
         ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+        ...(req.privateVoiceEvidence === undefined
+          ? {}
+          : { privateVoiceEvidence: req.privateVoiceEvidence }),
         id: req.workId,
         replyTo: req.replyTo,
       });
@@ -237,21 +245,21 @@ async function runAgentWork(
     // either way the decision is re-derived here from the shared resolver —
     // the bind is an identity, never an execution order.
     const session = deps.sessions.open(req.identity.sessionKey);
-    const hasAttachment = req.images !== undefined || req.audios !== undefined;
+    const selectionAt = { ...selection, nowMs: Date.now() };
     const match =
-      req.projectSelection !== undefined
-        ? { kind: 'none' as const }
-        : resolveContinuation({
-            turns: deps.loop.turns,
-            principal: req.identity.principal,
-            sessionId: req.identity.sessionKey,
-            text: req.text,
-            hasAttachment,
-            nowMs: Date.now(),
-          });
+      req.resumeInvitation !== undefined
+        ? { kind: 'single' as const, turnId: req.workId }
+        : req.projectSelection !== undefined
+          ? { kind: 'none' as const }
+          : resolveContinuation(selectionAt);
     if (match.kind === 'ambiguous') {
       return askWhichContinuation(
-        { turns: deps.loop.turns, sessions: deps.sessions, model: deps.loop.model },
+        {
+          turns: deps.loop.turns,
+          sessions: deps.sessions,
+          model: deps.loop.model,
+          workMessageOwner: deps.loop.workMessageOwner,
+        },
         {
           // The row the ambiguity question writes is the id this event already
           // carries: composition, delivery and recovery point at it, so it
@@ -260,17 +268,16 @@ async function runAgentWork(
           principal: req.identity.principal,
           tenant: req.identity.tenant,
           surface: port.surface.id,
-          sessionId: req.identity.sessionKey,
           session,
           text: req.text,
           replyTo: req.replyTo,
-          candidates: match.candidates,
+          candidateIds: match.candidateIds,
         },
       );
     }
     const follow =
       req.projectSelection === undefined && match.kind === 'none'
-        ? resolveFollowup(deps.loop.turns, req.identity.sessionKey, req.text, Date.now())
+        ? resolveFollowup(selectionAt)
         : null;
     const target = match.kind === 'single' ? match.turnId : follow?.turnId;
     if (target !== undefined) {
@@ -280,8 +287,20 @@ async function runAgentWork(
       // defer and let `recover` resolve against the durable row.
       if (row === null || row.status !== 'continuable') throw new ContinuationGone(req.workId);
       const continued = await continueTurn(deps.loop, target, {
-        message: { role: 'user', content: [{ type: 'text', text: req.text }] },
+        message: {
+          role: 'user',
+          content: [
+            { type: 'text', text: req.resumeInvitation === undefined ? req.text : authoredText },
+          ],
+        },
+        ...(req.resumeInvitation === undefined ? {} : { resumeInvitation: req.resumeInvitation }),
         session,
+        viewer: {
+          principal: req.identity.principal,
+          tenant: req.identity.tenant,
+          surface: port.surface.id,
+          replyTo: req.replyTo,
+        },
         signal: req.signal,
         steer: req.steer,
         replyChannel: event.address.channel,
@@ -353,6 +372,9 @@ async function runAgentWork(
       // nota vocale è già diventata testo dentro la riga d'arrivo, recintata
       // come dati.
       ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+      ...(req.privateVoiceEvidence === undefined
+        ? {}
+        : { privateVoiceEvidence: req.privateVoiceEvidence }),
       contentTaint: req.contentTaint,
       id: req.workId,
       replyTo: req.replyTo,

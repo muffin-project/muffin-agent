@@ -102,6 +102,36 @@ function harness(
   return { provider, requests, modelListCalls: () => modelListCalls };
 }
 
+it('rechecks dispatch authority after its asynchronous OAuth preparation', async () => {
+  let allowed = true;
+  let inferenceCalls = 0;
+  const provider = new OpenAIChatGPTProvider(
+    {
+      accessToken: async () => {
+        allowed = false;
+        return 'fixture-token';
+      },
+      listModels: async () => [],
+    },
+    {
+      fetch: async () => {
+        inferenceCalls += 1;
+        return new Response(null, { status: 503 });
+      },
+    },
+  );
+  await expect(
+    provider.chat({
+      ...CALL,
+      beforeDispatch: () => {
+        if (!allowed) throw new Error('fixture authority changed');
+      },
+    }),
+  ).rejects.toThrow();
+  expect(allowed).toBe(false);
+  expect(inferenceCalls).toBe(0);
+});
+
 describe('ChatGPT as a bounded web search backend', () => {
   const search = { type: 'web_search_call', status: 'completed' };
   const citation = (url: string, title: string) => ({ type: 'url_citation', url, title });

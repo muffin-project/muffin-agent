@@ -1,5 +1,5 @@
-import { buildRuntime } from '../agent/runtime.js';
 import { continueTurn, explicitResumeMessage, type TurnResult } from '../agent/loop.js';
+import { buildRuntime } from '../agent/runtime.js';
 import { paths } from '../core/config/config.js';
 
 /**
@@ -8,8 +8,8 @@ import { paths } from '../core/config/config.js';
  * The conversational half ("riprendi") lives on the surfaces; this is the
  * recovery/debug half, and it reuses the exact same primitive
  * (`continueTurn`): same grant, same fresh lease, same refusals. The grant
- * message is the harness-marked resume marker rather than owner words —
- * this command carries no conversation, so it must not invent any.
+ * message is the harness-marked resume marker. An explicit note becomes owner
+ * text only for a project Work started by the local terminal owner.
  *
  * Local execution only (no gateway forwarding): the grant is claim-fenced,
  * so a racing gateway simply wins or loses the race out loud instead of
@@ -18,13 +18,14 @@ import { paths } from '../core/config/config.js';
 
 export type ResumeOptions = {
   turnId: string;
+  note?: string;
   json?: boolean;
   home?: string;
 };
 
 export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 | 5 | 6 | 7> {
   const home = options.home ?? paths().home;
-  let runtime;
+  let runtime: ReturnType<typeof buildRuntime>;
   try {
     runtime = buildRuntime(home);
   } catch (error) {
@@ -36,6 +37,13 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
   try {
     result = await continueTurn(runtime.deps, options.turnId, {
       message: explicitResumeMessage(options.turnId),
+      projectCaller: 'terminal',
+      ...(options.note === undefined ? {} : { projectNote: options.note }),
+      viewer: {
+        principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+        tenant: 'host',
+        surface: 'cli',
+      },
     });
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
@@ -68,7 +76,9 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
     case 'continuable':
       // The new lease exhausted itself too: same code as `muffin run`,
       // same remedy — the id below is the same row, still continuable.
-      process.stderr.write(`lease esaurita di nuovo — \`muffin resume ${result.turnId}\` per riprovare\n`);
+      process.stderr.write(
+        `lease esaurita di nuovo — \`muffin resume ${result.turnId}\` per riprovare\n`,
+      );
       return 7;
     case 'aborted':
     case 'error':

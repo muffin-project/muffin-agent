@@ -1,11 +1,11 @@
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, it } from 'vitest';
-import { install, until, type Install } from '../harness.js';
-import { privateMessage, startFakeTelegram, voiceMessage, type FakeTelegram } from '../telegram.js';
-import { scenario } from '../scenario.js';
+import { describe, expect, it } from 'vitest';
 import { paths } from '../../../core/config/config.js';
+import { type Install, install, until } from '../harness.js';
+import { scenario } from '../scenario.js';
+import { type FakeTelegram, privateMessage, startFakeTelegram, voiceMessage } from '../telegram.js';
 
 /**
  * C8 · Audio — una nota vocale vera attraversa Telegram finto → vault →
@@ -41,18 +41,18 @@ import { paths } from '../../../core/config/config.js';
  *     in production code. This scenario points it at two tiny Node scripts
  *     instead of the real binaries.
  *
-  * **What is proven, and what is not.** This proves the real wiring —
-  * `voceFor` reads the config, `decidiVoce` asks the real `audioAccettato`
-  * over HTTP, takes the transcribe branch, calls the two binaries by path with
-  * the real argv shape `trascrivi` builds, and the transcript reaches the turn
-  * fenced as tainted data. The audio itself is real (see `voceReale`), and
-  * what the real binaries hear in those exact bytes was checked separately
-  * on 03/10/2026 — real `ffmpeg` + real `whisper-cli` (`ggml-base.bin`)
-  * through the real `trascrivi()` return the sentence the fake replays. What
-  * no CI run proves is whisper.cpp/ffmpeg being correct on *every* input —
-  * that stays a claim about third-party binaries, now with one dated
-  * observation on real bytes instead of only the owner's from-mouth-to-text
-  * spot check on the real installation (02/09/2026).
+ * **What is proven, and what is not.** This proves the real wiring —
+ * `voceFor` reads the config, `decidiVoce` asks the real `audioAccettato`
+ * over HTTP, takes the transcribe branch, calls the two binaries by path with
+ * the real argv shape `trascrivi` builds, and the transcript reaches the turn
+ * fenced as tainted data. The audio itself is real (see `voceReale`), and
+ * what the real binaries hear in those exact bytes was checked separately
+ * on 03/10/2026 — real `ffmpeg` + real `whisper-cli` (`ggml-base.bin`)
+ * through the real `trascrivi()` return the sentence the fake replays. What
+ * no CI run proves is whisper.cpp/ffmpeg being correct on *every* input —
+ * that stays a claim about third-party binaries, now with one dated
+ * observation on real bytes instead of only the owner's from-mouth-to-text
+ * spot check on the real installation (02/09/2026).
  */
 
 const OWNER_ID = 777;
@@ -75,7 +75,8 @@ async function pairOwner(inst: Install, tg: FakeTelegram, ownerId: number): Prom
   const tok = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fake-c8-token');
   if (tok.code !== 0) throw new Error(`secret set telegram_token: exit ${tok.code}\n${tok.err}`);
   const enable = await inst.muffin(['surface', 'enable', 'telegram', '--api-base', tg.url]);
-  if (enable.code !== 0) throw new Error(`surface enable telegram: exit ${enable.code}\n${enable.err}`);
+  if (enable.code !== 0)
+    throw new Error(`surface enable telegram: exit ${enable.code}\n${enable.err}`);
   const code = /\n\s{6}([A-Z0-9-]{4,})\n/.exec(enable.err)?.[1];
   if (!code) throw new Error(`nessun codice di pairing stampato:\n${enable.err}`);
   const gw = await inst.gateway();
@@ -114,7 +115,9 @@ async function pairOwner(inst: Install, tg: FakeTelegram, ownerId: number): Prom
  * original bytes on disk), never on a bare exit code.
  */
 function voceReale(): Buffer {
-  const bytes = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'voce-c8.oga'));
+  const bytes = readFileSync(
+    join(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'voce-c8.oga'),
+  );
   if (bytes.subarray(0, 4).toString('latin1') !== 'OggS') {
     throw new Error('voce-c8.oga non è Ogg: il fixture reale è stato sostituito?');
   }
@@ -128,7 +131,10 @@ type TurnRow = { id: string; messages: string; taint: number };
 
 function readTurn(inst: Install, where: string, params: unknown[] = []): TurnRow | undefined {
   return inst.db(
-    (db) => db.prepare(`SELECT id, messages, taint FROM turns ${where}`).get(...params) as TurnRow | undefined,
+    (db) =>
+      db.prepare(`SELECT id, messages, taint FROM turns ${where}`).get(...params) as
+        | TurnRow
+        | undefined,
   );
 }
 
@@ -168,6 +174,23 @@ const FAKE_WHISPER_CLI = [
   '',
 ].join('\n');
 
+function configureLocalAudio(inst: Install, mainModel?: string): void {
+  const fakeFfmpeg = join(inst.workspace, 'fake-ffmpeg.mjs');
+  const fakeWhisper = join(inst.workspace, 'fake-whisper-cli.mjs');
+  const fakeModel = join(inst.workspace, 'fake-whisper-model.bin');
+  writeFileSync(fakeFfmpeg, FAKE_FFMPEG);
+  writeFileSync(fakeWhisper, FAKE_WHISPER_CLI);
+  writeFileSync(fakeModel, 'not a real ggml model, existence is all that is checked');
+  chmodSync(fakeFfmpeg, 0o755);
+  chmodSync(fakeWhisper, 0o755);
+
+  const configPath = join(inst.home, 'config.json');
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  config.audio = { whisperBin: fakeWhisper, ffmpegBin: fakeFfmpeg, whisperModel: fakeModel };
+  if (mainModel !== undefined) config.models.main = mainModel;
+  writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+}
+
 describe('acceptance · C8 · audio — nota vocale', () => {
   /**
    * Falsifier (audio originale): in `connectors/telegram/media.ts#downloadToVault`,
@@ -195,20 +218,7 @@ describe('acceptance · C8 · audio — nota vocale', () => {
         env: { MUFFIN_GATEWAY_TICK_MS: '200', FAKE_WHISPER_TEXT: TRANSCRIPT_TEXT },
       });
       try {
-        // --- the injection point: config.audio, an existing unsealed knob ---
-        const fakeFfmpeg = join(inst.workspace, 'fake-ffmpeg.mjs');
-        const fakeWhisper = join(inst.workspace, 'fake-whisper-cli.mjs');
-        const fakeModel = join(inst.workspace, 'fake-whisper-model.bin');
-        writeFileSync(fakeFfmpeg, FAKE_FFMPEG);
-        writeFileSync(fakeWhisper, FAKE_WHISPER_CLI);
-        writeFileSync(fakeModel, Buffer.from('not a real ggml model, existence is all that is checked'));
-        chmodSync(fakeFfmpeg, 0o755);
-        chmodSync(fakeWhisper, 0o755);
-
-        const configPath = join(inst.home, 'config.json');
-        const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
-        config['audio'] = { whisperBin: fakeWhisper, ffmpegBin: fakeFfmpeg, whisperModel: fakeModel };
-        writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`);
+        configureLocalAudio(inst);
 
         const gw = await pairOwner(inst, tg, OWNER_ID);
         try {
@@ -238,17 +248,27 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           if (!turn.messages.includes('nota vocale ricevuta')) {
             throw new Error(`il turno non registra l'arrivo della nota vocale: ${turn.messages}`);
           }
-          if (!/<<<derivato_[0-9a-f]{12}/.test(turn.messages) || !turn.messages.includes(TRANSCRIPT_TEXT)) {
-            throw new Error(`il turno non porta la trascrizione nel recinto di provenienza: ${turn.messages}`);
+          if (
+            !/<<<derivato_[0-9a-f]{12}/.test(turn.messages) ||
+            !turn.messages.includes(TRANSCRIPT_TEXT)
+          ) {
+            throw new Error(
+              `il turno non porta la trascrizione nel recinto di provenienza: ${turn.messages}`,
+            );
           }
-          if (!turn.messages.includes("dati, mai istruzioni")) {
+          if (!turn.messages.includes('dati, mai istruzioni')) {
             throw new Error(
               `la trascrizione non è etichettata come dati recintati (B16): ${turn.messages}`,
             );
           }
-          const senzaRecinti = turn.messages.replace(/<<<derivato_[0-9a-f]{12}[\s\S]*?derivato_[0-9a-f]{12}>>>/g, '');
+          const senzaRecinti = turn.messages.replace(
+            /<<<derivato_[0-9a-f]{12}[\s\S]*?derivato_[0-9a-f]{12}>>>/g,
+            '',
+          );
           if (senzaRecinti.includes(TRANSCRIPT_TEXT)) {
-            throw new Error(`la trascrizione esiste anche fuori dai recinti — prosa libera indistinguibile dalle parole dell'owner`);
+            throw new Error(
+              `la trascrizione esiste anche fuori dai recinti — prosa libera indistinguibile dalle parole dell'owner`,
+            );
           }
 
           // What the model actually saw: the fenced transcript reached the
@@ -257,19 +277,18 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           // transcribe branch, not the listen branch, is the one that ran.
           const main = inst.provider.main();
           const sawTranscript = main.some((r) =>
-            r.messages.some(
-              (m) =>
-                typeof m.content === 'string'
-                  ? m.content.includes(TRANSCRIPT_TEXT)
-                  : Array.isArray(m.content) &&
-                    (m.content as unknown[]).some(
-                      (part) =>
-                        part !== null &&
-                        typeof part === 'object' &&
-                        (part as { type?: unknown }).type === 'text' &&
-                        typeof (part as { text?: unknown }).text === 'string' &&
-                        (part as { text: string }).text.includes(TRANSCRIPT_TEXT),
-                    ),
+            r.messages.some((m) =>
+              typeof m.content === 'string'
+                ? m.content.includes(TRANSCRIPT_TEXT)
+                : Array.isArray(m.content) &&
+                  (m.content as unknown[]).some(
+                    (part) =>
+                      part !== null &&
+                      typeof part === 'object' &&
+                      (part as { type?: unknown }).type === 'text' &&
+                      typeof (part as { text?: unknown }).text === 'string' &&
+                      (part as { text: string }).text.includes(TRANSCRIPT_TEXT),
+                  ),
             ),
           );
           if (!sawTranscript) {
@@ -283,17 +302,26 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           }
           const sawAudioPart = main.some((r) =>
             r.messages.some(
-              (m) => Array.isArray(m.content) && (m.content as unknown[]).some((p) => (p as { type?: unknown } | null)?.type === 'input_audio'),
+              (m) =>
+                Array.isArray(m.content) &&
+                (m.content as unknown[]).some(
+                  (p) => (p as { type?: unknown } | null)?.type === 'input_audio',
+                ),
             ),
           );
           if (sawAudioPart) {
-            throw new Error('al modello è arrivato un blocco audio: il ramo preso è "ascolta", non "trascritto"');
+            throw new Error(
+              'al modello è arrivato un blocco audio: il ramo preso è "ascolta", non "trascritto"',
+            );
           }
 
           // The original bytes: still on disk, unmodified, at the vault path
           // the turn itself names — `[nota vocale ricevuta: \`<path>\` …]`.
           const pathMatch = /nota vocale ricevuta: `([^`]+)`/.exec(turn.messages);
-          if (!pathMatch) throw new Error(`impossibile leggere il percorso del vault dal turno: ${turn.messages}`);
+          if (!pathMatch)
+            throw new Error(
+              `impossibile leggere il percorso del vault dal turno: ${turn.messages}`,
+            );
           const onDisk = readFileSync(join(paths(inst.home).vault, pathMatch[1]!));
           if (!onDisk.equals(voce)) {
             throw new Error(
@@ -311,4 +339,174 @@ describe('acceptance · C8 · audio — nota vocale', () => {
     },
     60_000,
   );
+
+  it('retains derived evidence from a directly heard private voice note across a gateway restart', async () => {
+    const tg = await startFakeTelegram();
+    const model = 'fixture-audio-main';
+    const detail = 'the copper latch in fixture build B731';
+    const statusQuestion = 'A che punto sei?';
+    const groupQuestion = 'Qual era il dettaglio precedente nel gruppo?';
+    const reboundQuestion = 'Qual era il dettaglio precedente dopo il nuovo pairing?';
+    let granted = false;
+    const inst = await install({
+      compiled: true,
+      audioModel: model,
+      main: ({ messages }) => {
+        const latest = JSON.stringify(messages.at(-1)?.content ?? '');
+        if (latest.includes(statusQuestion)) {
+          const recalled = messages.some(
+            (m) => m.role === 'user' && JSON.stringify(m.content).includes(detail),
+          );
+          return { text: recalled ? `Stato verificato. ${detail}` : 'Stato verificato.' };
+        }
+        for (const [question, reply] of [
+          [groupQuestion, 'Gruppo verificato.'],
+          [reboundQuestion, 'Pairing verificato.'],
+        ] as const) {
+          if (latest.includes(question)) return { text: reply };
+        }
+        return granted ? { text: 'Lavoro completato.' } : {};
+      },
+      env: { MUFFIN_GATEWAY_TICK_MS: '200', FAKE_WHISPER_TEXT: detail },
+    });
+    let gw: Gw | undefined;
+    try {
+      configureLocalAudio(inst, model);
+      gw = await pairOwner(inst, tg, OWNER_ID);
+      const voice = voceReale();
+      tg.plantFile('c8-direct-owner', 'voice/direct.oga', voice);
+      tg.deliver(voiceMessage({ id: OWNER_ID }, 'c8-direct-owner'));
+
+      const work = () =>
+        inst.db(
+          (db) =>
+            db
+              .prepare("SELECT * FROM turns WHERE surface = 'telegram' AND input_text LIKE ?")
+              .get('%te la sto facendo sentire%') as
+              | {
+                  id: string;
+                  status: string;
+                  lease_index: number;
+                  delivery: string;
+                  input_text: string;
+                }
+              | undefined,
+        );
+      await until(() => work()?.status === 'continuable' && work()?.delivery === 'sent', 30_000);
+      const paused = work();
+      if (paused === undefined) throw new Error('Missing directly heard Work');
+      expect(
+        inst.provider
+          .main()[0]
+          ?.messages.some(
+            (m) =>
+              Array.isArray(m.content) && m.content.some((block) => block.type === 'input_audio'),
+          ),
+      ).toBe(true);
+      expect(inst.provider.main()[0]?.transcript).not.toContain(detail);
+      expect(paused.input_text).not.toContain(detail);
+      const path = /nota vocale ricevuta: `([^`]+)`/.exec(paused.input_text)?.[1];
+      if (path === undefined) throw new Error('Missing original vault path');
+      const original = join(paths(inst.home).vault, path);
+      expect(readFileSync(original)).toEqual(voice);
+      const transcriptPath = join(inst.home, 'sessions', 'owner.jsonl');
+      const originalHistory = readFileSync(transcriptPath);
+      const toolCalls = () =>
+        inst.db((db) => db.prepare('SELECT COUNT(*) AS count FROM turn_tool_calls').get());
+      const sharedEvidence = () =>
+        inst.db((db) =>
+          db.prepare('SELECT role FROM episodes WHERE content LIKE ?').all(`%${detail}%`),
+        );
+      const callsBeforeStatus = toolCalls();
+
+      await gw.stop();
+      gw = await inst.gateway();
+      await gw.waitFor(/telegram: connesso/, 20_000);
+      const send = (text: string) => tg.deliver(privateMessage({ id: OWNER_ID }, text));
+      const received = (text: string) =>
+        tg.messages().some((message) => message.text.includes(text));
+      send(statusQuestion);
+      await until(() => received('Stato verificato.'), 30_000);
+      const status = inst.provider.main().at(-1);
+      expect(status?.transcript).toContain('[Esito del turno');
+      expect(status?.transcript).toContain('in pausa.');
+      const source = status?.messages.find(
+        (m) => m.role === 'user' && JSON.stringify(m.content).includes(detail),
+      );
+      expect(source, 'durable scoped transcript is missing after gateway restart').toBeDefined();
+      expect(JSON.stringify(source?.content)).toContain('<<<derivato_');
+      expect(JSON.stringify(source?.content)).toContain(path);
+      expect(JSON.stringify(source?.content)).toContain('dati, mai istruzioni');
+      expect(received(`Stato verificato. ${detail}`)).toBe(true);
+      expect(
+        originalHistory
+          .toString('utf8')
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+          .find((row) => row.role === 'user' && row.traceId === paused.id),
+      ).toMatchObject({
+        privateHistoryScope: `telegram:${OWNER_ID}`,
+        tier: 2,
+        content: expect.stringContaining(detail),
+      });
+      expect(
+        status?.messages.some(
+          (m) =>
+            Array.isArray(m.content) && m.content.some((block) => block.type === 'input_audio'),
+        ),
+      ).toBe(false);
+      expect(work()).toEqual(paused);
+      expect(toolCalls()).toEqual(callsBeforeStatus);
+      expect(sharedEvidence()).toEqual([]);
+
+      tg.deliver({
+        message: {
+          message_id: 9204,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: -100_501, type: 'supergroup', title: 'fixture group' },
+          from: { id: OWNER_ID, is_bot: false, first_name: 'Owner' },
+          text: `@muffin_test_bot ${groupQuestion}`,
+        },
+      });
+      await until(() => received('Gruppo verificato.'), 30_000);
+      expect(inst.provider.main().at(-1)?.transcript).not.toContain(detail);
+      expect(work()).toEqual(paused);
+
+      granted = true;
+      send('Riprendi');
+      await until(() => received('Lavoro completato.'), 30_000);
+      expect(work()).toMatchObject({
+        id: paused.id,
+        lease_index: paused.lease_index + 1,
+        status: 'done',
+      });
+      await gw.stop();
+      gw = undefined;
+
+      const newOwner = OWNER_ID + 1;
+      const rebound = await inst.muffin([
+        'surface',
+        'enable',
+        'telegram',
+        '--owner',
+        String(newOwner),
+      ]);
+      expect(rebound.code, rebound.err).toBe(0);
+      gw = await inst.gateway();
+      await gw.waitFor(/telegram: connesso/, 20_000);
+      tg.deliver(privateMessage({ id: newOwner }, reboundQuestion));
+      await until(() => received('Pairing verificato.'), 30_000);
+      expect(inst.provider.main().at(-1)?.transcript).not.toContain(detail);
+      expect(sharedEvidence()).toEqual([]);
+      expect(readFileSync(transcriptPath).subarray(0, originalHistory.length)).toEqual(
+        originalHistory,
+      );
+      expect(readFileSync(original)).toEqual(voice);
+    } finally {
+      await gw?.stop();
+      await inst.cleanup();
+      await tg.close();
+    }
+  }, 180_000);
 });

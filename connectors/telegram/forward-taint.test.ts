@@ -11,6 +11,7 @@ import { runInit } from '../../cli/init.js';
 import { telegramVault } from '../../cli/surface.js';
 import { paths } from '../../core/config/config.js';
 import type { Decision, DecisionRequest } from '../../core/policy/types.js';
+import { sealOwnerBinding } from '../../core/rot/owner.js';
 import { OWNER_SESSION_KEY } from '../../core/surface/types.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
@@ -132,6 +133,9 @@ function harness(
   const home = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-ws-'));
   runInit({ home, apiKey: 'sk-fwdtaint-never-called' });
+  expect(
+    sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+  ).toBe(true);
   const runtime = buildRuntime(home, workspace);
 
   const seen: ChatCall[] = [];
@@ -297,26 +301,6 @@ function ownLineTier(h: ReturnType<typeof harness>): number | undefined {
 }
 
 /**
- * Il tier della riga **episodio** — il piano Evidence, che è un posto diverso
- * dalla sessione e va guardato a parte.
- *
- * Il judge di questa slice ha mutato `trustTier: record.taint` in `trustTier: 0`
- * (`agent/loop.ts`) e **261 test sono rimasti verdi**: `ownLineTier` legge la
- * sessione, non gli episodi, e nessun altro guardava questa riga. Il
- * comportamento era giusto e la garanzia non era provata — che è la forma di
- * difetto che questo repo chiama «dichiarato e non collegato», qui applicata a
- * una riga di evidenza invece che a un meccanismo.
- */
-function episodeTier(h: ReturnType<typeof harness>, needle: string): number | undefined {
-  const row = h.runtime.db
-    .prepare(
-      `SELECT trust_tier AS tier FROM episodes WHERE content LIKE ? ORDER BY id DESC LIMIT 1`,
-    )
-    .get(`%${needle}%`) as { tier: number } | undefined;
-  return row?.tier;
-}
-
-/**
  * Il taint con cui il **kernel** ha deciso ogni chiamata di questo turno,
  * letto dalla colonna che il loop scrive dallo snapshot (`TurnStore`, «the
  * turn's taint, as a column and never derived»).
@@ -375,9 +359,11 @@ describe('(a) a forwarded, hostile message — red before the fix, per docs/deve
       // at tier 2, not laundered back to the owner's own tier 0 — the exact
       // failure the audit named ("entra in memoria... giustificare azioni").
       expect(ownLineTier(h)).toBe(2);
-      // E la stessa cosa nel piano Evidence: l'episodio di questo messaggio non
-      // entra come parola dell'owner (reperto del judge, via A).
-      expect(episodeTier(h, HOSTILE_TEXT.slice(0, 24))).toBe(2);
+      expect(
+        h.runtime.db
+          .prepare('SELECT id FROM episodes WHERE content LIKE ?')
+          .all(`%${HOSTILE_TEXT.slice(0, 24)}%`),
+      ).toEqual([]);
     } finally {
       h.runtime.close();
     }
@@ -535,6 +521,9 @@ describe('(c, with a real vault) filename fencing does not depend on the arrival
     const home = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-vault-'));
     const workspace = mkdtempSync(join(tmpdir(), 'muffin-fwdtaint-vault-ws-'));
     runInit({ home, apiKey: 'sk-fwdtaint-vault-never-called' });
+    expect(
+      sealOwnerBinding(home, { telegram: { userId: OWNER, chatId: OWNER } }, { out: () => {} }).ok,
+    ).toBe(true);
     const runtime = buildRuntime(home, workspace);
     const vaultRoot = paths(home).vault;
     mkdirSync(join(vaultRoot, 'inbox'), { recursive: true });

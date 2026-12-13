@@ -1,5 +1,11 @@
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
+import {
+  chatGPTSearchConnected,
+  chatGPTSearchPause,
+  configuredChatGPTSearchLink,
+} from '../core/config/chatgpt-search.js';
 import { type Config, ConfigError, loadConfig } from '../core/config/config.js';
+import { linkId } from '../core/config/provider-chain.js';
 import { CHATGPT_SEARCH_PROVIDER } from '../core/config/providers.js';
 import { type EgressPolicy, hostAllowed, loadEgress } from '../core/net/egress.js';
 import { OpenAIChatGPTProvider } from './providers/openai-chatgpt.js';
@@ -7,17 +13,12 @@ import { ProviderError } from './providers/types.js';
 import { diagnoseSearch, type SearchBackend, type SearchDiagnosis } from './tools/search.js';
 
 export function chatGPTSearchBackend(config: Config, home: string): SearchBackend {
-  if (config.provider.kind !== 'openai-chatgpt') {
-    throw new ConfigError('ChatGPT is not selected as the main provider', 'muffin model');
+  const link = configuredChatGPTSearchLink(config);
+  if (link === undefined) {
+    throw new ConfigError('Nessun collegamento ChatGPT nella catena principale', 'muffin model');
   }
   const connection = new ChatGPTConnection(home);
-  let connected = false;
-  try {
-    connected = connection.session()?.connected === true;
-  } catch {
-    // The persisted credential or its backing store is unavailable.
-  }
-  if (!connected) {
+  if (!chatGPTSearchConnected(connection)) {
     throw new ConfigError('ChatGPT plan permission is unavailable', 'muffin chatgpt login');
   }
   const provider = new OpenAIChatGPTProvider(connection);
@@ -31,27 +32,32 @@ export function chatGPTSearchBackend(config: Config, home: string): SearchBacken
     } catch {
       throw new ProviderError('ChatGPT search configuration is unavailable', false);
     }
-    if (current.search?.provider !== 'chatgpt' || current.provider.kind !== 'openai-chatgpt') {
+    const currentLink = configuredChatGPTSearchLink(current);
+    if (current.search?.provider !== 'chatgpt' || currentLink === undefined) {
       throw new ProviderError(
-        'ChatGPT search is no longer selected on the active main provider',
+        'Ricerca ChatGPT non più disponibile nella catena principale. Controlla `muffin doctor`.',
         false,
       );
     }
     if (!hostAllowed(endpointHost, egress)) {
       throw new ProviderError('ChatGPT search no longer has network permission', false);
     }
-    return { model: current.models.main, maxResults: current.search.maxResults };
+    const pause = chatGPTSearchPause(currentLink, home);
+    if (pause !== undefined) {
+      throw new ProviderError(`Ricerca non inviata. ${pause.reason}. ${pause.remedy}`, false);
+    }
+    return { link: currentLink, maxResults: current.search.maxResults };
   }
   return {
     ...CHATGPT_SEARCH_PROVIDER,
     search(query, signal) {
-      const { model, maxResults } = selectedRoute();
-      return provider.searchWeb(model, query, signal, {
-        maxResults,
+      const route = selectedRoute();
+      return provider.searchWeb(route.link.model, query, signal, {
+        maxResults: route.maxResults,
         beforeSend: () => {
-          if (selectedRoute().model !== model) {
+          if (linkId(selectedRoute().link) !== linkId(route.link)) {
             throw new ProviderError(
-              'ChatGPT search model changed before the request started',
+              'ChatGPT search route changed before the request started',
               false,
             );
           }
@@ -66,6 +72,15 @@ export function diagnoseConfiguredSearch(
   egress: EgressPolicy,
   home: string,
   resolveApiKey?: (ref: string) => string,
-): SearchDiagnosis {
-  return diagnoseSearch(config, egress, resolveApiKey, () => chatGPTSearchBackend(config, home));
+): SearchDiagnosis & { pause?: ReturnType<typeof chatGPTSearchPause> } {
+  const diagnosis = diagnoseSearch(config, egress, resolveApiKey, () =>
+    chatGPTSearchBackend(config, home),
+  );
+  const link =
+    config.search?.provider === 'chatgpt' ? configuredChatGPTSearchLink(config) : undefined;
+  // A cooldown gates requests, not registration: the running gateway can use
+  // this backend again as soon as the authoritative pause clears.
+  return diagnosis.on && link !== undefined
+    ? { ...diagnosis, pause: chatGPTSearchPause(link, home) }
+    : diagnosis;
 }

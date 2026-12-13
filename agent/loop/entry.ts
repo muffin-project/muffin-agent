@@ -14,10 +14,13 @@ import { decodeWaitFor, encodeWaitFor, type WaitSpec } from '../../core/turns/wa
 import type { Message } from '../providers/types.js';
 import { primoMessaggio } from './context.js';
 import { buildFreshCounters, evidenceForContinuation } from './continuation.js';
+import { continuationTargetMessage } from './continuation-descriptions.js';
 import { closeRow } from './durability.js';
-import { type DriveOptions, guidaIlTurno } from './engine.js';
+import { type DriveOptions, guidaIlTurno, PROJECT_CONTEXT_NOTE } from './engine.js';
 import { harnessMessage, inputMessage } from './message-origin.js';
 import { initialTaint, spendeIlBudget } from './permissions.js';
+import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
+import { safeProjectInput, safeProjectMessage, safeProjectText } from './project-context.js';
 import { providerMessages } from './provider-checkpoint.js';
 import {
   type LoopDeps,
@@ -72,6 +75,7 @@ import {
  */
 export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   requireCurrentOwnerProject(deps, input);
+  input = safeProjectInput(input);
   deps.prepareTurn?.();
   const id = input.id ?? randomBytes(16).toString('hex');
   deps.turns.enqueue({
@@ -84,7 +88,7 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
     ...(input.projectSelection === undefined ? {} : { projectSelection: input.projectSelection }),
     providerLease: {
       model: deps.model,
-      checkpoint: [openingInputMessage(input)],
+      checkpoint: [openingInputMessage(deps, input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -95,19 +99,29 @@ export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   return id;
 }
 
-function openingInputMessage(input: TurnInput) {
+function openingInputMessage(deps: LoopDeps, input: TurnInput) {
   const authoredText = input.authoredText ?? input.text;
   const localText =
     input.surface === 'cli' &&
     input.principal.kind === 'owner' &&
     input.principal.connector === 'cli' &&
     authoredText.trim() !== '';
-  return inputMessage(
+  const message = inputMessage(
     primoMessaggio(input),
     input.inputOrigin ?? 'owner',
     authoredText,
     input.hasVerifiedInputText === true || localText,
   );
+  const admission = privateHistoryAdmission(deps, input);
+  if (admission !== undefined) message.privateHistoryAdmission = admission;
+  if (
+    input.projectSelection === undefined &&
+    typeof admission === 'string' &&
+    input.privateVoiceEvidence?.scope === admission
+  ) {
+    message.privateVoiceEvidence = input.privateVoiceEvidence;
+  }
+  return message;
 }
 
 /** The counters of a turn that has not started. */
@@ -139,13 +153,36 @@ function projectSelectionIsCurrent(
 ): boolean {
   if (selection === undefined) return true;
   const current = deps.resolveProjectSelection?.(selection.id);
-  return current?.path === selection.path && current.version === selection.version;
+  return (
+    current?.id === selection.id &&
+    current.path === selection.path &&
+    current.version === selection.version
+  );
+}
+
+function projectWorkRefusal(deps: LoopDeps, record: TurnRecord): string | undefined {
+  if (record.projectSelection === undefined) return undefined;
+  if (!projectSelectionIsCurrent(deps, record.projectSelection)) return PROJECT_UNAVAILABLE;
+  if (
+    record.counters.contextBuilt &&
+    !providerMessages(record).some(
+      (message) =>
+        message.origin === 'work' &&
+        message.content.some(
+          (block) => block.type === 'text' && block.text === PROJECT_CONTEXT_NOTE,
+        ),
+    )
+  ) {
+    return 'Questo lavoro è iniziato prima dell’isolamento del contesto di progetto. Apri un nuovo lavoro con lo stesso progetto.';
+  }
+  return undefined;
 }
 
 function requireCurrentOwnerProject(deps: LoopDeps, input: TurnInput): void {
   if (input.projectSelection === undefined) return;
   const { principal, replyTo } = input;
-  if (principal.kind !== 'owner' || input.tenant !== 'host') throw new ProjectUnavailableError();
+  if (principal.kind !== 'owner' || input.tenant !== 'host' || input.inputOrigin === 'external')
+    throw new ProjectUnavailableError();
   const fromTerminal = input.surface === 'cli' && principal.connector === 'cli';
   const fromOwnerDm =
     input.surface === 'telegram' &&
@@ -172,6 +209,7 @@ function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
 
 export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult> {
   requireCurrentOwnerProject(deps, input);
+  input = safeProjectInput(input);
   deps.prepareTurn?.();
   // Provider/model/profile are one per-turn snapshot. Runtime refreshes may
   // replace them for the next turn, but never move a retry or later round.
@@ -228,7 +266,7 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
     // fails silently rather than loudly.
     providerLease: {
       model: deps.model,
-      checkpoint: [openingInputMessage(input)],
+      checkpoint: [openingInputMessage(deps, input)],
     },
     taint: initialTaint(input),
     counters: freshCounters(deps, input),
@@ -295,6 +333,8 @@ function messaggiMaiVisti(messages: Message[]): string[] {
   const fuori: string[] = [];
   for (const m of messages.slice(ultimoAssistente + 1)) {
     if (m.role !== 'user') continue;
+    if (m.origin === 'history-time') continue;
+    if (m.privateHistoryScope !== undefined && m.origin !== 'owner') continue;
     // Un messaggio di risultati di tool è la risposta del turno a sé stesso,
     // non parole di nessuno: il loop li spinge come **un** messaggio a parte.
     if (m.content.some((b) => b.type === 'tool_result')) continue;
@@ -562,8 +602,9 @@ export async function resumeTurn(
    * click differito è un esito del turno come gli altri, e prima usciva di
    * qui senza lasciare traccia nel trace.
    */
-  if (!projectSelectionIsCurrent(deps, record.projectSelection)) {
-    const detail = PROJECT_UNAVAILABLE + codaMaiVista(record);
+  const projectRefusal = projectWorkRefusal(deps, record);
+  if (projectRefusal !== undefined) {
+    const detail = projectRefusal + codaMaiVista(record);
     closeRow(deps, span, record, 'error', detail);
     span.end({ status: 'error', error: 'project_unavailable' });
     return { turnId, why: 'project_unavailable', detail };
@@ -748,8 +789,16 @@ export async function continueTurn(
     onDelta?: (delta: import('./types.js').TurnDelta) => void;
     onProgress?: (event: import('./types.js').TurnEvent) => void;
     replyChannel?: string;
+    /** The local owner entered a Work ID explicitly with the terminal command. */
+    projectCaller?: 'terminal';
+    /** Owner text submitted by the terminal for a project Work opened there. */
+    projectNote?: string;
+    /** Current surface of an explicit grant, used only to project the opening request. */
+    viewer?: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'replyTo'>;
     /** Runtime-owned renewal within the existing grant, never owner words. */
     automatic?: boolean;
+    /** Admission for a surface reply to the diagnostic from a particular lease. */
+    resumeInvitation?: { leaseIndex: number; authorize: () => boolean };
   },
 ): Promise<TurnResult | ContinuationRefusal> {
   deps.prepareTurn?.();
@@ -759,14 +808,47 @@ export async function continueTurn(
   if (existing === null) {
     return { turnId, why: 'not_found', detail: `nessun turno ${turnId}` };
   }
-  if (!projectSelectionIsCurrent(deps, existing.projectSelection))
-    return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
+  if (
+    opts.projectNote !== undefined &&
+    (opts.projectCaller !== 'terminal' ||
+      existing.projectSelection === undefined ||
+      existing.tenant !== 'host' ||
+      existing.surface !== 'cli' ||
+      existing.principal.kind !== 'owner' ||
+      existing.principal.connector !== 'cli' ||
+      existing.principal.externalId !== 'local')
+  ) {
+    return {
+      turnId,
+      why: 'project_unavailable',
+      detail: 'Per aggiungere una nota, riprendi un lavoro di progetto aperto dal terminale.',
+    };
+  }
+  if (existing.projectSelection !== undefined) {
+    // A shared conversation can point at a Work, but it cannot redirect that
+    // Work to another connector. The terminal is a separate explicit entry.
+    const privateTelegram =
+      existing.surface === 'telegram' &&
+      existing.principal.kind === 'owner' &&
+      existing.principal.connector === 'telegram' &&
+      opts.replyChannel === `telegram:${existing.principal.externalId}` &&
+      opts.replyChannel === existing.replyTo?.channel;
+    if (opts.automatic === true || (opts.projectCaller !== 'terminal' && !privateTelegram))
+      return { turnId, why: 'project_unavailable', detail: PROJECT_UNAVAILABLE };
+  }
+  const projectRefusal = projectWorkRefusal(deps, existing);
+  if (projectRefusal !== undefined)
+    return { turnId, why: 'project_unavailable', detail: projectRefusal };
   if (existing.status !== 'continuable') {
     return {
       turnId,
       why: 'not_continuable',
       detail: `il turno ${turnId} non è continuabile (stato ${existing.status})`,
     };
+  }
+  const invitation = opts.resumeInvitation;
+  if (invitation !== undefined && invitation.leaseIndex !== existing.leaseIndex) {
+    return { turnId, why: 'claimed', detail: '' };
   }
   if (existing.providerLease.model !== deps.model) {
     return {
@@ -812,41 +894,61 @@ export async function continueTurn(
     }
   }
   const session = opts.session ?? deps.sessions.open(existing.sessionId);
-  const granted = deps.turns.grantContinuation(
-    turnId,
-    {
-      messages: [
-        ...evidenceForContinuation(providerMessages(existing)),
-        // The grant targets this durable Turn, not whichever session plan is
-        // most salient. This reference is derived control, never owner input;
-        // subsequent owner corrections remain in the retained evidence.
-        harnessMessage('user', [
-          {
-            type: 'text',
-            text:
-              `Ripresa del turno ${existing.id}. ` +
-              (existing.inputText === null
-                ? ''
-                : `La richiesta iniziale di questo lavoro è: ${JSON.stringify(existing.inputText)}. `) +
-              'Continua il lavoro di questo turno con le correzioni successive dell’owner, ' +
-              'usando gli effetti già registrati. Il piano e la storia della conversazione sono contesto, non un altro lavoro da avviare.',
-          },
-        ]),
-        opts.message,
-      ],
-      taint: existing.taint,
-      counters: buildFreshCounters(existing.counters),
-      newLeaseStartedAt: now().toISOString(),
-      ...(opts.automatic === true
-        ? { automatic: true }
-        : existing.projectSelection === undefined &&
-            existing.principal.kind === 'owner' &&
-            deps.profile.activity !== undefined
-          ? { activityExtension: deps.profile.activity }
-          : {}),
-    },
-    process.pid,
-  );
+  const grantMessage =
+    opts.projectNote === undefined
+      ? opts.message
+      : inputMessage([{ type: 'text', text: opts.projectNote }]);
+  const message =
+    existing.projectSelection === undefined ? grantMessage : safeProjectMessage(grantMessage);
+  const messages = providerMessages(existing);
+  const viewerScope =
+    existing.projectSelection === undefined &&
+    opts.viewer !== undefined &&
+    opts.viewer.tenant === existing.tenant &&
+    session.id === existing.sessionId
+      ? privateHistoryAdmission(deps, { ...opts.viewer, session })
+      : undefined;
+  const request =
+    existing.inputText !== null &&
+    typeof viewerScope === 'string' &&
+    openingPrivateHistoryAdmission(messages) === viewerScope
+      ? { text: existing.inputText, scope: viewerScope }
+      : null;
+  const patch = {
+    messages: [
+      ...evidenceForContinuation(messages),
+      // The grant targets this durable Turn, not whichever session plan is
+      // most salient. This reference is derived control, never owner input;
+      // Opening request and subsequent corrections remain in the retained evidence.
+      continuationTargetMessage(existing.id, request),
+      message,
+    ],
+    taint: existing.taint,
+    counters: buildFreshCounters(existing.counters),
+    newLeaseStartedAt: now().toISOString(),
+    ...(opts.automatic === true
+      ? { automatic: true as const }
+      : existing.projectSelection === undefined &&
+          existing.principal.kind === 'owner' &&
+          deps.profile.activity !== undefined
+        ? { activityExtension: deps.profile.activity }
+        : {}),
+  };
+  const awaitingDispatch = opts.projectNote !== undefined;
+  // Preparing a request may await provider setup. Keep the note and the
+  // next lease in memory until the existing guarded transport admits both.
+  const granted = awaitingDispatch
+    ? {
+        ...existing,
+        providerLease: { ...existing.providerLease, checkpoint: patch.messages },
+        counters: patch.counters,
+      }
+    : deps.turns.grantContinuation(turnId, {
+        ...patch,
+        ...(invitation === undefined
+          ? {}
+          : { dispatchAdmission: { expected: existing, authorize: invitation.authorize } }),
+      });
   if (granted === null) {
     return {
       turnId,
@@ -863,16 +965,16 @@ export async function continueTurn(
       [ATTR.requestModel]: granted.providerLease.model,
       [ATTR.turnId]: granted.id,
       [ATTR.turnResume]: granted.counters.resumes,
-      'muffin.turn.lease': granted.leaseIndex,
+      ...(awaitingDispatch ? {} : { 'muffin.turn.lease': granted.leaseIndex }),
       'muffin.turn.continued': true,
     },
     remoteParent(granted.id),
   );
   try {
-    if (opts.automatic !== true)
+    if (opts.automatic !== true && granted.projectSelection === undefined)
       deps.sessions.append(session, {
         role: 'user',
-        content: ownerMessageText(opts.message),
+        content: ownerMessageText(message),
         surface: granted.surface,
         createdAt: now().toISOString(),
         traceId: granted.id,
@@ -883,17 +985,44 @@ export async function continueTurn(
       'muffin.turn.session_append_error': error instanceof Error ? error.message : String(error),
     });
   }
-  return drive(deps, granted, span, {
+  const result = await drive(deps, granted, span, {
     resumed: true,
     continued: true,
     wokenFromWait: false,
     session,
+    ...(awaitingDispatch
+      ? {
+          admitContinuation: (checkpoint, authorize) => {
+            const admitted = deps.turns.grantContinuation(turnId, {
+              ...checkpoint,
+              newLeaseStartedAt: now().toISOString(),
+              dispatchAdmission: { expected: existing, authorize },
+            });
+            if (admitted === null) return false;
+            // The engine holds this record by reference for its fenced writes.
+            Object.assign(granted, admitted);
+            return true;
+          },
+        }
+      : {}),
     ...(opts.signal ? { signal: opts.signal } : {}),
     ...(opts.replyChannel !== undefined ? { replyChannel: opts.replyChannel } : {}),
     ...(opts.onDelta ? { onDelta: opts.onDelta } : {}),
     ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
     ...(opts.steer ? { steer: opts.steer } : {}),
   });
+  if (awaitingDispatch && granted.claimToken === null) {
+    if (result.reason === 'project_unavailable')
+      return {
+        turnId,
+        why: 'project_unavailable',
+        detail:
+          'Il progetto scelto non è più disponibile. La nota non è stata salvata e il lavoro resta riprendibile.',
+      };
+    if (result.reason === 'continuation_claimed')
+      return { turnId, why: 'claimed', detail: result.text };
+  }
+  return result;
 }
 
 /**
@@ -917,6 +1046,7 @@ function scriviCorrezioniInSessione(
   record: TurnRecord,
   correzioni: readonly string[],
 ): string[] {
+  if (record.projectSelection !== undefined) return [...correzioni];
   const now = deps.now ?? (() => new Date());
   const nonScritte: string[] = [];
   for (const residua of correzioni) {
@@ -995,6 +1125,7 @@ async function drive(
    * scrivere. Risolverla due volte (una qui e una dentro) vorrebbe dire due
    * `open` per lo stesso turno; risolverla qui e passarla giù ne lascia una.
    */
+  const selection = record.projectSelection;
   const session = options.session ?? deps.sessions.open(record.sessionId);
   /**
    * Le correzioni che il motore ha già tolto dalla porta ma non è riuscito a
@@ -1011,10 +1142,22 @@ async function drive(
    * `recupero` per primo: è uscito dalla porta prima di ciò che l'imbuto trova
    * ancora dentro.
    */
-  const residue = (): string[] => [...recupero.splice(0), ...(options.steer?.() ?? [])];
+  const residue = (): string[] => [...recupero.splice(0), ...(opzioni.steer?.() ?? [])];
 
-  // A project selector is a label for this Work, never a tool or filesystem grant.
-  if (record.projectSelection !== undefined) deps = { ...deps, tools: [] };
+  if (selection !== undefined) {
+    opzioni.projectIsCurrent = () => projectSelectionIsCurrent(deps, selection);
+    const steer = options.steer;
+    if (steer !== undefined) opzioni.steer = () => steer().map(safeProjectText);
+    // The minimal code-owned prompt has no owner pact, profile or skills.
+    opzioni.promptMode = 'minimal';
+    const { minimalPrompt: _personalizedMinimalPrompt, ...isolated } = deps;
+    deps = {
+      ...isolated,
+      tools: [],
+      memory: undefined,
+      onTurnEnd: undefined,
+    };
+  }
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);

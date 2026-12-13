@@ -42,6 +42,8 @@ export type TurnStatus =
 /** How the turn itself ended. The `stopped` value of `TurnResult`, verbatim. */
 export type TurnOutcome = 'answered' | 'cap' | 'budget' | 'aborted' | 'error' | 'ask';
 
+export type HistoryTurnStop = 'error' | 'aborted' | 'interrupted' | 'continuable';
+
 /**
  * How a *step* of a turn stopped — the outcomes above, plus the ones that are
  * not an ending at all.
@@ -240,15 +242,6 @@ export type ContinuableReason = {
 };
 
 /**
- * One row of a pending ambiguity question's ordered candidate list.
- *
- * Structurally identical to `agent/loop/continuation.ts`'s
- * `ContinuationCandidate`; declared here so the durable home (this store) does
- * not import from the loop. The loop aliases it.
- */
-export type StoredContinuationCandidate = { id: string; updatedAt: string; summary: string };
-
-/**
  * Lifetime audit across leases. `counters` (`TurnCounters`) is the CURRENT
  * lease's capacity and work-in-progress; this is what finished leases spent
  * and did.
@@ -445,6 +438,8 @@ export type TurnRecord = {
   waitFor: string | null;
   /** A committed owner question opted this Work into journaled final recovery. */
   ownerQuestionFinal?: true;
+  /** Older continuation questions included descriptions without recording their provenance. */
+  continuationQuestion?: 'legacy' | 'ids';
   claimedBy: number | null;
   claimedAt: string | null;
   /**
@@ -601,6 +596,19 @@ function sameSpeaker(a: Principal, b: Principal): boolean {
   return a.kind === 'system' && b.kind === 'system' && a.source === b.source;
 }
 
+function matchesSpeaker(stored: string, principal: Principal): boolean {
+  try {
+    return sameSpeaker(JSON.parse(stored) as Principal, principal);
+  } catch {
+    return false;
+  }
+}
+
+function isLegacyContinuationQuestion(candidates: string | null | undefined): boolean {
+  // Legacy writers persisted an array of descriptions. Current writers persist { ids }.
+  return candidates?.trimStart().startsWith('[') === true;
+}
+
 /**
  * Il valore di `model` per un turno che non ha un modello.
  *
@@ -727,6 +735,7 @@ type Row = {
   delivery: string | null;
   lease_index: number | null;
   continuable_reason: string | null;
+  continuation_candidates?: string | null;
   lifetime: string | null;
   created_at: string;
   updated_at: string;
@@ -761,6 +770,13 @@ function toRecord(row: Row): TurnRecord {
     wakeAt: row.wake_at,
     waitFor: row.wait_for,
     ...(ownerQuestionFinal === true ? { ownerQuestionFinal } : {}),
+    ...(row.continuation_candidates == null
+      ? {}
+      : {
+          continuationQuestion: isLegacyContinuationQuestion(row.continuation_candidates)
+            ? 'legacy'
+            : 'ids',
+        }),
     claimedBy: row.claimed_by,
     claimedAt: row.claimed_at,
     claimToken: row.claim_token,
@@ -958,7 +974,7 @@ export class TurnStore {
      * Writable callers must run the central `migrate()` lifecycle before
      * constructing the store; this constructor only creates fresh-install DDL.
      */
-    options: { readOnly?: boolean } = {},
+    private readonly options: { readOnly?: boolean; artifactWorkspace?: () => string | null } = {},
   ) {
     // Migrations are owned by `core/db/migrate.ts`; the store constructor only
     // applies idempotent fresh-install DDL on writable handles.
@@ -980,9 +996,9 @@ export class TurnStore {
       options.readOnly === true
         ? null
         : db.prepare(
-            `INSERT INTO turns (id, principal, tenant, surface, session_id, input_text, project_selection, model, messages, taint, counters,
+            `INSERT INTO turns (id, principal, tenant, surface, session_id, input_text, project_selection, artifact_workspace, model, messages, taint, counters,
                           reply_to, job_id, status, claimed_by, claimed_at, claim_token, delivery, created_at, updated_at)
-       VALUES (@id, @principal, @tenant, @surface, @sessionId, @inputText, @projectSelection, @model, @messages, @taint, @counters,
+       VALUES (@id, @principal, @tenant, @surface, @sessionId, @inputText, @projectSelection, @artifactWorkspace, @model, @messages, @taint, @counters,
                @replyTo, @jobId, @status, @pid, @claimedAt, @claimToken, @delivery, @now, @now)`,
           );
     this.getStmt = db.prepare(`SELECT * FROM turns WHERE id = ?`);
@@ -1314,8 +1330,8 @@ export class TurnStore {
       ),
       /** Eligible continuable rows for one conversation, newest first. Principal matched in JS. */
       continuable: db.prepare(
-        `SELECT id, principal, updated_at, continuable_reason, input_text FROM turns
-         WHERE status = 'continuable' AND session_id = @session AND updated_at >= @since
+        `SELECT id, principal, updated_at FROM turns
+         WHERE status = 'continuable' AND tenant = @tenant AND session_id = @session AND updated_at >= @since
          ORDER BY updated_at DESC`,
       ),
       /** Continuable rows the resolver's TTL no longer reaches — `doctor` names the split. */
@@ -1336,9 +1352,10 @@ export class TurnStore {
        * `recover`/delivery touch must not extend its TTL.
        */
       latestQuestion: db.prepare(
-        `SELECT id, continuation_candidates AS candidates FROM turns
-         WHERE session_id = @session AND continuation_candidates IS NOT NULL AND created_at >= @since
-         ORDER BY created_at DESC LIMIT 1`,
+        `SELECT principal, continuation_candidates AS candidates FROM turns
+         WHERE tenant = @tenant AND session_id = @session
+           AND continuation_candidates IS NOT NULL AND created_at >= @since
+         ORDER BY created_at DESC, rowid DESC`,
       ),
     };
     this.leaseAreaCache = built;
@@ -1401,6 +1418,16 @@ export class TurnStore {
         inputText: spec.inputText == null ? null : redactText(spec.inputText),
         projectSelection:
           spec.projectSelection === undefined ? null : JSON.stringify(spec.projectSelection),
+        artifactWorkspace:
+          spec.tenant === 'host' &&
+          spec.surface === 'cli' &&
+          spec.principal.kind === 'owner' &&
+          spec.principal.connector === 'cli' &&
+          spec.principal.externalId === 'local' &&
+          spec.jobId === undefined &&
+          spec.projectSelection === undefined
+            ? (this.options.artifactWorkspace?.() ?? null)
+            : null,
         model: providerLease.model,
         messages: serializzaCheckpoint(providerLease.checkpoint),
         taint: spec.taint,
@@ -1636,15 +1663,28 @@ export class TurnStore {
       newLeaseStartedAt: string;
       automatic?: boolean;
       activityExtension?: ActivityLimits;
+      /** Recheck the prepared revision and authority with the writer lock held. */
+      dispatchAdmission?: {
+        expected: Pick<TurnRecord, 'leaseIndex' | 'updatedAt'>;
+        authorize: () => boolean | void;
+      };
     },
     pid: number = process.pid,
   ): TurnRecord | null {
     const at = this.clock().toISOString();
-    const token = mintHolderId(this.db, pid);
+    const admission = patch.dispatchAdmission;
+    const token = admission === undefined ? mintHolderId(this.db, pid) : undefined;
     let record: TurnRecord | null = null;
     const tx = this.db.transaction(() => {
       const before = this.getStmt.get(id) as Row | undefined;
       if (before === undefined || before.status !== 'continuable') return;
+      if (admission !== undefined) {
+        if (
+          (before.lease_index ?? 0) !== admission.expected.leaseIndex ||
+          before.updated_at !== admission.expected.updatedAt
+        )
+          return;
+      }
       let allowance = toCounters(before.counters).activityAllowance;
       if (patch.automatic === true) {
         if (
@@ -1673,10 +1713,11 @@ export class TurnStore {
       if (allowance !== undefined) counters.activityAllowance = allowance;
       const leaseIndex =
         (Number.isFinite(before.lease_index) ? (before.lease_index as number) : 0) + 1;
+      if (admission?.authorize() === false) return;
       const r = this.leaseArea().grant.run({
         id,
         pid,
-        token,
+        token: token ?? mintHolderId(this.db, pid),
         now: at,
         messages: serializzaCheckpoint(patch.messages),
         taint: patch.taint,
@@ -1693,7 +1734,8 @@ export class TurnStore {
       });
       record = this.get(id);
     });
-    tx();
+    if (admission === undefined) tx();
+    else tx.immediate();
     return record;
   }
 
@@ -1778,44 +1820,31 @@ export class TurnStore {
     sessionId: string,
     principal: Principal,
     since: string,
-  ): {
-    id: string;
-    updatedAt: string;
-    reason: ContinuableReason | null;
-    inputText: string | null;
-  }[] {
-    const rows = this.leaseArea().continuable.all({ session: sessionId, since }) as {
+    tenant: string,
+  ): { id: string; updatedAt: string }[] {
+    const rows = this.leaseArea().continuable.all({ session: sessionId, since, tenant }) as {
       id: string;
       principal: string;
       updated_at: string;
-      continuable_reason: string | null;
-      input_text: string | null;
     }[];
-    const out: {
-      id: string;
-      updatedAt: string;
-      reason: ContinuableReason | null;
-      inputText: string | null;
-    }[] = [];
-    for (const row of rows) {
-      let stored: Principal;
-      try {
-        stored = JSON.parse(row.principal) as Principal;
-      } catch {
-        continue;
-      }
-      if (!sameSpeaker(stored, principal)) continue;
-      let reason: ContinuableReason | null = null;
-      if (row.continuable_reason !== null) {
-        try {
-          reason = JSON.parse(row.continuable_reason) as ContinuableReason;
-        } catch {
-          reason = null;
-        }
-      }
-      out.push({ id: row.id, updatedAt: row.updated_at, reason, inputText: row.input_text });
-    }
-    return out;
+    return rows
+      .filter((row) => matchesSpeaker(row.principal, principal))
+      .map(({ id, updated_at: updatedAt }) => ({ id, updatedAt }));
+  }
+
+  /** A frozen choice still belongs to this speaker, including after it has completed. */
+  ownsContinuationChoice(
+    id: string,
+    sessionId: string,
+    principal: Principal,
+    tenant: string,
+  ): boolean {
+    const row = this.getStmt.get(id) as Row | undefined;
+    return (
+      row?.session_id === sessionId &&
+      row.tenant === tenant &&
+      matchesSpeaker(row.principal, principal)
+    );
   }
 
   /**
@@ -1830,11 +1859,8 @@ export class TurnStore {
    * "reply with the number" fail whenever the gateway restarted between the
    * question and the answer, and the owner restarts his often.
    */
-  setContinuationCandidates(
-    turnId: string,
-    candidates: readonly StoredContinuationCandidate[],
-  ): void {
-    this.leaseArea().setCandidates.run({ id: turnId, json: JSON.stringify(candidates) });
+  setContinuationCandidates(turnId: string, ids: readonly string[]): void {
+    this.leaseArea().setCandidates.run({ id: turnId, json: JSON.stringify({ ids }) });
   }
 
   /**
@@ -1848,10 +1874,23 @@ export class TurnStore {
   latestContinuationQuestion(
     sessionId: string,
     since: string,
-  ): { id: string; candidates: StoredContinuationCandidate[] } | null {
-    const row = this.leaseArea().latestQuestion.get({ session: sessionId, since }) as
-      | { id: string; candidates: string }
-      | undefined;
+    principal: Principal,
+    tenant: string,
+  ): readonly (string | undefined)[] | null {
+    const rows = this.leaseArea().latestQuestion.iterate({
+      session: sessionId,
+      since,
+      tenant,
+    }) as Iterable<{
+      principal: string;
+      candidates: string;
+    }>;
+    let row: { candidates: string } | undefined;
+    for (const candidate of rows) {
+      if (!matchesSpeaker(candidate.principal, principal)) continue;
+      row = candidate;
+      break;
+    }
     if (row === undefined) return null;
     let parsed: unknown;
     try {
@@ -1859,13 +1898,14 @@ export class TurnStore {
     } catch {
       return null;
     }
-    if (!Array.isArray(parsed)) return null;
-    const candidates = parsed.filter(
-      (c): c is StoredContinuationCandidate =>
-        c !== null && typeof c === 'object' && typeof (c as { id?: unknown }).id === 'string',
-    );
-    if (candidates.length === 0) return null;
-    return { id: row.id, candidates };
+    const legacy = Array.isArray(parsed);
+    const values: unknown = legacy ? parsed : (parsed as { ids?: unknown } | null)?.ids;
+    if (!Array.isArray(values)) return null;
+    // Keep the original positions, including any invalid entry in an old list.
+    return values.map((value) => {
+      const id: unknown = legacy ? (value as { id?: unknown } | null)?.id : value;
+      return typeof id === 'string' ? id : undefined;
+    });
   }
 
   armed(limit = 50): TurnRecord[] {
@@ -2066,6 +2106,47 @@ export class TurnStore {
       .all(...unique) as { id: string; taint: number }[];
     for (const row of rows) out.set(row.id, row.taint as TrustTier);
     return out;
+  }
+
+  /** Resolve the current stopped or paused state of requests retained in this conversation. */
+  historyStopsForIds(
+    tenant: string,
+    sessionId: string,
+    ids: readonly string[],
+  ): Map<string, HistoryTurnStop> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return new Map();
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT id, CASE WHEN status IN ('interrupted', 'continuable') THEN status ELSE turn_outcome END AS stop
+         FROM turns WHERE tenant = ? AND session_id = ? AND id IN (${placeholders})
+           AND (status IN ('interrupted', 'continuable') OR (status = 'done' AND turn_outcome IN ('error', 'aborted')))`,
+      )
+      .all(tenant, sessionId, ...unique) as { id: string; stop: HistoryTurnStop }[];
+    return new Map(rows.map(({ id, stop }) => [id, stop]));
+  }
+
+  /** Find old ambiguity answers in the retained history window without exposing their descriptions. */
+  legacyContinuationQuestionIds(
+    tenant: string,
+    sessionId: string,
+    ids: readonly string[],
+  ): Set<string> {
+    const unique = [...new Set(ids)];
+    if (unique.length === 0) return new Set();
+    const placeholders = unique.map(() => '?').join(',');
+    const rows = this.db
+      .prepare(
+        `SELECT id, continuation_candidates FROM turns WHERE tenant = ? AND session_id = ?
+           AND continuation_candidates IS NOT NULL AND id IN (${placeholders})`,
+      )
+      .all(tenant, sessionId, ...unique) as { id: string; continuation_candidates: string }[];
+    return new Set(
+      rows
+        .filter((row) => isLegacyContinuationQuestion(row.continuation_candidates))
+        .map((row) => row.id),
+    );
   }
 
   /** Reservations are fenced and persisted before a model request or tool starts. */

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { TurnResult } from '../agent/loop.js';
-import { describeAbort } from './abort.js';
+import type { TurnResult } from '../../agent/loop.js';
+import { describeAbort } from './receipt.js';
 
 /**
  * #533 — un cancel dopo un possibile effetto esterno non diventa mai

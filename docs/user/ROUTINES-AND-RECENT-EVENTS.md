@@ -21,6 +21,14 @@ It is on by default and needs no setup. Everything below is optional.
   memory, and its ordinary recall of your memory is skipped too.
 - Interactive conversations are unchanged.
 
+When a recurring routine runs privately for you, Muffin can also include its
+creation date. A short excerpt of the verified opening text from the creation
+turn is available when that turn's recorded private destination matches the
+routine's current destination. This helps the model distinguish an explicit
+reminder, which it should deliver, from an optional ritual, which can adapt to
+the day. When the wording or the original destination cannot be verified,
+Muffin uses the scheduled task and its creation date.
+
 ## Size: `recentEvents`
 
 How many facts enter the block. It is prompt size, not a judgment of what

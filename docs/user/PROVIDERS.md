@@ -82,7 +82,7 @@ muffin model main --provider chatgpt gpt-6.1-sol
 Provider keys must already be connected for a headless change. The terminal menu
 collects an OpenRouter authorization or a key without echoing the key; ChatGPT
 opens the browser for account consent.
-Credentials remain outside configuration and Git. A custom endpoint needs its
+Credentials remain outside configuration and Git. An authenticated custom endpoint needs its
 own credential reference, even when its model name matches another provider:
 
 ```sh
@@ -90,8 +90,9 @@ muffin secret set local_ollama
 muffin model light --endpoint http://localhost:11434/v1 --key-ref local_ollama qwen3:8b
 ```
 
-For a local server without authentication, enter the inert value `local` at the
-secret prompt. Choose a model your server actually serves. `/model light …`
+For a local server without authentication, see
+[Connect a local server](LOCAL-INFERENCE.md#connect-a-local-server).
+`/model light …`
 provides the same selection shortcut in conversation; connect credentials and
 complete OAuth from a terminal first. `muffin chatgpt use <model>` is a main-lane
 shortcut and preserves light.

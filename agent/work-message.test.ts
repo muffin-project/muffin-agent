@@ -203,10 +203,9 @@ it('rechecks the paired owner after projection and rejects a model-selected dest
   ]);
   try {
     const readOwner = h.deps.workMessageOwner;
-    h.deps.workMessageOwner = vi
-      .fn(() => ({}))
-      .mockImplementationOnce(() => readOwner?.() ?? {})
-      .mockImplementationOnce(() => readOwner?.() ?? {});
+    // Revoke during the second model round, after the first malformed tool
+    // argument was refused. Independent identity reads do not advance this clock.
+    h.deps.workMessageOwner = () => (h.chat.mock.calls.length < 2 ? (readOwner?.() ?? {}) : {});
     const result = await runTurn(h.deps, h.input);
     expect(h.chat.mock.calls[0]?.[0].tools?.map((tool) => tool.name)).toContain('work_message');
     const outcomes = h.deps.turns.recordedOutcomes(result.turnId);

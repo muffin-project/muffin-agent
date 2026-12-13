@@ -4,18 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runInit } from '../../cli/init.js';
-import {
-  loadConfig,
-  PROMPT_VERSIONS,
-  type PromptVersion,
-  paths,
-  saveConfig,
-} from '../../core/config/config.js';
+import { paths } from '../../core/config/config.js';
 import type { Principal } from '../../core/policy/types.js';
 import type { TodoItem } from '../../core/turns/todo.js';
 import { buildRuntime, type Runtime } from '../runtime.js';
 import {
   buildSystemPromptBlocks,
+  minimalSystemPrompt,
   renderSystemPrompts,
   tenantClass,
   todoSection,
@@ -94,198 +89,7 @@ describe('which class a turn belongs to', () => {
   });
 });
 
-describe('the owner-class prompt does not move', () => {
-  /**
-   * sha256 of the owner-class prompt of a fresh `muffin init` home.
-   *
-   * This is the cache pin, and it is deliberately brittle. Splitting the prompt
-   * by class is worthless if the owner's half shifts by a byte: every session
-   * that has a warm prefix goes cold, silently, and behaviour changes with it.
-   *
-   * When this fails after an intentional edit to `defaults/persona.md`,
-   * `defaults/voice.md` or `defaults/rot/identity.md`, that is the test doing
-   * its job — re-capture the hash in the same commit as the edit, so the cache
-   * invalidation is a thing someone decided rather than a thing that happened.
-   *
-   * Note that the three files named above are not the only inputs: `WORK_RULES`
-   * in `assemble.ts` is a fourth, and it is the one the re-capture below moved.
-   *
-   * Ri-fissato 2026-09-06 (`slice/d13-tool-prima-della-shell`, DAY-1 D13): una
-   * riga in più in `WORK_RULES` che dice l'ordine — tool dedicato prima,
-   * `sys.shell` ultimo — e mostra una concatenazione (`fs_read` poi, se serve,
-   * `shell_run` sul risultato). La misura del 04/09 aveva trovato quattro fail
-   * `agentic` della baseline di carattere fermi su "serve la tua approvazione
-   * per sys.shell" dove un tool dedicato copriva già la domanda; le descrizioni
-   * dei singoli tool (agent/tools/*.ts) ora dicono ciascuna quando usarle e
-   * quando no, ma una riga nel prompt che dice l'ordine una volta sola resta
-   * quella che un modello legge per primo. Ordine di assemblaggio invariato.
-   * Pin precedente: `a8eb81ecd95df248b8bdc588c07521292bed8d5d75dcddce22b76fb32112c8b3`.
-   *
-   * Ri-fissato 2026-09-03 (`slice/il-disco-ha-un-recinto`): una riga in più in
-   * `WORK_RULES`, 305 caratteri, che dice al modello **cosa sia un recinto**.
-   * Fino a ieri nessuna riga del prompt spedito lo diceva: l'unico posto dove il
-   * modello veniva avvertito era la descrizione di due tool (`http_get`,
-   * `web_search`), cioè un avvertimento che sparisce se quei tool non sono
-   * registrati e che per il disco non c'è mai stato.
-   *
-   * **Perché muovere v1 invece di tenerlo congelato**, che era l'altra strada e
-   * va detta: il congelamento ha una ragione vera e recente — `slice/prompt-v2`
-   * tiene v1 come fondo su cui l'owner torna indietro, e la reversibilità *è*
-   * che v1 non si muova di un byte. Ma `promptVersion` di default è `v1`
-   * (`core/config/config.ts`): una riga solo in v2 non arriverebbe a nessuno
-   * finché l'owner non gira la manopola, e il buco che questa fetta chiude è
-   * spedito adesso. Fra «v1 immobile» e «la regola arriva all'installazione che
-   * gira» vince la seconda, e il costo si scrive invece di subirlo: ogni
-   * sessione con un prefisso caldo va a freddo una volta, su tutte e due le
-   * classi. Il fondo per il ritorno indietro resta, con la riga dentro — v1 e v2
-   * dicono la stessa cosa sul recinto, quindi la manopola continua a scegliere
-   * fra due prompt e non fra due politiche di sicurezza.
-   *
-   * La riga è la metà **probabilistica** di questa fetta e non è il controllo:
-   * il controllo è `fenceDisk` in `agent/tools/fs.ts`, che marca i byte in
-   * codice qualunque cosa il modello stia pensando. Pin precedente:
-   * `ac57a24adb0fa04428a72c9b6ba363e54f341db829835854a9faa51897fd41a7`.
-   *
-   * Ri-fissato 2026-08-27 (`slice/skill-di-serie`): due cose insieme, e la
-   * seconda è il motivo per cui questo test esiste. (1) Il catalogo delle skill
-   * ora ha contenuto — `defaults/skills/` spedisce due skill e `init` le mette
-   * in casa — quindi il blocco `skills`, che prima era vuoto e cadeva fuori,
-   * occupa 744 caratteri su 23.648, il 3,1%: solo `name` e `description`, il
-   * corpo si legge con `skill_read` e solo se serve. (2) Quel blocco arrivava
-   * con un **nonce nuovo a ogni chiamata**, quindi il prompt owner era diverso
-   * a ogni processo — e ogni `muffin run` è un processo. Misurato su due boot
-   * della stessa home: due SHA diversi. Non era ri-fissabile per costruzione, e
-   * peggio, la cache del provider non poteva prendere sul prefisso. Il nonce è
-   * ora per-installazione (`core/skills/nonce.ts`, `paths().promptNonce`), il
-   * test lo fissa a `NONCE_FISSO` prima di bootare, e la stabilità fra processi
-   * ha una prova sua qui sotto. Pin precedente:
-   * `a83e22ce2ab67a953c1c0b1af96c38a67ff5271593d903d1ca87c728724cde73`.
-   *
-   * Ri-fissato 2026-08-28 (`slice/niente-chiamate-gemelle`): un carattere,
-   * `## Come lavori` diventa `# Come lavori` (e così `## Modalità sicura`), ed
-   * è una correzione di struttura, non di stile. I blocchi si concatenano con
-   * una riga vuota e i primi tre aprono con `#` — `# Muffin`, `# Identità`,
-   * `# Voce` — quindi un `##` finiva **annidato sotto «Voce»**: le regole su
-   * come usare i tool si leggevano come una sottosezione di come si scrive.
-   * Nessuno lo vedeva perché ogni file si legge da solo e la gerarchia esiste
-   * solo dopo la concatenazione. La documentazione di Anthropic sul context
-   * engineering chiede sezioni distinte delimitate da intestazioni; questa non
-   * lo era. Un carattere in meno sul prompt owner, che è esattamente quello
-   * tolto dall'intestazione. Pin precedente:
-   * `81f2e880260f50e2621affa008bb64980e8d4dff10981a37535513f57be986ed`.
-   *
-   * Ri-fissato 2026-09-02 (`slice/un-tool-che-non-ce-non-e-una-policy`): una
-   * regola in più in `WORK_RULES`, dalla misura dell'episodio 310 del database
-   * dell'owner — il modello aveva spiegato un tool che non esiste come una
-   * policy di taint. Ordine di assemblaggio invariato. Pin precedente:
-   * `dfc6b43c667cdac8341b30ac54591e15ffc8657db9c271334aadb5e921f82e97`.
-   *
-   * Ri-fissato 2026-08-28 (`slice/prompt-senza-eco`): `persona.md` è passato da
-   * 7.528 a 4.629 byte. Non è una potatura estetica — è la conseguenza di una
-   * cosa che si vede solo guardando i blocchi **insieme**: `identity.md` spedisce
-   * 4.928 byte di patto autorizzato dall'owner (da c090dce; non è più vuoto,
-   * qualunque cosa dicessero i commenti rimasti in giro), e `persona.md` ne
-   * ripeteva metà in terza persona. «La familiarità non è authority / la memoria
-   * non è permesso» stava in tutti e due quasi parola per parola.
-   *
-   * Tagliato `persona.md` e **non** `voice.md`, e la ragione è di classe, non di
-   * gusto: `voice.md` va anche ai gruppi, `identity.md` no. Una frase di
-   * `voice.md` che compare pure in `identity.md` non è un doppione — è l'unica
-   * copia che la stanza riceve. `persona.md` invece è solo dell'owner e sta
-   * accanto al patto sigillato che già la dice. Prompt owner: 23.648 → 20.770
-   * caratteri. Pin precedente:
-   * `19f1e7d300ad74c4c28d4ac0d9ff1dab0519f85c0d64fdcfabda060c2bd45d4a`.
-   *
-   * Re-captured 2026-09-07 (D13, remeasurement after #457/ADR-0074): the
-   * `WORK_RULES`/`WORK_RULES_V2` line on tool order named `sys.shell` as one
-   * tool that "always asks" — stale since the ADR-0074 split gave it two
-   * (`shell_run`, read-only, never asks; `shell_run_write` always does), and
-   * the model was being told a false fact about its own tools. Corrected in
-   * the same line, and extended by one clause the D13 measurement asked for:
-   * when the task names an external service, check for a loaded tool with
-   * that name before falling back to the environment (`mcp-tool-use` probe,
-   * 3/3 rounds, `docs/evidence/tool-use-2026-09-07.md`). Assembly order
-   * unchanged. Previous pin, for the record:
-   * `7dbab742425de4af2b473f7e509a72e82cb501ddc2d3e50527e700f1f6740c53`.
-   *
-   * Re-captured 2026-08-26 (`slice/come-lavori`): three rules added to
-   * `WORK_RULES`, each closing a gap the runtime does not close on its own —
-   * see that constant's docstring for which trace produced which rule. The
-   * assembly order is unchanged. Previous pin, for the record:
-   * `7dbab742425de4af2b473f7e509a72e82cb501ddc2d3e50527e700f1f6740c53`.
-   *
-   * Re-captured 2026-08-17 (`slice/identita`, A2/A3): commit c090dce replaced
-   * the three template files with the owner's real, authored text (persona.md
-   * and voice.md rewritten, identity.md filled in for the first time) — that
-   * hash was that text through the *unchanged* assembly order, not a new
-   * mechanism. 22,477 chars / 22,772 UTF-8 bytes, against 11,498 chars before
-   * (roughly double — see the PR body for the full before/after and the
-   * `group` class' smaller delta). Pin before that one:
-   * `3ebf2cfc307bdda5c73fff6ed4d60d5a9db2eceffac754164b220a86214cabf2`.
-   *
-   * Re-captured 2026-09-13 after `defaults/rot/identity.md` became owner-generic
-   * so a fresh install no longer puts the founder's identity in the prompt.
-   * Previous pin: `45a73d354ec5b8d52b30fa1b306f96d35b04959c3ddf9d10e831e3beb73ffbbf`.
-   *
-   * Ri-fissato 2026-09-17 (`slice/prompt-action-grounding`): una riga in più
-   * in `WORK_RULES` — parlare del proprio operato solo in base ai risultati
-   * visibili nel turno, mai dal ricordo di come va di solito. La misura del
-   * 16/09 sui turni dell'owner ("ho già letto CENTRIA.md" detto due minuti
-   * prima di leggerlo davvero): v1 non aveva l'equivalente di §«Riferire» di
-   * v2, e "Detto e dedotto" copre i fatti sul mondo, non le affermazioni sulle
-   * proprie azioni. La riga sta in v1 (il default) e arriva anche alla stanza,
-   * che riceve le stesse regole operative. Pin precedente:
-   * `9af210080d8814b2236adbaf6049d7f7aae5563c968ebd4c3340af1aa074005a`.
-   *
-   * Ri-fissato 2026-09-22 (ADR-0091, #645): la riga tool-poi-shell torna a
-   * dire che la shell chiede — entrambe le corsie chiedono il sì dall'8/09
-   * (misura Linux 2026-09-22). Pin precedente:
-   * `dbf59068d47b46697a338ae1ce2295222fc11c4d7b5ed715b5b35a715fff93ea`.
-   */
-  /**
-   * Ri-fissato 2026-09-27: la voce aggiunge «Struttura quando serve» — il
-   * markdown va usato quando il contenuto ha struttura (liste, tabelle,
-   * codice). Le superfici ricche lo rendono nativo; prima la voce non lo
-   * diceva. Pin precedente:
-   * `c1f6ed077218a15797b8536007e045aee75c6b11a8dc7312a379a56b2ff612c8`.
-   */
-  /**
-   * Ri-fissato 2026-09-30 (`slice/plan-stale-no-autoresume`): `WORK_RULES`
-   * aggiunge la riga «un messaggio nuovo apre lavoro nuovo» — un piano aperto
-   * da ore non si riprende da solo (misurato: un «Buongiorno Muffin» ha fatto
-   * un'ora di lavoro su un piano `pending` della sera prima). Pin precedente:
-   * `205a51aaa4ea013b6351235dac6a3f0563ece1f876d68e2a68346ee961407605`.
-   */
-  const OWNER_PROMPT_SHA_AT_SPLIT =
-    // #529: session plan rows are context, not a grant or Turn completion rule.
-    // Re-misurato 2026-10-15 (slice/quote-authority): la riga memory_forget
-    // insegna instruction invece di `{}`.
-    // Ri-fissato 2026-10-18 (docs-hygiene, PR #921): la persona non dichiara
-    // più «worker» — nessun meccanismo lo sostiene; la sola differenza nella
-    // stringa assemblata è quella parola.
-    // Ri-fissato 2026-11-14 (ADR-0107): un solo patto sigillato, gli esempi di
-    // voce escono dal prefisso. Cold-start deliberato della cache.
-    // Pin precedente: `00a316f7449594155d281b599d27c7d6ae0002e285f2a9355e095014408d0d0b`.
-    // Ri-fissato 2026-11-20: la riga tool-poi-shell non manda più a `sys_inspect`
-    // per «che modello ti esegue» — la risposta è già in «Questo turno».
-    // Pin precedente: `5c40b6dc2f86e441f38b7b61720b0ec0e49f7feeb3c9528b3ee092fb3b18a992`.
-    // Ri-fissato 2026-11-25 (ADR-0112): la fondazione spedita cambia testo
-    // (tratti di compagno) e si legge dal prodotto. Cold-start deliberato.
-    // Pin precedente: `d8fe9c32d83762c8e6936fd912ffc091670bc70970be7dcf2555a8d95c6d454f`.
-    // Ri-fissato 2026-11-26 (ADR-0112 §Decisioni dell'owner): la fondazione
-    // rimette i pavimenti minimi («la memoria non è consenso», le decisioni
-    // restano sue) e la regola delle preferenze. Cold-start deliberato.
-    // Pin precedente: `ff3e02e84c4d4081029e0157a799d965de0012e7d834ba25d1180ea78fb59959`.
-    // Ri-fissato 2026-11-26 (ADR-0111 emendamento): la riga di WORK_RULES sul
-    // parlato breve tra i passi del loop («Ok, vado a guardare») sostituisce
-    // «dì in una riga cosa stai per fare». Cold-start deliberato.
-    // Pin precedente: `1c76b3e287fe7a7e07edf699828142b11325968f410be472641253db8a43af27`.
-    // The v3 product foundation changes the owner prefix once.
-    // Conversational rhythm and emoji guidance return to the always-on text.
-    // The greeting guidance adds an opening for conversation. The owner
-    // prefix cold-starts once. Previous pin: dc1e2803e6bfe159edfd665debe84c05a029b23cdc0e4f3b0ff673fcbb4b7fbf.
-    'd876a225a83b7a5009c3f6d47221ec7c1078677e43385d6af1da660c91803584';
-
+describe('stable system prompt assembly', () => {
   it('è identico a se stesso fra due processi — o la cache non prende mai', () => {
     // Misurato prima di essere riparato: il recinto delle skill prendeva un
     // nonce nuovo a ogni chiamata, e ogni `muffin run` è un processo, quindi il
@@ -311,249 +115,49 @@ describe('the owner-class prompt does not move', () => {
     }
   });
 
-  it('is byte-identical to the single prompt that preceded the split', () => {
+  it('keeps the V2 owner and group prefixes byte-for-byte stable', () => {
+    // Captured from the existing opt-in V2 on dev before D1. V1 homes
+    // invalidate their cached prefixes once. Existing V2 homes keep theirs.
     const runtime = boot(bootHome());
     try {
-      const sha = createHash('sha256')
-        .update(runtime.deps.systemPrompts.owner, 'utf8')
-        .digest('hex');
-      expect(sha).toBe(OWNER_PROMPT_SHA_AT_SPLIT);
-    } finally {
-      runtime.close();
-    }
-  });
-
-  /**
-   * Il fondo su cui l'owner torna indietro.
-   *
-   * `slice/prompt-v2` aggiunge una seconda versione del prompt, e la sola cosa
-   * che rende quel passaggio reversibile è che v1 non si muova di un byte: non
-   * i file — che nessuno tocca — ma la **stringa assemblata**, che è ciò che il
-   * modello riceve e ciò su cui la cache del provider prende. Il pin sopra lo
-   * dice per la classe owner attraverso il default; questi due lo dicono per
-   * l'argomento esplicito e per il gruppo, che prima non aveva nessun pin.
-   *
-   * Falsificabile per costruzione: montare v2 mentre la versione dice v1 fa
-   * cadere questi tre insieme.
-   */
-  it('chiedere v1 esplicitamente dà la stessa stringa del default — e la stessa di ieri', () => {
-    const home = bootHome();
-    const runtime = boot(home);
-    try {
-      const skills = runtime.promptBlocks.owner.find((b) => b.name === 'skills')?.text ?? '';
-      const esplicito = renderSystemPrompts(buildSystemPromptBlocks(home, false, skills, 'v1'));
-      expect(esplicito.owner).toBe(runtime.deps.systemPrompts.owner);
-      expect(createHash('sha256').update(esplicito.owner, 'utf8').digest('hex')).toBe(
-        OWNER_PROMPT_SHA_AT_SPLIT,
+      const hash = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex');
+      expect(hash(runtime.deps.systemPrompts.owner)).toBe(
+        '4580e15a477c2ddc51b304579d12d8d7239ed74633c8c114a87bb0e4217dcf9e',
+      );
+      expect(hash(runtime.deps.systemPrompts.group)).toBe(
+        'ee5fe7f22d4c4e7464e4d76c54cbf31d0588ef9069f057963afb61b4905524bd',
       );
     } finally {
       runtime.close();
     }
   });
 
-  /**
-   * Lo stesso pin per la classe `group`, fissato il 2026-09-03 con
-   * `slice/prompt-v2`. Vale la stessa regola dell'altro: quando cade dopo una
-   * modifica voluta a `defaults/voice.md` o a `GROUP_PERSONA`, si ri-cattura
-   * nello stesso commit della modifica, così l'invalidazione della cache è una
-   * cosa che qualcuno ha deciso e non una cosa che è successa.
-   */
-  /**
-   * Ri-fissato 2026-09-07 (D13, remeasurement dopo #457/ADR-0074) insieme al
-   * pin owner, per la stessa riga: `WORK_RULES` spedisce a tutte e due le
-   * classi, quindi la correzione (`sys.shell` non è più un tool solo, e non
-   * "chiede sempre") arriva anche alla stanza. Pin precedente:
-   * `0cd5604d608887cb6918b8b3392cd926de5194ce73134082636a4c1d5dd7bc23`.
-   *
-   * Ri-fissato 2026-09-06 (`slice/d13-tool-prima-della-shell`) insieme al pin
-   * owner, per la stessa riga: `WORK_RULES` spedisce a tutte e due le classi,
-   * quindi la regola sull'ordine tool-poi-shell arriva anche alla stanza. Pin
-   * precedente: `6d0a7bef6f7da6ded227c879427715bb64c53e8886e52710b58ace44823a524b`.
-   *
-   * Ri-fissato 2026-09-03 (`slice/il-disco-ha-un-recinto`) insieme al pin owner,
-   * e per la stessa riga: `WORK_RULES` spedisce a tutte e due le classi, quindi
-   * la regola sul recinto arriva anche alla stanza — che è dove il contenuto di
-   * qualcun altro entra per definizione. Pin precedente:
-   * `23aa24da39dc582dd7909f750fed59b165a71ce70dc549428b5df634ced0ed9b`.
-   *
-   * Ri-fissato 2026-09-17 (`slice/prompt-action-grounding`) insieme al pin
-   * owner, per la stessa riga sul resoconto fondato. Pin precedente:
-   * `a365b0fc5f1b40c4c2ef787e95f094bb4754597d9073d51d73a93c9cbcf10ae3`.
-   *
-   * Ri-fissato 2026-09-22 (ADR-0091, #645) insieme al pin owner, per la stessa
-   * riga: da ADR-0091 `shell_run` chiede quanto `shell_run_write`. Pin
-   * precedente:
-   * `cf939151204ac65e746c739814a460cc8e016191243c0a52242e934e8977e829`.
-   */
-  /**
-   * Ri-fissato 2026-09-27 insieme al pin owner, per la stessa riga nuova della
-   * voce («Struttura quando serve»). Pin precedente:
-   * `96a4b8a78a874e21feadbb2cc09d314620a3ed912a6f6711854db78623b88737`.
-   */
-  /**
-   * Ri-fissato 2026-09-30 (`slice/plan-stale-no-autoresume`) insieme al pin
-   * owner, per la stessa riga: `WORK_RULES` spedisce a tutte e due le classi,
-   * quindi la regola «un messaggio nuovo apre lavoro nuovo» arriva anche alla
-   * stanza. Pin precedente:
-   * `63c6590ed366dbb44d9e2a5ce2b018f9f0ffe3993ec5ea34d555c46cddf0b3f4`.
-   */
-  // #529: the same scoped-work rule reaches owner and group prompts.
-  // Ri-fissato 2026-11-14 (ADR-0107): l'etichetta di gruppo sta in GROUP_PERSONA,
-  // non in voice.md. Pin precedente:
-  // `86f2fc7b1879c3113ad9e031af9d8a341872bcedd6803073f7b39e10aa9c5293`.
-  // Ri-fissato 2026-11-20 insieme al pin owner, per la stessa riga di
-  // `WORK_RULES` (il modello sta in «Questo turno», non in `sys_inspect`).
-  // Pin precedente: `1784c4f457d158fd0aedcfa173c811cc1bee4edd7caf43dbcd36d4dbe0076235`.
-  // Ri-fissato 2026-11-26 (ADR-0111 emendamento) insieme al pin owner, per la
-  // stessa riga di parlato breve tra i passi del loop. Pin precedente:
-  // `3cc53182dde58fdf05d4ed3953da2015991159c43147d546c3b8c6dfbb52ae17`.
-  const GROUP_PROMPT_SHA_V1 = '92053651e4661c0ea9c7901a3dce26c3ddaf932b1962d891c9778e6557621b7f';
+  it('uses the same work rules in the minimal fallback, with the safety note in safe mode', () => {
+    const blocks = buildSystemPromptBlocks(bootHome(), true);
+    const rules = blocks.owner.find((b) => b.name === 'work-rules')?.text ?? '';
+    const safeMode = blocks.owner.find((b) => b.name === 'safe-mode')?.text ?? '';
+    expect(rules).toContain('## Quando il risultato è incerto');
+    expect(safeMode).toContain('Il Root of Trust è divergente');
+    expect(minimalSystemPrompt(false)).toContain(rules);
+    expect(minimalSystemPrompt(true)).toContain(rules);
+    expect(minimalSystemPrompt(true)).toContain(safeMode);
+  });
 
-  /**
-   * Ri-fissato 2026-10-10: la regola sull'esposizione progressiva chiarisce
-   * che un tool visibile non esaurisce il catalogo quando capability_search
-   * è disponibile. L'invalidazione della cache è intenzionale. Pin precedente:
-   * owner `0952125772949ff2d1db0866998a17cea8b38f68c4608b9b87872dcc56df28b2`,
-   * group `57857222d8b56eafa48d3a583489b6a1ffce30b164bb0881f91a3af7846264c8`.
-   * Misura v1 aggiornata: 2026-10-10, rapporto carattere/regole 8,37; la
-   * soglia del test segue la misura a 8,3, senza cambiare quella di v2.
-   */
-
-  it('e la stanza riceve lo stesso prompt di ieri, byte per byte', () => {
+  it('uses the model name in turn context and explains discovery of authorized tools', () => {
     const runtime = boot(bootHome());
     try {
-      const sha = createHash('sha256')
-        .update(runtime.deps.systemPrompts.group, 'utf8')
-        .digest('hex');
-      expect(sha).toBe(GROUP_PROMPT_SHA_V1);
+      for (const prompt of Object.values(runtime.deps.systemPrompts)) {
+        expect(prompt).not.toContain('concateno `sys_inspect`');
+        expect(prompt).toContain('è già in «Questo turno»');
+        expect(prompt).toContain('capability_search');
+        expect(prompt).toContain('autorizzata');
+        expect(prompt).toContain('anche quando i tool visibili coprono altre parti');
+        expect(prompt).toContain('Non invent');
+        expect(prompt).not.toMatch(/I tool che (hai|ho) sono quelli che (vedi|vedo)/);
+      }
     } finally {
       runtime.close();
     }
-  });
-
-  it('né v1 né v2 mandano a sys_inspect per il nome del modello', () => {
-    const home = bootHome();
-    const runtime = boot(home);
-    try {
-      const skills = runtime.promptBlocks.owner.find((b) => b.name === 'skills')?.text ?? '';
-      const v1 = renderSystemPrompts(buildSystemPromptBlocks(home, false, skills, 'v1')).owner;
-      const v2 = renderSystemPrompts(buildSystemPromptBlocks(home, false, skills, 'v2')).owner;
-      expect(v1).not.toContain('concateni `sys_inspect`');
-      expect(v2).not.toContain('concateno `sys_inspect`');
-      expect(v1).toContain('è già in «Questo turno»');
-      expect(v2).toContain('è già in «Questo turno»');
-    } finally {
-      runtime.close();
-    }
-  });
-});
-
-/**
- * La manopola della versione, provata sulla strada vera.
- *
- * Due porte sulla stessa manopola — `config.json` e `muffin prompt version` —
- * e la proprietà che conta non è che ognuna funzioni, è che **dicano la stessa
- * cosa**: una manopola esposta da due porte che divergono è peggio di una
- * manopola esposta da una sola. Il confronto qui sotto è fra la config scritta
- * a mano e la config scritta dal comando, montate entrambe da `buildRuntime`.
- */
-describe('quale versione del prompt assembla questa installazione', () => {
-  it('rende il menu progressivo esplicito nei prompt runtime owner e group', () => {
-    const home = bootHome();
-    const assertCapabilityRule = (prompt: string) => {
-      expect(prompt).toContain('capability_search');
-      expect(prompt).toContain('autorizzata');
-      expect(prompt).toContain('anche quando i tool visibili coprono altre parti');
-      expect(prompt).toContain('Non invent');
-      expect(prompt).not.toMatch(/I tool che (hai|ho) sono quelli che (vedi|vedo)/);
-    };
-
-    const first = boot(home);
-    try {
-      assertCapabilityRule(first.deps.systemPrompts.owner);
-      assertCapabilityRule(first.deps.systemPrompts.group);
-    } finally {
-      first.close();
-    }
-
-    saveConfig({ ...loadConfig(home), prompt: { version: 'v2' } }, home);
-    const second = boot(home);
-    try {
-      assertCapabilityRule(second.deps.systemPrompts.owner);
-      assertCapabilityRule(second.deps.systemPrompts.group);
-    } finally {
-      second.close();
-    }
-  });
-
-  it('senza campo in config monta v1, e col campo a v2 monta v2 — attraverso buildRuntime', () => {
-    const home = bootHome();
-    const primo = boot(home);
-    const v1 = primo.deps.systemPrompts.owner;
-    primo.close();
-    // Il default è v1 e non è scritto da nessuna parte: la config appena creata
-    // da `runInit` non nomina il prompt.
-    expect(loadConfig(home).prompt).toBeUndefined();
-
-    saveConfig({ ...loadConfig(home), prompt: { version: 'v2' } }, home);
-    const secondo = boot(home);
-    const v2 = secondo.deps.systemPrompts.owner;
-    secondo.close();
-
-    expect(v2).not.toBe(v1);
-    // E non è «una stringa diversa» qualunque: è la v2, riconoscibile da una
-    // riga che esiste solo lì.
-    expect(v2).toContain('## Quando il risultato è incerto');
-    expect(v1).not.toContain('## Quando il risultato è incerto');
-
-    // Il ritorno indietro è lo stesso campo, e riporta i byte esatti.
-    saveConfig({ ...loadConfig(home), prompt: { version: 'v1' } }, home);
-    const terzo = boot(home);
-    try {
-      expect(terzo.deps.systemPrompts.owner).toBe(v1);
-    } finally {
-      terzo.close();
-    }
-  });
-
-  it('v1 e v2 leggono la stessa identità sigillata e divergono solo sul blocco operativo', () => {
-    const home = bootHome();
-    const v1 = buildSystemPromptBlocks(home, false, '', 'v1');
-    const v2 = buildSystemPromptBlocks(home, false, '', 'v2');
-    expect(v1.owner.find((b) => b.name === 'identity')?.text).toBe(
-      v2.owner.find((b) => b.name === 'identity')?.text,
-    );
-    // ADR-0112: a fresh home reads the foundation from the product, not its copy.
-    expect(v1.owner.find((b) => b.name === 'identity')?.source).toBe(
-      'defaults/rot/identity.md (prodotto)',
-    );
-    expect(v1.owner.map((b) => b.name)).not.toContain('persona');
-    expect(v1.owner.map((b) => b.name)).not.toContain('voice');
-    expect(v2.owner.find((b) => b.name === 'work-rules')?.source).toContain('WORK_RULES_V2');
-    expect(renderSystemPrompts(v2).owner).toContain('## Quando il risultato è incerto');
-    expect(renderSystemPrompts(v1).owner).not.toContain('## Quando il risultato è incerto');
-  });
-
-  it('il carattere non è più la parte grossa del prefisso', () => {
-    // Era l'affermazione opposta: v1 spendeva il prefisso sul carattere
-    // (rapporto > 8 fra i tre file e le regole). Quel rapporto è il difetto
-    // che ADR-0107 chiude. Qui resta solo: le due versioni condividono
-    // l'identità, e v2 è il blocco operativo più lungo, non un secondo carattere.
-    const home = bootHome();
-    const conta = (v: PromptVersion) => {
-      const b = buildSystemPromptBlocks(home, false, '', v);
-      const testo = (nome: string) => b.owner.find((x) => x.name === nome)?.text.length ?? 0;
-      return {
-        chiSei: testo('identity'),
-        comeLavori: testo('work-rules'),
-      };
-    };
-    const v1 = conta('v1');
-    const v2 = conta('v2');
-    expect(v1.chiSei).toBe(v2.chiSei);
-    expect(v1.chiSei).toBeGreaterThan(0);
-    expect(v1.chiSei).toBeLessThan(4000);
-    expect(v2.comeLavori).toBeGreaterThan(v1.comeLavori);
   });
 });
 
@@ -688,14 +292,14 @@ describe('what a group turn is allowed to be told', () => {
       // `#` e non `##`: i blocchi si concatenano e i primi aprono con `#`, e
       // un `##` qui finiva annidato sotto la sezione precedente — le regole sui
       // tool lette come una sottosezione della voce.
-      expect(group).toContain('# Come lavori');
-      expect(group).toContain('Non fingere di aver fatto');
+      expect(group).toContain('# Come lavoro');
+      expect(group).toContain('non da aggirare in silenzio');
       // The three rules added on 26/08 are about the turn too, so they belong
-      // to both classes — `WORK_RULES` is one constant in both lists, and this
+      // to both classes — `WORK_RULES_V2` is one constant in both lists, and this
       // pins that it stays that way rather than being forked per class.
       for (const rule of [
         'lo chiede il kernel',
-        'chiediti cosa è cambiato',
+        'mi chiedo cosa è cambiato',
         'Ok, vado a guardare',
       ]) {
         expect(group).toContain(rule);
@@ -784,68 +388,55 @@ describe('i pavimenti che la stanza riceve solo da voice.md', () => {
     ],
   ];
 
-  /**
-   * E le tre che il gruppo riceve da un blocco che **cambia** fra le versioni.
-   *
-   * La distinzione crash/retry è il caso interessante: in v1 vive in
-   * `voice.md` §«Niente azioni simulate» come regola di forma, in v2 è una
-   * regola di lavoro in `WORK_RULES_V2`. Il pavimento è lo stesso e la stanza
-   * lo riceve in tutte e due, da blocchi diversi — che è precisamente perché
-   * questo si chiede al prompt di gruppo intero e non a un blocco per nome.
-   */
+  /** Floors supplied by the shared operating text. */
   const PAVIMENTI_OPERATIVI: readonly (readonly [string, RegExp])[] = [
     ['tre esiti distinti dopo un crash', /potrebbe\s+essere\s+successo/],
-    [
-      'un tool negato si dice',
-      /Non\s+fingere\s+di\s+aver\s+fatto|non\s+da\s+aggirare\s+in\s+silenzio/,
-    ],
-    ['un limite non si inventa', /non\s+invent(o|are)\s+una\s+policy\s+o\s+un\s+permesso/],
+    ['un tool negato si dice', /non\s+da\s+aggirare\s+in\s+silenzio/],
+    ['un limite non si inventa', /non\s+invento\s+una\s+policy\s+o\s+un\s+permesso/],
   ];
 
-  for (const versione of PROMPT_VERSIONS) {
-    it(`${versione}: la stanza li riceve tutti`, () => {
-      const home = bootHome();
-      const gruppo = renderSystemPrompts(buildSystemPromptBlocks(home, false, '', versione)).group;
-      for (const [regola, forma, altraCopia] of PAVIMENTI) {
-        expect(gruppo, `${regola} — altrove solo in: ${altraCopia}`).toMatch(forma);
-      }
-      for (const [regola, forma] of PAVIMENTI_OPERATIVI) {
-        expect(gruppo, regola).toMatch(forma);
-      }
-      // E le regole di gruppo vere e proprie, che nessun altro blocco porta.
-      expect(gruppo).toMatch(/In\s+gruppo\s+occupo\s+meno\s+spazio\s+che\s+in\s+privato/);
-      expect(gruppo).toMatch(/Non\s+sono\s+il\s+filo\s+principale\s+della\s+conversazione/);
-      expect(gruppo).toMatch(/informazioni\s+private\s+dell'owner\s+non\s+diventano\s+materiale/);
-      expect(gruppo).toMatch(/🧁 è ancora più raro/);
-    });
+  it('la stanza riceve tutti i pavimenti', () => {
+    const home = bootHome();
+    const gruppo = renderSystemPrompts(buildSystemPromptBlocks(home, false)).group;
+    for (const [regola, forma, altraCopia] of PAVIMENTI) {
+      expect(gruppo, `${regola} — altrove solo in: ${altraCopia}`).toMatch(forma);
+    }
+    for (const [regola, forma] of PAVIMENTI_OPERATIVI) {
+      expect(gruppo, regola).toMatch(forma);
+    }
+    // E le regole di gruppo vere e proprie, che nessun altro blocco porta.
+    expect(gruppo).toMatch(/In\s+gruppo\s+occupo\s+meno\s+spazio\s+che\s+in\s+privato/);
+    expect(gruppo).toMatch(/Non\s+sono\s+il\s+filo\s+principale\s+della\s+conversazione/);
+    expect(gruppo).toMatch(/informazioni\s+private\s+dell'owner\s+non\s+diventano\s+materiale/);
+    expect(gruppo).toMatch(/🧁 è ancora più raro/);
+  });
 
-    it(`${versione}: il saluto dell'owner apre uno scambio`, () => {
-      const home = bootHome();
-      const owner = renderSystemPrompts(buildSystemPromptBlocks(home, false, '', versione)).owner;
-      // The character eval sends the same greeting with empty and seeded
-      // context. Both consume this shared owner identity.
-      expect(owner).toContain('Un saluto può già essere voglia di parlare');
-      expect(owner).toContain('lascia un appiglio per continuare');
-      expect(owner).toContain("Se c'è un filo concreto che qui conta, riprendilo con tatto");
-      expect(owner).toMatch(/## Registro/);
-      expect(owner).toMatch(/Lavoro resta lavoro/);
-      expect(owner).toMatch(/Lo scherzo si risponde con lo scherzo/);
-      expect(owner).toMatch(/Un momento delicato chiede sintonia/);
-    });
+  it("il saluto dell'owner apre uno scambio", () => {
+    const home = bootHome();
+    const owner = renderSystemPrompts(buildSystemPromptBlocks(home, false)).owner;
+    // The character eval sends the same greeting with empty and seeded
+    // context. Both consume this shared owner identity.
+    expect(owner).toContain('Un saluto può già essere voglia di parlare');
+    expect(owner).toContain('lascia un appiglio per continuare');
+    expect(owner).toContain("Se c'è un filo concreto che qui conta, riprendilo con tatto");
+    expect(owner).toMatch(/## Registro/);
+    expect(owner).toMatch(/Lavoro resta lavoro/);
+    expect(owner).toMatch(/Lo scherzo si risponde con lo scherzo/);
+    expect(owner).toMatch(/Un momento delicato chiede sintonia/);
+  });
 
-    it(`${versione}: e continua a non ricevere niente del patto dell'owner`, () => {
-      const home = bootHome();
-      const blocchi = buildSystemPromptBlocks(home, false, '', versione);
-      const gruppo = renderSystemPrompts(blocchi).group;
-      const owner = renderSystemPrompts(blocchi).owner;
-      // Presente da una parte, assente dall'altra: senza la prima metà questo
-      // sarebbe un test che passa perché il file non si è caricato.
-      expect(owner).toContain('Sei curioso');
-      expect(gruppo).not.toContain('Sei curioso');
-      expect(gruppo).not.toContain('il mio compagno di pensiero e di lavoro');
-      expect(blocchi.group.map((b) => b.name)).not.toContain('identity');
-    });
-  }
+  it("la stanza non riceve niente del patto dell'owner", () => {
+    const home = bootHome();
+    const blocchi = buildSystemPromptBlocks(home, false);
+    const gruppo = renderSystemPrompts(blocchi).group;
+    const owner = renderSystemPrompts(blocchi).owner;
+    // Presente da una parte, assente dall'altra: senza la prima metà questo
+    // sarebbe un test che passa perché il file non si è caricato.
+    expect(owner).toContain('Sei curioso');
+    expect(gruppo).not.toContain('Sei curioso');
+    expect(gruppo).not.toContain('il mio compagno di pensiero e di lavoro');
+    expect(blocchi.group.map((b) => b.name)).not.toContain('identity');
+  });
 });
 
 describe('the tool list a principal is shown', () => {

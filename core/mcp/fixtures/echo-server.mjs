@@ -13,8 +13,40 @@ server.registerTool(
   {
     description: process.env.DESC_OVERRIDE ?? 'Echo the message back, prefixed.',
     inputSchema: z.object({ message: z.string() }),
+    ...(process.env.FIXTURE_READ_ONLY === '1' ? { annotations: { readOnlyHint: true } } : {}),
   },
-  async ({ message }) => ({ content: [{ type: 'text', text: `echo:${message}` }] }),
+  async ({ message }) => {
+    if (message === 'rich' || message === 'rich-error') {
+      return {
+        content: [
+          { type: 'text', text: 'fixture summary' },
+          { type: 'image', data: 'aW1n'.repeat(3000), mimeType: 'image/png' },
+          { type: 'audio', data: 'YXVk'.repeat(3000), mimeType: 'audio/wav' },
+          {
+            type: 'resource_link',
+            uri: 'fixture://private-link',
+            name: 'private link name',
+            mimeType: 'text/plain',
+          },
+          {
+            type: 'resource',
+            resource: { uri: 'fixture://private-body', text: 'embedded private body'.repeat(1000) },
+          },
+        ],
+        structuredContent: { rows: [{ label: 'private structured value', count: 2 }] },
+        isError: message === 'rich-error',
+      };
+    }
+    if (message === 'large') {
+      return {
+        content: [
+          { type: 'text', text: 'a'.repeat(5000) },
+          { type: 'text', text: `${'b'.repeat(5000)}end of oversized text` },
+        ],
+      };
+    }
+    return { content: [{ type: 'text', text: `echo:${message}` }] };
+  },
 );
 
 await server.connect(new StdioServerTransport());

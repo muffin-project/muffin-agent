@@ -1,4 +1,4 @@
-import { Client } from '@modelcontextprotocol/client';
+import { type CallToolResult, Client } from '@modelcontextprotocol/client';
 // Node-only transport lives behind a subpath in 2.0.0 stable (the root entry
 // is runtime-agnostic) — probed on the installed package, the alpha-era docs
 // still show it on the root export.
@@ -17,9 +17,14 @@ import type { McpServerEntry, McpToolAnnotations, McpToolDef } from './registry.
  * scope: a local stdio process is auditable and has no session to hijack.
  */
 
+/** Untrusted tool data scoped to the connection and the requested tool name. */
+export type McpToolResult = Pick<CallToolResult, 'content' | 'structuredContent'> & {
+  isError: boolean;
+};
+
 export type McpConnection = {
   tools: McpToolDef[];
-  call(name: string, args: Record<string, unknown>): Promise<{ text: string; isError: boolean }>;
+  call(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
   /**
    * Generic request access to this already-authenticated host-owned session.
    * Extension consumers (for example MCP Events) reuse it rather than opening
@@ -70,16 +75,15 @@ export async function connectServer(entry: McpServerEntry): Promise<McpConnectio
   return {
     tools,
     async call(name, args) {
-      const result = await client.callTool({ name, arguments: args });
-      const parts = Array.isArray(result.content) ? result.content : [];
-      const text = parts
-        .map((part: { type?: string; text?: string }) =>
-          part.type === 'text' && typeof part.text === 'string'
-            ? part.text
-            : `[${part.type ?? 'unknown'} content]`,
-        )
-        .join('\n');
-      return { text, isError: result.isError === true };
+      const { content, structuredContent, isError } = await client.callTool({
+        name,
+        arguments: args,
+      });
+      return {
+        content,
+        ...(structuredContent === undefined ? {} : { structuredContent }),
+        isError: isError === true,
+      };
     },
     async request(method, params) {
       return client.request(

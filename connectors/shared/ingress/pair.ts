@@ -73,10 +73,8 @@ const LOOKS_LIKE_A_CODE = /^[\s0-9A-Za-z-]{8,12}$/;
  * model; `false` means this message was never a pairing attempt and the
  * caller should treat it as ordinary conversation.
  *
- * The three owner-facing sentences are copied verbatim from the two
- * pre-slice `tryPair` methods: §4 invariant 9 (byte-identical text visible to
- * the owner) applies to a shared implementation exactly as it did to two
- * separate ones.
+ * Both connectors use the same pairing replies. The success reply gives the
+ * newly paired owner a first request they can type directly into the chat.
  */
 export async function tryPair<TId>(
   state: PairingState<TId>,
@@ -94,7 +92,9 @@ export async function tryPair<TId>(
     // happened, and the alternative — confirming something that was never
     // stored — is the worse of the two.
     actions.onMatched(candidate.fromId);
-    await actions.say('Sei tu. Da adesso questa è la nostra chat.');
+    await actions.say(
+      'Sei tu. Da adesso questa è la nostra chat. Scrivimi cosa vuoi fare, per esempio: «Aiutami a preparare una lista per domani».',
+    );
     return true;
   }
 
@@ -102,7 +102,8 @@ export async function tryPair<TId>(
 
   actions.onAttempt(next);
   const sayOnFailure = actions.sayOnFailure ?? actions.say;
-  if (outcome.status === 'wrong') await sayOnFailure(`Non è quello. Tentativi rimasti: ${outcome.remaining}.`);
+  if (outcome.status === 'wrong')
+    await sayOnFailure(`Non è quello. Tentativi rimasti: ${outcome.remaining}.`);
   else await sayOnFailure('Quel codice non vale più. Rigenerane uno dalla CLI.');
   return true;
 }

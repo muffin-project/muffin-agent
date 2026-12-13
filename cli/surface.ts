@@ -9,6 +9,7 @@ import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
 import { makeSendFileTool, sendFileCapability } from '../agent/tools/deliver.js';
 import type { FsScope } from '../agent/tools/fs.js';
+import { makeOpenViewTool } from '../agent/tools/open-view.js';
 import type { AttachStream, LaneDeliver } from '../agent/turn-lane.js';
 import { DiscordApi } from '../connectors/discord/api.js';
 import {
@@ -29,8 +30,8 @@ import {
   telegramSurface,
 } from '../connectors/telegram/surface.js';
 import { UpdateInbox } from '../connectors/telegram/updates.js';
-import { collectActivity, formatActivity } from '../core/activity/snapshot.js';
-import { decidiVoce, type Voce } from '../core/audio/voce.js';
+import { readActivityDetail, readActivityOverview } from '../core/activity/snapshot.js';
+import { decidiVoce, type VoiceReader } from '../core/audio/voce.js';
 import {
   type Config,
   type ConfigError,
@@ -43,11 +44,16 @@ import {
 } from '../core/config/config.js';
 import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
+import { createConnectionController } from '../core/connections/controller.js';
 import { openDb } from '../core/db/open.js';
 import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
+import { githubConnectionProvider } from '../core/github/connection.js';
+import { githubReadStatus } from '../core/github/read.js';
+import { gmailMetadataStatus } from '../core/gmail/metadata.js';
+import { replyCapability } from '../core/policy/doors.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
   discordOwner,
@@ -643,16 +649,17 @@ export function rigaDatata(line: string): string {
 /** Dove finisce una riga di log di superficie: stderr, o la regione sopra la casella. */
 export type SinkDiLog = (line: string) => void;
 
-export function voceFor(runtime: Runtime, home: string): (percorso: string) => Promise<Voce> {
+export function voceFor(runtime: Runtime, home: string): VoiceReader {
   const audio = runtime.config.audio;
   const modello = audio?.whisperModel ?? paths(home).whisperModel;
-  return (percorso) =>
+  return (percorso, retainPrivateHistory) =>
     decidiVoce(percorso, {
       baseUrl: inferenceProvider(runtime.config, 'main').baseUrl,
       model: runtime.config.models.main,
       carica: loadAudio,
       misuraAudio: audioAccettato,
       whisperModel: modello,
+      retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
       // Prepare the local model only for an attachment that needs local transcription.
       provisiona: true,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
@@ -739,7 +746,7 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
 function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<ConnectorDeps['comandi']> {
-  return async (riga, sessionId, controlli, owner, threadId) => {
+  return async (riga, sessionId, controlli) => {
     const esito = await eseguiComando(riga, {
       home,
       // Le leve sul turno vivo le tiene il connettore, che sa quale chat è
@@ -754,17 +761,6 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
         runtime.deps.profile.thinking = t;
       },
       budget: runtime.budget,
-      attivita: () => {
-        const adesso = new Date();
-        return formatActivity(
-          collectActivity(runtime.db, adesso, 'host', {
-            sessionId,
-            owner,
-            ...(threadId === undefined ? {} : { threadId }),
-          }),
-          adesso,
-        );
-      },
       sessionId,
       // Telegram non ha una riga di stato né un footer dove metterli: il
       // livello di dettaglio parte da quello normale a ogni avvio, e `/debug`
@@ -1374,6 +1370,19 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
+    activity: {
+      overview: (audience) => readActivityOverview(runtime.db, new Date(), audience),
+      detail: (audience, id) => readActivityDetail(runtime.db, new Date(), audience, id),
+    },
+    ...(gatewayAtBoot === null && onWork !== undefined
+      ? {
+          connectionStatus: {
+            github: () => githubReadStatus(home).detail,
+            gmail: () => gmailMetadataStatus(home).detail,
+          },
+        }
+      : {}),
+    serviceConnections: createConnectionController([githubConnectionProvider(home)]),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
@@ -1441,6 +1450,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     log,
   });
   if (gatewayAtBoot === null && onWork !== undefined) {
+    runtime.deps.reactionToolFor = connector.reactionToolFor;
     runtime.deps.sendWorkMessage = connector.sendWorkMessage;
     runtime.deps.sendInterimMessage = connector.sendInterimMessage;
   }
@@ -1460,6 +1470,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       log(`telegram: caduta — ${causa}`);
     });
   };
+
+  if (gatewayAtBoot === null && onWork !== undefined) {
+    runtime.register(makeOpenViewTool(connector.openConnectionView), replyCapability);
+  }
 
   return {
     // La porta del connettore stesso, non una seconda costruita qui: è quella

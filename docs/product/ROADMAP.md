@@ -137,7 +137,9 @@ Capabilities already on `dev` are not re-specified here. The exit is an observat
 
 [#972](https://github.com/muffin-project/muffin-agent/issues/972) collected these. This section is the record. Nothing here was applied by being written, except where a decision says the implementation is authorized.
 
-**D1, decided.** `WORK_RULES_V2` is the single operating text. v1 does not state what to do on failure, uncertainty, or when to stop; v2 does, and those rules are the ones the assembler cites as measured. No character eval shows that v2 is the better voice, so there is no V3 written up front: v2 changes only with evidence from the fourteen-day owner window, each change carried by an eval that shows it. Making v2 the only operating text in `agent/context/assemble.ts` follows from this decision and was not yet done when it was recorded.
+**D1, decided.** `WORK_RULES_V2` is the single operating text. v1 does not state what to do on failure, uncertainty, or when to stop; v2 does, and those rules are the ones the assembler cites as measured. No character eval shows that v2 is the better voice, so there is no V3 written up front: v2 changes only with evidence from the fourteen-day owner window, each change carried by an eval that shows it.
+
+Owner, group, and job prompts use this text from `agent/context/assemble.ts`. Existing `prompt.version` values stay in the installation config for rollback compatibility. The running text is visible through `muffin prompt show --blocks`.
 
 **D2, decided.** The numeric tool cap is not the design. Authorized, installed tools are reached by selective load: a small core stays visible, and the rest load when the task needs them. An authorized tool is not dropped because of registration order or a count. #469 is that reachability. The October challenge already rejected raising the count and rejected dumping every schema into every turn.
 

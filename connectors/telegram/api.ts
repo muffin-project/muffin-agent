@@ -1,4 +1,4 @@
-import type { Message, Update, User } from '@grammyjs/types';
+import type { Message, ReactionTypeEmoji, Update, User } from '@grammyjs/types';
 import { causaDiRete } from '../../core/net/causa.js';
 import { sleep } from '../../core/net/sleep.js';
 import { isDirectChat } from './negoziazione.js';
@@ -32,6 +32,87 @@ export class TelegramError extends Error {
     super(`Telegram ${status}: ${description}`);
     this.name = 'TelegramError';
   }
+}
+
+type BotResponse<T> =
+  | { ok: true; result: T }
+  | { ok: false; description: string; error_code?: number; parameters?: { retry_after?: number } };
+
+async function readBotResponse<T>(response: Response, effect: boolean): Promise<BotResponse<T>> {
+  if (effect && response.status >= 500) {
+    throw new TelegramError(0, `Telegram HTTP ${response.status}: effect not confirmed`);
+  }
+  try {
+    return (await response.json()) as BotResponse<T>;
+  } catch {
+    // Headers without readable Bot API JSON cannot attest an effect.
+    throw new TelegramError(0, 'risposta Telegram non leggibile');
+  }
+}
+
+function attestEffect<T>(
+  response: Response,
+  body: BotResponse<T>,
+  validReceipt: (result: T) => boolean,
+  strict = false,
+): void {
+  if (
+    body?.ok === true &&
+    response.ok &&
+    body.result != null &&
+    validReceipt(body.result) &&
+    (!strict || (!('error_code' in body) && !('parameters' in body)))
+  )
+    return;
+  if (
+    body?.ok !== false ||
+    response.status < 400 ||
+    typeof body.description !== 'string' ||
+    (response.status === 429 && body.error_code !== 429)
+  )
+    throw new TelegramError(0, 'risposta Telegram non valida');
+
+  if (strict) {
+    const retryAfter = body.parameters?.retry_after;
+    if (
+      body.error_code !== response.status ||
+      'result' in body ||
+      body.description.trim() === '' ||
+      (body.parameters !== undefined &&
+        (body.parameters === null ||
+          typeof body.parameters !== 'object' ||
+          Array.isArray(body.parameters))) ||
+      (retryAfter !== undefined &&
+        (!Number.isSafeInteger(retryAfter) ||
+          retryAfter < 0 ||
+          retryAfter > MAX_JOURNALED_RETRY_SECONDS))
+    )
+      throw new TelegramError(0, 'risposta Telegram non valida');
+  }
+}
+
+// The journal adds one second before sleeping. Reject a delay that Node's
+// timer would overflow and schedule at once.
+const MAX_JOURNALED_RETRY_SECONDS = Math.floor(2_147_483_647 / 1000) - 1;
+
+/** Check the identity of a receipt for a message sent to a bound private address. */
+export function matchesPrivateMessageReceipt(
+  result: unknown,
+  chatId: number,
+  threadId?: number,
+): result is { message_id: number } {
+  if (typeof result !== 'object' || result === null) return false;
+  const message = result as Partial<Message>;
+  return (
+    typeof message.message_id === 'number' &&
+    Number.isSafeInteger(message.message_id) &&
+    message.message_id > 0 &&
+    message.chat?.id === chatId &&
+    message.chat.type === 'private' &&
+    message.message_thread_id === threadId &&
+    (message.is_topic_message === undefined ||
+      message.is_topic_message === (threadId !== undefined))
+  );
 }
 
 /** Long polling holds the connection open; the timeout has to outlast it. */
@@ -79,6 +160,8 @@ export type SendOptions = {
   threadId?: number;
   /** The delivery journal owns every attempt; do not retry a 429 in transport. */
   singleAttempt?: boolean;
+  /** Read-only activity presentation requires an addressed receipt for its journal. */
+  requirePrivateReceipt?: boolean;
   /**
    * `disable_notification`: the message arrives without sound or vibration
    * (Bot API `sendMessage`). For what is not the answer itself — a queue
@@ -124,8 +207,18 @@ export interface TelegramApiLike {
     attempt?: number,
     signal?: AbortSignal,
   ): Promise<T>;
-  upload<T>(method: string, body: FormData): Promise<T>;
+  upload<T>(
+    method: string,
+    body: FormData,
+    validReceipt?: (result: unknown) => boolean,
+  ): Promise<T>;
   getMe(): Promise<User>;
+  setMessageReaction?(
+    chatId: number,
+    messageId: number,
+    emoji: ReactionTypeEmoji['emoji'],
+    signal?: AbortSignal,
+  ): Promise<boolean>;
   getUpdates(offset: number, allowed?: string[], signal?: AbortSignal): Promise<Update[]>;
   sendMessage(chatId: number, html: string, options?: SendOptions): Promise<Message>;
   /**
@@ -176,7 +269,10 @@ export interface TelegramApiLike {
     options?: DraftOptions,
   ): Promise<boolean>;
   fileUrl(fileId: string): Promise<string>;
-  setMyCommands(commands: { command: string; description: string }[]): Promise<boolean>;
+  setMyCommands(
+    commands: { command: string; description: string }[],
+    privateChatId?: number,
+  ): Promise<boolean>;
   answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
   getChatMember(chatId: number, userId: number): Promise<{ status: string }>;
   leaveChat(chatId: number): Promise<boolean>;
@@ -238,8 +334,17 @@ export class TelegramApi implements TelegramApiLike {
     method: string,
     payload: Record<string, unknown>,
     singleAttempt = false,
+    validReceipt?: (result: unknown) => boolean,
   ): Promise<T> {
-    return this.request<T>(method, payload, false, 0, undefined, singleAttempt);
+    return this.request<T>(
+      method,
+      payload,
+      false,
+      0,
+      undefined,
+      singleAttempt || validReceipt !== undefined,
+      validReceipt,
+    );
   }
 
   private async request<T>(
@@ -249,6 +354,7 @@ export class TelegramApi implements TelegramApiLike {
     attempt: number,
     signal?: AbortSignal,
     singleAttempt = false,
+    validReceipt?: (result: unknown) => boolean,
   ): Promise<T> {
     // Re-read the binding for every request, including retries after an await.
     const verifiedPrivateChat = this.checkPrivateDestination(payload['chat_id']);
@@ -292,50 +398,21 @@ export class TelegramApi implements TelegramApiLike {
       throw new TelegramError(0, causaDiRete(error));
     }
 
-    // Even a readable server error does not prove that an effect was rejected.
-    if (!retryAmbiguous && response.status >= 500) {
-      throw new TelegramError(0, `Telegram HTTP ${response.status}: effect not confirmed`);
-    }
-
-    let body:
-      | { ok: true; result: T }
-      | {
-          ok: false;
-          description: string;
-          error_code?: number;
-          parameters?: { retry_after?: number };
-        };
-    try {
-      body = (await response.json()) as typeof body;
-    } catch {
-      // Headers without a readable Bot API result do not prove whether a
-      // mutating request landed. Status 0 is the connector's "unknown" class.
-      throw new TelegramError(0, 'risposta Telegram non leggibile');
-    }
-
+    const body = await readBotResponse<T>(response, !retryAmbiguous);
     if (!retryAmbiguous) {
-      // JSON alone proves neither success nor rejection. Only a valid 4xx
-      // rejection may trigger a retry or let a caller fall back to another send.
-      if (body?.ok === true && response.ok && body.result != null) {
-        const result = body.result;
-        if (
-          (method !== 'sendMessage' && method !== 'sendRichMessage') ||
-          (typeof result === 'object' &&
-            'message_id' in result &&
-            typeof result.message_id === 'number' &&
-            Number.isInteger(result.message_id))
-        ) {
-          return result;
-        }
-      }
-      if (
-        body?.ok !== false ||
-        response.status < 400 ||
-        typeof body.description !== 'string' ||
-        (response.status === 429 && body.error_code !== 429)
-      ) {
-        throw new TelegramError(0, 'risposta Telegram non valida');
-      }
+      attestEffect(
+        response,
+        body,
+        validReceipt ??
+          ((result) =>
+            (method !== 'sendMessage' && method !== 'sendRichMessage') ||
+            (typeof result === 'object' &&
+              result !== null &&
+              'message_id' in result &&
+              typeof result.message_id === 'number' &&
+              Number.isInteger(result.message_id))),
+        validReceipt !== undefined,
+      );
     }
 
     if (body.ok) return body.result;
@@ -362,38 +439,54 @@ export class TelegramApi implements TelegramApiLike {
    * was, and re-sending several megabytes on a guess is not a decision this
    * layer gets to make.
    */
-  async upload<T>(method: string, body: FormData): Promise<T> {
+  async upload<T>(
+    method: string,
+    body: FormData,
+    validReceipt?: (result: unknown) => boolean,
+  ): Promise<T> {
     const verifiedPrivateChat = this.checkPrivateDestination(body.get('chat_id'));
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/bot${this.token}/${method}`, {
         method: 'POST',
         body,
-        ...(verifiedPrivateChat ? { redirect: 'error' as const } : {}),
+        ...(verifiedPrivateChat || validReceipt !== undefined
+          ? { redirect: 'error' as const }
+          : {}),
         signal: AbortSignal.timeout(120_000),
       });
     } catch (error) {
       // Same reasoning as `call`'s catch: this URL carries the token too.
       throw new TelegramError(0, causaDiRete(error));
     }
-    let payload: { ok: true; result: T } | { ok: false; description: string };
-    try {
-      payload = (await response.json()) as typeof payload;
-    } catch {
-      // L'unico `fetch` di questo file che lasciava scoperta la lettura del
-      // corpo: un errore di parsing usciva grezzo, e questo file promette che
-      // niente esce grezzo. Stessa risposta di `call`: uno stato 0 e' la classe
-      // «non lo so», perche' degli header senza un risultato leggibile non
-      // dicono se l'upload sia atterrato.
-      throw new TelegramError(0, 'risposta Telegram non leggibile');
+    const payload = await readBotResponse<T>(response, validReceipt !== undefined);
+    if (validReceipt !== undefined) attestEffect(response, payload, validReceipt, true);
+    if (!payload.ok) {
+      const retryAfter = validReceipt === undefined ? undefined : payload.parameters?.retry_after;
+      throw new TelegramError(response.status, payload.description, retryAfter);
     }
-    if (!payload.ok) throw new TelegramError(response.status, payload.description);
     return payload.result;
   }
 
   /** Who we are. Called once at startup, so a bad token fails at boot and not mid-conversation. */
   getMe(): Promise<User> {
     return this.call<User>('getMe');
+  }
+
+  setMessageReaction(
+    chatId: number,
+    messageId: number,
+    emoji: ReactionTypeEmoji['emoji'],
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    return this.request<boolean>(
+      'setMessageReaction',
+      { chat_id: chatId, message_id: messageId, reaction: [{ type: 'emoji', emoji }] },
+      false,
+      0,
+      signal,
+      true,
+    );
   }
 
   /**
@@ -453,6 +546,9 @@ export class TelegramApi implements TelegramApiLike {
         ...(options.keyboard ? { reply_markup: { inline_keyboard: options.keyboard } } : {}),
       },
       options.singleAttempt,
+      options.requirePrivateReceipt
+        ? (result) => matchesPrivateMessageReceipt(result, chatId, options.threadId)
+        : undefined,
     );
   }
 
@@ -716,10 +812,16 @@ export class TelegramApi implements TelegramApiLike {
    * comparire nel menu. Chi li chiama viene comunque ricontrollato — un menu
    * è un suggerimento, non un permesso.
    */
-  setMyCommands(commands: { command: string; description: string }[]): Promise<boolean> {
+  setMyCommands(
+    commands: { command: string; description: string }[],
+    privateChatId?: number,
+  ): Promise<boolean> {
     return this.call<boolean>('setMyCommands', {
       commands,
-      scope: { type: 'all_private_chats' },
+      scope:
+        privateChatId === undefined
+          ? { type: 'all_private_chats' }
+          : { type: 'chat', chat_id: privateChatId },
     });
   }
 

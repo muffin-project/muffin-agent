@@ -4,6 +4,7 @@ import { recall, renderForPrompt } from '../../core/memory/recall.js';
 import { recallTaintOrigin, recallUntrustedTaint } from '../../core/memory/recall-taint.js';
 import { memoryWriteCapability, replyCapability } from '../../core/policy/doors.js';
 import type { CapabilityId, Decision, DecisionRequest } from '../../core/policy/types.js';
+import { PROJECT_UNAVAILABLE } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
@@ -34,8 +35,11 @@ import {
 } from '../providers/activity-allowance.js';
 import { ReasoningConfigurationError } from '../providers/reasoning.js';
 import { type ContentBlock, type Message, ProviderError } from '../providers/types.js';
+import { memoryProposeCapability } from '../tools/memory-propose.js';
+import { OPEN_VIEW_TOOL_NAME } from '../tools/open-view.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
-import { buildContext, userAudios, userImages } from './context.js';
+import { buildContext, primoMessaggio, userAudios, userImages } from './context.js';
+import { hasLegacyContinuationDescriptions } from './continuation-descriptions.js';
 import {
   announceEnd,
   checkpoint,
@@ -43,14 +47,25 @@ import {
   finish,
   reconcile,
   releaseContinuable,
+  type TurnScope,
 } from './durability.js';
 import { ExecutionBudget } from './execution-budget.js';
-import { harnessMessage } from './message-origin.js';
+import { harnessMessage, inputMessage, provenanceMessage } from './message-origin.js';
 import { makeSnapshot } from './permissions.js';
+import {
+  allowsSharedConversationMemory,
+  openingPrivateHistoryAdmission,
+  sessionHistoryForOwner,
+  visiblePrivateHistoryScope,
+} from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
-import { recentEventsBlock, routineMayRecallOwnerMemory } from './routine-context.js';
+import {
+  recentEventsBlock,
+  routineCreationBlock,
+  routineMayRecallOwnerMemory,
+} from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
 import {
@@ -66,6 +81,10 @@ import {
   type TurnResult,
 } from './types.js';
 import { workMessagesAvailable } from './work-message.js';
+
+/** Stable checkpoint marker for the isolated Work format. */
+export const PROJECT_CONTEXT_NOTE =
+  'This project Work uses isolated task context. If project guidance is needed, ask the owner for a relevant excerpt from AGENTS.md or CLAUDE.md.';
 
 /**
  * The engine of a turn: the deterministic pre-loop, and the round loop it hands
@@ -95,6 +114,8 @@ import { workMessagesAvailable } from './work-message.js';
  */
 export type DriveOptions = {
   signal?: AbortSignal | undefined;
+  projectIsCurrent?: () => boolean;
+  admitContinuation?: TurnScope['admitContinuation'];
   resumed?: boolean;
   wokenFromWait?: boolean;
   /**
@@ -102,8 +123,8 @@ export type DriveOptions = {
    * to a crash/wait resume of the current one. Repair (`reconcile`) still
    * applies — the transcript may end mid-batch — but the crash-recovery
    * budget does not move (`TurnRun.continued`, `MAX_RESUMES` untouched).
-   * Set only by `continueTurn`, which already granted the lease and
-   * appended the grant message before `drive`.
+   * Set only by `continueTurn`. An explicit project note stages the grant
+   * in memory until the guarded inference dispatch.
    */
   continued?: boolean;
   /** La barriera com'era prima del claim: vedi `resumeTurn`. */
@@ -248,6 +269,7 @@ async function runClaimedTurn(
     (message) =>
       message.role === 'user' && (message.origin === 'owner' || message.origin === 'external'),
   );
+  const sourceHistoryScope = openingPrivateHistoryAdmission(messages);
   const input: TurnInput = {
     principal: record.principal,
     tenant: record.tenant,
@@ -326,6 +348,12 @@ async function runClaimedTurn(
   const inputOrigin = input.inputOrigin ?? 'owner';
   snapshot.recordInput(input.authoredText ?? '', undefined, inputOrigin);
   const turnClass = tenantClass(input.principal, input.tenant);
+  const shareConversationMemory = allowsSharedConversationMemory(
+    deps,
+    input,
+    messages,
+    sourceHistoryScope,
+  );
 
   /**
    * The two doors the turn walks through without a tool — the reply and the
@@ -389,6 +417,7 @@ async function runClaimedTurn(
    * to see.
    */
   const memoryDoorOpen = (): boolean => {
+    if (!shareConversationMemory) return false;
     const refusal = doorRefusal(
       door(memoryWriteCapability.id, { kind: 'tenant', value: input.tenant }),
     );
@@ -432,12 +461,25 @@ async function runClaimedTurn(
   const canWorkMessage =
     workMessagesAvailable(deps, input) &&
     snapshot.check(replyCapability.id, { kind: 'none' }, {}).effect === 'allow';
+  const reactionTool =
+    deps.reactionToolFor !== undefined &&
+    input.promptMode === 'interactive' &&
+    snapshot.check(replyCapability.id, { kind: 'none' }, {}).effect === 'allow'
+      ? deps.reactionToolFor(record)
+      : undefined;
+  // Project and execute against the same per-turn catalogue.
+  const turnDeps =
+    reactionTool === undefined ? deps : { ...deps, tools: [...deps.tools, reactionTool] };
   const principalVisibleTools = visibleTools(
-    deps.tools,
+    turnDeps.tools,
     input.principal,
     deps.capabilities,
     deps.grants?.get(input.tenant),
-  ).filter((tool) => tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage);
+  ).filter(
+    (tool) =>
+      (tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage) &&
+      (tool.capability !== memoryProposeCapability.id || shareConversationMemory),
+  );
   // Use the same kernel for categorical denials before preload, search or
   // flat projection. The placeholder request only classifies eligibility.
   // Keep it outside the execution snapshot's cache so real calls are checked
@@ -452,6 +494,7 @@ async function runClaimedTurn(
       taint: snapshot.currentTaint(),
     });
   const eligibleTools = principalVisibleTools.filter((tool) => {
+    if (tool.spec.name === OPEN_VIEW_TOOL_NAME && !canWorkMessage) return false;
     const decision = catalogueDecision(tool.capability);
     return (
       decision.effect !== 'deny' ||
@@ -500,6 +543,7 @@ async function runClaimedTurn(
     sessionMenu: toolMenu,
     coreNames: [
       ...(canWorkMessage ? [WORK_MESSAGE_TOOL_NAME] : []),
+      ...(reactionTool === undefined ? [] : [reactionTool.spec.name]),
       ...initialTools,
       ...resumedToolNames,
     ],
@@ -563,7 +607,11 @@ async function runClaimedTurn(
     // counts it.
     ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
     sessionId: input.session.id,
+    shareConversationMemory,
     runtimeInfo: deps.runtimeInfo,
+    reportActivity: (ids) => {
+      input.onProgress?.({ type: 'activity_overview', ids });
+    },
     capabilityExposure: capabilityExposure.snapshot,
     taint: () => snapshot.currentTaint(),
     intrinsicTaint: () => snapshot.intrinsicTaint(),
@@ -619,7 +667,7 @@ async function runClaimedTurn(
    * guardare due copie diverse dello stesso turno.
    */
   const scope: RoundScope = {
-    deps,
+    deps: turnDeps,
     record,
     turn,
     input,
@@ -637,26 +685,65 @@ async function runClaimedTurn(
     memoryDoorOpen,
     execution,
     toolMenu,
+    projectIsCurrent: options.projectIsCurrent,
+    admitContinuation: options.admitContinuation,
+    sourceHistoryScope,
   };
 
-  if (!run.contextBuilt) {
+  if (options.projectIsCurrent?.() === false)
+    return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
+
+  if (!run.contextBuilt && record.projectSelection !== undefined) {
+    run.messages.length = 0;
+    run.messages.push(
+      provenanceMessage('user', 'work', [{ type: 'text', text: PROJECT_CONTEXT_NOTE }]),
+    );
+    run.messages.push(
+      inputMessage(
+        primoMessaggio(input),
+        inputOrigin,
+        input.authoredText,
+        input.hasVerifiedInputText,
+      ),
+    );
+    run.contextBuilt = true;
+    if (!checkpoint(scope)) return finish(scope, 'error', '');
+  } else if (!run.contextBuilt) {
     /**
      * La finestra di history, letta **prima** del recall e non dopo.
      *
-     * E lo stesso taglio che `buildContext` renderizza piu sotto — calcolato
-     * una volta sola perche i due non possano mai dissentire su cosa voglia
-     * dire "reinjected" (`agent/context/history-taint.ts`). Sale qui, e non
-     * cambia di contenuto salendo: la riga dell owner di questo turno viene
-     * appesa alla sessione piu sotto, quindi `spoken` non l ha mai vista.
-     *
-     * Cosa ci guadagna il recall: i `traceId` che questa finestra porta sono
-     * esattamente i turni che il modello ha gia davanti, e sono cio che il
-     * recall deve smettere di ripescare.
+     * La finestra a gradini governa il soffitto di taint e le esclusioni dal
+     * recall. `buildContext` allinea la sola proiezione alla prima richiesta
+     * rimasta. Le risposte scartate per allineare il taglio restano escluse
+     * dal recall e contribuiscono al soffitto esistente.
      */
-    const spoken = reinjectedHistory(
+    const currentHistoryScope = visiblePrivateHistoryScope(deps, input, sourceHistoryScope);
+    const privateHistory = sessionHistoryForOwner(
       deps.sessions.read(input.session),
+      currentHistoryScope,
+    );
+    // Another binding's previously admitted history can also enter through
+    // tenant recall. Unattested turns never write those shared episodes.
+    const mayRecallHistory =
+      !privateHistory.hasForeignBinding &&
+      (sourceHistoryScope === undefined || sourceHistoryScope === currentHistoryScope);
+    const spoken = reinjectedHistory(
+      sourceHistoryScope === null ? [] : privateHistory.visible,
       MAX_HISTORY_TURNS,
       HISTORY_CUT_STEP,
+    );
+    const legacyQuestions = deps.turns.legacyContinuationQuestionIds(
+      input.tenant,
+      input.session.id,
+      spoken.kept.flatMap((message) =>
+        message.role === 'assistant' && message.traceId !== undefined ? [message.traceId] : [],
+      ),
+    );
+    spoken.kept = spoken.kept.filter(
+      (message) =>
+        message.role !== 'assistant' ||
+        (!legacyQuestions.has(message.traceId ?? '') &&
+          !hasLegacyContinuationDescriptions(message.content)),
     );
     /**
      * I turni gia nel contesto: quelli della finestra, piu **questo**.
@@ -667,10 +754,10 @@ async function runClaimedTurn(
      * modello cio che ha appena detto come se qualcun altro l avesse
      * confermato.
      */
-    const turniInContesto = [
-      record.id,
-      ...spoken.kept.map((m) => m.traceId).filter((id): id is string => id !== undefined),
-    ];
+    const traceIdsInWindow = spoken.kept
+      .map((m) => m.traceId)
+      .filter((id): id is string => id !== undefined);
+    const turniInContesto = [record.id, ...traceIdsInWindow];
 
     // Evidence first: what was said is recorded before anything is generated, so
     // a crash mid-turn cannot lose the input that caused it.
@@ -706,7 +793,11 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
-    if (deps.memory && routineMayRecallOwnerMemory(deps, input)) {
+    const creation = routineCreationBlock(deps, input);
+    if (creation !== null) recalled.push(creation);
+    // Both local recall ranking and the transcript must know which effects undo put back.
+    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
+    if (deps.memory && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
       const recallSpan = deps.tracer.start(
         'muffin.tool_call',
         { [ATTR.operationName]: 'memory.recall' },
@@ -721,8 +812,36 @@ async function runClaimedTurn(
         // worth that wait. Read at call time, so a hot-swapped reranker is
         // still excluded here.
         const { reranker: _deliberateOnly, ...automaticRecall } = deps.memory.recall;
+        const priorUserIndex = spoken.kept.findLastIndex((message) => message.role === 'user');
+        const priorUser = spoken.kept[priorUserIndex];
+        const priorId = priorUser?.traceId;
+        // A late correction can share the turn ID of a reply that preceded it.
+        const priorReply =
+          currentHistoryScope !== undefined &&
+          priorId !== undefined &&
+          priorId !== record.id &&
+          privateHistory.scopes.get(priorId) === currentHistoryScope &&
+          !undoneTraceIds.has(priorId) &&
+          record.taint === 0 &&
+          priorUser?.tier === 0
+            ? spoken.kept
+                .slice(priorUserIndex + 1)
+                .findLast(
+                  (message) =>
+                    message.traceId === priorId &&
+                    message.role === 'assistant' &&
+                    message.interim === undefined &&
+                    message.tier === 0,
+                )
+            : undefined;
         const result = await recall(automaticRecall, input.tenant, input.text, {
           excludeTurnIds: turniInContesto,
+          // This text can rank existing local matches only, under the same history scope.
+          ...(priorUser && priorReply
+            ? {
+                localEpisodeContext: `${priorUser.content.slice(0, 400)} ${priorReply.content.slice(0, 400)}`,
+              }
+            : {}),
           // Tenuto accanto al lineage e non sostituito da lui: e la garanzia
           // che non dipende dalla colonna nuova, quindi vale anche su una
           // riga che il lineage non ce l ha.
@@ -764,11 +883,9 @@ async function runClaimedTurn(
      * §Revisione, "la history non lava la provenienza"; a DAY-1 readiness
      * invariant).
      *
-     * `reinjectedHistory` is the same cut `buildContext` renders — computed
-     * once here so the two can never disagree about what "reinjected" means
-     * (`agent/context/history-taint.ts`'s own docstring). `taintForIds` is one
-     * query for every `traceId` this window carries, not one per message: a
-     * long session can hand this dozens of rows to resolve.
+     * The policy ceiling covers the full stepped window, including leading
+     * reply fragments withheld by `buildContext`. `taintForIds` resolves
+     * every `traceId` in that window in one query.
      *
      * `raiseCeiling`, same reasoning as the plan above, and the exact gap the
      * 17/08 revision's own "Cosa NON copre" named and left open: without it, a
@@ -780,24 +897,19 @@ async function runClaimedTurn(
      * `check()` below — only the *stamp this turn leaves for the next one* no
      * longer inherits a tier this turn did not itself produce.
      */
-    const traceIdsInWindow = spoken.kept
-      .map((m) => m.traceId)
-      .filter((id): id is string => id !== undefined);
     const taintByTrace = deps.turns.taintForIds(traceIdsInWindow);
     snapshot.raiseCeiling(
       historyTaint(spoken.kept, taintByTrace),
       'la conversazione precedente, riletta in questo turno',
     );
 
-    /**
-     * D11's other half: which turns in this window `muffin undo` has already
-     * put back. Resolved through the same `traceId` join as `taintByTrace`
-     * immediately above, one query for the whole window, and read by
-     * `buildContext` so a turn re-reading its own past does not believe an
-     * effect that is no longer on disk (`docs/status/day1/critical-path.md`
-     * §"Chiudere la compensazione, non solo il restore").
-     */
-    const undoneTraceIds = deps.turns.undoneTraceIds(traceIdsInWindow);
+    const historyStops = deps.turns.historyStopsForIds(
+      input.tenant,
+      input.session.id,
+      currentHistoryScope === undefined
+        ? []
+        : traceIdsInWindow.filter((id) => privateHistory.scopes.get(id) === currentHistoryScope),
+    );
 
     run.messages.length = 0;
     const builtContext = buildContext(
@@ -814,6 +926,7 @@ async function runClaimedTurn(
         deps.memory !== undefined &&
         !deps.memory.store.hasActiveFacts(input.tenant) &&
         spoken.kept.length === 0,
+      { stops: historyStops, scopes: privateHistory.scopes, sourceScope: sourceHistoryScope },
     );
 
     if (initialProjection.pressured) {
@@ -840,13 +953,23 @@ async function runClaimedTurn(
     // clean once a later turn in the same conversation reinjects it
     // (`agent/context/history-taint.ts`, ADR-0044 §"la history non lava la
     // provenienza").
+    const voiceEvidence = persistedInput?.privateVoiceEvidence;
+    const privateExcerpt =
+      typeof sourceHistoryScope === 'string' && voiceEvidence?.scope === sourceHistoryScope
+        ? voiceEvidence
+        : undefined;
     deps.sessions.appendTurnIngress(input.session, {
       role: 'user',
-      content: input.text,
+      content:
+        privateExcerpt === undefined ? input.text : `${input.text}\n\n${privateExcerpt.text}`,
       surface: input.surface,
       createdAt: now().toISOString(),
       traceId: turn.traceId,
-      tier: record.taint,
+      tier:
+        privateExcerpt !== undefined && privateExcerpt.tier > record.taint
+          ? privateExcerpt.tier
+          : record.taint,
+      ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
     });
     // Marked before the first model call, so a crash inside recall replays the
     // preamble (one duplicated episode, absorbed by consolidation) while a
@@ -859,7 +982,7 @@ async function runClaimedTurn(
     // write, finds the same fencing failure, and returns the honest
     // lost-claim result without pretending anything was said.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
-  } else if (options.resumed === true) {
+  } else if (options.resumed === true && options.admitContinuation === undefined) {
     // A resumed turn re-enters a transcript that a crash may have left with a
     // question and no answer. Repairing it is not optional: a `tool_use` block
     // without its `tool_result` is a malformed request, and the provider says
@@ -952,22 +1075,7 @@ async function runClaimedTurn(
       // restart can recover this exact notice without invoking the provider.
       const text = providerErrorReply(error);
       scope.run.messages.push(markProviderErrorReplyForRecovery(text));
-      const result = finish(scope, 'error', text, 'provider_error');
-      if (result.text !== '') {
-        try {
-          deps.sessions.append(input.session, {
-            role: 'assistant',
-            content: text,
-            surface: input.surface,
-            createdAt: (deps.now ?? (() => new Date()))().toISOString(),
-            traceId: record.id,
-            tier: snapshot.intrinsicTaint(),
-          });
-        } catch {
-          // The marked turn record is already durable and remains recoverable.
-        }
-      }
-      return result;
+      return finish(scope, 'error', text, 'provider_error');
     }
     // `drive` owns the last part of this failure path: it drains pending
     // `/steer` corrections and may add diagnostics to the turn span. End the

@@ -32,6 +32,8 @@ export type SessionMessage = {
   createdAt: string;
   /** Ties the message to the span that produced it — "why did it do that" is a join. */
   traceId?: string;
+  /** Owner-private admission binding. Null withholds new unattested rows. Absent preserves legacy replay. */
+  privateHistoryScope?: string | null;
   /**
    * Set when this row is a mid-turn conversational interim that was actually
    * delivered (ADR-0111 amendment 2026-11-26). The final answer of the same
@@ -58,6 +60,13 @@ export type SessionMessage = {
    * (an old row) from `traceId` instead of guessing — see that module.
    */
   tier?: TrustTier;
+  /** Identity observed for this reply, local to its admitted transcript row. */
+  providerReceipt?: {
+    kind: 'anthropic' | 'openai-compat' | 'openai-chatgpt';
+    linkFingerprint: string;
+    requestedModel: string;
+    reportedModel: string;
+  };
   /**
    * The provider's opaque continuation for this answer — encrypted reasoning
    * the model gets back with the answer on the next turn (ADR-0110, A10).
@@ -333,32 +342,6 @@ export class SessionStore {
   }
 
   /**
-   * Chiude la conversazione di prima senza cambiare id.
-   *
-   * Serve a `/new` su una superficie il cui id di sessione **non è libero**:
-   * Telegram lo deriva dalla chat (`telegram:<chatId>`), quindi «una sessione
-   * nuova» non può essere un id nuovo — sarebbe una chat diversa. Il file
-   * viene messo da parte con la data, e da lì la stessa conversazione riparte
-   * vuota.
-   *
-   * Messo da parte e non cancellato: `/new` è una cosa che si dice di fretta,
-   * e buttare la storia di una conversazione perché qualcuno ha scritto tre
-   * lettere è il tipo di irreversibilità che questo progetto rifiuta altrove
-   * (cfr. `muffin undo`, che mette da parte pure sé stesso).
-   *
-   * Restituisce il nome dell'archivio, o `null` se non c'era niente da
-   * archiviare — che non è un errore: una conversazione mai cominciata è già
-   * nuova.
-   */
-  rotate(session: SessionRef, now: Date = new Date()): string | null {
-    if (!existsSync(session.file)) return null;
-    const marca = now.toISOString().replace(/[:.]/g, '-');
-    const archivio = session.file.replace(/\.jsonl$/, `.${marca}.jsonl`);
-    renameSync(session.file, archivio);
-    return archivio;
-  }
-
-  /**
    * Where this session's conversation generation lives.
    *
    * A sibling of the transcript, keyed by session id — so the private owner
@@ -429,7 +412,8 @@ export class SessionStore {
       if (
         redactText(prior.content) !== redactText(message.content) ||
         prior.surface !== message.surface ||
-        prior.tier !== message.tier
+        prior.tier !== message.tier ||
+        prior.privateHistoryScope !== message.privateHistoryScope
       ) {
         throw new Error(
           `session ${session.id}: conflicting ingress projection for turn ${message.traceId}`,

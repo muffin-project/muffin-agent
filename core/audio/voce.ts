@@ -1,6 +1,6 @@
 import type { AudioLoad } from '../../agent/audio.js';
 import type { AudioBlock } from '../../agent/providers/types.js';
-import { type TrascriviDeps, trascrivi } from './trascrivi.js';
+import { prerequisitiTrascrizione, type TrascriviDeps, trascrivi } from './trascrivi.js';
 
 /**
  * Il bivio delle note vocali, in un posto solo.
@@ -19,11 +19,13 @@ import { type TrascriviDeps, trascrivi } from './trascrivi.js';
 
 export type Voce =
   /** Il modello ascolta: i byte vanno a lui. */
-  | { modo: 'ascolta'; blocco: AudioBlock }
+  | { modo: 'ascolta'; blocco: AudioBlock; privateHistoryExcerpt?: string }
   /** Il modello non ascolta: la voce è diventata testo senza uscire di casa. */
   | { modo: 'trascritto'; testo: string }
   /** Né l'uno né l'altro, e si dice perché. */
   | { modo: 'no'; why: string; rimedio?: string };
+
+export type VoiceReader = (path: string, retainPrivateHistory?: boolean) => Promise<Voce>;
 
 /**
  * Come si misura se un modello accetta audio in ingresso. Firma identica a
@@ -41,6 +43,8 @@ export type VoceDeps = TrascriviDeps & {
   baseUrl?: string | undefined;
   model: string;
   apiKey?: string | undefined;
+  /** The caller verified the private source and the local model was explicitly configured. */
+  retainPrivateHistory?: boolean;
   /** Solo per i test, come il `run` di `trascrivi`. */
   fetch?: typeof globalThis.fetch;
   /**
@@ -51,6 +55,30 @@ export type VoceDeps = TrascriviDeps & {
   carica: (percorso: string) => AudioLoad;
   misuraAudio: MisuraAudio;
 };
+
+const PRIVATE_HISTORY_MAX_CHARS = 2048;
+const PRIVATE_HISTORY_PROCESS_TIMEOUT_MS = 10_000;
+
+async function localExcerpt(path: string, deps: TrascriviDeps): Promise<string | undefined> {
+  if (prerequisitiTrascrizione(deps).some((requirement) => !requirement.ok)) return undefined;
+  try {
+    const result = await trascrivi(path, {
+      ...deps,
+      provisiona: false,
+      timeoutMs: Math.min(
+        deps.timeoutMs ?? PRIVATE_HISTORY_PROCESS_TIMEOUT_MS,
+        PRIVATE_HISTORY_PROCESS_TIMEOUT_MS,
+      ),
+    });
+    if (!result.ok) return undefined;
+    if (result.testo.length <= PRIVATE_HISTORY_MAX_CHARS) return result.testo;
+    const prefix = result.testo.slice(0, PRIVATE_HISTORY_MAX_CHARS - 1);
+    return `${prefix.replace(/[\uD800-\uDBFF]$/u, '').trimEnd()}…`;
+  } catch {
+    // An optional local read must never prevent the originally admitted audio turn.
+    return undefined;
+  }
+}
 
 /**
  * Cosa fare di questo file audio.
@@ -71,7 +99,14 @@ export async function decidiVoce(percorso: string, deps: VoceDeps): Promise<Voce
     // grossi, o non un formato che sappiamo nominare. Non è la fine: la
     // trascrizione locale non ha nessuno di quei due limiti, e provarla è
     // meglio che chiudere qui.
-    if (caricato.ok) return { modo: 'ascolta', blocco: caricato.block };
+    if (caricato.ok) {
+      const excerpt = deps.retainPrivateHistory ? await localExcerpt(percorso, deps) : undefined;
+      return {
+        modo: 'ascolta',
+        blocco: caricato.block,
+        ...(excerpt === undefined ? {} : { privateHistoryExcerpt: excerpt }),
+      };
+    }
   }
   const detto = await trascrivi(percorso, deps);
   if (detto.ok) return { modo: 'trascritto', testo: detto.testo };

@@ -70,6 +70,89 @@ describe('userImages / userAudios', () => {
 });
 
 describe('buildContext', () => {
+  it('starts an overflowed history window at its first retained user request', () => {
+    const kept = [
+      sessionMessage({ role: 'assistant', content: 'orphaned reply' }),
+      sessionMessage({ content: 'first retained request' }),
+      sessionMessage({ role: 'assistant', content: 'delivered interim' }),
+      sessionMessage({ role: 'assistant', content: 'first retained answer' }),
+      sessionMessage({ content: 'second retained request' }),
+    ];
+    const original = structuredClone(kept);
+    const { history } = assembleSemantic({
+      input: baseInput(),
+      recalled: [],
+      spoken: { kept, dropped: 20 },
+      adesso: new Date('2026-12-05T12:00:00.000Z'),
+      modello: 'test-model',
+      profilo: 'test-profile',
+      istanza: undefined,
+      timeZone: 'UTC',
+      undoneTraceIds: new Set(),
+    });
+    expect(history.map((message) => [message.role, textOf(message.content)])).toEqual([
+      ['user', 'first retained request'],
+      ['assistant', 'delivered interim'],
+      ['assistant', 'first retained answer'],
+      ['user', 'second retained request'],
+    ]);
+    expect(kept).toEqual(original);
+  });
+
+  it.each([0, 20])('projects a reply-only legacy window with %i rows already cut', (dropped) => {
+    const { history } = assembleSemantic({
+      input: baseInput(),
+      recalled: [],
+      spoken: { kept: [sessionMessage({ role: 'assistant', content: 'legacy reply' })], dropped },
+      adesso: new Date('2026-12-05T12:00:00.000Z'),
+      modello: 'test-model',
+      profilo: 'test-profile',
+      istanza: undefined,
+      timeZone: 'UTC',
+      undoneTraceIds: new Set(),
+    });
+    expect(history.map((message) => textOf(message.content))).toEqual(
+      dropped === 0 ? ['legacy reply'] : [],
+    );
+  });
+
+  it('dates each retained day at its first request, even when the day reappears later', () => {
+    const scope = 'telegram:4242';
+    const kept = (
+      [
+        ['first', '2026-12-02T22:30:00.000Z'],
+        ['next day', '2026-12-02T23:30:00.000Z'],
+        ['earlier day reappears', '2026-12-02T20:00:00.000Z'],
+      ] as const
+    ).map(([content, createdAt]) =>
+      sessionMessage({ content, createdAt, traceId: content, privateHistoryScope: scope }),
+    );
+    const original = structuredClone(kept);
+    const { history } = assembleSemantic({
+      input: baseInput(),
+      recalled: [],
+      spoken: { kept, dropped: 0 },
+      adesso: new Date('2026-12-04T09:00:00.000Z'),
+      modello: 'test-model',
+      profilo: 'test-profile',
+      istanza: undefined,
+      timeZone: 'Europe/Rome',
+      undoneTraceIds: new Set(),
+      privateHistory: {
+        stops: new Map(),
+        scopes: new Map(kept.map((row) => [row.content, scope])),
+      },
+    });
+    expect(history.map((message) => textOf(message.content))).toEqual([
+      '[Data della conversazione: 2 dicembre 2026, 23:30.]',
+      'first',
+      '[Data della conversazione: 3 dicembre 2026, 00:30.]',
+      'next day',
+      'earlier day reappears',
+    ]);
+    expect(kept).toEqual(original);
+  });
+
   it('MUTATION: images/audio ride before the final text block, not after', () => {
     const input = baseInput({ images: [image('foto')], text: 'cosa vedi?' });
     const messages = buildContext(

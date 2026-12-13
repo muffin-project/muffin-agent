@@ -69,6 +69,25 @@ const CALL: ChatCall = {
   messages: [{ role: 'user', content: [{ type: 'text', text: 'ciao' }] }],
 };
 
+it('forbids automatic redirects only on inference with a dispatch guard', async () => {
+  const redirects: RequestInit['redirect'][] = [];
+  const provider = new OpenAICompatProvider(
+    'fixture-token',
+    'https://provider.fixture.test/v1',
+    {},
+    {
+      discoverReasoning: false,
+      fetch: async (_input, init) => {
+        redirects.push(init?.redirect);
+        return Response.json(A_COMPLETION);
+      },
+    },
+  );
+  await provider.chat(CALL);
+  await provider.chat({ ...CALL, beforeDispatch: () => {} });
+  expect(redirects).toEqual([undefined, 'error']);
+});
+
 type SystemPart = { type: string; text: string; cache_control?: { type: string } };
 type Body = { messages: { role: string; content: string | SystemPart[] }[] };
 

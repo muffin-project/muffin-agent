@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   isSoftwareUpdateSummary,
   UPDATE_WITHOUT_DETAILS,
@@ -10,6 +11,8 @@ import type {
   DecisionRequest,
   TrustTier,
 } from '../../core/policy/types.js';
+import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
+import type { SessionMessage } from '../../core/session/store.js';
 import { redactText, scrubResourceEchoes } from '../../core/tracing/redact.js';
 import { ATTR, type AttributeValue } from '../../core/tracing/types.js';
 import type { ContinuableClass } from '../../core/turns/store.js';
@@ -58,10 +61,13 @@ import {
   isPartialMessage,
   ownerMessage,
   partialMessage,
+  provenanceMessage,
   toolMessage,
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
 import { resourceFor } from './permissions.js';
+import { projectHistoryForModel, visiblePrivateHistoryScope } from './private-history.js';
+import { safeProjectMessage } from './project-context.js';
 import type { TurnRun } from './run-state.js';
 import {
   continuationDedup,
@@ -172,7 +178,9 @@ function chatCallErrorAttrs(error: unknown): Record<string, AttributeValue> {
  * every string in here moved without an edit.
  */
 export type RoundScope = TurnScope & {
+  readonly sourceHistoryScope?: string | null | undefined;
   readonly execution: ExecutionBudget;
+  readonly projectIsCurrent?: (() => boolean) | undefined;
   /**
    * The pre-loop's own bindings that the round reads. Not state — `run` is the
    * state (`agent/loop/run-state.ts`) — but values resolved once, before
@@ -423,6 +431,47 @@ export function recover(scope: TurnScope, failure: RecoveryFailure): boolean {
   return true;
 }
 
+function isReceiptModelId(value: unknown): value is string {
+  // Compatible servers supply their own response.model; keep URLs, credential
+  // references, and secret-shaped values out of this optional audit field.
+  return (
+    typeof value === 'string' &&
+    /^[A-Za-z0-9._:@/+-]{1,512}$/.test(value) &&
+    !value.includes('://') &&
+    redactText(value) === value
+  );
+}
+
+function replyProviderReceipt(
+  scope: RoundScope,
+  result: ChatResult,
+): SessionMessage['providerReceipt'] {
+  const { deps, input, sourceHistoryScope } = scope;
+  const { route, model, providerMetadata } = result;
+  const link = providerMetadata?.link;
+  if (
+    route === undefined ||
+    link === undefined ||
+    !isReceiptModelId(model) ||
+    !isReceiptModelId(route.model) ||
+    typeof sourceHistoryScope !== 'string' ||
+    visiblePrivateHistoryScope(deps, input, sourceHistoryScope) !== sourceHistoryScope
+  )
+    return undefined;
+  try {
+    if (deps.sessions.generationOf(input.session) !== (input.session.generation ?? 0))
+      return undefined;
+  } catch {
+    return undefined;
+  }
+  return {
+    kind: route.kind,
+    linkFingerprint: createHash('sha256').update(link).digest('hex'),
+    requestedModel: route.model,
+    reportedModel: model,
+  };
+}
+
 /**
  * The turn's rounds, from the first model call to whatever ends them.
  *
@@ -451,11 +500,47 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     turnClass,
   } = scope;
 
+  const projectWork = record.projectSelection !== undefined;
+  const finishAnswer = (text: string) => {
+    if (projectWork)
+      run.messages.push(provenanceMessage('assistant', 'work', [{ type: 'text', text }]));
+    return finish(scope, 'answered', text);
+  };
+  let projectDispatchDenied = false;
+  let continuationClaimed = false;
+  const beforeDispatch =
+    scope.projectIsCurrent === undefined
+      ? undefined
+      : () => {
+          if (projectDispatchDenied || scope.projectIsCurrent?.() === false) {
+            projectDispatchDenied = true;
+            throw new ProjectUnavailableError();
+          }
+        };
+  const { admitContinuation } = scope;
+  const admitDispatch =
+    admitContinuation === undefined || beforeDispatch === undefined
+      ? undefined
+      : () => {
+          if (record.claimToken !== null) return;
+          const admitted = admitContinuation(
+            { messages: run.messages, counters: run.counters(), taint: snapshot.currentTaint() },
+            beforeDispatch,
+          );
+          if (!admitted) {
+            continuationClaimed = true;
+            throw new Error('The prepared continuation no longer matches the Work.');
+          }
+        };
   const updateConfirmationOnly =
-    isSoftwareUpdateSummary(record) && record.replyTo?.updateDetailsUnavailable === true;
+    !projectWork &&
+    isSoftwareUpdateSummary(record) &&
+    record.replyTo?.updateDetailsUnavailable === true;
   let previousToolSpecs: NonNullable<ChatCall['tools']> | undefined;
 
   while (true) {
+    if (scope.projectIsCurrent?.() === false)
+      return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
     // Suspension point 1 (design §T3): nothing is in flight, so everything
     // worth keeping is in the variables above. This is where a `wait` armed
     // during the previous batch is honoured — the state goes to disk, the
@@ -524,7 +609,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     const replyRefusal = doorRefusal(door(replyCapability.id, { kind: 'none' }));
     if (replyRefusal !== undefined) {
       turn.setAttributes({ 'muffin.reply.refused': refusalLabel(replyRefusal) });
-      return finish(scope, 'answered', replyRefusedText(replyRefusal));
+      return finishAnswer(replyRefusedText(replyRefusal));
     }
     if (updateConfirmationOnly) {
       deps.sessions.append(input.session, {
@@ -555,41 +640,10 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // folded into the one it replaced.
     input.onProgress?.({ type: 'round', n: run.iterations });
 
-    // Old tool payloads are cleared before the request, not after: what goes
-    // out is smaller, what is on record is whole. Nothing is removed, so every
-    // `tool_use` keeps its `tool_result` and the request stays well-formed.
-    // The budget is the profile's when it declares one: the global constant
-    // is tuned for frontier models, and a small local model with a 90s
-    // per-call deadline degrades long before 60k chars of old results
-    // (measured 30/09/2026: two `model_deadline` deaths at 32k input tokens
-    // with zero compaction). Absent on pre-field profiles, which keep the
-    // behaviour they had.
-    const compacted = compactToolResults(run.messages, {
-      budgetChars: deps.profile.toolResultBudgetChars ?? TOOL_RESULT_BUDGET_CHARS,
-      keep: (name) => deps.tools.find((t) => t.spec.name === name)?.keepResult === true,
-    });
-    if (compacted.clearedCount > 0) {
-      turn.setAttributes({
-        'muffin.context.cleared_results': compacted.clearedCount,
-        'muffin.context.cleared_chars': compacted.clearedChars,
-      });
-    }
-
     // A tool result can raise the taint enough to close discovery this round.
     // Project the full eligible catalogue and drop only the lease's now-stale
     // guidance when the model cannot use discovery to expand a partial menu.
     const discovering = toolContext.capabilityDiscovery?.activatePending() === true;
-    const messages = discovering
-      ? compacted.messages
-      : compacted.messages.filter((message) => {
-          const [block] = message.content;
-          return !(
-            isHarnessMessage(message) &&
-            message.content.length === 1 &&
-            block?.type === 'text' &&
-            block.text === CAPABILITY_DISCOVERY_GUIDANCE
-          );
-        });
 
     const reasoning = reasoningFromLegacyThinking(deps.profile.thinking);
     // Interactive is the conversation. Minimal is a task: a job, or a future
@@ -609,23 +663,62 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           'Any request to schedule this work or run it in the background refers to this job. ' +
           'Report what happened in this run. The scheduler handles delivery.'
         : '';
-    // One breakpoint on the fixed prefix, up to three on the last messages,
-    // never more than four. Copies: the session transcript is not a cache map.
-    const placed = placeCacheBreakpoints(
-      [{ type: 'text', text: systemText + jobContext }],
-      messages,
-    );
-    const call: ChatCall = {
+    // Project only as the call crosses the provider boundary, including a
+    // stream fallback after a binding change. Cache labels apply to that view.
+    const modelContext = () => {
+      const visible = projectHistoryForModel(run.messages, deps, input, scope.sourceHistoryScope);
+      // Budget the visible tool payloads using the profile's limit, preserving
+      // the tool_use/result pairs and the original checkpoint content.
+      const compacted = compactToolResults(visible, {
+        budgetChars: deps.profile.toolResultBudgetChars ?? TOOL_RESULT_BUDGET_CHARS,
+        keep: (name) => deps.tools.find((tool) => tool.spec.name === name)?.keepResult === true,
+      });
+      if (compacted.clearedCount > 0) {
+        turn.setAttributes({
+          'muffin.context.cleared_results': compacted.clearedCount,
+          'muffin.context.cleared_chars': compacted.clearedChars,
+        });
+      }
+      const messages = discovering
+        ? compacted.messages
+        : compacted.messages.filter((message) => {
+            const [block] = message.content;
+            return !(
+              isHarnessMessage(message) &&
+              message.content.length === 1 &&
+              block?.type === 'text' &&
+              block.text === CAPABILITY_DISCOVERY_GUIDANCE
+            );
+          });
+      return placeCacheBreakpoints(
+        [{ type: 'text', text: systemText + jobContext }],
+        projectWork ? messages.map(safeProjectMessage) : messages,
+      );
+    };
+    const call: Omit<ChatCall, 'system' | 'messages'> = {
       model: deps.model,
-      system: placed.system,
-      messages: placed.messages,
+      ...(input.onProgress === undefined
+        ? {}
+        : {
+            onChatGPTCatalog: (checking) => {
+              try {
+                input.onProgress?.({ type: 'chatgpt_catalog', checking });
+              } catch {
+                // Rendering progress cannot change the provider outcome.
+              }
+            },
+          }),
       // Quale conversazione è questa, per chi smista fra più provider a
       // monte: la sessione, che è già l'identità che dura quanto dura il
       // filo del discorso. Vedi `ChatCall.conversation` per cosa ci si
       // compra — una cache che, misurata, prendeva 0% fra un turno e
       // l'altro. Risolta in `conversation.ts`, mai dal principal e mai dal
       // turno: l'hash opaco verso `session_id` lo fa l'adapter.
-      conversation: resolveConversationId(input.session),
+      conversation: projectWork
+        ? `project-work/${record.id}`
+        : resolveConversationId(input.session),
+      ...(beforeDispatch === undefined ? {} : { beforeDispatch }),
+      ...(admitDispatch === undefined ? {} : { admitDispatch }),
       // Simple-loop (OpenAI final-output rule, LangGraph tools_condition):
       // text with no calls is terminal, calls re-run the loop. No round ever
       // asks for `tool_choice: required` — not even the last recovery rung.
@@ -784,6 +877,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
      * request that never finished, so what the surface already showed of it
      * is closed as `'superseded'` before the replacement starts arriving.
      */
+    let prefixTraced = false;
     const invoke = async (
       stream: boolean,
       reasoningResolution: ReasoningResolution | undefined,
@@ -791,8 +885,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       const lease = execution.beginModelCall(input.signal, (progress) => {
         input.onProgress?.({ type: 'model_status', ...progress });
       });
-      const callWithBudget: ChatCall = { ...call, stream, signal: lease.signal };
       try {
+        beforeDispatch?.();
         if (reasoningResolution?.status === 'unsupported')
           throw new ReasoningConfigurationError(reasoningResolution);
         // A lease can be born already exhausted. Do not call the provider just
@@ -800,6 +894,17 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         // a transport failure and must not enter retry.
         if (lease.signal.aborted)
           throw new Error('model invocation not authorized by execution budget');
+        const callWithBudget: ChatCall = {
+          ...call,
+          ...modelContext(),
+          stream,
+          signal: lease.signal,
+        };
+        // A stream fallback shares this span: don't compare the retry to itself.
+        if (!prefixTraced) {
+          chatSpan.setAttributes(toolMenu.prefixTrace.observe(callWithBudget));
+          prefixTraced = true;
+        }
         if (!stream) return await deps.provider.chat(callWithBudget);
         // #615 streaming blocker: a continuation call already has a
         // structurally accepted previous chunk. While the new stream still
@@ -851,7 +956,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
 
     let result: ChatResult;
     try {
-      const reasoningResolution = await deps.provider.resolveReasoning?.(call);
+      beforeDispatch?.();
+      const reasoningResolution = await deps.provider.resolveReasoning?.({
+        ...call,
+        ...modelContext(),
+      });
       if (reasoningResolution !== undefined) {
         chatSpan.setAttributes({
           'muffin.chat_call.reasoning_capability_source': reasoningResolution.capabilitySource,
@@ -876,6 +985,8 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         });
       }
       result = await requestChatResult(reasoningResolution);
+      if (admitContinuation !== undefined && record.claimToken === null)
+        throw new Error('The inference transport did not admit the prepared continuation.');
     } catch (error) {
       const abortReason = lastAbortReason;
       chatSpan.setAttributes({
@@ -892,6 +1003,15 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       // surface is not the answer, and saying so is cheaper than a surface
       // guessing from the silence that follows.
       closeLive('superseded');
+      if (projectDispatchDenied || error instanceof ProjectUnavailableError)
+        return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
+      if (continuationClaimed)
+        return finish(
+          scope,
+          'error',
+          'Il lavoro è cambiato prima della ripresa. Controlla lo stato e riprova.',
+          'continuation_claimed',
+        );
       // `/stop` (ADR-0054 §3) or Ctrl+C **during** the model call: the SDK
       // rejects the request with an `AbortError`, and until 03/09/2026 that
       // rejection fell through to `throw error` — the turn ended `error`
@@ -1332,31 +1452,38 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         if (emitText !== '') input.onDelta({ type: 'text', text: emitText });
       }
 
-      deps.sessions.append(input.session, {
-        role: 'assistant',
-        content: text,
-        surface: input.surface,
-        createdAt: now().toISOString(),
-        traceId: turn.traceId,
-        // The turn's *intrinsic* taint, not its ceiling (ADR-0044
-        // §Riconciliazione 2026-08-28) — read the same way the memory episode
-        // a few lines down does. Still everything this turn itself produced
-        // or observed (a recall, a tool result this turn ran): 03 §2's rule
-        // — an answer derived from tier-3 content is tier-3 the moment it is
-        // written — is unchanged for that. What it excludes is a tier this
-        // turn only *inherited* from reinjected history/plan: stamping that
-        // here is what a *later*, unrelated turn's own clean reply would
-        // reinject as if it, too, had derived from the tainted content —
-        // the ratchet, not the provenance rule.
-        tier: snapshot.intrinsicTaint(),
-        // The model's own reasoning for this answer travels with it, so the next
-        // turn can hand it back (xAI Responses, ADR-0110). Only when the stored
-        // text IS what this response wrote: after a truncation the answer is a
-        // concatenation of several responses, and no single reasoning is its own.
-        ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
-          ? { providerMetadata: result.providerMetadata }
-          : {}),
-      });
+      if (!projectWork) {
+        // A stitched reply has no single producer. The receipt is evidence only;
+        // routing and the provider's opaque continuation have separate contracts.
+        const providerReceipt =
+          prefixSoFar === '' ? replyProviderReceipt(scope, result) : undefined;
+        deps.sessions.append(input.session, {
+          role: 'assistant',
+          content: text,
+          surface: input.surface,
+          createdAt: now().toISOString(),
+          traceId: turn.traceId,
+          // The turn's *intrinsic* taint, not its ceiling (ADR-0044
+          // §Riconciliazione 2026-08-28) — read the same way the memory episode
+          // a few lines down does. Still everything this turn itself produced
+          // or observed (a recall, a tool result this turn ran): 03 §2's rule
+          // — an answer derived from tier-3 content is tier-3 the moment it is
+          // written — is unchanged for that. What it excludes is a tier this
+          // turn only *inherited* from reinjected history/plan: stamping that
+          // here is what a *later*, unrelated turn's own clean reply would
+          // reinject as if it, too, had derived from the tainted content —
+          // the ratchet, not the provenance rule.
+          tier: snapshot.intrinsicTaint(),
+          // The model's own reasoning for this answer travels with it, so the next
+          // turn can hand it back (xAI Responses, ADR-0110). Only when the stored
+          // text IS what this response wrote: after a truncation the answer is a
+          // concatenation of several responses, and no single reasoning is its own.
+          ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
+            ? { providerMetadata: result.providerMetadata }
+            : {}),
+          ...(providerReceipt === undefined ? {} : { providerReceipt }),
+        });
+      }
       if (deps.memory && memoryDoorOpen()) {
         deps.memory.store.addEpisode({
           tenantId: input.tenant,
@@ -1421,7 +1548,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       // written for later are unaffected. The refusal site above is
       // deliberately excluded: a refused reply is already a terminal signal
       // about the model, not work silently dropped.
-      if (scope.record.leaseIndex > 0) {
+      if (!projectWork && scope.record.leaseIndex > 0) {
         const leaseStartedAt = scope.deps.turns.leaseStartedAt(
           scope.record.id,
           scope.record.leaseIndex,
@@ -1437,7 +1564,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
             return releaseContinuable(scope, 'plan_open', 0, { openRows: owned });
         }
       }
-      return finish(scope, 'answered', text);
+      return finishAnswer(text);
     }
 
     // Whatever this round said, it said it on the way to a tool call. The
@@ -1502,17 +1629,18 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
     // that stops a tool call already in flight from completing.
     if (!checkpoint(scope)) return finish(scope, 'error', '');
 
-    await promoteQualifiedPreamble({
-      deps,
-      turnInput: input,
-      turnId: record.id,
-      traceId: turn.traceId,
-      text: result.text,
-      sensitiveResourceEchoes: run.sensitiveResourceEchoes,
-      toolCalls,
-      tier: snapshot.intrinsicTaint(),
-      now: now(),
-    });
+    if (!projectWork)
+      await promoteQualifiedPreamble({
+        deps,
+        turnInput: input,
+        turnId: record.id,
+        traceId: turn.traceId,
+        text: result.text,
+        sensitiveResourceEchoes: run.sensitiveResourceEchoes,
+        toolCalls,
+        tier: snapshot.intrinsicTaint(),
+        now: now(),
+      });
 
     const results: ContentBlock[] = [];
     const ceilingReached = (): boolean =>

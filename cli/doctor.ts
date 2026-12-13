@@ -52,6 +52,7 @@ import { askGateway } from '../core/gateway/control-socket.js';
 import { readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
 import {
   checkSupervisor,
+  readSystemdHome,
   realSupervisorProbes,
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
@@ -1588,6 +1589,7 @@ export async function runDoctor(
     // a gap to close before trusting a reboot, not a broken install today.
     const supervisor = checkSupervisor(process.platform, home, gateway !== null, {
       ...realSupervisorProbes(),
+      systemdHome: readSystemdHome,
       ...options.supervisorProbes,
     });
     if (supervisor.engaged) {
@@ -1671,8 +1673,15 @@ export async function runDoctor(
     readSecret(ref, home),
   );
   if (config.search !== undefined) {
-    if (ricerca.on) {
-      ok('capacità: web_search', `${ricerca.backend.id} — attivo`);
+    if (ricerca.pause) {
+      warn('capacità: web_search', ricerca.pause.reason, ricerca.pause.remedy);
+    } else if (ricerca.on) {
+      ok(
+        'capacità: web_search',
+        ricerca.backend.id === 'chatgpt'
+          ? 'chatgpt — configurato localmente, raggiungibilità non verificata'
+          : `${ricerca.backend.id} — attivo`,
+      );
     } else if (ricerca.gap) {
       warn(
         'capacità: web_search',

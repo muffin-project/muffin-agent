@@ -24,8 +24,8 @@ import { HEADLESS_TURN_TIMEOUT_SECONDS, headlessTestTimeoutMs } from '../turn-bu
  * `doctor` catches tampering, never that a clean install's warnings are the
  * ones the owner is actually told to expect; `b-telegram-pairing.accept.ts`
  * proves pairing, but stops the moment an owner exists — it never asks for a
- * real answer; `c-memory.accept.ts` proves recall across two CLI processes,
- * never that a fact that arrived over Telegram is the thing being recalled.
+ * real answer; `b-una-conversazione.accept.ts` proves the paired private
+ * conversation independently of this install, supervisor and removal journey.
  * `muffin uninstall` had no scenario at all.
  *
  * The claim under test is the sentence an owner would actually say: the
@@ -75,18 +75,13 @@ describe('acceptance · A10 · il giro dell owner, dalla macchina pulita alla ri
     'A10',
     async () => {
       const tg = await startFakeTelegram();
-      // The fact the owner states over Telegram (ring 6) and the reply the
-      // second, unrelated process (ring 7) is scripted to give once memory has
-      // put it back in front of the model — two script entries, same shape as
-      // c-memory.accept.ts's C1, because that is exactly the property being
-      // reused: a fact said in one process is recalled by a later, unrelated
-      // one. The gateway tick is accelerated (A1/b-telegram-pairing precedent)
-      // so pairing and delivery do not have to wait out the real 30s beat —
-      // the whole scenario has a ~30s budget of its own.
+      // Accelerate the gateway tick so pairing and delivery do not have to
+      // wait out the normal 30-second beat.
       const inst = await install({
         main: [
           { text: 'certo, il tuo piatto preferito da oggi è la carbonara ai ricci di mare' },
           { text: 'sì, i ricci di mare, me lo avevi detto tu' },
+          { text: 'Qui non ho appunti al riguardo.' },
         ],
         env: { MUFFIN_GATEWAY_TICK_MS: '200' },
       });
@@ -509,10 +504,7 @@ describe('acceptance · A10 · il giro dell owner, dalla macchina pulita alla ri
             );
           }
 
-          // === 7. The memory the journey should have left behind ==============
-          //
-          // First, the episode itself — durable, tenant-scoped evidence, not
-          // an inference from what a later process happens to recall.
+          // === 7. Resume the pairing-bound conversation from the terminal ====
           const episode = inst.db(
             (db) =>
               db
@@ -521,31 +513,30 @@ describe('acceptance · A10 · il giro dell owner, dalla macchina pulita alla ri
                 )
                 .get() as { connector: string; role: string } | undefined,
           );
-          if (!episode)
-            throw new Error(
-              'nessun episodio con il fatto detto su Telegram — la memoria non lo ha acquisito',
-            );
+          if (episode) throw new Error('la risposta privata è finita nella memoria condivisa');
 
-          // Then the property that actually matters to the owner: a second,
-          // unrelated process remembers it — same shape as c-memory.accept.ts's
-          // C1, reused here across a surface boundary instead of a session one.
-          const recall = await inst.muffin([
-            'run',
-            '--session',
-            'a10-recall',
-            '--timeout',
-            String(HEADLESS_TURN_TIMEOUT_SECONDS),
-            'qual è il mio piatto preferito?',
-          ]);
+          const askFrom = (session: string) =>
+            inst.muffin([
+              'run',
+              '--session',
+              session,
+              '--timeout',
+              String(HEADLESS_TURN_TIMEOUT_SECONDS),
+              'qual è il mio piatto preferito?',
+            ]);
+          const recall = await askFrom('owner');
           if (recall.code !== 0)
             throw new Error(`il turno di richiamo: exit ${recall.code}\n${recall.err}`);
           const sentToRecall = inst.provider.main().at(-1);
           if (!sentToRecall) throw new Error('il turno di richiamo non ha mai chiamato il modello');
           if (!sentToRecall.transcript.includes('ricci di mare')) {
-            throw new Error(
-              `il richiamo di memoria non ha riportato il fatto detto su Telegram in un processo CLI separato:\n${sentToRecall.transcript}`,
-            );
+            throw new Error('il terminale associato non vede la cronologia privata');
           }
+          const separate = await askFrom('a10-separate');
+          if (separate.code !== 0)
+            throw new Error(`il turno separato: exit ${separate.code}\n${separate.err}`);
+          if (inst.provider.main().at(-1)?.transcript.includes('ricci di mare'))
+            throw new Error('la sessione separata vede la cronologia privata');
         } finally {
           // A real owner stops the gateway before wiping the home — never
           // leaves it running against a database that is about to disappear.

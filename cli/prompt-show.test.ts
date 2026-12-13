@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SHIPPED_IDENTITY } from '../agent/context/identity.js';
 import { buildRuntime } from '../agent/runtime.js';
-import { loadConfig, paths, saveConfig } from '../core/config/config.js';
+import { paths } from '../core/config/config.js';
 import { sha256 } from '../core/rot/verify.js';
 import { runInit } from './init.js';
 import { cmdPromptShow, cmdPromptVersion } from './prompt-show.js';
@@ -219,100 +219,89 @@ describe('muffin prompt show', () => {
   });
 });
 
-/**
- * `muffin prompt version` — la seconda porta, e il fatto che le due porte non
- * possano dire cose diverse.
- *
- * La regola di casa che questo test difende è vecchia: una manopola esposta da
- * una porta sola è un difetto, e due porte che divergono sono peggio di una. La
- * proprietà non è «il comando scrive un campo» — è che il prompt montato dopo
- * il comando sia **byte per byte** quello montato dopo la stessa scelta scritta
- * a mano in `config.json`.
- */
-describe('muffin prompt version — le due porte sulla stessa manopola', () => {
-  it('senza argomento stampa la versione attiva, e il default è v1 senza scriverlo da nessuna parte', () => {
+describe('D1 operating text', () => {
+  it.each([
+    { name: 'fresh installation' },
+    { name: 'saved v1', version: 'v1' },
+    { name: 'saved v2', version: 'v2' },
+    { name: 'schema 2 with saved v1', version: 'v1', schemaVersion: 2 },
+  ])('uses the same work rules for $name', ({ version, schemaVersion }) => {
     const home = bootHome();
-    expect(loadConfig(home).prompt).toBeUndefined();
-    const r = capture(() => cmdPromptVersion(home, []));
-    expect(r.code).toBe(0);
-    expect(r.out.trim()).toBe('v1');
-    // stdout è il risultato, stderr la spiegazione: la stessa regola di casa
-    // che `prompt show` segue, così `$(muffin prompt version)` è usabile.
-    expect(r.err).toContain('v1, v2');
-    expect(loadConfig(home).prompt).toBeUndefined();
-  });
-
-  it('scrivere v2 col comando dà lo stesso prompt di scriverlo a mano in config.json', () => {
-    const aMano = bootHome();
-    saveConfig({ ...loadConfig(aMano), prompt: { version: 'v2' } }, aMano);
-
-    const colComando = bootHome();
-    const r = capture(() => cmdPromptVersion(colComando, ['v2']));
-    expect(r.code).toBe(0);
-    expect(loadConfig(colComando).prompt?.version).toBe('v2');
-
-    // Le due home differiscono per il nonce delle skill (è per-installazione),
-    // quindi il confronto è sul blocco che la versione decide, non sulla
-    // stringa intera: prendere l'intero proverebbe che i nonce sono diversi.
-    const uno = buildRuntime(aMano, WORKSPACE);
-    const due = buildRuntime(colComando, WORKSPACE);
+    const configPath = paths(home).config;
     try {
-      const blocco = (r: typeof uno, nome: string) =>
-        r.promptBlocks.owner.find((b) => b.name === nome)?.text;
-      for (const nome of ['persona', 'voice', 'work-rules']) {
-        expect(blocco(due, nome), nome).toBe(blocco(uno, nome));
+      if (version !== undefined) {
+        const config = JSON.parse(readFileSync(configPath, 'utf8')) as Record<string, unknown>;
+        config.prompt = { version };
+        if (schemaVersion !== undefined) {
+          config.schemaVersion = schemaVersion;
+          delete config.lightProvider;
+        }
+        writeFileSync(configPath, JSON.stringify(config));
       }
-      expect(blocco(due, 'work-rules')).toContain('## Quando il risultato è incerto');
+      const configBefore = readFileSync(configPath, 'utf8');
+      const runtime = buildRuntime(home, WORKSPACE);
+      try {
+        const owner = runtime.promptBlocks.owner.filter((block) => block.name === 'work-rules');
+        const group = runtime.promptBlocks.group.filter((block) => block.name === 'work-rules');
+        expect(owner).toHaveLength(1);
+        expect(group).toEqual(owner);
+        const [rules] = owner;
+        expect(rules?.source).toBe('agent/context/assemble.ts (WORK_RULES_V2)');
+        const text = rules?.text ?? '';
+        // Captured on dev aabe6b69 with prompt.version set to v2.
+        expect(sha256(text)).toBe(
+          '97f87c303414b2f666c2f06652fe367ee1bb9cc2834322c3050c2bf13cc14e92',
+        );
+        expect(runtime.deps.systemPrompts.owner).toContain(text);
+        expect(runtime.deps.systemPrompts.group).toContain(text);
+        expect(runtime.deps.minimalPrompt).toContain(text);
+        expect(readFileSync(configPath, 'utf8')).toBe(configBefore);
+      } finally {
+        runtime.close();
+      }
     } finally {
-      uno.close();
-      due.close();
+      rmSync(home, { recursive: true, force: true });
     }
   });
+});
 
-  it('il comando non può annunciare una versione diversa da quella che il turno riceve', () => {
-    // `promptVersion` è la sola risposta alla domanda: `cmdPromptVersion` la
-    // stampa e `buildRuntime` la monta. Il confronto qui è fra quello che il
-    // comando dice e quello che il prompt **è**, non fra due letture della
-    // config.
+describe('muffin prompt version', () => {
+  it('reports v2 and preserves the old v2 command as a read-only alias', () => {
     const home = bootHome();
-    capture(() => cmdPromptVersion(home, ['v2']));
-    const detto = capture(() => cmdPromptVersion(home, [])).out.trim();
-    const runtime = buildRuntime(home, WORKSPACE);
     try {
-      const montato = runtime.deps.systemPrompts.owner.includes('## Quando il risultato è incerto')
-        ? 'v2'
-        : 'v1';
-      expect(montato).toBe(detto);
-      // E `prompt show` lo dice a chi guarda, invece di lasciarglielo dedurre.
-      const mostrato = capture(() => cmdPromptShow(home, []));
-      expect(mostrato.err).toContain('versione prompt: v2');
+      const config = paths(home).config;
+      const before = readFileSync(config, 'utf8');
+
+      for (const args of [[], ['v2']]) {
+        const current = capture(() => cmdPromptVersion(home, args));
+        expect(current.code).toBe(0);
+        expect(current.out).toBe('v2\n');
+      }
+
+      const shown = capture(() => cmdPromptShow(home, ['--blocks']));
+      expect(shown.code).toBe(0);
+      expect(shown.err).toContain('versione prompt: v2');
+      expect(shown.out).toContain(
+        '--- blocco: work-rules (agent/context/assemble.ts (WORK_RULES_V2)) ---',
+      );
+      expect(readFileSync(config, 'utf8')).toBe(before);
     } finally {
-      runtime.close();
+      rmSync(home, { recursive: true, force: true });
     }
   });
 
-  it('torna a v1 e riporta i byte esatti di prima', () => {
+  it.each(['v1', 'v3'])('rejects %s without rewriting the config', (version) => {
     const home = bootHome();
-    const prima = buildRuntime(home, WORKSPACE);
-    const v1 = prima.deps.systemPrompts.owner;
-    prima.close();
-
-    capture(() => cmdPromptVersion(home, ['v2']));
-    capture(() => cmdPromptVersion(home, ['v1']));
-    const dopo = buildRuntime(home, WORKSPACE);
     try {
-      expect(dopo.deps.systemPrompts.owner).toBe(v1);
+      const config = paths(home).config;
+      const before = readFileSync(config, 'utf8');
+      const result = capture(() => cmdPromptVersion(home, [version]));
+      expect(result.code).toBe(78);
+      expect(result.out).toBe('');
+      expect(result.err).toContain('usa solo v2');
+      expect(readFileSync(config, 'utf8')).toBe(before);
     } finally {
-      dopo.close();
+      rmSync(home, { recursive: true, force: true });
     }
-  });
-
-  it('rifiuta una versione che non esiste senza toccare la config', () => {
-    const home = bootHome();
-    capture(() => cmdPromptVersion(home, ['v2']));
-    const r = capture(() => cmdPromptVersion(home, ['v3']));
-    expect(r.code).toBe(78);
-    expect(r.err).toContain('v3');
-    expect(loadConfig(home).prompt?.version).toBe('v2');
   });
 });

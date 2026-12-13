@@ -5,6 +5,7 @@ import {
   ChatGPTReauthenticationRequired,
 } from '../../core/config/chatgpt-oauth.js';
 import { isThinkingEffort } from '../../core/config/thinking.js';
+import { clientForDispatch } from './dispatch-guard.js';
 import {
   ReasoningConfigurationError,
   type ReasoningResolution,
@@ -92,7 +93,7 @@ export class OpenAIChatGPTProvider implements Provider {
 
     let model: ChatGPTModel | undefined;
     try {
-      model = await this.findModel(call.model, call.signal);
+      model = await this.findModel(call);
     } catch (error) {
       if (call.signal?.aborted)
         throw new ProviderError('aborted', false, undefined, 'transport', undefined, false, {
@@ -160,13 +161,18 @@ export class OpenAIChatGPTProvider implements Provider {
     return policy;
   }
 
-  private async findModel(model: string, signal?: AbortSignal): Promise<ChatGPTModel | undefined> {
+  private async findModel(call: ChatCall): Promise<ChatGPTModel | undefined> {
     const now = Date.now();
     if (this.modelCatalog !== undefined && this.modelCatalog.expiresAt > now)
-      return this.modelCatalog.models.find((item) => item.slug === model);
-    const models = await this.connection.listModels(signal);
-    this.modelCatalog = { models, expiresAt: now + MODEL_CATALOG_TTL_MS };
-    return models.find((item) => item.slug === model);
+      return this.modelCatalog.models.find((item) => item.slug === call.model);
+    call.onChatGPTCatalog?.(true);
+    try {
+      const models = await this.connection.listModels(call.signal);
+      this.modelCatalog = { models, expiresAt: now + MODEL_CATALOG_TTL_MS };
+      return models.find((item) => item.slug === call.model);
+    } finally {
+      call.onChatGPTCatalog?.(false);
+    }
   }
 
   async chat(call: ChatCall): Promise<ChatResult> {
@@ -310,7 +316,7 @@ export class OpenAIChatGPTProvider implements Provider {
         ...(this.options.fetch === undefined ? {} : { fetch: this.options.fetch }),
       });
       const requestStartedAt = performance.now();
-      const stream = await client.responses.create(
+      const stream = await clientForDispatch(client, call, this.options.fetch).responses.create(
         params,
         call.signal ? { signal: call.signal } : {},
       );

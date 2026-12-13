@@ -14,9 +14,10 @@ import type {
 } from '../../core/policy/types.js';
 import type { ProjectSelection } from '../../core/projects/registry.js';
 import type { Delega } from '../../core/runtime/delega.js';
+import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
-import type { TurnStopped, TurnStore } from '../../core/turns/store.js';
+import type { TurnRecord, TurnStopped, TurnStore } from '../../core/turns/store.js';
 import type { TodoStore } from '../../core/turns/todo.js';
 import type { WaitSpec } from '../../core/turns/wait.js';
 import type { UndoJournal } from '../../core/undo/journal.js';
@@ -26,7 +27,13 @@ import type {
 } from '../capability-exposure.js';
 import type { IstanzaFacts, SystemPrompts } from '../context/assemble.js';
 import type { Profile, ProfileOrigin } from '../profiles/profile.js';
-import type { AudioBlock, ImageBlock, Provider, ToolSpec } from '../providers/types.js';
+import type {
+  AudioBlock,
+  ImageBlock,
+  PrivateVoiceEvidence,
+  Provider,
+  ToolSpec,
+} from '../providers/types.js';
 
 /**
  * Types and constants for the agent loop, moved out of `agent/loop.ts` in pure
@@ -71,8 +78,12 @@ export type ToolContext = {
    * a plan that died with the turn that wrote it would not be a plan.
    */
   sessionId: string;
+  /** Whether this turn may publish conversation evidence to tenant memory. */
+  shareConversationMemory?: boolean;
   /** Runtime facts pinned with this turn, for truthful tools such as sys_inspect. */
   runtimeInfo?: TurnRuntimeInfo | undefined;
+  /** Hands visible Work references to the active presentation, without request text. */
+  reportActivity?: ((ids: readonly string[]) => void) | undefined;
   /**
    * The turn's taint **right now**.
    *
@@ -211,9 +222,9 @@ export const MAX_HISTORY_TURNS = 40;
  * C of the 2026-12-01 live eval, prefix 73% → only tools+system).
  *
  * Past `MAX_HISTORY_TURNS` the oldest `HISTORY_CUT_STEP` messages go at once,
- * then nothing moves for `HISTORY_CUT_STEP` more messages. The window therefore
- * holds between `MAX_HISTORY_TURNS - HISTORY_CUT_STEP + 1` and
- * `MAX_HISTORY_TURNS` messages; recall covers what fell off, as before.
+ * then nothing moves for `HISTORY_CUT_STEP` more messages. The model projection
+ * may start later, at the next user request. Recall and the authority ceiling
+ * use the stepped window.
  */
 export const HISTORY_CUT_STEP = 20;
 
@@ -310,8 +321,12 @@ export const MAX_TRUNCATION_CONTINUATIONS = 10;
  */
 export type ApprovalRequest = {
   capability: string;
-  /** The kernel's own wording, not a paraphrase. */
+  /** Kernel wording used for the policy reason. */
   prompt: string;
+  /** Runtime-derived information for the owner; display only, outside the approval binding. */
+  details?: string | undefined;
+  /** The parsed shell command for presentation only. */
+  command?: string | undefined;
   /**
    * The concrete subject of the call: the kernel's resource when it has one
    * (path, URL, query bytes), otherwise a render of the call's own arguments —
@@ -487,6 +502,12 @@ export type ToolOutcome = {
   retryable?: boolean;
 };
 
+export type PreparedApprovalScope = {
+  binding: string;
+  context?: string;
+  command?: string;
+};
+
 export type RegisteredTool = {
   spec: ToolSpec;
   capability: string;
@@ -567,12 +588,14 @@ export type RegisteredTool = {
    * Ha la precedenza su `resolveEffectPath`.
    */
   resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
-  /** Verify an exact deferred approval resource without doing the operation. */
-  approvalScope?: (args: unknown) => string;
+  /** Resolve the operation's binding and the scope to show before consent. */
+  approvalScope?: (args: unknown) => PreparedApprovalScope;
 };
 
 export type LoopDeps = {
   resolveProjectSelection?: (id: string) => ProjectSelection | undefined;
+  /** A surface may provide a reaction tool already bound to the claimed turn's message. */
+  reactionToolFor?: ((turn: TurnRecord) => RegisteredTool | undefined) | undefined;
   /** Telegram gateway's journaled progress delivery, addressed by the canonical turn. */
   sendWorkMessage?:
     | ((
@@ -596,6 +619,8 @@ export type LoopDeps = {
     | undefined;
   /** Read the effective owner binding on demand, including a newly paired owner. */
   workMessageOwner?: (() => { userId?: number; chatId?: number }) | undefined;
+  /** Read the schedule that owns a fire when building its context. */
+  jobs?: Pick<JobStore, 'get'> | undefined;
   /** Refresh persisted main-model settings immediately before a turn enters execution. */
   prepareTurn?: (() => void) | undefined;
   /** The active runtime facts; entry points snapshot these before running. */
@@ -888,6 +913,7 @@ export type TurnInput = {
    * ragionando, e una referenza a un file del vault non lo garantisce.
    */
   audios?: AudioBlock[];
+  privateVoiceEvidence?: PrivateVoiceEvidence;
   signal?: AbortSignal;
   /**
    * Le correzioni dell'owner arrivate mentre il turno gira (`/steer`,
@@ -1054,6 +1080,8 @@ export type TurnDelta =
  */
 export type TurnEvent =
   | { type: 'round'; n: number }
+  | { type: 'activity_overview'; ids: readonly string[] }
+  | { type: 'chatgpt_catalog'; checking: boolean }
   | {
       type: 'model_status';
       status: 'waiting_for_model' | 'thinking' | 'receiving' | 'stalled';

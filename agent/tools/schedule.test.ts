@@ -2,22 +2,31 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../../cli/init.js';
 import { createDecide } from '../../core/policy/decide.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
 import { armingTier } from '../../core/policy/types.js';
 import { JobFireStore } from '../../core/scheduler/job-fires.js';
 import { JobStore } from '../../core/scheduler/jobs.js';
+import { Scheduler } from '../../core/scheduler/scheduler.js';
 import { SessionStore } from '../../core/session/store.js';
+import { DELIVERED } from '../../core/surface/types.js';
 import { JsonlExporter, SimpleTracer } from '../../core/tracing/tracer.js';
+import { ModelLane } from '../../core/turns/model-lane.js';
 import { TurnStore } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
 import { visibleTools } from '../context/assemble.js';
 import { toolContext } from '../fixtures/tool-context.js';
 import { makeSnapshot } from '../loop/permissions.js';
 import { runTool } from '../loop/tool-call.js';
-import type { LoopDeps, RegisteredTool, ToolContext, TurnInput } from '../loop.js';
+import {
+  type LoopDeps,
+  type RegisteredTool,
+  runTurn,
+  type ToolContext,
+  type TurnInput,
+} from '../loop.js';
 import { CONSERVATIVE } from '../profiles/profile.js';
 import type { ChatCall, ChatResult, Provider } from '../providers/types.js';
 import { buildRuntime } from '../runtime.js';
@@ -56,8 +65,10 @@ function memoryTool() {
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
   calls = 0;
+  readonly received: ChatCall[] = [];
   constructor(private readonly script: ChatResult[]) {}
-  async chat(_call?: ChatCall): Promise<ChatResult> {
+  async chat(call: ChatCall): Promise<ChatResult> {
+    this.received.push(call);
     const next = this.script[this.calls++];
     if (!next)
       throw new Error('lo script è finito — il modello non doveva essere richiamato di nuovo');
@@ -330,6 +341,67 @@ describe('la capability è registrata, surface-agnostic e chiusa ai membri', () 
       expect(scheduleCapability.hostOnly).toBe(true);
       expect(scheduleCapability.effect).toBe('context');
       expect(scheduleCapability.rerunnable).toBe(false);
+    } finally {
+      runtime.close();
+    }
+  });
+
+  it.each([true, false])('delivers a reminder with creation binding %s', async (bound) => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-schedule-creation-'));
+    runInit({ home, apiKey: 'sk-never-called' });
+    const runtime = buildRuntime(home, mkdtempSync(join(tmpdir(), 'muffin-schedule-creation-ws-')));
+    try {
+      const text = 'Each morning, please remind me to open the greenhouse vent.';
+      const goal = 'Remind me to open the greenhouse vent.';
+      const provider = new Scripted([
+        {
+          ...answer(''),
+          stopReason: 'tool_use',
+          toolCalls: [
+            { id: 'arm', name: 'schedule_recurring', args: { cron: '30 7 * * *', goal } },
+          ],
+        },
+        answer('Scheduled.'),
+        answer('Time to open the greenhouse vent.'),
+      ]);
+      const deps = { ...runtime.deps, provider, prepareTurn: undefined, memory: undefined };
+      const arming = await runTurn(deps, {
+        principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+        tenant: 'host',
+        surface: 'cli',
+        session: deps.sessions.open('synthetic-owner'),
+        replyChannel: 'cli',
+        ...(bound ? { replyTo: { channel: 'cli' } } : {}),
+        text,
+      });
+      const [job] = runtime.jobs.list();
+      if (job === undefined) throw new Error('The scheduling tool did not arm a job');
+      expect(job.origin.turnId).toBe(arming.turnId);
+      const deliver = vi.fn(async () => DELIVERED);
+      const scheduler = new Scheduler(
+        runtime.jobs,
+        makeJobRunner(deps, runtime.jobFires),
+        deliver,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        new ModelLane(),
+      );
+      scheduler.tick(job.nextFireAt);
+      await vi.waitFor(() => expect(scheduler.isRunning()).toBe(false));
+      expect(deliver).toHaveBeenCalledExactlyOnceWith(
+        'cli',
+        'Time to open the greenhouse vent.',
+        expect.objectContaining({ id: expect.any(String) }),
+      );
+      const fireMessages = provider.received[2]?.messages;
+      const context = JSON.stringify(fireMessages?.find((message) => message.origin === 'memory'));
+      if (bound) expect(context).toContain(text);
+      else expect(context).not.toContain(text);
+      expect(context).toContain(job.createdAt.toISOString());
+      expect(fireMessages?.at(-1)?.content).toEqual([{ type: 'text', text: goal }]);
     } finally {
       runtime.close();
     }

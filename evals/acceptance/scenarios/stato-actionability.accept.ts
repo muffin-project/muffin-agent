@@ -88,16 +88,28 @@ it('separates old work and orphaned confirmations from live activity in compiled
               messages: [{ role: 'user', origin: 'owner' }],
               counters,
               taint: 0,
-              reason: { class: 'provider_empty', lease: 0, at: old.toISOString() },
+              reason: {
+                class: 'provider_empty',
+                lease: 0,
+                at: old.toISOString(),
+                requestIds: ['INTERNAL PROVIDER REQUEST ID'],
+              },
             },
             row.claimToken,
           ),
         ).toBe(true);
       }
 
-      const status = async (id: number): Promise<string> => {
+      db.prepare('UPDATE turns SET continuable_reason = NULL WHERE id = ?').run('saved-1');
+      db.prepare('UPDATE turns SET created_at = ?, continuable_reason = ? WHERE id = ?').run(
+        'INTERNAL INVALID DATE',
+        JSON.stringify({ class: 'INTERNAL UNKNOWN CLASS' }),
+        'saved-2',
+      );
+
+      const status = async (id: number, command = '/stato'): Promise<string> => {
         const before = telegram.sent().length;
-        const update = privateMessage(owner, '/stato');
+        const update = privateMessage(owner, command);
         telegram.deliver({
           ...update,
           update_id: id,
@@ -121,19 +133,38 @@ it('separates old work and orphaned confirmations from live activity in compiled
         const attempts = telegram
           .sent()
           .slice(before)
-          .filter(({ method }) => method === 'sendMessage');
+          .filter(({ method }) => method === 'sendMessage' || method === 'sendDocument');
         expect(attempts.length).toBeGreaterThan(0);
         expect(
           attempts.every(({ payload }) => Number(payload.message_thread_id) === threadId),
         ).toBe(true);
+        const document = attempts.find(({ method }) => method === 'sendDocument');
+        if (document !== undefined) {
+          expect(attempts).toHaveLength(1);
+          expect(document.files?.document?.filename).toBe('stato.txt');
+          return document.files?.document?.body.toString('utf8') ?? '';
+        }
         return attempts.map(({ payload }) => String(payload.text)).join('');
       };
       const staleOnly = await status(94);
       expect(staleOnly).toContain('niente in corso.');
       expect(staleOnly).toContain('ripresa su richiesta (23):');
-      expect(staleOnly.match(/testo originale non disponibile/g)).toHaveLength(23);
-      expect(staleOnly).toContain('da 76 giorni');
-      expect(staleOnly).not.toMatch(/aspetto te|conferma|in sfondo|INTERNAL/);
+      expect(staleOnly).toContain('Mostrati 8 di 23 lavori.');
+      expect(staleOnly.match(/saved-\d+/g)).toHaveLength(8);
+      expect(staleOnly).not.toMatch(/originale|aspetto te|conferma|in sfondo|INTERNAL/);
+      const started = (days: number) =>
+        daysAgo(days).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+      const legacy = await status(96, '/stato saved-0');
+      expect(legacy).toContain(
+        `turno saved-0 · avviato ${started(42)} · risposta vuota del modello`,
+      );
+      expect(legacy).toContain('Testo originale non disponibile.');
+      expect(legacy).not.toMatch(/INTERNAL|saved-1/);
+      const withoutReason = await status(97, '/stato saved-1');
+      expect(withoutReason).toContain(`turno saved-1 · avviato ${started(43)} · lavoro salvato`);
+      const invalidMetadata = await status(98, '/stato saved-2');
+      expect(invalidMetadata).toContain('turno saved-2 · lavoro salvato');
+      expect(invalidMetadata).not.toMatch(/INTERNAL|avviato/);
 
       const turns = new TurnStore(db, () => now);
       const waiter = turns.create(spec('confirmed', 'LIVE AUTHOR REQUEST'), pid);
@@ -163,16 +194,20 @@ it('separates old work and orphaned confirmations from live activity in compiled
       ).toBe(true);
       turns.create(spec('other-topic', 'PRIVATE OTHER TOPIC', threadId + 1), pid);
       const readState = () => ({
-        turns: db.prepare('SELECT id, status, lease_index, wake_at FROM turns ORDER BY id').all(),
+        turns: db
+          .prepare(
+            'SELECT id, status, messages, input_text, continuable_reason, created_at, lease_index, wake_at FROM turns ORDER BY id',
+          )
+          .all(),
         approvals: db
           .prepare('SELECT id, decision, consumed_at, withdrawn_at FROM approvals ORDER BY id')
           .all(),
       });
       const before = readState();
-      const mixed = await status(95);
+      const mixed = await status(99);
       expect(mixed).toContain('in corso (1):');
       expect(mixed).toContain('aspetto te');
-      expect(mixed).toContain('LIVE AUTHOR REQUEST');
+      expect(mixed).not.toContain('LIVE AUTHOR REQUEST');
       expect(mixed).toContain('usa i pulsanti nel messaggio di conferma');
       expect(mixed).toContain('ripresa su richiesta (23):');
       expect(mixed).not.toMatch(/INTERNAL|PRIVATE OTHER TOPIC/);

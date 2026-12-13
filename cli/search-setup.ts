@@ -97,9 +97,11 @@ function stato(home: string, out: (l: string) => void): number {
     }
     const diagnosis = diagnoseConfiguredSearch(config, egress, home);
     out(
-      diagnosis.on
-        ? 'ricerca web: ChatGPT · collegamento al piano configurato; vale la quota del piano'
-        : `ricerca web: ChatGPT · ${diagnosis.gap?.reason}. ${diagnosis.gap?.remedy ?? 'muffin doctor'}`,
+      diagnosis.pause
+        ? `ricerca web: ChatGPT · ${diagnosis.pause.reason}. ${diagnosis.pause.remedy}`
+        : diagnosis.on
+          ? 'ricerca web: ChatGPT · collegamento configurato localmente, raggiungibilità non verificata. Vale la quota del piano.'
+          : `ricerca web: ChatGPT · ${diagnosis.gap?.reason}. ${diagnosis.gap?.remedy ?? 'muffin doctor'}`,
     );
     return 0;
   }

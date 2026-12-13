@@ -58,8 +58,8 @@ export function messageTier(
  * default that could read as "nothing to report" when the input was empty
  * versus "checked, and clean". Callers pass the **already-filtered,
  * already-sliced** set — see `reinjectedHistory` below — never the whole
- * session: a message that will not physically reach the model cannot taint
- * the request it is not part of.
+ * session. The stepped window remains the policy ceiling when the model
+ * projection advances its leading edge to a user request.
  */
 export function historyTaint(
   messages: readonly SessionMessage[],
@@ -72,7 +72,7 @@ export function historyTaint(
 }
 
 export type ReinjectedHistory = {
-  /** What survives the cut, oldest first — exactly what `buildContext` renders. */
+  /** Rows inside the stepped window, oldest first, before model projection. */
   kept: SessionMessage[];
   /** How many spoken messages were cut from the front. */
   dropped: number;
@@ -81,12 +81,9 @@ export type ReinjectedHistory = {
 /**
  * What a turn is about to reinject, before it is rendered.
  *
- * Single source of truth for "what's reinjected" — `agent/loop.ts`'s `drive`
- * calls this once, raises taint from `kept`, and passes the same `kept` into
- * `buildContext` for rendering, rather than each computing its own slice of
- * `deps.sessions.read(...)`. Two independent slices of the same session would
- * be exactly the class of defect `docs/development/JUDGE.md` calls a cucitura: correct
- * separately, and silently able to disagree the day one of them changes.
+ * The loop selects one stepped window for the existing recall exclusions and
+ * policy ceiling. `buildContext` projects that window and may omit leading
+ * reply fragments after a cut. It cannot include rows outside the window.
  *
  * Tool-role rows are excluded (`buildContext` never shows a raw tool result as
  * history — only `user`/`assistant` text), and the cut keeps only the most

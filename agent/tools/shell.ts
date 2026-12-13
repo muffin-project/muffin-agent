@@ -1,6 +1,7 @@
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { DEFAULT_LIMITS } from '../../core/checkpoint/shadow.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import {
   annotateSandboxFailures,
@@ -326,7 +327,26 @@ function makeLane(
     capability: capability.id,
     spec,
     throwTier: THROW_TIER,
-    approvalScope: (args) => shellInvocation(scope.root, args).scope,
+    approvalScope: (args) => {
+      const invocation = shellInvocation(scope.root, args);
+      const context = [
+        `Cartella di lavoro: ${JSON.stringify(invocation.rootResolved)}`,
+        `Comando eseguito da: ${JSON.stringify(invocation.cwdResolved)}`,
+        `Tempo massimo: ${(invocation.timeoutMs ?? EXEC_DEFAULT_TIMEOUT_MS) / 1_000} s`,
+      ];
+      if (capability.id === shellWriteCapability.id) {
+        context.push(
+          'Il checkpoint, se disponibile, copre solo i file inclusi della cartella di lavoro. ' +
+            `.git, node_modules, repository annidati e file oltre ${DEFAULT_LIMITS.maxFileBytes / 1024 ** 2} MiB restano esclusi da /annulla.`,
+          `Oltre ${DEFAULT_LIMITS.maxFiles} file rilevati o ${DEFAULT_LIMITS.maxTotalBytes / 1024 ** 3} GiB di file inclusi, il checkpoint non viene creato.`,
+        );
+      }
+      return {
+        binding: invocation.scope,
+        context: context.join('\n'),
+        command: invocation.command,
+      };
+    },
     handler: async (args, ctx) => {
       let invocation: ReturnType<typeof shellInvocation>;
       try {

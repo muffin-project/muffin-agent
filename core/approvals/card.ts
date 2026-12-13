@@ -13,6 +13,8 @@ import type { TrustTier } from '../policy/types.js';
 export type ApprovalCardInput = {
   capability: string;
   prompt: string;
+  details?: string | undefined;
+  command?: string | undefined;
   resource?: string | undefined;
   description?: string | undefined;
   taint: TrustTier;
@@ -28,6 +30,7 @@ export type ApprovalCard = {
   why: string | null;
   /** Model-written account of the action, when the tool supplied one. */
   description: string | null;
+  details: string | null;
   /** The exact object (URL, command, recipient), never truncated. */
   object: string | null;
   allowLabel: string;
@@ -35,6 +38,42 @@ export type ApprovalCard = {
 };
 
 const DENY_LABEL = 'Rifiuta' as const;
+
+const NONPRINTING = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]|\u030a|\u0333|\u033f/gu;
+const UNUSUAL_COMMAND_CHAR =
+  /[\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\p{Z}]|\u030a|\u0333|\u033f/gu;
+
+function visibleCodeUnit(character: string): string {
+  return character
+    .split('')
+    .map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`)
+    .join('');
+}
+
+/** Present unusual characters reversibly. Normal multiline approvals stay readable. */
+export function visibleApprovalText(text: string, multiline = true): string {
+  for (const [character] of text.matchAll(NONPRINTING)) {
+    if (character === '\n' && multiline) continue;
+    return `Testo con caratteri speciali (JSON): ${JSON.stringify(text).replace(NONPRINTING, visibleCodeUnit)}`;
+  }
+  return text;
+}
+
+/** Render one reversible JSON string, with invisible shell whitespace made explicit. */
+function renderCommand(command: string): string {
+  const json = command
+    .split('\n')
+    .map((line) =>
+      JSON.stringify(line)
+        .slice(1, -1)
+        .replace(UNUSUAL_COMMAND_CHAR, (character) =>
+          character === ' ' ? character : visibleCodeUnit(character),
+        )
+        .replace(/^ +| +$/g, (spaces) => '\\u0020'.repeat(spaces.length)),
+    )
+    .join('\\n');
+  return `Comando (JSON):\n"${json}"`;
+}
 
 export function actionKindOf(capability: string): ApprovalActionKind {
   if (capability === 'sys.http') return 'read';
@@ -102,20 +141,28 @@ function isIrreversible(prompt: string, kind: ApprovalActionKind): boolean {
 export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
   const kind = actionKindOf(input.capability);
   const object =
-    input.resource !== undefined && input.resource.trim() !== '' ? input.resource : null;
+    input.command !== undefined
+      ? renderCommand(input.command)
+      : input.resource !== undefined && input.resource.trim() !== ''
+        ? visibleApprovalText(input.resource)
+        : null;
   const description =
     input.description !== undefined && input.description.trim() !== ''
-      ? input.description.trim()
+      ? input.command === undefined
+        ? visibleApprovalText(input.description.trim())
+        : `Descrizione del modello: ${visibleApprovalText(input.description.trim(), false)}`
       : null;
 
   let what: string;
   if (kind === 'read') {
-    const url = urlFrom(input.resource);
+    const rawUrl = urlFrom(input.resource);
+    const url = rawUrl === undefined ? undefined : visibleApprovalText(rawUrl);
     what = url === undefined ? 'Vuoi che legga questo indirizzo?' : `Vuoi che legga ${url}?`;
   } else if (kind === 'command') {
     what = 'Vuoi che esegua questo comando?';
   } else if (kind === 'send') {
-    const to = recipientFrom(input.resource);
+    const rawRecipient = recipientFrom(input.resource);
+    const to = rawRecipient === undefined ? undefined : visibleApprovalText(rawRecipient);
     what =
       to === undefined
         ? 'Vuoi che invii questo messaggio?'
@@ -130,7 +177,10 @@ export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
     why =
       "Te lo chiedo perché in questo turno c'è contenuto preso dal web o da un gruppo, e l'indirizzo l'ho composto io.";
   } else if (irreversible) {
-    why = 'Questo comando non si può annullare.';
+    why =
+      input.capability === 'sys.shell.write' && input.details !== undefined
+        ? 'Il comando può avere effetti che /annulla non copre.'
+        : 'Questo comando non si può annullare.';
     if (input.taint >= 2) {
       why +=
         " Te lo chiedo anche perché in questo turno c'è contenuto preso dal web o da un gruppo.";
@@ -144,6 +194,12 @@ export function formatApprovalCard(input: ApprovalCardInput): ApprovalCard {
     what,
     why,
     description,
+    // The runtime quotes path values as JSON already. Keep its line layout
+    // and make any remaining nonprinting code units inside those values visible.
+    details:
+      input.details?.replace(NONPRINTING, (character) =>
+        character === '\n' ? character : visibleCodeUnit(character),
+      ) ?? null,
     object,
     allowLabel: allowLabelFor(input.capability),
     denyLabel: DENY_LABEL,
@@ -156,6 +212,7 @@ export function renderApprovalCardPlain(input: ApprovalCardInput): string {
   const lines = [`⚠ ${card.what}`];
   if (card.why !== null) lines.push(card.why);
   if (card.description !== null) lines.push(card.description);
+  if (card.details !== null) lines.push(card.details);
   if (card.object !== null) lines.push(card.object);
   return lines.join('\n\n');
 }

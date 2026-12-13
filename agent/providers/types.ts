@@ -10,6 +10,7 @@
  * See docs/decisions/0008-provider-adapter-unico.md.
  */
 
+import type { TrustTier } from '../../core/policy/types.js';
 import type { ReasoningRequest, ReasoningResolution } from './reasoning.js';
 
 export type Role = 'user' | 'assistant';
@@ -160,6 +161,10 @@ export type MessageOrigin =
   | 'tool'
   /** Retrieved memory rendered for the prompt. */
   | 'memory'
+  /** A dated outcome from the durable lifecycle in a private history projection. */
+  | 'history-outcome'
+  /** A calendar boundary derived from a retained history row. */
+  | 'history-time'
   /** Per-turn runtime facts (clock, surface, model, instance). */
   | 'runtime'
   /** Open work/plan state reinjected for the turn. */
@@ -177,9 +182,22 @@ export type MessageOrigin =
    */
   | 'partial';
 
+/** A fenced derivative for transcript projection, carrying its admission and tier. */
+export type PrivateVoiceEvidence = {
+  scope: string;
+  text: string;
+  tier: TrustTier;
+};
+
 export type Message = {
   role: Role;
   content: ContentBlock[];
+  /** Checkpoint-only binding for the opening request or scoped historical evidence. */
+  privateHistoryScope?: string;
+  /** The opening request's binding at admission. Null records an unattested owner-session ingress. */
+  privateHistoryAdmission?: string | null;
+  /** Opening checkpoint metadata. Provider adapters must leave this off the wire. */
+  privateVoiceEvidence?: PrivateVoiceEvidence;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).
@@ -281,6 +299,8 @@ export type ChatCall = {
   model: string;
   system: ContentBlock[];
   messages: Message[];
+  /** Advisory progress for a cold ChatGPT model catalog lookup. */
+  onChatGPTCatalog?: (checking: boolean) => void;
   tools?: ToolSpec[];
   /**
    * `'auto'` is the default: the model may answer in prose or call a tool.
@@ -364,6 +384,10 @@ export type ChatCall = {
   providerIgnore?: readonly string[];
   stream: boolean;
   signal?: AbortSignal;
+  /** Revalidate a Work's authority immediately before dispatch to any provider route. */
+  beforeDispatch?: () => void;
+  /** Admit a pending continuation at the guarded inference transport boundary. */
+  admitDispatch?: () => void;
   /** Refresh a caller's monotonic deadline before the light lane starts or retries a request. */
   deadlineExpired?: () => boolean;
 };

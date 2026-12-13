@@ -1,4 +1,11 @@
-import { mkdtempSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
@@ -23,6 +30,7 @@ import {
 import { CONSERVATIVE } from './profiles/profile.js';
 import type { ChatResult, Provider } from './providers/types.js';
 import { buildRuntime } from './runtime.js';
+import { makeShellWriteTool, shellWriteCapability } from './tools/shell.js';
 
 /**
  * Chiedere l'approvazione a chi non è davanti allo schermo.
@@ -111,6 +119,7 @@ function harness(
   const db = new DatabaseCtor(':memory:');
   const approvals = new ApprovalStore(db);
   const eseguito = { volte: 0 };
+  const approvalScope = opts.approvalScope;
   const tool: RegisteredTool = {
     capability: probeAct.id,
     spec: {
@@ -126,7 +135,7 @@ function harness(
       return { content: 'fatto', tier: 0 as const };
     },
     throwTier: 0,
-    ...(opts.approvalScope === undefined ? {} : { approvalScope: opts.approvalScope }),
+    ...(approvalScope === undefined ? {} : { approvalScope: () => ({ binding: approvalScope() }) }),
   };
   const chieste: ApprovalWhere[] = [];
   const deps: LoopDeps = {
@@ -445,4 +454,113 @@ describe('checkpoint-bound shell approvals', () => {
     );
     expect(h.deps.turns.uncertainCalls(turn.turnId)).toHaveLength(1);
   });
+});
+
+describe('interactive workspace shell consent', () => {
+  it.each(['unchanged', 'directory changed', 'command changed'] as const)(
+    'checks the presented operation before execution when %s',
+    async (scenario) => {
+      const command = "printf 'reviewed' > note.txt";
+      const args = { command, cwd: 'notes', timeout_ms: 5_000 };
+      const h = harness([
+        { ...chiamata(), toolCalls: [{ id: 'edit-note', name: 'shell_run_write', args }] },
+        risposta('done'),
+      ]);
+      const workspace = realpathSync(h.home);
+      const cwd = join(workspace, 'notes');
+      mkdirSync(cwd);
+      const edited = join(cwd, 'note.txt');
+      writeFileSync(edited, 'original');
+      let executions = 0;
+      const tool = makeShellWriteTool(
+        {
+          run: async (request) => {
+            executions += 1;
+            request.validateScope?.();
+            expect(request.cwd).toBe(cwd);
+            expect(request.command).toBe(command);
+            writeFileSync(edited, 'reviewed');
+            return {
+              code: 0,
+              stdout: '',
+              stderr: '',
+              truncated: false,
+              timedOut: false,
+              durationMs: 1,
+            };
+          },
+        },
+        { root: workspace },
+      );
+      const capabilities = new Map([[shellWriteCapability.id, shellWriteCapability]]);
+      h.deps.tools = [tool];
+      h.deps.capabilities = capabilities;
+      h.deps.decide = createDecide({
+        matrix: POLICY_FLOOR,
+        capabilities,
+        budgetExhausted: () => false,
+        hardened: false,
+      });
+      h.deps.approve = async (request) => {
+        expect(request.resource).toContain(command);
+        expect(request.command).toBe(command);
+        expect(request.details).toContain(JSON.stringify(workspace));
+        expect(request.details).toContain(JSON.stringify(cwd));
+        expect(request.details).toContain('Tempo massimo: 5 s');
+        expect(request.details).toContain('node_modules');
+        if (scenario === 'directory changed') {
+          renameSync(cwd, join(workspace, 'previous-notes'));
+          mkdirSync(cwd);
+          writeFileSync(edited, 'original');
+        }
+        if (scenario === 'command changed') args.command = "printf 'other' > note.txt";
+        return 'allow';
+      };
+
+      await runTurn(h.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session: h.deps.sessions.open('shell-consent-fixture'),
+        text: 'edit the note',
+      });
+
+      expect(executions).toBe(scenario === 'unchanged' ? 1 : 0);
+      expect(readFileSync(edited, 'utf8')).toBe(scenario === 'unchanged' ? 'reviewed' : 'original');
+      if (scenario !== 'unchanged')
+        expect(h.provider.letti.join('\n')).toContain('Non ho eseguito il comando.');
+    },
+  );
+});
+
+it('rejects a credential-shaped shell argument before approval or progress', async () => {
+  const secret = 'sk-fixture-abcdefghijklmnopqrstuvwxyz';
+  const h = harness(
+    [
+      {
+        ...chiamata(),
+        toolCalls: [
+          { id: 'fixture', name: 'probe_act', args: { command: `printf '%s' ${secret}` } },
+        ],
+      },
+      risposta('done'),
+    ],
+    { approvalScope: () => 'fixture' },
+  );
+  const progress: unknown[] = [];
+  await runTurn(h.deps, {
+    principal: owner,
+    tenant: 'host',
+    surface: 'cli',
+    session: h.deps.sessions.open('secret-free-approval-fixture'),
+    text: 'Check a fixture.',
+    onProgress: (event) => {
+      progress.push(event);
+    },
+  });
+  expect(h.chieste).toHaveLength(0);
+  expect(h.eseguito.volte).toBe(0);
+  expect(JSON.stringify(progress)).not.toContain(secret);
+  expect(h.provider.letti.join('\n')).toContain('possibile segreto');
+  expect(h.provider.letti.join('\n')).not.toContain(secret);
 });
