@@ -311,7 +311,7 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
         const started = await readMcpStartup(modern, cold, {
           connectFn: async () => ({
             tools: [],
-            call: async () => ({ text: '', isError: false }),
+            call: async () => ({ content: [], isError: false }),
             request: connection.request,
             getCapabilities: connection.getCapabilities,
             close: async () => {},
@@ -333,7 +333,7 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
         readMcpStartup(rt, dir, {
           connectFn: async () => ({
             tools: [],
-            call: async () => ({ text: '', isError: false }),
+            call: async () => ({ content: [], isError: false }),
             request: connection.request,
             getCapabilities: connection.getCapabilities,
             close: async () => {},
