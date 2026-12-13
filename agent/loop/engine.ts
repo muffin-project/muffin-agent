@@ -314,6 +314,9 @@ async function runClaimedTurn(
     // `TurnInput` di `runTurn` sparirebbe fra le due funzioni senza un errore,
     // e il modello risponderebbe a una nota vocale che non ha mai sentito.
     ...(userAudios(messages).length > 0 ? { audios: userAudios(messages) } : {}),
+    ...(persistedInput?.voiceTranscriptDestination === undefined
+      ? {}
+      : { voiceTranscriptDestination: persistedInput.voiceTranscriptDestination }),
     ...(options.signal ? { signal: options.signal } : {}),
     // **Dal record**, come il testo e le immagini qui sopra, e non dal
     // `TurnInput` di `runTurn`: `drive` ricostruisce l'input, quindi un
@@ -693,6 +696,21 @@ async function runClaimedTurn(
   if (options.projectIsCurrent?.() === false)
     return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
 
+  // A never-started queued turn can move to a new model. A transcript cannot.
+  // Check the snapshot before recall, session projection or provider dispatch.
+  const transcriptDestination = persistedInput?.voiceTranscriptDestination;
+  if (
+    transcriptDestination !== undefined &&
+    transcriptDestination !== deps.voiceTranscriptDestination
+  ) {
+    return finish(
+      scope,
+      'error',
+      'La destinazione è cambiata. Ho conservato il vocale senza inviare la trascrizione al nuovo modello.',
+      'voice_destination_changed',
+    );
+  }
+
   if (!run.contextBuilt && record.projectSelection !== undefined) {
     run.messages.length = 0;
     run.messages.push(
@@ -704,6 +722,7 @@ async function runClaimedTurn(
         inputOrigin,
         input.authoredText,
         input.hasVerifiedInputText,
+        input.voiceTranscriptDestination,
       ),
     );
     run.contextBuilt = true;

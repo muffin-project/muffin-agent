@@ -113,6 +113,41 @@ it('production voice routing sends real bytes to a model that listens, without t
   }
 });
 
+it('discards an obsolete declaration when the main model changes during the probe', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'muffin-voice-probe-'));
+  const home = join(root, '.muffin');
+  const main = 'fixture-before';
+  runInit({
+    home,
+    apiKey: 'synthetic',
+    provider: 'openai-compat',
+    baseUrl: 'https://switch.synthetic.test/v1',
+    mainModel: main,
+    lightModel: 'fixture-light',
+  });
+  const runtime = buildRuntime(home, join(root, 'workspace'));
+  dimenticaModalita();
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+    const config = loadConfig(home);
+    saveConfig({ ...config, models: { ...config.models, main: 'fixture-after' } }, home);
+    return Response.json({ data: [{ id: main, architecture: { input_modalities: ['text'] } }] });
+  });
+  try {
+    const result = await voceFor(runtime, home)(join(root, 'not-read.ogg'));
+    expect(result).toMatchObject({
+      modo: 'no',
+      why: expect.stringContaining('capacità audio non verificata'),
+    });
+    expect(runtime.deps.model).toBe('fixture-after');
+    expect(fetch).toHaveBeenCalledTimes(1);
+  } finally {
+    runtime.close();
+    vi.restoreAllMocks();
+    dimenticaModalita();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it.each([false, true])(
   'does not replay bound voice on failover or a later retry (stream %s)',
   async (stream) => {

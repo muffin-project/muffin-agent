@@ -59,6 +59,8 @@ export type Arrival = {
   image?: ImageBlock;
   audio?: AudioBlock;
   privateVoiceEvidence?: PrivateVoiceEvidence;
+  /** Internal route fingerprint of a locally transcribed note, never authority. */
+  voiceTranscriptDestination?: string;
 };
 
 /** Where the bytes landed, once the port's own client has fetched them. */
@@ -234,6 +236,9 @@ export async function ingestAttachment(
           // strada che DAY-1 requirement B16 esiste per chiudere, e una
           // trascrizione sciolta nel prompt sarebbe la sua riapertura.
           return {
+            ...(esito.destination === undefined
+              ? {}
+              : { voiceTranscriptDestination: esito.destination }),
             line: `[nota vocale ricevuta: ${quanto} — ${esito.fallbackReason === undefined ? '' : `${esito.fallbackReason}; `}l'ho trascritta qui senza inviare l'audio]\n${
               fence(
                 'trascrizione',

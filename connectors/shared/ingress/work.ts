@@ -114,6 +114,7 @@ export type WorkRequest = {
   readonly images?: readonly ImageBlock[] | undefined;
   readonly audios?: readonly AudioBlock[] | undefined;
   readonly privateVoiceEvidence?: TurnInput['privateVoiceEvidence'];
+  readonly voiceTranscriptDestination?: string | undefined;
   readonly onDelta?: ((delta: TurnDelta) => void) | undefined;
   readonly onProgress?: ((event: TurnEvent) => void) | undefined;
   /**
@@ -176,13 +177,20 @@ async function runAgentWork(
   const hasVerifiedInputText = authoredParts.some(
     (part) => part.verifiedSenderText === true && part.text.trim() !== '',
   );
+  const transcriptBinding =
+    req.voiceTranscriptDestination === undefined
+      ? {}
+      : { voiceTranscriptDestination: req.voiceTranscriptDestination };
   const selection = {
     turns: deps.loop.turns,
     principal: req.identity.principal,
     tenant: req.identity.tenant,
     sessionId: req.identity.sessionKey,
     text: req.text,
-    hasAttachment: req.images !== undefined || req.audios !== undefined,
+    hasAttachment:
+      req.images !== undefined ||
+      req.audios !== undefined ||
+      req.voiceTranscriptDestination !== undefined,
   };
   /**
    * L'accodamento va deciso **prima** di aspettare la corsia, o non è un
@@ -215,6 +223,7 @@ async function runAgentWork(
         contentTaint: req.contentTaint,
         ...(req.images === undefined ? {} : { images: [...req.images] }),
         ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+        ...transcriptBinding,
         ...(req.privateVoiceEvidence === undefined
           ? {}
           : { privateVoiceEvidence: req.privateVoiceEvidence }),
@@ -372,6 +381,7 @@ async function runAgentWork(
       // nota vocale è già diventata testo dentro la riga d'arrivo, recintata
       // come dati.
       ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+      ...transcriptBinding,
       ...(req.privateVoiceEvidence === undefined
         ? {}
         : { privateVoiceEvidence: req.privateVoiceEvidence }),

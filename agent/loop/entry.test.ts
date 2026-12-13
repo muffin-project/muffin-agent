@@ -860,6 +860,28 @@ describe('i rifiuti terminali restano con le porte d ingresso', () => {
 });
 
 describe('a live model switch is atomic at the turn boundary', () => {
+  it.each(['another-account', undefined])(
+    'withholds a queued transcript on the same model if its destination becomes %s',
+    async (destination) => {
+      const w = world([answer('must not run')]);
+      const session = w.sessions.open('queued-voice');
+      const id = barrel.enqueueTurn(w.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: 'synthetic voice marker',
+        authoredText: '',
+        voiceTranscriptDestination: 'original-account',
+      });
+      w.deps.voiceTranscriptDestination = destination;
+      const result = await barrel.resumeTurn(w.deps, id);
+      expect((w.deps.provider as Scripted).seen).toHaveLength(0);
+      expect(result).toMatchObject({ stopped: 'error', reason: 'voice_destination_changed' });
+      expect(JSON.stringify(w.sessions.read(session))).not.toContain('synthetic voice marker');
+    },
+  );
+
   it('moves a never-started queued turn to the model selected before its first attempt', async () => {
     const providerA = new Scripted([answer('risposta A')]);
     const providerB = new Scripted([answer('risposta B')]);

@@ -33,8 +33,11 @@ export function inputMessage(
   origin: 'owner' | 'external' = 'owner',
   authoredText?: string,
   hasVerifiedInputText = false,
+  voiceTranscriptDestination?: string,
 ): Message {
   const message = provenanceMessage('user', origin, content);
+  if (voiceTranscriptDestination !== undefined)
+    message.voiceTranscriptDestination = voiceTranscriptDestination;
   if (origin === 'owner' && authoredText !== undefined) {
     message.authoredText = redactText(authoredText);
   }

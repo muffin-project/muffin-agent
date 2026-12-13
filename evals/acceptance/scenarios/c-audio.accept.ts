@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -256,6 +257,12 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           // "nessuna richiesta al modello…".
           const turn = readTurn(inst, `ORDER BY created_at DESC LIMIT 1`);
           if (!turn) throw new Error('nessun turno dopo la nota vocale');
+          const [route] = inferenceChain(loadConfig(inst.home));
+          const expected = createHash('sha256').update(linkId(route)).digest('hex');
+          expect(JSON.parse(turn.messages)).toContainEqual(
+            expect.objectContaining({ origin: 'owner', voiceTranscriptDestination: expected }),
+          );
+          expect(JSON.stringify(inst.provider.requests)).not.toContain(expected);
           if (!turn.messages.includes('il modello non accetta audio')) {
             throw new Error(`il turno non registra l'arrivo della nota vocale: ${turn.messages}`);
           }
@@ -350,6 +357,52 @@ describe('acceptance · C8 · audio — nota vocale', () => {
     },
     60_000,
   );
+
+  it('holds a new voice note after the live model changes from text to unknown', async () => {
+    const tg = await startFakeTelegram();
+    const textModel = 'fixture-text-before-switch';
+    const unknown = 'fixture-unknown-after-switch';
+    const inst = await install({
+      compiled: true,
+      nonAudioModel: textModel,
+      main: [{ text: 'C8 switched reply' }],
+      env: { MUFFIN_GATEWAY_TICK_MS: '200', FAKE_WHISPER_TEXT: TRANSCRIPT_TEXT },
+    });
+    let gw: Gw | undefined;
+    try {
+      configureLocalAudio(inst, textModel, true);
+      const log = join(inst.workspace, 'local-audio.log');
+      writeFileSync(log, '');
+      gw = await pairOwner(inst, tg, OWNER_ID);
+      const changed = await inst.muffin(['model', 'main', unknown]);
+      expect(changed.code, changed.err).toBe(0);
+      expect(loadConfig(inst.home).models.main).toBe(unknown);
+      const voice = voceReale();
+      tg.plantFile('switched', 'voice/switched.oga', voice);
+      tg.deliver(voiceMessage({ id: OWNER_ID }, 'switched', { bytes: voice.length }));
+      await until(
+        () => tg.sent().some((c) => String(c.payload['text']).includes('C8 switched reply')),
+        20_000,
+      );
+      expect(inst.provider.main().map((r) => r.model)).toEqual([unknown]);
+      const wire = JSON.stringify(inst.provider.requests);
+      expect({
+        local: readFileSync(log, 'utf8'),
+        original: wire.includes(voice.toString('base64')),
+        transcript: wire.includes(TRANSCRIPT_TEXT),
+        reason: wire.includes('capacità audio non verificata'),
+      }).toEqual({ local: '', original: false, transcript: false, reason: true });
+      const turn = readTurn(inst, 'ORDER BY created_at DESC LIMIT 1');
+      expect(turn?.messages).not.toContain(TRANSCRIPT_TEXT);
+      const saved = /nota vocale ricevuta \(`([^`]+)`/.exec(turn?.messages ?? '')?.[1];
+      if (!saved) throw new Error('Missing held voice note');
+      expect(readFileSync(join(paths(inst.home).vault, saved)).equals(voice)).toBe(true);
+    } finally {
+      await gw?.stop();
+      await inst.cleanup();
+      await tg.close();
+    }
+  }, 60_000);
 
   it('uses the live chain for voice after a pause and after recovery', async () => {
     const tg = await startFakeTelegram();

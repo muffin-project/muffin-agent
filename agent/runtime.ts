@@ -85,7 +85,7 @@ import {
 } from './profiles/profile.js';
 import { buildAuxiliaryReranker } from './providers/auxiliary.js';
 import type { ChainEvent } from './providers/chain.js';
-import { configuredProvider } from './providers/configured.js';
+import { audioDestination, configuredProvider, voiceTarget } from './providers/configured.js';
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
 import type { Provider } from './providers/types.js';
 import { diagnoseConfiguredSearch } from './search-readiness.js';
@@ -1636,6 +1636,11 @@ export function buildRuntime(
     vault,
     deps: {
       resolveProjectSelection: (id) => projects.select(id),
+      // Snapshotted with the turn's provider. Text cannot be pinned across a chain.
+      get voiceTranscriptDestination() {
+        const target = voiceTarget(config);
+        return target && audioDestination(target);
+      },
       prepareTurn: () => {
         refreshMainModel();
         refreshLightModel();

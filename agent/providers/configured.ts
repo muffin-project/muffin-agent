@@ -108,13 +108,15 @@ export async function configuredAudio(target: FallbackLink | undefined): Promise
 }> {
   if (!target) return { accepted: undefined };
   if (target.provider.kind !== 'openai-compat' || usesXaiResponses(target.provider)) {
-    return { accepted: false };
+    return { accepted: false, destination: audioDestination(target) };
   }
   const accepted = await audioAccettato(target.provider.baseUrl, target.model);
-  return accepted === true ? { accepted, destination: audioDestination(target) } : { accepted };
+  return accepted === undefined
+    ? { accepted }
+    : { accepted, destination: audioDestination(target) };
 }
 
-function audioDestination(link: FallbackLink): string {
+export function audioDestination(link: FallbackLink): string {
   // Keep endpoint and account references out of the durable audio block.
   return createHash('sha256').update(linkId(link)).digest('hex');
 }

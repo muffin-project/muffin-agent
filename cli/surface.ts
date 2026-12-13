@@ -4,7 +4,7 @@ import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
-import { configuredAudio, voiceTarget } from '../agent/providers/configured.js';
+import { audioDestination, configuredAudio, voiceTarget } from '../agent/providers/configured.js';
 import { immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
@@ -639,19 +639,29 @@ export function voceFor(runtime: Runtime, home: string): VoiceReader {
   const audio = runtime.config.audio;
   const modello = audio?.whisperModel ?? paths(home).whisperModel;
   return async (percorso, retainPrivateHistory) => {
+    // Attachment intake runs before runTurn, including while the execution lane is busy.
+    // Use the same live model refresh and chain order as the turn itself.
+    const current = () => {
+      runtime.deps.prepareTurn?.();
+      return voiceTarget(runtime.config, runtime.deps.provider);
+    };
+    const capability = await configuredAudio(current());
+    // A catalogue request can outlive a model switch. Never start a local reader
+    // or load original bytes on the strength of a different destination.
+    const live = current();
+    const verified = live !== undefined && audioDestination(live) === capability.destination;
     const chained = (runtime.config.fallbacks?.main?.length ?? 0) > 0;
-    const target = voiceTarget(runtime.config, runtime.deps.provider);
-    const capability = await configuredAudio(target);
     const result = await decidiVoce(percorso, {
       carica: loadAudio,
-      misuraAudio: async () => capability.accepted,
+      misuraAudio: async () => (verified ? capability.accepted : undefined),
       directOnly: chained,
       whisperModel: modello,
       retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
       ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
     });
-    if (result.modo !== 'ascolta' || capability.destination === undefined) return result;
+    if (result.modo === 'no' || capability.destination === undefined) return result;
+    if (result.modo === 'trascritto') return { ...result, destination: capability.destination };
     return { ...result, blocco: { ...result.blocco, destination: capability.destination } };
   };
 }

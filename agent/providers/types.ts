@@ -204,6 +204,8 @@ export type Message = {
   privateHistoryAdmission?: string | null;
   /** Opening checkpoint metadata. Provider adapters must leave this off the wire. */
   privateVoiceEvidence?: PrivateVoiceEvidence;
+  /** Internal route fingerprint of a locally transcribed note, never authority. */
+  voiceTranscriptDestination?: string;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).

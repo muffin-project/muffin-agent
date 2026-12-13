@@ -21,7 +21,7 @@ export type Voce =
   /** Il modello ascolta: i byte vanno a lui. */
   | { modo: 'ascolta'; blocco: AudioBlock; privateHistoryExcerpt?: string }
   /** Il file è stato trascritto in casa. */
-  | { modo: 'trascritto'; testo: string; fallbackReason?: string }
+  | { modo: 'trascritto'; testo: string; fallbackReason?: string; destination?: string }
   /** Né l'uno né l'altro, e si dice perché. */
   | { modo: 'no'; why: string; rimedio?: string };
 
