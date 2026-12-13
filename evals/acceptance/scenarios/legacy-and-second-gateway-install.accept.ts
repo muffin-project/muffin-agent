@@ -1,5 +1,6 @@
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -50,6 +51,7 @@ async function withTwoHomes(
     requests: string;
     readback: string;
     runtimePresent: string;
+    bin: string;
   }) => Promise<void>,
   recoverSession = false,
 ) {
@@ -67,6 +69,8 @@ async function withTwoHomes(
 const fs = require('node:fs');
 const { join, basename } = require('node:path');
 const { syncBuiltinESMExports } = require('node:module');
+const configOverride = join(__dirname, 'config-override');
+if (fs.existsSync(configOverride)) process.env.XDG_CONFIG_HOME = fs.readFileSync(configOverride, 'utf8');
 const rename = fs.renameSync;
 const exists = fs.existsSync;
 fs.existsSync = (path) =>
@@ -193,6 +197,7 @@ fi
       requests,
       readback,
       runtimePresent,
+      bin,
     });
   } finally {
     try {
@@ -300,6 +305,57 @@ it.runIf(process.platform === 'linux')(
 );
 
 it.runIf(process.platform === 'linux')(
+  'refuses a changed XDG_CONFIG_HOME before writing or activating a registered unit',
+  async () =>
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, requests, bin }) => {
+      const configOverride = join(bin, 'config-override');
+      const installed = await inst.muffinAt(homeB, write);
+      expect([0, 1], installed.err).toContain(installed.code);
+      const registry = join(homeB, 'gateway-service.json');
+      const binding = resolveSystemdIdentity(homeB, { kind: 'verified', home: inst.home });
+      if (binding.kind !== 'registered') throw new Error('expected a registered Home');
+      const unit = join(units, binding.serviceName);
+      const markerB = join(homeB, 'gateway.stopped');
+      writeFileSync(markerB, 'second fixture stopped\n');
+      const files = [legacy, marker, unit, registry, markerB];
+      const prior = files.map(snapshot);
+      const alternate = join(inst.workspace, 'other-config');
+      writeFileSync(configOverride, alternate);
+      const refused = await inst.muffinAt(homeB, [...write, '--force', '--start']);
+      expect.soft(refused.code, refused.err).toBe(2);
+      expect.soft(existsSync(alternate)).toBe(false);
+      expect.soft(existsSync(requests)).toBe(false);
+      expect(refused.err).toContain('XDG_CONFIG_HOME');
+      mkdirSync(join(alternate, 'systemd', 'user'), { recursive: true });
+      const again = await inst.muffinAt(homeB, write);
+      expect(again.code, again.err).toBe(2);
+      expect(readdirSync(join(alternate, 'systemd', 'user'))).toEqual([]);
+      // Even a copy with the expected Home and name is not the registered path.
+      const copy = join(alternate, 'systemd', 'user', binding.serviceName);
+      writeFileSync(copy, readFileSync(unit));
+      const copied = snapshot(copy);
+      expect((await inst.muffinAt(homeB, [...write, '--force', '--start'])).code).toBe(2);
+      expect(snapshot(copy)).toEqual(copied);
+      expect((await inst.muffinAt(homeB, ['gateway', 'start'])).code).toBe(1);
+      expect((await inst.muffinAt(homeB, ['gateway', 'restart'])).code).toBe(1);
+      expect(supervisor((await inst.muffinAt(homeB, doctor)).out)).toMatchObject({
+        level: 'warn',
+      });
+      expect(files.map(snapshot)).toEqual(prior);
+      expect(existsSync(requests)).toBe(false);
+      expect(existsSync(unexpected)).toBe(false);
+      const alias = join(inst.workspace, 'config-alias');
+      symlinkSync(inst.xdg, alias);
+      writeFileSync(configOverride, alias);
+      const retry = await inst.muffinAt(homeB, write);
+      expect([0, 1], retry.err).toContain(retry.code);
+      expect(files.map(snapshot)).toEqual(prior);
+      expect(readdirSync(units)).toHaveLength(2);
+    }),
+  90_000,
+);
+
+it.runIf(process.platform === 'linux')(
   'installs a second Home without changing the legacy unit',
   async () =>
     withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, requests }) => {
@@ -308,6 +364,11 @@ it.runIf(process.platform === 'linux')(
       const planA = await inst.muffin(plan);
       const planB = await inst.muffinAt(homeB, plan);
       expect(planA.err).toContain(legacy);
+      expect(planA.err).toContain(`systemctl --user enable --now ${legacyName}`);
+      expect(planB.err).not.toContain(legacyName);
+      expect(planB.err).not.toMatch(/systemctl|loginctl|mkdir -p/);
+      expect(planB.err).toContain('gateway install --write');
+      expect(planB.err).toContain('anteprima');
       expect(planA.out).toBe(prior.unit.bytes.toString());
       expect(planB.out).toContain(`WorkingDirectory=${homeB}\n`);
       const doctorA = supervisor((await inst.muffin(doctor)).out);

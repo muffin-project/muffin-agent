@@ -17,7 +17,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { PRIVATE_FILE_MODE } from '../config/private-fs.js';
-import { SERVICE_NAME, type UnitOptions, type UnitPlan } from './unit.js';
+import { planUnit, SERVICE_NAME, type UnitOptions, type UnitPlan } from './unit.js';
 
 const REGISTRATION = 'gateway-service.json';
 const ID = /^[0-9a-f]{32}$/;
@@ -157,11 +157,23 @@ export function withSystemdIdentity(options: UnitOptions): UnitOptions {
     refuseUnattributedStage(options.home);
     return options;
   }
-  const identity = resolveSystemdIdentity(options.home, { kind: 'unverified' });
-  if (identity.kind === 'pending')
+  const record = readRegistration(ownedDirectory(options.home));
+  if (!record) throw new Error('Gateway registration disappeared');
+  if (record.phase === 'pending')
     throw new Error('Gateway registration pending; retry gateway install --write');
-  if (identity.kind !== 'registered') throw new Error('Gateway registration disappeared');
-  return { ...options, home: identity.home, systemdServiceName: identity.serviceName };
+
+  // The service name alone cannot identify the registered unit across config roots.
+  const bound = { ...options, home: record.home, systemdServiceName: unitName(record.id) };
+  const path = planUnit(bound).path;
+  let directory: string;
+  try {
+    directory = ownedDirectory(dirname(path));
+  } catch {
+    throw new Error('Cannot verify the registered unit directory. Check XDG_CONFIG_HOME.');
+  }
+  if (join(directory, basename(path)) !== record.unitPath)
+    throw new Error('Gateway unit path changed. Restore the original XDG_CONFIG_HOME.');
+  return bound;
 }
 
 function stageExact(path: string, contents: string, mode = PRIVATE_FILE_MODE): void {

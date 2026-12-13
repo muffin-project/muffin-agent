@@ -796,7 +796,8 @@ export async function cmdGatewayInstall(
       }
     }
     plan = planUnit(withSystemdIdentity(options));
-    if (write) existing = readInstallUnit(plan);
+    if (write || (plan.kind === 'systemd' && plan.serviceName === `${SERVICE_NAME}.service`))
+      existing = readInstallUnit(plan);
     if (resuming && existing !== plan.text) throw unverifiedSystemdInstall(plan);
     if (
       write &&
@@ -862,6 +863,15 @@ export async function cmdGatewayInstall(
     // stdout is the result (house rule), so `muffin gateway install > file`
     // works and everything explanatory goes to stderr.
     process.stdout.write(plan.text);
+    // An occupied legacy slot may belong to another Home. Only --write can
+    // verify the binding and reserve a separate name. Never suggest acting on it.
+    if (existing !== undefined && existing !== plan.text) {
+      process.stderr.write(
+        '\nSolo anteprima. Usa `muffin gateway install --write` per verificare la Home e determinare il nome della unità prima di attivarla.\n',
+      );
+      if (launcher.warning) process.stderr.write(`\n! ${launcher.warning}\n`);
+      return launcher.warning ? 1 : 0;
+    }
     process.stderr.write(`\n→ questa unit va in ${plan.path}\n`);
     process.stderr.write(`  \`muffin gateway install --write\` la scrive lì per te\n`);
   }

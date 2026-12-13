@@ -1088,10 +1088,17 @@ describe('offerGatewayRestart', () => {
 
     it.runIf(process.platform === 'linux')(
       'targets the registered Home during update restart',
-      async () => {
+      async ({ onTestFinished }) => {
         const home = dir('muffin-update-home-');
+        const config = dir('muffin-update-config-');
+        vi.stubEnv('XDG_CONFIG_HOME', config);
+        onTestFinished(() => {
+          vi.unstubAllEnvs();
+        });
+        const units = join(config, 'systemd', 'user');
+        mkdirSync(units, { recursive: true });
         const identity = registerSystemdIdentity(home, { kind: 'missing' }, (candidate) => ({
-          path: join(home, candidate.serviceName),
+          path: join(units, candidate.serviceName),
           text: `WorkingDirectory=${candidate.home}\n`,
         }));
         const restart = vi.fn(() => ({ status: 0, stdout: '', stderr: '' }));
