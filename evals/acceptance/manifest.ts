@@ -415,7 +415,7 @@ export const MANIFEST: readonly ScenarioEntry[] = [
   // `getFile`/download route, `config.audio.{whisperBin,ffmpegBin}` pointed
   // at two tiny fake scripts (an existing, documented, unsealed config knob —
   // never a new "test" branch in `core/audio/`), and the fake provider's own
-  // `GET /models` answering `{data: []}` so `audioAccettato` deterministically
+  // `GET /models` declaring only text for the configured model, so the router
   // takes the transcribe-in-house branch. Proves: the original audio bytes
   // survive to the vault unmodified, the transcript reaches the real model
   // request fenced as tainted data (never merged into the owner's own

@@ -381,6 +381,7 @@ export class OpenAICompatProvider implements Provider {
   readonly reasoningDialect: ReasoningDialect | undefined;
   /** `https://api.x.ai/v1` (and trailing-dot / case variants). */
   readonly xaiEndpoint: boolean;
+  private readonly audioDestination?: (model: string) => string;
 
   constructor(
     /**
@@ -402,9 +403,11 @@ export class OpenAICompatProvider implements Provider {
       reasoningDiscovery?: OpenRouterReasoningDiscovery;
       discoverReasoning?: boolean;
       routerMetadata?: boolean;
+      audioDestination?: (model: string) => string;
     } = {},
   ) {
     this.transport = opts.fetch;
+    if (opts.audioDestination !== undefined) this.audioDestination = opts.audioDestination;
     this.baseURL = baseURL;
     this.xaiEndpoint = speaksXai(baseURL);
     // An explicit dialect wins over the inferred OpenRouter shape: no metadata
@@ -767,9 +770,13 @@ export class OpenAICompatProvider implements Provider {
   private requestOptions(call: ChatCall): {
     signal?: AbortSignal;
     headers?: Record<string, string>;
+    fetchOptions?: { redirect: 'error' };
   } {
     const key = this.xaiConversationKey(call);
     return {
+      ...(call.messages.some((m) => m.content.some((b) => b.type === 'audio'))
+        ? { fetchOptions: { redirect: 'error' } }
+        : {}),
       ...(call.signal ? { signal: call.signal } : {}),
       ...(key === undefined ? {} : { headers: { 'x-grok-conv-id': key } }),
     };
@@ -793,6 +800,19 @@ export class OpenAICompatProvider implements Provider {
   private requestBody(
     call: ChatCall,
   ): Omit<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, 'stream'> {
+    const destination = this.audioDestination?.(call.model);
+    if (
+      call.messages.some((message) =>
+        message.content.some(
+          (block) =>
+            block.type === 'audio' &&
+            block.destination !== undefined &&
+            block.destination !== destination,
+        ),
+      )
+    ) {
+      throw new ProviderError('voice destination changed: the original audio was not sent', false);
+    }
     const reasoning = this.resolveReasoningFromCache(call);
     if (reasoning.status === 'unsupported') throw new ReasoningConfigurationError(reasoning);
     const effective = reasoning.effective;

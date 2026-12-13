@@ -111,6 +111,7 @@ function openingInputMessage(deps: LoopDeps, input: TurnInput) {
     input.inputOrigin ?? 'owner',
     authoredText,
     input.hasVerifiedInputText === true || localText,
+    input.voiceTranscriptDestination,
   );
   const admission = privateHistoryAdmission(deps, input);
   if (admission !== undefined) message.privateHistoryAdmission = admission;

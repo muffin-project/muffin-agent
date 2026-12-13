@@ -421,6 +421,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     input.inputOrigin ?? 'owner',
     input.authoredText,
     input.hasVerifiedInputText,
+    input.voiceTranscriptDestination,
   );
   if (args.privateHistory?.sourceScope !== undefined) {
     owner.privateHistoryAdmission = args.privateHistory.sourceScope;

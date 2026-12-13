@@ -15,8 +15,15 @@ import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
-import { loadConfig, paths, saveConfig, writeSecret } from '../core/config/config.js';
+import {
+  inferenceChain,
+  loadConfig,
+  paths,
+  saveConfig,
+  writeSecret,
+} from '../core/config/config.js';
 import { recordCopied, recordDefaultCopyIntent } from '../core/config/defaults-drift.js';
+import { linkId, writeLaneChainState } from '../core/config/provider-chain.js';
 import { muffinWorkspace, WORKSPACE_ENV } from '../core/config/workspace.js';
 import { type ControlServer, serveControlSocket } from '../core/gateway/control-socket.js';
 import { GatewayLock } from '../core/gateway/lock.js';
@@ -2352,6 +2359,26 @@ describe('doctor says whether a voice note would be understood, before the first
     expect(c?.detail).toMatch(/accetta audio/);
   });
 
+  it('names the eligible voice model on a paused chain without promising transferable text', async () => {
+    const dir = conTelegram(home());
+    const config = loadConfig(dir);
+    const model = 'fixture-voice-secondary';
+    saveConfig({ ...config, fallbacks: { main: [{ provider: config.provider, model }] } }, dir);
+    const [primary] = inferenceChain(config);
+    const now = Date.now();
+    writeLaneChainState(dir, 'main', {
+      active: linkId(primary),
+      since: now,
+      cooldowns: {
+        [linkId(primary)]: { reason: 'quota', at: now, until: now + 60_000, declared: true },
+      },
+    });
+    const c = await checkWith(dir, 'note vocali', { voce: { accettaAudio: async () => false } });
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toContain(model);
+    expect(c?.detail).toContain('trascrizione automatica è sospesa');
+  });
+
   it('warns, naming each missing prerequisite with its command, when the model does not listen and nothing is installed', async () => {
     const dir = conTelegram(home());
     const c = await checkWith(dir, 'note vocali', {
@@ -2379,11 +2406,11 @@ describe('doctor says whether a voice note would be understood, before the first
       voce: { accettaAudio: async () => false, path: bin },
     });
     expect(c?.level).toBe('ok');
-    expect(c?.detail).toMatch(/si trascrive in casa/);
+    expect(c?.detail).toMatch(/si trascrive in casa/i);
     expect(c?.detail).toContain(join(dir, 'models', 'ggml-base.bin'));
   });
 
-  it('describes the first-use download when only the local model is missing', async () => {
+  it('reports the missing local model without promising provisioning', async () => {
     const dir = conTelegram(home());
     const bin = join(dir, 'bin');
     mkdirSync(bin);
@@ -2392,22 +2419,30 @@ describe('doctor says whether a voice note would be understood, before the first
     const c = await checkWith(dir, 'note vocali', {
       voce: { accettaAudio: async () => false, path: bin },
     });
-    expect(c?.level).toBe('ok');
-    expect(c?.detail).toMatch(/scaricare il modello locale alla prima nota da trascrivere/);
-    expect(c?.remedy).toBeUndefined();
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toMatch(/modello whisper configurato non c'è/);
+    expect(c?.remedy).toContain('ggml-base.bin');
   });
 
-  it('takes the transcription branch when the probe fails, like the runtime does', async () => {
+  it('reports the hold when the probe fails, even with a configured local transcriber', async () => {
     const dir = conTelegram(home());
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ffmpeg'), '');
+    writeFileSync(join(bin, 'whisper-cli'), '');
+    mkdirSync(join(dir, 'models'));
+    writeFileSync(join(dir, 'models', 'ggml-base.bin'), '');
     const c = await checkWith(dir, 'note vocali', {
       voce: {
         accettaAudio: async () => {
           throw new Error('rete giù');
         },
-        path: join(dir, 'vuota'),
+        path: bin,
       },
     });
     expect(c?.level).toBe('warn');
+    expect(c?.detail).toContain('capacità audio non verificata');
+    expect(c?.detail).toContain('senza invio né trascrizione');
   });
 });
 

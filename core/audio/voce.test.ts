@@ -67,8 +67,6 @@ describe('chi ascolta, ascolta', () => {
   it('un modello con audio in ingresso riceve i byte, e whisper non gira nemmeno', async () => {
     let girato = false;
     const esito = await decidiVoce(audio, {
-      baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'm',
       carica: caricaOk,
       misuraAudio: misuraSi,
       ...conWhisper(),
@@ -91,7 +89,6 @@ describe('chi ascolta, ascolta', () => {
     writeFileSync(ffmpegBin, '');
     const prefix = 'x'.repeat(2046);
     const esito = await decidiVoce(audio, {
-      model: 'audio',
       carica: caricaOk,
       misuraAudio: misuraSi,
       retainPrivateHistory: true,
@@ -113,7 +110,6 @@ describe('chi ascolta, ascolta', () => {
     const fetch = vi.fn<typeof globalThis.fetch>();
     const run = vi.fn(async () => ({ stdout: '' }));
     const esito = await decidiVoce(audio, {
-      model: 'audio',
       carica: caricaOk,
       misuraAudio: misuraSi,
       retainPrivateHistory: true,
@@ -136,36 +132,60 @@ describe('chi non ascolta, legge', () => {
    */
   it('un modello senza audio in ingresso fa trascrivere in casa', async () => {
     const esito = await decidiVoce(audio, {
-      baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'm',
       carica: caricaOk,
       misuraAudio: misuraNo,
       ...conWhisper(),
     });
-    expect(esito).toEqual({ modo: 'trascritto', testo: 'ciao, è una nota vocale' });
+    expect(esito).toEqual({
+      modo: 'trascritto',
+      testo: 'ciao, è una nota vocale',
+      fallbackReason: 'il modello non accetta audio',
+    });
   });
 
-  it('e Anthropic pure, senza chiedere niente a nessuno', async () => {
-    let misurato = false;
+  it.each([true, false])(
+    'does not create a transferable transcript for a chain (audio %s)',
+    async (accepts) => {
+      const whisper = conWhisper();
+      const run = vi.fn(whisper.run);
+      const result = await decidiVoce(audio, {
+        ...whisper,
+        run,
+        directOnly: true,
+        carica: caricaRotta('codec'),
+        misuraAudio: async () => accepts,
+      });
+      expect(result).toMatchObject({
+        modo: 'no',
+        why: expect.stringContaining(accepts ? 'codec' : 'non accetta audio'),
+      });
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
+
+  it('holds unverified audio even when private history and local transcription are available', async () => {
+    const carica = vi.fn(caricaOk);
+    const whisper = conWhisper();
+    const run = vi.fn(whisper.run);
     const esito = await decidiVoce(audio, {
-      model: 'claude-opus-5',
-      carica: caricaOk,
-      misuraAudio: async () => {
-        misurato = true;
-        return false;
-      },
-      ...conWhisper(),
+      carica,
+      misuraAudio: async () => undefined,
+      retainPrivateHistory: true,
+      ...whisper,
+      run,
     });
-    expect(esito.modo).toBe('trascritto');
-    expect(misurato).toBe(true);
+    expect(esito).toMatchObject({
+      modo: 'no',
+      why: expect.stringContaining('capacità audio non verificata'),
+    });
+    expect(carica).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
   });
 });
 
 describe('e quando non si può fare né l uno né l altro', () => {
   it('lo dice, con il rimedio, invece di tacere', async () => {
     const esito = await decidiVoce(audio, {
-      baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'm',
       carica: caricaOk,
       misuraAudio: misuraNo,
       run: async () => ({ stdout: '' }),
@@ -183,12 +203,13 @@ describe('e quando non si può fare né l uno né l altro', () => {
    */
   it('un modello che ascolta ma byte che non sappiamo nominare ricade sulla trascrizione', async () => {
     const esito = await decidiVoce(join(dir, 'roba.ogg'), {
-      baseUrl: 'https://openrouter.ai/api/v1',
-      model: 'm',
       carica: caricaRotta('non è Ogg, WAV, MP3 o MP4/M4A'),
       misuraAudio: misuraSi,
       ...conWhisper(),
     });
-    expect(esito.modo).toBe('trascritto');
+    expect(esito).toMatchObject({
+      modo: 'trascritto',
+      fallbackReason: expect.stringContaining('codec'),
+    });
   });
 });

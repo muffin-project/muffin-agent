@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { ChatGPTConnection } from '../../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -22,7 +23,8 @@ import {
   XaiReauthenticationRequired,
 } from '../../core/config/xai-oauth.js';
 import { AnthropicProvider } from './anthropic.js';
-import { type ChainEvent, type ChainLink, providerChain } from './chain.js';
+import { type ChainEvent, type ChainLink, nextChainLink, providerChain } from './chain.js';
+import { audioAccettato } from './modalita.js';
 import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
 import { OpenAICompatProvider, speaksXai } from './openai-compat.js';
 import { type Provider, ProviderError } from './types.js';
@@ -60,12 +62,7 @@ export function connectionProvider(
   // host is not xAI (`speaksXai` is exact-host), and a `reasoningDialect` the
   // owner declared by hand is a statement about a Chat Completions endpoint.
   // An explicit keyless connection also uses the generic Chat Completions wire.
-  if (
-    key !== null &&
-    selected.kind === 'openai-compat' &&
-    speaksXai(selected.baseUrl) &&
-    !selected.reasoningDialect
-  ) {
+  if (key !== null && usesXaiResponses(selected)) {
     return new XaiResponsesProvider(
       key,
       selected.baseUrl,
@@ -78,11 +75,50 @@ export function connectionProvider(
     selected.baseUrl,
     { 'HTTP-Referer': 'https://github.com/muffin-ai/muffin', 'X-Title': 'muffin' },
     {
+      audioDestination: (model) => audioDestination({ provider: selected, model }),
       ...(selected.routing ? { routing: selected.routing } : {}),
       ...(selected.reasoningDialect ? { reasoningDialect: selected.reasoningDialect } : {}),
       ...(fetch ? { fetch, metadataFetch: fetch } : {}),
     },
   );
+}
+
+function usesXaiResponses(selected: InferenceProviderConfig): boolean {
+  return (
+    selected.kind === 'openai-compat' &&
+    selected.auth !== 'none' &&
+    speaksXai(selected.baseUrl) &&
+    !selected.reasoningDialect
+  );
+}
+
+/** Ask the live chain for its next link. Only the adapter can attest the actual send. */
+export function voiceTarget(config: Config, provider?: Provider): FallbackLink | undefined {
+  const [main, ...fallbacks] = inferenceChain(config);
+  if (fallbacks.length === 0) return main;
+  const next = provider && nextChainLink(provider);
+  if (!next) return undefined;
+  // The primary always uses the caller's current model, including after a hot switch.
+  return next.model === undefined ? main : fallbacks.find((link) => linkId(link) === next.id);
+}
+
+export async function configuredAudio(target: FallbackLink | undefined): Promise<{
+  accepted: boolean | undefined;
+  destination?: string;
+}> {
+  if (!target) return { accepted: undefined };
+  if (target.provider.kind !== 'openai-compat' || usesXaiResponses(target.provider)) {
+    return { accepted: false, destination: audioDestination(target) };
+  }
+  const accepted = await audioAccettato(target.provider.baseUrl, target.model);
+  return accepted === undefined
+    ? { accepted }
+    : { accepted, destination: audioDestination(target) };
+}
+
+export function audioDestination(link: FallbackLink): string {
+  // Keep endpoint and account references out of the durable audio block.
+  return createHash('sha256').update(linkId(link)).digest('hex');
 }
 
 function failMissingRef(): never {

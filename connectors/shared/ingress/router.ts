@@ -532,6 +532,7 @@ async function runStage(
           steer: lane.steer,
           ...(ctx.arrival?.image === undefined ? {} : { images: [ctx.arrival.image] }),
           ...(ctx.arrival?.audio === undefined ? {} : { audios: [ctx.arrival.audio] }),
+          voiceTranscriptDestination: ctx.arrival?.voiceTranscriptDestination,
           ...(ctx.arrival?.privateVoiceEvidence === undefined
             ? {}
             : { privateVoiceEvidence: ctx.arrival.privateVoiceEvidence }),

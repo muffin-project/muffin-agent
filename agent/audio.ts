@@ -57,6 +57,22 @@ function sniff(bytes: Buffer): AudioMediaType | null {
   return null;
 }
 
+/**
+ * The container alone does not identify the codec. Telegram sends Ogg Opus;
+ * unknown Ogg payloads can still be decoded locally, without a remote trial.
+ */
+function hasOggAudioHeader(bytes: Buffer): boolean {
+  const segments = bytes[26] ?? 0;
+  if (bytes[4] !== 0 || bytes[5] !== 2 || segments === 0) return false;
+  const start = 27 + segments;
+  const firstPacket = bytes[27] ?? 0;
+  if (firstPacket < 19 || bytes.length < start + firstPacket) return false;
+  return (
+    bytes.subarray(start, start + 8).toString('latin1') === 'OpusHead' ||
+    bytes.subarray(start, start + 7).toString('latin1') === '\x01vorbis'
+  );
+}
+
 export type AudioLoad = { ok: true; block: AudioBlock } | { ok: false; why: string };
 
 /**
@@ -78,11 +94,20 @@ export function loadAudio(path: string): AudioLoad {
     }
     bytes = readFileSync(path);
   } catch (error) {
-    return { ok: false, why: `non leggibile: ${error instanceof Error ? error.message : String(error)}` };
+    return {
+      ok: false,
+      why: `non leggibile: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
   const mediaType = sniff(bytes);
   if (mediaType === null) {
-    return { ok: false, why: 'non è Ogg, WAV, MP3 o MP4/M4A — sono i soli formati audio che sappiamo nominare' };
+    return {
+      ok: false,
+      why: 'non è Ogg, WAV, MP3 o MP4/M4A — sono i soli formati audio che sappiamo nominare',
+    };
+  }
+  if (mediaType === 'audio/ogg' && !hasOggAudioHeader(bytes)) {
+    return { ok: false, why: 'codec Ogg non riconosciuto per l’invio diretto' };
   }
   return { ok: true, block: { type: 'audio', mediaType, data: bytes.toString('base64') } };
 }

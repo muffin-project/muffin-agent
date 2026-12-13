@@ -16,7 +16,8 @@ import {
   ownerProfilesDir,
   selectSourcedProfile,
 } from '../agent/profiles/profile.js';
-import { audioAccettato, immagineAccettata } from '../agent/providers/modalita.js';
+import { configuredAudio, configuredProvider, voiceTarget } from '../agent/providers/configured.js';
+import { immagineAccettata } from '../agent/providers/modalita.js';
 import { discoverOpenAICompatModels } from '../agent/providers/models-discovery.js';
 import {
   speaksReasoningEffort,
@@ -163,7 +164,7 @@ export type DoctorOptions = {
    * are looked up in. A test that let the real PATH answer would be proving
    * the developer's machine, not the product.
    */
-  voce?: { accettaAudio?: () => Promise<boolean>; path?: string };
+  voce?: { accettaAudio?: () => Promise<boolean | undefined>; path?: string };
   /**
    * Come `voce.accettaAudio`: tri-stato (`true` vede, `false` non vede,
    * `undefined` non misurabile), con lo stesso tetto di `probeAudio`, perché
@@ -1755,35 +1756,22 @@ export async function runDoctor(
     );
   }
 
-  // Le note vocali: il modello le ascolta, oppure whisper.cpp le legge in
-  // casa — `core/audio/voce.ts` sceglie a runtime, e fino a qui il primo
-  // momento in cui l'owner scopriva che il secondo ramo non era pronto era la
-  // prima nota vocale, con il rimedio stampato a cose fatte. Misurato il
-  // 02/09/2026 sull'installazione dell'owner: `qwen/qwen3.8-27b` dichiara
-  // `["text","image","video"]`, `whisper-cli` e `ffmpeg` assenti, nessun
-  // modello, e questo report tutto verde.
-  //
-  // Stesse fonti del runtime, non una copia: `audioAccettato` è la funzione
-  // che `decidiVoce` chiama, e i prerequisiti sono letti dalla stessa config
-  // e dallo stesso default di percorso che `voceFor` (`cli/surface.ts`) passa
-  // a `trascrivi`. A tempo, come la sonda dell'embedder: un provider che
-  // accetta la connessione e non risponde non deve tenere `doctor` appeso, e
-  // «non ha risposto» prende il ramo che il runtime prenderebbe — trascrivere
-  // in casa — perché è l'unico che non manda niente fuori.
-  //
-  // Solo quando una superficie che porta voce è abilitata: le note vocali
-  // arrivano da Telegram e Discord, non dal terminale. Su un'installazione
-  // con la sola CLI questa riga sarebbe un avviso su un problema che non
-  // può presentarsi — e A10 (`e2e-giro-owner.accept.ts`) lo ha misurato
-  // subito: «WARN non dichiarato» su una home appena inizializzata.
-  const modello = config.models.main;
+  // Report the same route and local prerequisites as the voice reader, only
+  // when a surface that can carry voice notes is enabled.
   const superficiVocali = config.surfaces.enabled.filter(
     (id) => id === 'telegram' || id === 'discord',
   );
+  // Multi-link construction is lazy. A diagnostic can read pauses without opening an account.
+  const chained = (config.fallbacks?.main?.length ?? 0) > 0;
+  const target = voiceTarget(
+    config,
+    chained && superficiVocali.length > 0
+      ? configuredProvider(config, home, undefined, 'main', { persistChainState: true })
+      : undefined,
+  );
+  const modello = target?.model ?? config.models.main;
   const ascolta =
-    superficiVocali.length === 0
-      ? false
-      : await probeAudio(options.voce?.accettaAudio, config.provider.baseUrl, modello);
+    superficiVocali.length === 0 ? false : await probeAudio(options.voce?.accettaAudio, target);
   if (superficiVocali.length === 0) {
     ok(
       'note vocali',
@@ -1791,7 +1779,20 @@ export async function runDoctor(
     );
   } else if (ascolta) {
     ok('note vocali', `${modello} accetta audio: le note vocali vanno al modello`);
+  } else if (ascolta === undefined) {
+    warn(
+      'note vocali',
+      `${modello}: capacità audio non verificata. Il vocale resta senza invio né trascrizione.`,
+      'Verifica la destinazione e le modalità di ingresso dichiarate dal modello.',
+    );
+  } else if (chained) {
+    warn(
+      'note vocali',
+      `${modello} non accetta audio. Con più destinazioni la trascrizione automatica è sospesa.`,
+      'Usa un modello che accetta audio o una sola destinazione per la trascrizione locale.',
+    );
   } else {
+    const capability = `${modello} non accetta audio`;
     const audio = config.audio;
     const prerequisiti = prerequisitiTrascrizione(
       {
@@ -1805,18 +1806,13 @@ export async function runDoctor(
     if (mancanti.length === 0) {
       ok(
         'note vocali',
-        `${modello} non accetta audio: si trascrive in casa — ` +
+        `${capability}. Si trascrive in casa — ` +
           prerequisiti.map((x) => (x.ok ? `${x.cosa} ${x.dove}` : x.cosa)).join(' · '),
-      );
-    } else if (mancanti.every((x) => x.cosa === 'modello whisper')) {
-      ok(
-        'note vocali',
-        `${modello} non accetta audio. Muffin proverà a scaricare il modello locale alla prima nota da trascrivere.`,
       );
     } else {
       warn(
         'note vocali',
-        `${modello} non accetta audio e la trascrizione in casa non è pronta: ` +
+        `${capability}. La trascrizione in casa non è pronta: ` +
           `${mancanti.map((x) => x.why).join(' · ')} — la prima nota vocale fallirebbe`,
         mancanti.map((x) => x.rimedio).join('\n  → '),
       );
@@ -2290,39 +2286,32 @@ const EMBEDDER_PROBE_MS = 5_000;
  * due posti diversi, e la riga che li appiattisce in "non disponibile" è la
  * stessa che ha tenuto ferma la corsia della memoria per due giorni.
  */
-/**
- * Il modello configurato accetta audio in ingresso? Con un tetto, perché
- * `audioAccettato` non ne ha uno suo: nel gateway una nota vocale può
- * aspettare, `doctor` no.
- */
+/** Time limit for the voice capability check, including injected probes. */
 export const AUDIO_PROBE_MS = 5_000;
 
 async function probeAudio(
-  override: (() => Promise<boolean>) | undefined,
-  baseUrl: string | undefined,
-  model: string,
-): Promise<boolean> {
-  const run = override ?? (() => audioAccettato(baseUrl, model));
+  override: (() => Promise<boolean | undefined>) | undefined,
+  target: ReturnType<typeof voiceTarget>,
+): Promise<boolean | undefined> {
+  const run = override ?? (async () => (await configuredAudio(target)).accepted);
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([
       run(),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), AUDIO_PROBE_MS);
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), AUDIO_PROBE_MS);
         timer.unref();
       }),
     ]);
   } catch {
-    return false;
+    return undefined;
   } finally {
     if (timer !== undefined) clearTimeout(timer);
   }
 }
 
 /**
- * Il modello vede le immagini? Tri-stato come `immagineAccettata`: a
- * differenza dell'audio, "non so" non cade su un ramo locale ma sulla strada
- * di sempre — ed è una risposta onesta da riportare, non un buco da tappare.
+ * Il modello vede le immagini? Tri-stato come `immagineAccettata`.
  */
 async function probeVista(
   override: ((modello: string) => Promise<boolean | undefined>) | undefined,

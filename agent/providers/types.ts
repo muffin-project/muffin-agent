@@ -111,7 +111,13 @@ export type AudioMediaType = 'audio/ogg' | 'audio/mpeg' | 'audio/mp4' | 'audio/w
  * da una lista scritta a mano. Se non lo accetta, l'audio non diventa mai un
  * blocco: diventa testo, trascritto in casa.
  */
-export type AudioBlock = { type: 'audio'; mediaType: AudioMediaType; data: string };
+export type AudioBlock = {
+  type: 'audio';
+  mediaType: AudioMediaType;
+  data: string;
+  /** Verified link identity. Internal only; the wire still uses the original bytes. */
+  destination?: string;
+};
 
 export type ContentBlock =
   | { type: 'text'; text: string; cache?: 'stable' }
@@ -198,6 +204,8 @@ export type Message = {
   privateHistoryAdmission?: string | null;
   /** Opening checkpoint metadata. Provider adapters must leave this off the wire. */
   privateVoiceEvidence?: PrivateVoiceEvidence;
+  /** Internal route fingerprint of a locally transcribed note, never authority. */
+  voiceTranscriptDestination?: string;
   providerMetadata?: ProviderMessageMetadata;
   /**
    * The provenance of this message's bytes (see `MessageOrigin`).

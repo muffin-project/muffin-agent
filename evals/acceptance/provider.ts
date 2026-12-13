@@ -83,6 +83,9 @@ export type FakeProviderOptions = {
   main: ScriptedReply[] | ((request: RecordedRequest) => ScriptedReply);
   /** The advertised audio-capable model for scenarios that exercise direct listening. */
   audioModel?: string;
+  nonAudioModel?: string;
+  /** Script changing capability declarations without restarting the gateway. */
+  modelCatalogue?: (requestBody: string) => unknown[];
   /**
    * HTTP-level failures for main-lane calls, consumed in order before the
    * scripted replies begin (#496: 429 + `Retry-After`). Each entry answers
@@ -271,18 +274,22 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
       // bodyless "main" call, exactly the corruption the `/embeddings` comment
       // above already names, and it would silently eat one of a scenario's
       // scripted main replies. An empty `data` array is enough: `audioAccettato`
-      // finds no entry for the configured model and returns `false` — the
+      // finds no entry for the configured model and returns `undefined` — the
       // conservative branch, and also the true answer for every model this
       // suite configures. `muffin model` reads the same list on a generic
       // endpoint (#763): empty, it warns that the slug is not listed and
       // still writes it (E7).
       if (req.method === 'GET' && req.url?.endsWith('/models')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        const data =
-          options.audioModel === undefined
+        const data = [
+          ...(options.audioModel === undefined
             ? []
-            : [{ id: options.audioModel, architecture: { input_modalities: ['text', 'audio'] } }];
-        res.end(JSON.stringify({ data }));
+            : [{ id: options.audioModel, architecture: { input_modalities: ['text', 'audio'] } }]),
+          ...(options.nonAudioModel === undefined
+            ? []
+            : [{ id: options.nonAudioModel, architecture: { input_modalities: ['text'] } }]),
+        ];
+        res.end(JSON.stringify({ data: options.modelCatalogue?.(raw) ?? data }));
         return;
       }
 
