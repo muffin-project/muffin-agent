@@ -48,13 +48,17 @@ esac
       // A source checkout can warn about its direct launcher after writing the unit.
       expect([0, 1], unit.err).toContain(unit.code);
       const unitPath = join(inst.xdg, 'systemd/user/muffin-gateway.service');
+      expect(unit.err).toContain(unitPath);
       const installed = readFileSync(unitPath, 'utf8');
       const configuredDirectory = /^WorkingDirectory=(.+)$/m.exec(installed)?.[1];
       expect(configuredDirectory).toBe(inst.home);
 
       const secondPlan = await inst.muffinAt(secondHome, ['gateway', 'install']);
       expect([0, 1], secondPlan.err).toContain(secondPlan.code);
-      expect(secondPlan.err).toContain(unitPath);
+      // Until the manager confirms the binding, B cannot claim A's unit or activate it.
+      expect(secondPlan.err).not.toContain('muffin-gateway.service');
+      expect(secondPlan.err).not.toMatch(/systemctl|loginctl/);
+      expect(secondPlan.err).toContain('gateway install --write');
       expect(secondPlan.out).toContain(`WorkingDirectory=${secondHome}\n`);
       const secondWrite = await inst.muffinAt(secondHome, ['gateway', 'install', '--write']);
       expect(secondWrite.code, secondWrite.err).toBe(2);
