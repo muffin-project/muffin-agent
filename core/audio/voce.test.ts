@@ -143,6 +143,26 @@ describe('chi non ascolta, legge', () => {
     });
   });
 
+  it.each([true, false])(
+    'does not create a transferable transcript for a chain (audio %s)',
+    async (accepts) => {
+      const whisper = conWhisper();
+      const run = vi.fn(whisper.run);
+      const result = await decidiVoce(audio, {
+        ...whisper,
+        run,
+        directOnly: true,
+        carica: caricaRotta('codec'),
+        misuraAudio: async () => accepts,
+      });
+      expect(result).toMatchObject({
+        modo: 'no',
+        why: expect.stringContaining(accepts ? 'codec' : 'non accetta audio'),
+      });
+      expect(run).not.toHaveBeenCalled();
+    },
+  );
+
   it('holds unverified audio even when private history and local transcription are available', async () => {
     const carica = vi.fn(caricaOk);
     const whisper = conWhisper();

@@ -2,9 +2,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { configuredAudio, configuredProvider } from '../agent/providers/configured.js';
+import { configuredAudio, configuredProvider, voiceTarget } from '../agent/providers/configured.js';
 import { dimenticaModalita } from '../agent/providers/modalita.js';
 import { buildRuntime } from '../agent/runtime.js';
+import { loadConfig, saveConfig } from '../core/config/config.js';
 import { runInit } from './init.js';
 import { voceFor } from './surface.js';
 
@@ -94,7 +95,7 @@ it('production voice routing sends real bytes to a model that listens, without t
       ...runtime.config,
       fallbacks: { main: [{ model: 'm/other', provider: changed.provider }] },
     };
-    expect(await configuredAudio(chained)).toEqual({ accepted: undefined });
+    expect(await configuredAudio(voiceTarget(chained))).toEqual({ accepted: undefined });
     expect(requests).toHaveLength(2);
 
     writeFileSync(audio, 'OggS\x00\x00');
@@ -111,3 +112,80 @@ it('production voice routing sends real bytes to a model that listens, without t
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it.each([false, true])(
+  'does not replay bound voice on failover or a later retry (stream %s)',
+  async (stream) => {
+    const root = mkdtempSync(join(tmpdir(), 'muffin-voice-failover-'));
+    const home = join(root, '.muffin');
+    const mainUrl = 'https://primary.synthetic.test/v1';
+    const nextUrl = 'https://secondary.synthetic.test/v1';
+    const model = 'fixture-shared-slug';
+    runInit({
+      home,
+      apiKey: 'synthetic',
+      provider: 'openai-compat',
+      baseUrl: mainUrl,
+      mainModel: model,
+      lightModel: 'fixture-light',
+    });
+    const config = loadConfig(home);
+    saveConfig(
+      {
+        ...config,
+        fallbacks: {
+          main: [{ model, provider: { kind: 'openai-compat', baseUrl: nextUrl, auth: 'none' } }],
+        },
+      },
+      home,
+    );
+    const audio = join(root, 'voice.ogg');
+    writeFileSync(
+      audio,
+      readFileSync(new URL('../evals/acceptance/fixtures/voce-c8.oga', import.meta.url)),
+    );
+    const requests: Request[] = [];
+    dimenticaModalita();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const request = new Request(input, init);
+      requests.push(request);
+      if (request.method === 'GET')
+        return Response.json({
+          data: [{ id: model, architecture: { input_modalities: ['text', 'audio'] } }],
+        });
+      return Response.json({ error: { message: 'fixture unavailable' } }, { status: 503 });
+    });
+    const runtime = buildRuntime(home, join(root, 'workspace'));
+    try {
+      const result = await voceFor(runtime, home)(audio);
+      expect(result.modo).toBe('ascolta');
+      if (result.modo !== 'ascolta') return;
+      const chain = runtime.deps.provider;
+      const send = async () => {
+        const call = {
+          model,
+          system: [],
+          messages: [{ role: 'user' as const, content: [result.blocco] }],
+          maxOutputTokens: 10,
+          stream,
+        };
+        if (!stream) return chain.chat(call);
+        if (!chain.chatStream) throw new Error('Missing chain stream');
+        return chain.chatStream(call)[Symbol.asyncIterator]().next();
+      };
+      await expect(send()).rejects.toMatchObject({ status: 503 });
+      expect(voiceTarget(runtime.config, chain)?.provider.baseUrl).toBe(nextUrl);
+      await expect(send()).rejects.toThrow('voice destination changed');
+      expect(requests.map((r) => r.url)).toEqual([
+        `${mainUrl}/models`,
+        `${mainUrl}/chat/completions`,
+      ]);
+      expect(await requests[1]?.text()).toContain('input_audio');
+    } finally {
+      runtime.close();
+      vi.restoreAllMocks();
+      dimenticaModalita();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);

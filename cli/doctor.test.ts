@@ -15,8 +15,15 @@ import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
-import { loadConfig, paths, saveConfig, writeSecret } from '../core/config/config.js';
+import {
+  inferenceChain,
+  loadConfig,
+  paths,
+  saveConfig,
+  writeSecret,
+} from '../core/config/config.js';
 import { recordCopied, recordDefaultCopyIntent } from '../core/config/defaults-drift.js';
+import { linkId, writeLaneChainState } from '../core/config/provider-chain.js';
 import { muffinWorkspace, WORKSPACE_ENV } from '../core/config/workspace.js';
 import { type ControlServer, serveControlSocket } from '../core/gateway/control-socket.js';
 import { GatewayLock } from '../core/gateway/lock.js';
@@ -2350,6 +2357,26 @@ describe('doctor says whether a voice note would be understood, before the first
     const c = await checkWith(dir, 'note vocali', { voce: { accettaAudio: async () => true } });
     expect(c?.level).toBe('ok');
     expect(c?.detail).toMatch(/accetta audio/);
+  });
+
+  it('names the eligible voice model on a paused chain without promising transferable text', async () => {
+    const dir = conTelegram(home());
+    const config = loadConfig(dir);
+    const model = 'fixture-voice-secondary';
+    saveConfig({ ...config, fallbacks: { main: [{ provider: config.provider, model }] } }, dir);
+    const [primary] = inferenceChain(config);
+    const now = Date.now();
+    writeLaneChainState(dir, 'main', {
+      active: linkId(primary),
+      since: now,
+      cooldowns: {
+        [linkId(primary)]: { reason: 'quota', at: now, until: now + 60_000, declared: true },
+      },
+    });
+    const c = await checkWith(dir, 'note vocali', { voce: { accettaAudio: async () => false } });
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toContain(model);
+    expect(c?.detail).toContain('trascrizione automatica è sospesa');
   });
 
   it('warns, naming each missing prerequisite with its command, when the model does not listen and nothing is installed', async () => {

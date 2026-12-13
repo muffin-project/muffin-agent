@@ -23,7 +23,7 @@ import {
   XaiReauthenticationRequired,
 } from '../../core/config/xai-oauth.js';
 import { AnthropicProvider } from './anthropic.js';
-import { type ChainEvent, type ChainLink, providerChain } from './chain.js';
+import { type ChainEvent, type ChainLink, nextChainLink, providerChain } from './chain.js';
 import { audioAccettato } from './modalita.js';
 import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
 import { OpenAICompatProvider, speaksXai } from './openai-compat.js';
@@ -92,21 +92,26 @@ function usesXaiResponses(selected: InferenceProviderConfig): boolean {
   );
 }
 
-/**
- * The direct voice path currently admits one configured destination. A chain
- * can switch destinations after admission, including between retries.
- */
-export async function configuredAudio(config: Config): Promise<{
+/** Ask the live chain for its next link. Only the adapter can attest the actual send. */
+export function voiceTarget(config: Config, provider?: Provider): FallbackLink | undefined {
+  const [main, ...fallbacks] = inferenceChain(config);
+  if (fallbacks.length === 0) return main;
+  const next = provider && nextChainLink(provider);
+  if (!next) return undefined;
+  // The primary always uses the caller's current model, including after a hot switch.
+  return next.model === undefined ? main : fallbacks.find((link) => linkId(link) === next.id);
+}
+
+export async function configuredAudio(target: FallbackLink | undefined): Promise<{
   accepted: boolean | undefined;
   destination?: string;
 }> {
-  const [main, ...fallbacks] = inferenceChain(config);
-  if (fallbacks.length > 0) return { accepted: undefined };
-  if (main.provider.kind !== 'openai-compat' || usesXaiResponses(main.provider)) {
+  if (!target) return { accepted: undefined };
+  if (target.provider.kind !== 'openai-compat' || usesXaiResponses(target.provider)) {
     return { accepted: false };
   }
-  const accepted = await audioAccettato(main.provider.baseUrl, main.model);
-  return accepted === true ? { accepted, destination: audioDestination(main) } : { accepted };
+  const accepted = await audioAccettato(target.provider.baseUrl, target.model);
+  return accepted === true ? { accepted, destination: audioDestination(target) } : { accepted };
 }
 
 function audioDestination(link: FallbackLink): string {

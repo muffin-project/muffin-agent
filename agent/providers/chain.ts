@@ -370,9 +370,13 @@ class ProviderChain implements Provider {
     throw firstError;
   }
 
-  async resolveReasoning(call: ChatCall): Promise<ReasoningResolution | undefined> {
+  nextLink(): ChainLink {
     this.refresh();
-    const link = this.order()[0] ?? this.links[0];
+    return this.order()[0] ?? this.links[0];
+  }
+
+  async resolveReasoning(call: ChatCall): Promise<ReasoningResolution | undefined> {
+    const link = this.nextLink();
     let provider: Provider;
     try {
       provider = this.provider(link);
@@ -464,6 +468,13 @@ class ProviderChain implements Provider {
     }
     throw exhausted(firstError, last);
   }
+}
+
+/** Advisory only. A later call can refresh its order or fail over. */
+export function nextChainLink(provider: Provider): Pick<ChainLink, 'id' | 'model'> | undefined {
+  if (!(provider instanceof ProviderChain)) return undefined;
+  const { id, model } = provider.nextLink();
+  return model === undefined ? { id } : { id, model };
 }
 
 /**

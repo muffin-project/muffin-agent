@@ -16,7 +16,7 @@ import {
   ownerProfilesDir,
   selectSourcedProfile,
 } from '../agent/profiles/profile.js';
-import { configuredAudio } from '../agent/providers/configured.js';
+import { configuredAudio, configuredProvider, voiceTarget } from '../agent/providers/configured.js';
 import { immagineAccettata } from '../agent/providers/modalita.js';
 import { discoverOpenAICompatModels } from '../agent/providers/models-discovery.js';
 import {
@@ -1758,12 +1758,20 @@ export async function runDoctor(
 
   // Report the same route and local prerequisites as the voice reader, only
   // when a surface that can carry voice notes is enabled.
-  const modello = config.models.main;
   const superficiVocali = config.surfaces.enabled.filter(
     (id) => id === 'telegram' || id === 'discord',
   );
+  // Multi-link construction is lazy. A diagnostic can read pauses without opening an account.
+  const chained = (config.fallbacks?.main?.length ?? 0) > 0;
+  const target = voiceTarget(
+    config,
+    chained && superficiVocali.length > 0
+      ? configuredProvider(config, home, undefined, 'main', { persistChainState: true })
+      : undefined,
+  );
+  const modello = target?.model ?? config.models.main;
   const ascolta =
-    superficiVocali.length === 0 ? false : await probeAudio(options.voce?.accettaAudio, config);
+    superficiVocali.length === 0 ? false : await probeAudio(options.voce?.accettaAudio, target);
   if (superficiVocali.length === 0) {
     ok(
       'note vocali',
@@ -1776,6 +1784,12 @@ export async function runDoctor(
       'note vocali',
       `${modello}: capacità audio non verificata. Il vocale resta senza invio né trascrizione.`,
       'Verifica la destinazione e le modalità di ingresso dichiarate dal modello.',
+    );
+  } else if (chained) {
+    warn(
+      'note vocali',
+      `${modello} non accetta audio. Con più destinazioni la trascrizione automatica è sospesa.`,
+      'Usa un modello che accetta audio o una sola destinazione per la trascrizione locale.',
     );
   } else {
     const capability = `${modello} non accetta audio`;
@@ -2277,9 +2291,9 @@ export const AUDIO_PROBE_MS = 5_000;
 
 async function probeAudio(
   override: (() => Promise<boolean | undefined>) | undefined,
-  config: Config,
+  target: ReturnType<typeof voiceTarget>,
 ): Promise<boolean | undefined> {
-  const run = override ?? (async () => (await configuredAudio(config)).accepted);
+  const run = override ?? (async () => (await configuredAudio(target)).accepted);
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([

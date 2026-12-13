@@ -4,7 +4,7 @@ import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
-import { configuredAudio } from '../agent/providers/configured.js';
+import { configuredAudio, voiceTarget } from '../agent/providers/configured.js';
 import { immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
@@ -639,10 +639,13 @@ export function voceFor(runtime: Runtime, home: string): VoiceReader {
   const audio = runtime.config.audio;
   const modello = audio?.whisperModel ?? paths(home).whisperModel;
   return async (percorso, retainPrivateHistory) => {
-    const capability = await configuredAudio(runtime.config);
+    const chained = (runtime.config.fallbacks?.main?.length ?? 0) > 0;
+    const target = voiceTarget(runtime.config, runtime.deps.provider);
+    const capability = await configuredAudio(target);
     const result = await decidiVoce(percorso, {
       carica: loadAudio,
       misuraAudio: async () => capability.accepted,
+      directOnly: chained,
       whisperModel: modello,
       retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),

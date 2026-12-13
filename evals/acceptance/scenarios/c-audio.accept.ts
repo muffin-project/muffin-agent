@@ -2,8 +2,14 @@ import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
-import { paths } from '../../../core/config/config.js';
+import { inferenceChain, loadConfig, paths } from '../../../core/config/config.js';
+import {
+  clearChainPauses,
+  linkId,
+  writeLaneChainState,
+} from '../../../core/config/provider-chain.js';
 import { type Install, install, until } from '../harness.js';
+import { startFakeProvider } from '../provider.js';
 import { scenario } from '../scenario.js';
 import { type FakeTelegram, privateMessage, startFakeTelegram, voiceMessage } from '../telegram.js';
 
@@ -344,6 +350,80 @@ describe('acceptance · C8 · audio — nota vocale', () => {
     },
     60_000,
   );
+
+  it('uses the live chain for voice after a pause and after recovery', async () => {
+    const tg = await startFakeTelegram();
+    const primaryModel = 'fixture-audio-primary';
+    const otherModel = 'fixture-audio-other';
+    const probes: string[] = [];
+    const catalogue = (model: string) => (body: string) => {
+      probes.push(model + body);
+      return [{ id: model, architecture: { input_modalities: ['text', 'audio'] } }];
+    };
+    const other = await startFakeProvider({
+      modelCatalogue: catalogue(otherModel),
+      main: () => ({ text: 'C8 secondary reply' }),
+    });
+    const inst = await install({
+      compiled: true,
+      modelCatalogue: catalogue(primaryModel),
+      main: () => ({ text: 'C8 primary reply' }),
+      env: { MUFFIN_GATEWAY_TICK_MS: '200', FAKE_WHISPER_TEXT: TRANSCRIPT_TEXT },
+    });
+    let gw: Gw | undefined;
+    try {
+      configureLocalAudio(inst, primaryModel, true);
+      const result = await inst.muffin([
+        'fallback',
+        'add',
+        'local',
+        otherModel,
+        '--url',
+        other.baseUrl,
+      ]);
+      expect(result.code, result.err).toBe(0);
+      const [first] = inferenceChain(loadConfig(inst.home));
+      const now = Date.now();
+      // The last successful link is deliberately not the next usable one.
+      writeLaneChainState(inst.home, 'main', {
+        active: linkId(first),
+        since: now,
+        cooldowns: {
+          [linkId(first)]: { reason: 'quota', at: now, until: now + 120_000, declared: true },
+        },
+      });
+      const log = join(inst.workspace, 'local-audio.log');
+      writeFileSync(log, '');
+      gw = await pairOwner(inst, tg, OWNER_ID);
+      const voice = voceReale();
+      for (const [provider, model, answer] of [
+        [other, otherModel, 'C8 secondary reply'],
+        [inst.provider, primaryModel, 'C8 primary reply'],
+      ] as const) {
+        if (provider === inst.provider) clearChainPauses(inst.home);
+        tg.plantFile(model, `voice/${model}.oga`, voice);
+        tg.deliver(voiceMessage({ id: OWNER_ID }, model, { bytes: voice.length }));
+        await until(
+          () => tg.sent().some((c) => String(c.payload['text']).includes(answer)),
+          20_000,
+        );
+        expect(provider.main().map((r) => r.model)).toEqual([model]);
+        expect(probes.at(-1)).toBe(model);
+        const wire = JSON.stringify(provider.main()[0]?.messages.at(-1)?.content);
+        expect(wire.includes(voice.toString('base64'))).toBe(true);
+        expect(wire).not.toContain(TRANSCRIPT_TEXT);
+        expect(readFileSync(log, 'utf8')).toBe('');
+        if (provider === other) expect(inst.provider.main()).toHaveLength(0);
+      }
+      expect(probes).toEqual([otherModel, primaryModel]);
+      expect(other.main()).toHaveLength(1);
+    } finally {
+      await gw?.stop();
+      await inst.cleanup();
+      await other.close();
+      await tg.close();
+    }
+  }, 60_000);
 
   it.each(['audio', 'text'])(
     'waits for verified capabilities and recovers on the next voice note (%s)',

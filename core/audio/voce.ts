@@ -33,6 +33,8 @@ export type MisuraAudio = () => Promise<boolean | undefined>;
 export type VoceDeps = TrascriviDeps & {
   /** The caller verified the private source and the local model was explicitly configured. */
   retainPrivateHistory?: boolean;
+  /** Unlike original bytes, a text fallback cannot be bound to one link on a failover. */
+  directOnly?: boolean;
   /** The file loader and the capability check are supplied by the surface. */
   carica: (percorso: string) => AudioLoad;
   misuraAudio: MisuraAudio;
@@ -97,6 +99,12 @@ export async function decidiVoce(percorso: string, deps: VoceDeps): Promise<Voce
   const fallbackReason = acceptsAudio
     ? 'formato, codec o dimensione del file non compatibile con il ramo diretto'
     : 'il modello non accetta audio';
+  if (deps.directOnly) {
+    return {
+      modo: 'no',
+      why: `${fallbackReason}. Con più destinazioni non posso vincolare la trascrizione al modello selezionato`,
+    };
+  }
   const detto = await trascrivi(percorso, deps);
   if (detto.ok) return { modo: 'trascritto', testo: detto.testo, fallbackReason };
   return {
