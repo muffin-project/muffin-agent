@@ -37,7 +37,7 @@ import {
 } from '../../core/activity/snapshot.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
-import type { ConnectionController } from '../../core/connections/controller.js';
+import type { ConnectionController, ConnectionResult } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
 import { fence } from '../../core/memory/spotlight.js';
 import { sleep } from '../../core/net/sleep.js';
@@ -2194,11 +2194,25 @@ export class TelegramConnector {
     chatId: number,
     provider?: ConnectionProvider,
     editMessageId?: number,
+    actionResult?: ConnectionResult,
   ): Promise<boolean> {
     const status = this.deps.connectionStatus;
     const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
     if (status === undefined || !canAttempt()) return false;
-    const { text, keyboard } = connectionView(status, provider);
+    const services = this.deps.serviceConnections;
+    const offer = provider && services?.offer(provider);
+    let state = actionResult;
+    if (offer && provider && services) {
+      // Opening a card can only inspect local state, including an outstanding request.
+      const current = await services.handle(
+        { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt },
+        provider,
+        { kind: 'status' },
+      );
+      if (!current || !canAttempt()) return false;
+      if (current.state !== 'configured' || state?.state !== 'verified') state = current;
+    }
+    const { text, keyboard } = connectionView(status, provider, offer, state);
     const outcome = await present(
       this.deps.api,
       {
@@ -3992,37 +4006,49 @@ export class TelegramConnector {
       return;
     }
 
-    if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
-      const messageId = query.message?.message_id;
-      const provider = connectionProvider(query.data);
+    if (query.data?.startsWith(CONNECTIONS_CALLBACK) || query.data?.startsWith('svc:')) {
+      const message = query.message;
+      const address = message && messageAddress(message);
       if (
-        chat?.type !== 'private' ||
-        chat.id !== query.from.id ||
-        this.currentOwnerChat() !== chat.id ||
-        messageId === undefined ||
-        !Number.isSafeInteger(messageId) ||
-        messageId <= 0 ||
-        (provider === undefined && query.data !== OPEN_CONNECTIONS_CALLBACK)
+        !message ||
+        !(message.date > 0) ||
+        !Number.isSafeInteger(message.message_id) ||
+        message.message_id <= 0 ||
+        !address?.isPrivate ||
+        address.threadId !== undefined ||
+        query.from.id !== address.chatId ||
+        this.currentOwnerChat() !== address.chatId
       )
         return rispondi();
-      await rispondi();
-      await this.showConnectionView(chat.id, provider, messageId);
-      return;
-    }
-
-    const connection = parseConnectionAction(query.data ?? '');
-    if (connection) {
-      if (!this.deps.serviceConnections || chat?.type !== 'private' || query.from.id !== chat.id)
-        return rispondi();
-      const result = await this.deps.serviceConnections.handle(
+      const { chatId } = address;
+      if (query.data.startsWith(CONNECTIONS_CALLBACK)) {
+        const provider = connectionProvider(query.data);
+        if (
+          !this.deps.connectionStatus ||
+          (provider === undefined && query.data !== OPEN_CONNECTIONS_CALLBACK)
+        )
+          return rispondi();
+        await rispondi();
+        await this.showConnectionView(chatId, provider, message.message_id);
+        return;
+      }
+      const services = this.deps.serviceConnections;
+      const connection = parseConnectionAction(query.data, services);
+      if (!services || !connection) return rispondi();
+      const result = await services.handle(
         {
-          key: `telegram:${chat.id}`,
-          isCurrentOwnerDm: () => this.currentOwnerChat() === chat.id,
+          key: `telegram:${chatId}`,
+          isCurrentOwnerDm: () => !this.stopping && this.currentOwnerChat() === chatId,
         },
         connection.provider,
         connection.action,
       );
-      return rispondi(result ? connectionCallbackText(result, connection.action) : undefined);
+      await rispondi(result ? connectionCallbackText(result, connection.action) : undefined);
+      const provider = connectionProvider(CONNECTIONS_CALLBACK + connection.provider);
+      if (provider && result && services.offer(provider)) {
+        await this.showConnectionView(chatId, provider, message.message_id, result);
+      }
+      return;
     }
 
     const parsed = /^(ok|no):([0-9a-f]+)$/.exec(query.data ?? '');

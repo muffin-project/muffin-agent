@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto';
+
 /** Owner controls for the service card. This contract is never a model tool. */
 export type ConnectionAction =
   | { kind: 'status' }
@@ -13,7 +15,8 @@ export type ConnectionResult =
       state: 'awaiting-consent';
       resource: string;
       requestId: string;
-      consentUrl: string;
+      /** An SDK may already have handed the URL to the host browser. Never echo it in chat. */
+      consentUrl?: string;
       expiresAt: number;
     }
   | { state: 'unavailable' | 'failed'; detail: string };
@@ -28,16 +31,43 @@ export type ConnectionActor = {
 export type ConnectionProvider = {
   id: string;
   browserConsentAvailable: boolean;
+  /** Present only for a host-selected, fixed read target. Never supplied by the model. */
+  resource?: string;
   handle(action: ConnectionAction, actor: ConnectionActor): Promise<ConnectionResult>;
+  close?(): void;
 };
+
+export type ConnectionOffer = { id: string; resource: string };
 
 export function createConnectionController(providers: readonly ConnectionProvider[]) {
   const byId = new Map(providers.map((provider) => [provider.id, provider]));
+  if (byId.size !== providers.length) throw new Error('Duplicate service connection.');
+  // An old button cannot pick a different target after a restart or reconfiguration.
+  const offers = new Map<string, ConnectionOffer>();
+  for (const { id, resource, browserConsentAvailable } of providers) {
+    if (browserConsentAvailable && resource) offers.set(id, { id: randomUUID(), resource });
+  }
   return {
     describe: Array.from(byId.values(), ({ id, browserConsentAvailable }) => ({
       id,
       browserConsentAvailable,
     })),
+    close() {
+      offers.clear();
+      const registered = Array.from(byId.values());
+      byId.clear();
+      for (const provider of registered) {
+        try {
+          provider.close?.();
+        } catch {
+          // A broken transport must not prevent withdrawal of the remaining sessions.
+        }
+      }
+    },
+    offer(id: string): ConnectionOffer | undefined {
+      const offer = offers.get(id);
+      return offer && { ...offer };
+    },
     async handle(
       actor: ConnectionActor,
       providerId: string,
@@ -48,6 +78,14 @@ export function createConnectionController(providers: readonly ConnectionProvide
       if (provider === undefined) return { state: 'unavailable', detail: 'Service unavailable.' };
       try {
         const result = await provider.handle(action, actor);
+        // A previous account's buttons cannot disconnect or restart a later grant.
+        const offer = offers.get(providerId);
+        if (
+          offer &&
+          ((action.kind === 'begin' && result.state === 'awaiting-consent') ||
+            (action.kind === 'disconnect' && result.state === 'disconnected'))
+        )
+          offer.id = randomUUID();
         return actor.isCurrentOwnerDm() ? result : null;
       } catch {
         return actor.isCurrentOwnerDm()

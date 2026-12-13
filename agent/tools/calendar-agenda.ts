@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { readCalendarAgenda } from '../../core/calendar/agenda.js';
+import type { ServiceReader } from '../../core/connections/mcp-read.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import type { RegisteredTool } from '../loop.js';
@@ -17,7 +18,7 @@ export const calendarAgendaCapability: CapabilityDecl = {
 
 const agendaArgs = z.strictObject({});
 
-export function makeCalendarAgendaTool(home: string): RegisteredTool {
+export function makeCalendarAgendaTool(source: string | ServiceReader<'calendar'>): RegisteredTool {
   return {
     capability: calendarAgendaCapability.id,
     spec: {
@@ -44,7 +45,10 @@ export function makeCalendarAgendaTool(home: string): RegisteredTool {
           tier: 0,
         };
       }
-      const result = await readCalendarAgenda(home, ctx.signal);
+      const result =
+        typeof source === 'string'
+          ? await readCalendarAgenda(source, ctx.signal)
+          : await source.read(ctx);
       if (!result.ok) return { content: result.message, isError: true, tier: 0 };
       return {
         content: fence('calendar', result.content, 'Google Calendar agenda').block,
