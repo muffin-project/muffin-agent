@@ -107,9 +107,9 @@ it('separates old work and orphaned confirmations from live activity in compiled
         'saved-2',
       );
 
-      const status = async (id: number): Promise<string> => {
+      const status = async (id: number, command = '/stato'): Promise<string> => {
         const before = telegram.sent().length;
-        const update = privateMessage(owner, '/stato');
+        const update = privateMessage(owner, command);
         telegram.deliver({
           ...update,
           update_id: id,
@@ -149,22 +149,22 @@ it('separates old work and orphaned confirmations from live activity in compiled
       const staleOnly = await status(94);
       expect(staleOnly).toContain('niente in corso.');
       expect(staleOnly).toContain('ripresa su richiesta (23):');
-      expect(staleOnly.match(/testo originale non disponibile/g)).toHaveLength(23);
-      const savedIds = Array.from(staleOnly.matchAll(/turno saved-(\d+)(?: ·|\))/g), (part) =>
-        Number(part[1]),
-      );
-      expect(savedIds.sort((a, b) => a - b)).toEqual(Array.from({ length: 23 }, (_, i) => i));
-      expect(staleOnly).toContain('da 76 giorni');
+      expect(staleOnly).toContain('Mostrati 8 di 23 lavori.');
+      expect(staleOnly.match(/saved-\d+/g)).toHaveLength(8);
+      expect(staleOnly).not.toMatch(/originale|aspetto te|conferma|in sfondo|INTERNAL/);
       const started = (days: number) =>
         daysAgo(days).toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
-      expect(staleOnly).toContain(
-        `turno saved-0 · avviato ${started(42)} · risposta vuota del modello) — «testo originale non disponibile»`,
+      const legacy = await status(96, '/stato saved-0');
+      expect(legacy).toContain(
+        `turno saved-0 · avviato ${started(42)} · risposta vuota del modello`,
       );
-      expect(staleOnly).toContain(
-        `turno saved-1 · avviato ${started(43)}) — «testo originale non disponibile»`,
-      );
-      expect(staleOnly).toContain('turno saved-2) — «testo originale non disponibile»');
-      expect(staleOnly).not.toMatch(/aspetto te|conferma|in sfondo|INTERNAL/);
+      expect(legacy).toContain('Testo originale non disponibile.');
+      expect(legacy).not.toMatch(/INTERNAL|saved-1/);
+      const withoutReason = await status(97, '/stato saved-1');
+      expect(withoutReason).toContain(`turno saved-1 · avviato ${started(43)} · lavoro salvato`);
+      const invalidMetadata = await status(98, '/stato saved-2');
+      expect(invalidMetadata).toContain('turno saved-2 · lavoro salvato');
+      expect(invalidMetadata).not.toMatch(/INTERNAL|avviato/);
 
       const turns = new TurnStore(db, () => now);
       const waiter = turns.create(spec('confirmed', 'LIVE AUTHOR REQUEST'), pid);
@@ -204,10 +204,10 @@ it('separates old work and orphaned confirmations from live activity in compiled
           .all(),
       });
       const before = readState();
-      const mixed = await status(95);
+      const mixed = await status(99);
       expect(mixed).toContain('in corso (1):');
       expect(mixed).toContain('aspetto te');
-      expect(mixed).toContain('LIVE AUTHOR REQUEST');
+      expect(mixed).not.toContain('LIVE AUTHOR REQUEST');
       expect(mixed).toContain('usa i pulsanti nel messaggio di conferma');
       expect(mixed).toContain('ripresa su richiesta (23):');
       expect(mixed).not.toMatch(/INTERNAL|PRIVATE OTHER TOPIC/);

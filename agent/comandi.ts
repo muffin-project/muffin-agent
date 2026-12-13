@@ -82,7 +82,7 @@ export type ContestoComandi = {
    * chi ha il database in mano lo costruisce (`core/activity`), qui arriva solo
    * il testo. Assente dove non c'è un database da leggere.
    */
-  attivita?: (() => string) | undefined;
+  attivita?: ((id: string) => string | Promise<string>) | undefined;
   budget: {
     status: () => { monthUsd: number; monthlyCapUsd: number; exhausted: boolean };
     tenantTodayUsd: (t: string) => number;
@@ -128,7 +128,7 @@ export const COMANDI: readonly { nome: string; aiuto: string; soloTerminale?: bo
     aiuto:
       "disfa l'ultimo turno che ha cambiato file: da solo mostra cosa tornerebbe, `/annulla conferma` lo fa",
   },
-  { nome: 'stato', aiuto: 'cosa sta facendo Muffin adesso: turni, attese, job e conferme aperte' },
+  { nome: 'stato', aiuto: '[ID] attività in corso o dettaglio di un lavoro' },
   { nome: 'stop', aiuto: 'interrompe il turno in corso; quelli in coda restano' },
   { nome: 'steer', aiuto: '<testo> — corregge il turno in corso, al prossimo passo' },
   { nome: 'pause', aiuto: 'ferma job e turni in coda finché non riprendi' },
@@ -309,7 +309,7 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
     }
 
     case 'stato':
-      return { testo: ctx.attivita?.() ?? 'qui non so leggere cosa sta succedendo.' };
+      return { testo: (await ctx.attivita?.(arg)) ?? 'qui non so leggere cosa sta succedendo.' };
 
     case 'spend': {
       const s = ctx.budget.status();
