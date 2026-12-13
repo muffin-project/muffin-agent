@@ -609,6 +609,9 @@ async function runClaimedTurn(
     sessionId: input.session.id,
     shareConversationMemory,
     runtimeInfo: deps.runtimeInfo,
+    reportActivity: (ids) => {
+      input.onProgress?.({ type: 'activity_overview', ids });
+    },
     capabilityExposure: capabilityExposure.snapshot,
     taint: () => snapshot.currentTaint(),
     intrinsicTaint: () => snapshot.intrinsicTaint(),

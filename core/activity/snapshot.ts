@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { APPROVAL_WINDOW_MS } from '../approvals/store.js';
 import type { Principal } from '../policy/types.js';
+import { telegramChannel } from '../surface/types.js';
 import { redactText } from '../tracing/redact.js';
 import { isOwnerActivityAutonomous } from '../turns/activity-allowance.js';
 import {
@@ -60,6 +61,9 @@ type ActivityItem = {
   /** Serve una risposta dell'owner. */
   needsOwner: boolean;
   telegramQuestionRecorded: boolean;
+  /** Recorded metadata available when opening this Work. */
+  recorded?: string;
+  original?: string;
   /** Il resto che serve a dire lo stato (lo strumento in volo, fino a quando aspetta, perché è fallito). */
   detail?: string;
 };
@@ -71,10 +75,17 @@ export type ActivitySnapshot = {
   nextJob: NextJob | null;
 };
 
-type ActivityAudience = {
+export type ActivityAudience = {
   sessionId: string;
   owner: Extract<Principal, { kind: 'owner' }>;
   threadId?: number;
+};
+
+type ActivitySelection = {
+  turnId?: string;
+  excludeTurnId?: string;
+  privateView?: boolean;
+  terminalScope?: string;
 };
 
 /** Quanto indietro si guarda per i turni falliti: oltre, l'owner l'ha già letto o non gli serve più. */
@@ -89,6 +100,8 @@ type TurnRow = {
   delivery: string | null;
   input_text: string | null;
   authored_text: string | null;
+  opening_scope: string | null;
+  reply_channel: string | null;
   job_id: string | null;
   principal: string;
   counters: string;
@@ -241,29 +254,52 @@ export function collectActivity(
   now: Date,
   tenant = 'host',
   audience?: ActivityAudience,
+  selection: ActivitySelection = {},
 ): ActivitySnapshot {
   const since = new Date(now.getTime() - FAILED_WINDOW_MS).toISOString();
+  const expectedChannel =
+    audience?.owner.connector === 'telegram'
+      ? telegramChannel(audience.owner.externalId, audience.threadId)
+      : null;
+  // Keep explicit null distinct from an absent admission on older checkpoints.
+  const openingScope = `CASE WHEN json_type(value, '$.privateHistoryAdmission') IS NOT NULL
+    THEN json_extract(value, '$.privateHistoryAdmission')
+    ELSE json_extract(value, '$.privateHistoryScope') END`;
   const turns = all<TurnRow>(
     db,
-    `SELECT id, surface, status, turn_outcome, delivery, input_text, job_id, wake_at,
+    `SELECT id, surface, status, turn_outcome, delivery,
+            CASE WHEN @private = 0 THEN input_text END AS input_text, job_id, wake_at,
             wait_for, principal, counters, continuable_reason, lease_index,
             CASE WHEN status = 'continuable' AND json_valid(continuable_reason)
               THEN json_extract(continuable_reason, '$.class') END AS continuation_class,
             CASE WHEN json_valid(reply_to) THEN json_extract(reply_to, '$.chatId') END AS chat_id,
+            CASE WHEN json_valid(reply_to) THEN json_extract(reply_to, '$.channel') END AS reply_channel,
             claimed_at, updated_at, created_at,
-            CASE WHEN @session IS NOT NULL THEN (
+            CASE WHEN @session IS NOT NULL AND (@private = 0 OR @id IS NOT NULL) THEN (
               SELECT CASE
                 WHEN json_extract(value, '$.origin') = 'owner'
-                  AND json_type(value, '$.authoredText') = 'text'
-                THEN json_extract(value, '$.authoredText')
+                  AND (@private = 0
+                    OR (@connector = 'cli' AND (${openingScope}) = @terminalScope)
+                    OR (@connector = 'telegram' AND json_extract(turns.reply_to, '$.channel') = @replyChannel))
+                THEN CASE WHEN json_type(value, '$.authoredText') = 'text'
+                  THEN json_extract(value, '$.authoredText') END
               END
               FROM json_each(CASE WHEN json_valid(turns.messages) THEN turns.messages END)
               WHERE type = 'object' AND json_extract(value, '$.role') = 'user'
                 AND json_extract(value, '$.origin') IN ('owner', 'external')
               ORDER BY key LIMIT 1
-            ) END AS authored_text
+            ) END AS authored_text,
+            CASE WHEN @terminalScope IS NOT NULL THEN (
+              SELECT ${openingScope}
+              FROM json_each(CASE WHEN json_valid(turns.messages) THEN turns.messages END)
+              WHERE type = 'object' AND json_extract(value, '$.role') = 'user'
+                AND json_extract(value, '$.origin') IN ('owner', 'external')
+              ORDER BY key LIMIT 1
+            ) END AS opening_scope
        FROM turns
       WHERE tenant = @tenant
+        AND (@id IS NULL OR id = @id)
+        AND (@exclude IS NULL OR id != @exclude)
         AND (@session IS NULL OR (
           session_id = @session AND job_id IS NULL
           AND json_extract(principal, '$.kind') = 'owner'
@@ -271,7 +307,14 @@ export function collectActivity(
           AND json_extract(principal, '$.externalId') = @owner
           AND (@connector != 'telegram' OR json_extract(reply_to, '$.threadId') IS @thread)
         ))
-        AND (status != 'done' OR (turn_outcome IN ('error','cap','budget','aborted') AND updated_at >= @since))
+        AND (@private = 0 OR (
+          surface = @connector AND project_selection IS NULL
+          AND (@connector != 'telegram' OR (
+            CAST(json_extract(reply_to, '$.chatId') AS TEXT) = @owner
+            AND (json_extract(reply_to, '$.channel') IS NULL OR json_extract(reply_to, '$.channel') = @replyChannel)
+          ))
+        ))
+        AND (@id IS NOT NULL OR status != 'done' OR (turn_outcome IN ('error','cap','budget','aborted') AND updated_at >= @since))
       ORDER BY created_at ASC`,
     {
       tenant,
@@ -280,6 +323,11 @@ export function collectActivity(
       connector: audience?.owner.connector ?? null,
       owner: audience?.owner.externalId ?? null,
       thread: audience?.threadId ?? null,
+      id: selection.turnId ?? null,
+      exclude: selection.excludeTurnId ?? null,
+      private: selection.privateView ? 1 : 0,
+      terminalScope: selection.terminalScope ?? null,
+      replyChannel: expectedChannel,
     },
   );
   const questions = new Map<string, OpenQuestion[]>();
@@ -313,7 +361,13 @@ export function collectActivity(
     jobGoals.set(j.id, shorten(j.goal, j.id));
   }
 
-  const items: ActivityItem[] = turns.map((row) => {
+  const visibleTurns = turns.filter(
+    (row) =>
+      selection.terminalScope === undefined ||
+      row.opening_scope === null ||
+      row.opening_scope === selection.terminalScope,
+  );
+  const items: ActivityItem[] = visibleTurns.map((row) => {
     const question = currentQuestion(row, questions.get(row.id) ?? [], now.getTime());
     const call = calls.get(row.id);
     const state = stateOfTurn(row, {
@@ -329,16 +383,18 @@ export function collectActivity(
       question?.telegram_recorded === 1;
     // The composed input can include quoted text and harness context.
     const label =
-      audience !== undefined
-        ? row.authored_text?.trim()
-          ? redactText(row.authored_text)
-          : 'testo originale non disponibile'
-        : question !== undefined
-          ? shorten(question.prompt, 'una conferma')
-          : shorten(
-              row.input_text,
-              row.job_id !== null ? (jobGoals.get(row.job_id) ?? row.job_id) : 'senza testo',
-            );
+      selection.privateView === true
+        ? ''
+        : audience !== undefined
+          ? row.authored_text?.trim()
+            ? redactText(row.authored_text)
+            : 'testo originale non disponibile'
+          : question !== undefined
+            ? shorten(question.prompt, 'una conferma')
+            : shorten(
+                row.input_text,
+                row.job_id !== null ? (jobGoals.get(row.job_id) ?? row.job_id) : 'senza testo',
+              );
     let detail: string | undefined;
     if (state === 'tool') detail = call?.tool;
     else if (state === 'manual_continuation') {
@@ -352,6 +408,13 @@ export function collectActivity(
           Date.parse(row.wake_at) <= now.getTime() ? 'attesa terminata' : `riparte ${row.wake_at}`;
       } else detail = row.status;
     } else if (state === 'failed') detail = row.turn_outcome ?? row.delivery ?? 'errore';
+    const mayReadOriginal =
+      selection.turnId !== undefined &&
+      (telegramAudience
+        ? row.reply_channel === expectedChannel
+        : selection.terminalScope !== undefined && row.opening_scope === selection.terminalScope);
+    const original =
+      mayReadOriginal && row.authored_text?.trim() ? redactText(row.authored_text) : undefined;
     return {
       state,
       turnId: row.id,
@@ -364,6 +427,8 @@ export function collectActivity(
         row.updated_at,
       needsOwner: state === 'waiting_approval',
       telegramQuestionRecorded,
+      ...(selection.turnId === undefined ? {} : { recorded: savedWorkDetail(row, true) }),
+      ...(original === undefined ? {} : { original }),
       ...(detail === undefined ? {} : { detail }),
     };
   });
@@ -416,6 +481,74 @@ const VERB: Record<ActivityState, string> = {
 
 function inProgress(item: ActivityItem): boolean {
   return item.state !== 'manual_continuation' && item.state !== 'failed' && item.state !== 'done';
+}
+
+export const ACTIVITY_UNAVAILABLE = 'Dettaglio del lavoro non disponibile qui.';
+
+export function isActivityId(value: string): boolean {
+  // Fits in Telegram's callback_data alongside the action prefix.
+  return /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,55}$/.test(value);
+}
+
+export function readActivityOverview(
+  db: Database.Database,
+  now: Date,
+  audience: ActivityAudience,
+  options: Pick<ActivitySelection, 'excludeTurnId' | 'terminalScope'> = {},
+): { text: string; ids: string[] } {
+  const { items } = collectActivity(db, now, 'host', audience, { ...options, privateView: true });
+  const active = items.filter(inProgress);
+  const saved = items.filter((item) => item.state === 'manual_continuation');
+  const failed = items.filter((item) => item.state === 'failed');
+  const lines: string[] = [];
+  const ids: string[] = [];
+  if (active.length === 0) lines.push('niente in corso.');
+  let remaining = 8;
+  for (const [heading, group] of [
+    ['in corso', active],
+    ['ripresa su richiesta', saved],
+    ["andati male nell'ultima ora", failed],
+  ] as const) {
+    if (group.length === 0) continue;
+    lines.push(`${heading} (${group.length}):`);
+    for (const item of group.toReversed().slice(0, remaining)) {
+      if (!isActivityId(item.turnId)) continue;
+      ids.push(item.turnId);
+      lines.push(`• ${VERB[item.state]} · ${ago(item.since, now)} · ${item.turnId}`);
+      remaining -= 1;
+    }
+  }
+  if (active.some((item) => item.telegramQuestionRecorded)) {
+    lines.push('Per rispondere, usa i pulsanti nel messaggio di conferma.');
+  }
+  if (items.length > ids.length) lines.push(`Mostrati ${ids.length} di ${items.length} lavori.`);
+  return { text: lines.join('\n'), ids };
+}
+
+/** The transport authorizes the viewer before calling this exact, read-only lookup. */
+export function readActivityDetail(
+  db: Database.Database,
+  now: Date,
+  audience: ActivityAudience,
+  turnId: string,
+  terminalScope?: string,
+): string | null {
+  if (
+    !isActivityId(turnId) ||
+    (audience.owner.connector === 'cli' && terminalScope === undefined)
+  ) {
+    return null;
+  }
+  const [item] = collectActivity(db, now, 'host', audience, {
+    turnId,
+    privateView: true,
+    ...(terminalScope === undefined ? {} : { terminalScope }),
+  }).items;
+  if (item === undefined) return null;
+  const metadata = `${item.recorded} · ${VERB[item.state]}`;
+  return item.original === undefined
+    ? `${metadata}\nTesto originale non disponibile.`
+    : `${metadata}\n\n${item.original}`;
 }
 
 /** Un testo solo, per Telegram e per il terminale: nessuna superficie lo riscrive. */

@@ -1,5 +1,5 @@
 import DatabaseCtor from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { APPROVAL_WINDOW_MS, ApprovalStore } from '../approvals/store.js';
 import type { Principal } from '../policy/types.js';
 import { JobStore } from '../scheduler/jobs.js';
@@ -17,6 +17,7 @@ import {
   collectActivity,
   footerCounter,
   formatActivity,
+  readActivityDetail,
   stateOfTurn,
 } from './snapshot.js';
 
@@ -360,6 +361,61 @@ describe('collectActivity su righe vere', () => {
     const h = harness();
     h.turns.create(spec('t-altro', { tenant: 'altro' }), 1);
     expect(collectActivity(h.db, NOW).items).toEqual([]);
+  });
+
+  it('projects the terminal original only after checking the recorded association', () => {
+    const h = harness();
+    const viewer = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
+    const audience = { sessionId: 's1', owner: viewer };
+    const body = 'SYNTHETIC-TERMINAL-ORIGINAL';
+    for (const [id, admission] of [
+      ['matching', 'telegram:1'],
+      ['other', 'telegram:2'],
+      ['denied', null],
+      ['legacy', undefined],
+    ] as const) {
+      const opening = {
+        role: 'user',
+        origin: 'owner',
+        authoredText: body,
+        privateHistoryScope: 'telegram:1',
+        ...(admission === undefined ? {} : { privateHistoryAdmission: admission }),
+      };
+      h.turns.create(
+        spec(id, {
+          surface: 'cli',
+          principal: viewer,
+          providerLease: { model: 'm', checkpoint: [opening] },
+        }),
+        1,
+      );
+    }
+    const projected: unknown[] = [];
+    const prepare = h.db.prepare.bind(h.db);
+    const observe = vi.spyOn(h.db, 'prepare').mockImplementation((sql) => {
+      const stmt = prepare(sql);
+      if (sql.includes('AS authored_text')) {
+        const allRows = stmt.all.bind(stmt);
+        vi.spyOn(stmt, 'all').mockImplementation((...params) => {
+          const rows = allRows(...params);
+          for (const row of rows as { authored_text: unknown }[]) projected.push(row.authored_text);
+          return rows;
+        });
+      }
+      return stmt;
+    });
+    try {
+      expect(readActivityDetail(h.db, NOW, audience, 'other', 'telegram:1')).toBeNull();
+      expect(readActivityDetail(h.db, NOW, audience, 'denied', 'telegram:1')).toContain(
+        'Testo originale non disponibile.',
+      );
+      expect(readActivityDetail(h.db, NOW, audience, 'matching', 'telegram:1')).toContain(body);
+      expect(readActivityDetail(h.db, NOW, audience, 'legacy', 'telegram:1')).toContain(body);
+      expect(projected).toEqual([null, null, body, body]);
+    } finally {
+      observe.mockRestore();
+      h.db.close();
+    }
   });
 
   it('keeps the owner request whole in its conversation, including while awaiting approval', () => {
