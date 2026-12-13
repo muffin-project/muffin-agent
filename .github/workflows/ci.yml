@@ -417,6 +417,18 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+      # Local review composition for this scenario. The draft gate above stays in force.
+      - name: A0 systemd fixture (native-two)
+        if: >-
+          matrix.shard == 1 &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.base_ref == 'dev' &&
+          github.head_ref == 'slice/1073-native-fixture'
+        run: |
+          npm run build
+          node --import tsx evals/acceptance/native-systemd-fixture.ts native-two
+
   accettazione:
     needs: [dco, accettazione-plan, accettazione-shard]
     if: always()
