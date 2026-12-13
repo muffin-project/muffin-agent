@@ -71,7 +71,7 @@ verifica, scenario) è nell'ADR.
 
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
-| A13 | Traccia del cambio di menu rispetto all'ultima richiesta **della sessione** integrata (#1058). Restano hash per segmento e token attesi nel prefisso | — | due turni con menu diverso → la traccia lo dice | proposta | #1084 |
+| A13 | Cambio di menu rispetto all'ultima richiesta della sessione (#1058), impronte di strumenti, sistema e cronologia e stima dei token del prefisso comune | — | `agent/session-tool-menu.test.ts`: quattro turni distinguono menu stabile e ampliato; `agent/context/prefix-trace.test.ts`: la stima si ferma alla prima differenza | su dev | #1084 |
 | A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 (traccia del menu) | E12 | su dev | #1058 |
 | A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
@@ -198,10 +198,15 @@ alla chat di origine, notifiche quiete di default.
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
 | U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | su dev | #1072 |
+| U1, dettaglio | Riepilogo in chat e apertura del singolo Work per ID nella superficie autorizzata | U1 | deciso | #1110 |
 | U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
 | U3 | Registro del lavoro staccato e notifica di fine alla chat di origine | — | su dev | #1142 |
 | U4 | Contatore «N in corso · M aspetta te» al prompt successivo, dalla proiezione di U1 | U1 | su dev | #1143 |
 | U5 | Coda e preamboli Telegram silenziosi con `notifications: important\|all` (default `important`) | — | su dev | #1141 |
+
+Per #1110 resta separata la prova L3 su installazione e client reali, da
+eseguire dopo la review e la CI del candidato. Copre domanda naturale, apertura
+del singolo Work e aggiornamento dello stato su terminale e Telegram.
 
 Per completare il percorso del lavoro staccato restano i produttori F8/F12
 e la lettura del registro nelle viste di attività (#1112, #1113).

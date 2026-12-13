@@ -1666,7 +1666,7 @@ export class TurnStore {
       /** Recheck the prepared revision and authority with the writer lock held. */
       dispatchAdmission?: {
         expected: Pick<TurnRecord, 'leaseIndex' | 'updatedAt'>;
-        authorize: () => void;
+        authorize: () => boolean | void;
       };
     },
     pid: number = process.pid,
@@ -1713,7 +1713,7 @@ export class TurnStore {
       if (allowance !== undefined) counters.activityAllowance = allowance;
       const leaseIndex =
         (Number.isFinite(before.lease_index) ? (before.lease_index as number) : 0) + 1;
-      admission?.authorize();
+      if (admission?.authorize() === false) return;
       const r = this.leaseArea().grant.run({
         id,
         pid,

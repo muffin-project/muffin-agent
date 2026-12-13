@@ -127,6 +127,7 @@ export type FakeTelegram = {
    * exactly like a transient rejection would.
    */
   guasta(method: string, status: number, description: string): void;
+  respondOnce(method: string, status: number, body: unknown): void;
   /** Observe one raw method after receipt of its request, before any response. */
   beforeNextResponse(method: string, observe: () => void): void;
   /** Accept one message and leave its HTTP response unreadable until the client exits. */
@@ -241,7 +242,7 @@ export async function startFakeTelegram(options?: {
   // Bot API has.
   const bytesByPath = new Map<string, Buffer>();
   // B10-errori: one planned rejection per method, consumed in call order.
-  const guasti = new Map<string, Array<{ status: number; description: string }>>();
+  const guasti = new Map<string, Array<{ status: number; body: unknown }>>();
   const responseObservers = new Map<string, () => void>();
   let nextSendResponse: 'withhold' | 'fail' | undefined;
 
@@ -372,6 +373,8 @@ export async function startFakeTelegram(options?: {
         }
         const start = Date.now();
         const drain = (): void => {
+          // A poll from a killed gateway must leave the next update for its successor.
+          if (res.destroyed) return;
           if (queue.length > 0) {
             const batch = queue
               .splice(0, queue.length)
@@ -412,6 +415,7 @@ export async function startFakeTelegram(options?: {
       // scenario reads it straight off `sent()[i].payload['message_id']`.
       const createdId =
         method === 'sendMessage' ||
+        method === 'sendDocument' ||
         method === 'sendMessageDraft' ||
         method === 'sendRichMessage' ||
         method === 'sendRichMessageDraft'
@@ -438,13 +442,7 @@ export async function startFakeTelegram(options?: {
       const guastoInCoda = guasti.get(recordedMethod)?.shift();
       if (guastoInCoda) {
         res.writeHead(guastoInCoda.status, { 'content-type': 'application/json' });
-        res.end(
-          JSON.stringify({
-            ok: false,
-            error_code: guastoInCoda.status,
-            description: guastoInCoda.description,
-          }),
-        );
+        res.end(JSON.stringify(guastoInCoda.body));
         return;
       }
       if (method === 'getChat') {
@@ -465,6 +463,19 @@ export async function startFakeTelegram(options?: {
         return;
       }
 
+      if (method === 'sendDocument') {
+        ok({
+          message_id: createdId,
+          date: Math.floor(Date.now() / 1000),
+          chat: { id: Number(payload['chat_id']), type: 'private' },
+          ...(payload['message_thread_id'] === undefined
+            ? {}
+            : { message_thread_id: Number(payload['message_thread_id']) }),
+          document: { file_id: 'fixture-document', file_unique_id: 'fixture-document-unique' },
+        });
+        return;
+      }
+
       if (
         method === 'sendMessage' ||
         method === 'editMessageText' ||
@@ -478,6 +489,9 @@ export async function startFakeTelegram(options?: {
           message_id: createdId ?? Number(payload['message_id'] ?? 0),
           date: Math.floor(Date.now() / 1000),
           chat: { id: Number(payload['chat_id'] ?? 0), type: 'private' },
+          ...(payload['message_thread_id'] === undefined
+            ? {}
+            : { message_thread_id: Number(payload['message_thread_id']), is_topic_message: true }),
           text: String(payload['text'] ?? ''),
           ...(payload['rich_message'] !== undefined
             ? { rich_message: payload['rich_message'] }
@@ -546,7 +560,12 @@ export async function startFakeTelegram(options?: {
     },
     guasta: (method, status, description) => {
       const coda = guasti.get(method) ?? [];
-      coda.push({ status, description });
+      coda.push({ status, body: { ok: false, error_code: status, description } });
+      guasti.set(method, coda);
+    },
+    respondOnce: (method, status, body) => {
+      const coda = guasti.get(method) ?? [];
+      coda.push({ status, body });
       guasti.set(method, coda);
     },
     beforeNextResponse: (method, observe) => {

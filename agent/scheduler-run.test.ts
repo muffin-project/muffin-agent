@@ -8,8 +8,11 @@ import { createDecide } from '../core/policy/decide.js';
 import { POLICY_FLOOR } from '../core/policy/matrix.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, JobStore, jobPayload } from '../core/scheduler/jobs.js';
+import { Scheduler, type SchedulerEvent } from '../core/scheduler/scheduler.js';
 import { SessionStore } from '../core/session/store.js';
+import { DELIVERED } from '../core/surface/types.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
+import { ModelLane } from '../core/turns/model-lane.js';
 import { CAPPED_MODEL, SCRIPT_MODEL, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
@@ -189,6 +192,133 @@ function fixture(
 }
 
 describe('makeJobRunner — B7 identity resolution', () => {
+  it.each(['before claim', 'after bind', 'delivered replay'])(
+    'defers a transient job read failure %s without consuming the occurrence',
+    async (phase) => {
+      const { deps, db, jobs, fires, provider } = fixture([answer('one answer')]);
+      const job = jobs.addOnce({ channel: 'cli', goal: 'check quotes' });
+      const at = job.nextFireAt.toISOString();
+      const run = makeJobRunner({ ...deps, jobs }, fires);
+      const replay = phase === 'delivered replay';
+      if (replay) {
+        const result = await run(job, undefined);
+        if (!('turnId' in result) || !result.turnId) throw new Error('expected finished turn');
+        deps.turns.delivered(result.turnId, 'sent');
+      }
+      const deliver = vi.fn(async () => DELIVERED);
+      const events: SchedulerEvent[] = [];
+      const scheduler = new Scheduler(
+        jobs,
+        run,
+        deliver,
+        undefined,
+        (event) => events.push(event),
+        () => job.nextFireAt,
+        undefined,
+        (id, state) => deps.turns.delivered(id, state),
+        new ModelLane(),
+        undefined,
+        (j, opts) => fires.settle(j.id, j.nextFireAt.toISOString(), opts),
+      );
+      const lookup = vi.spyOn(jobs, 'get');
+      if (phase === 'after bind') lookup.mockReturnValueOnce(job);
+      lookup.mockImplementationOnce(() => {
+        throw new Error('transient read failure');
+      });
+      scheduler.tick();
+      await vi.waitFor(() => expect(events.length).toBeGreaterThan(0));
+      expect(events[0]?.kind).toBe('deferred');
+      expect(deliver).not.toHaveBeenCalled();
+      expect(jobs.get(job.id)?.active).toBe(true);
+      const before = fires.get(job.id, at);
+      if (phase === 'before claim') expect(before).toBeNull();
+      else expect(before).toMatchObject({ turnId: expect.any(String), settledAt: null });
+      expect(provider.calls).toBe(replay ? 1 : 0);
+
+      db.prepare('UPDATE jobs SET goal = ? WHERE id = ?').run('updated quotes', job.id);
+      scheduler.tick();
+      await vi.waitFor(() => expect(events.some((e) => e.kind === 'ran')).toBe(true));
+      const after = fires.get(job.id, at);
+      expect(after?.settledAt).toEqual(expect.any(String));
+      if (!after?.turnId) throw new Error('missing turn after retry');
+      expect(deps.turns.get(after.turnId)?.inputText).toBe(replay ? job.goal : 'updated quotes');
+      if (before) expect(after?.turnId).toBe(before.turnId);
+      expect(jobs.get(job.id)?.active).toBe(false);
+      expect(deliver).toHaveBeenCalledTimes(replay ? 0 : 1);
+      expect(provider.calls).toBe(1);
+    },
+  );
+
+  it.each(['fresh', 'bound without turn'])('uses only the revised goal: %s', async (path) => {
+    const { deps, db, jobs, fires, provider } = fixture([answer('checked')]);
+    const selected = jobs.addOnce({ channel: 'cli', goal: 'old threshold 1500' });
+    const other = jobs.addOnce({ channel: 'cli', goal: 'unrelated goal' });
+    const at = selected.nextFireAt.toISOString();
+    const revised = 'new threshold 1200';
+    // Simulate a committed owner edit after selection, before claim. No new
+    // editing authority is granted by the runner.
+    const claim = fires.claim.bind(fires);
+    vi.spyOn(fires, 'claim').mockImplementationOnce((id, scheduledFor) => {
+      db.prepare('UPDATE jobs SET goal = ? WHERE id = ?').run(revised, selected.id);
+      return claim(id, scheduledFor);
+    });
+    if (path === 'bound without turn') {
+      fires.claim(selected.id, at);
+      fires.bind(selected.id, at, 'before-crash');
+    }
+    const chat = vi.spyOn(provider, 'chat');
+    const run = makeJobRunner({ ...deps, jobs }, fires);
+    const result = await run(selected, undefined);
+    const id = fires.get(selected.id, at)?.turnId;
+    if (!id) throw new Error('missing bound turn');
+    if (path === 'bound without turn') expect(id).toBe('before-crash');
+    expect(result).toMatchObject({ stopped: 'answered', turnId: id });
+    expect(deps.turns.get(id)).toMatchObject({
+      jobId: selected.id,
+      principal: { kind: 'system', source: 'scheduler' },
+      inputText: revised,
+    });
+    const request = JSON.stringify(chat.mock.calls[0]?.[0]?.messages);
+    expect(request).toContain(revised);
+    expect(request).not.toContain('old threshold');
+    expect(request).not.toContain('unrelated goal');
+    expect(jobs.get(other.id)).toEqual(other);
+    await run(selected, undefined);
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not execute a withdrawn one-shot from an earlier selection', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('stale job')]);
+    const selected = jobs.addOnce({ channel: 'cli', goal: 'withdrawn' });
+    jobs.disable(selected.id);
+    const run = makeJobRunner({ ...deps, jobs }, fires);
+    expect(await run(selected, undefined)).toEqual({ deferred: true });
+    expect(provider.calls).toBe(0);
+    expect(fires.get(selected.id, selected.nextFireAt.toISOString())).toBeNull();
+  });
+
+  it('rejects a revised goal if the source tier has changed', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('wrong authority')]);
+    const selected = jobs.addOnce({ channel: 'cli', goal: 'original' });
+    if (selected.kind !== 'goal') throw new Error('expected a goal');
+    const changed: Job = { ...selected, goal: 'revised', tier: 2 };
+    const run = makeJobRunner({ ...deps, jobs: { get: () => changed } }, fires);
+    expect(await run(selected, undefined)).toEqual({ deferred: true });
+    expect(provider.calls).toBe(0);
+  });
+
+  it('honors a one-shot spending cap tightened after due selection but before claim', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('stale budget')]);
+    const job = jobs.addOnce({ channel: 'cli', goal: 'check the quote' });
+    const [selected] = jobs.due(job.nextFireAt);
+    if (!selected) throw new Error('one-shot not due');
+    expect(jobs.setPerJobUsd(job.id, 0)).toBe(true);
+    const run = makeJobRunner({ ...deps, jobs }, fires, null, null, { jobMonthUsd: () => 0 });
+    const result = await run(selected, undefined);
+    expect(provider.calls).toBe(0);
+    expect(result).toMatchObject({ stopped: 'budget' });
+  });
+
   it('a fresh occurrence creates exactly one turn and binds the fire to it', async () => {
     const { deps, db, jobs, fires, provider } = fixture([answer('ecco il brief')]);
     const job = jobs.add(SPEC);

@@ -98,6 +98,7 @@ export type InspectSources = {
    * darebbe una seconda risposta a «quanti turni sono in sospeso».
    */
   turns: () => TurnHealth;
+  activity?: (turnId: string) => { text: string; ids: string[] } | null;
   /** `JobStore.list()`, come `muffin jobs`. */
   jobs: () => Job[];
   /**
@@ -130,7 +131,7 @@ export type InspectSources = {
   capabilityGaps: readonly CapabilityGap[];
 };
 
-const inspectArgs = z.object({});
+const inspectArgs = z.object({ activity: z.boolean().optional() });
 
 const SPEC_DESCRIPTION =
   'Read-only: come è configurata QUESTA istanza adesso — build, provider e modello in uso, ' +
@@ -141,7 +142,9 @@ const SPEC_DESCRIPTION =
   'è il tool per questo, non un comando di sistema — la risposta è misurata, non ricordata. ' +
   "Non per l'architettura del progetto in teoria (quella sta nei documenti), solo per lo stato vivo di questo processo. " +
   'Ritorna un report testuale a sezioni: istanza, turno corrente, capacità spente, salute, system prompt, turni, job. ' +
-  'e.g. sys_inspect({}) risponde a "quali tool vedi adesso e il RoT è integro?" senza lanciare nulla in shell_run.';
+  'e.g. sys_inspect({}) risponde a "quali tool vedi adesso e il RoT è integro?" senza lanciare nulla in shell_run. ' +
+  'For questions about current progress, what is still running or waiting, or how far your work has got, call ' +
+  'sys_inspect({activity: true}). Answer briefly from that snapshot and keep Work IDs exact. The private surface opens details.';
 
 /**
  * Una riga di check, senza il testo di terze parti.
@@ -183,7 +186,7 @@ export function makeInspectTool(sources: InspectSources): RegisteredTool {
     spec: {
       name: 'sys_inspect',
       description: SPEC_DESCRIPTION,
-      inputSchema: { type: 'object', properties: {} },
+      inputSchema: { type: 'object', properties: { activity: { type: 'boolean' } } },
     },
     // Tier 0, e la ragione è la selezione fatta sopra: ogni byte di questo
     // report è una nostra frase, un valore che l'owner ha scritto nella config,
@@ -191,7 +194,13 @@ export function makeInspectTool(sources: InspectSources): RegisteredTool {
     // i `detail` dei check falliti invece di inoltrarli.
     throwTier: 0,
     handler: async (args, ctx) => {
-      inspectArgs.parse(args);
+      if (inspectArgs.parse(args).activity === true) {
+        const activity = sources.activity?.(ctx.turnId);
+        if (activity == null)
+          return { content: 'Activity is unavailable in this conversation.', tier: 0 };
+        if (activity.ids.length > 0) ctx.reportActivity?.(activity.ids);
+        return { content: activity.text, tier: 0 };
+      }
       const principal: Principal = ctx.principal;
       const cls = tenantClass(principal, ctx.tenant);
       const runtimeInfo = ctx.runtimeInfo;

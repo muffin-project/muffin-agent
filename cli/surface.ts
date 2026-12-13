@@ -30,7 +30,7 @@ import {
   telegramSurface,
 } from '../connectors/telegram/surface.js';
 import { UpdateInbox } from '../connectors/telegram/updates.js';
-import { collectActivity, formatActivity } from '../core/activity/snapshot.js';
+import { readActivityDetail, readActivityOverview } from '../core/activity/snapshot.js';
 import { decidiVoce, type VoiceReader } from '../core/audio/voce.js';
 import {
   type Config,
@@ -746,7 +746,7 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
 function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<ConnectorDeps['comandi']> {
-  return async (riga, sessionId, controlli, owner, threadId) => {
+  return async (riga, sessionId, controlli) => {
     const esito = await eseguiComando(riga, {
       home,
       // Le leve sul turno vivo le tiene il connettore, che sa quale chat è
@@ -761,17 +761,6 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
         runtime.deps.profile.thinking = t;
       },
       budget: runtime.budget,
-      attivita: () => {
-        const adesso = new Date();
-        return formatActivity(
-          collectActivity(runtime.db, adesso, 'host', {
-            sessionId,
-            owner,
-            ...(threadId === undefined ? {} : { threadId }),
-          }),
-          adesso,
-        );
-      },
       sessionId,
       // Telegram non ha una riga di stato né un footer dove metterli: il
       // livello di dettaglio parte da quello normale a ogni avvio, e `/debug`
@@ -1378,6 +1367,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
+    activity: {
+      overview: (audience) => readActivityOverview(runtime.db, new Date(), audience),
+      detail: (audience, id) => readActivityDetail(runtime.db, new Date(), audience, id),
+    },
     ...(gatewayAtBoot === null && onWork !== undefined
       ? {
           connectionStatus: {
