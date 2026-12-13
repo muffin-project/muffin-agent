@@ -21,8 +21,14 @@ const elenco = (modelli: unknown[]): typeof globalThis.fetch =>
       headers: { 'content-type': 'application/json' },
     })) as unknown as typeof globalThis.fetch;
 
-const CON_AUDIO = { id: 'google/gemini-3.7-flash', architecture: { input_modalities: ['text', 'image', 'audio'] } };
-const SENZA_AUDIO = { id: 'qwen/qwen3.8-27b', architecture: { input_modalities: ['text', 'image', 'video'] } };
+const CON_AUDIO = {
+  id: 'google/gemini-3.7-flash',
+  architecture: { input_modalities: ['text', 'image', 'audio'] },
+};
+const SENZA_AUDIO = {
+  id: 'qwen/qwen3.8-27b',
+  architecture: { input_modalities: ['text', 'image', 'video'] },
+};
 
 beforeEach(() => {
   dimenticaModalita();
@@ -31,12 +37,16 @@ beforeEach(() => {
 describe('chi accetta audio, e chi no', () => {
   it('dice sì quando il provider elenca audio fra le modalità in ingresso', async () => {
     const f = elenco([SENZA_AUDIO, CON_AUDIO]);
-    expect(await audioAccettato('https://openrouter.ai/api/v1', 'google/gemini-3.7-flash', { fetch: f })).toBe(true);
+    expect(
+      await audioAccettato('https://openrouter.ai/api/v1', 'google/gemini-3.7-flash', { fetch: f }),
+    ).toBe(true);
   });
 
   it('e no per il modello che oggi ha davvero l owner', async () => {
     const f = elenco([SENZA_AUDIO, CON_AUDIO]);
-    expect(await audioAccettato('https://openrouter.ai/api/v1', 'qwen/qwen3.8-27b', { fetch: f })).toBe(false);
+    expect(
+      await audioAccettato('https://openrouter.ai/api/v1', 'qwen/qwen3.8-27b', { fetch: f }),
+    ).toBe(false);
   });
 
   it('non presume capacità quando manca un endpoint', async () => {
@@ -50,7 +60,7 @@ describe('chi accetta audio, e chi no', () => {
   });
 });
 
-describe("ogni forma di incertezza cade sul ramo che non fa uscire niente", () => {
+describe('ogni forma di incertezza cade sul ramo che non fa uscire niente', () => {
   it('un modello che non compare nell elenco', async () => {
     const f = elenco([CON_AUDIO]);
     expect(
@@ -78,7 +88,8 @@ describe("ogni forma di incertezza cade sul ramo che non fa uscire niente", () =
   });
 
   it('una risposta non-ok', async () => {
-    const f = (async () => new Response('nope', { status: 500 })) as unknown as typeof globalThis.fetch;
+    const f = (async () =>
+      new Response('nope', { status: 500 })) as unknown as typeof globalThis.fetch;
     expect(await audioAccettato('https://openrouter.ai/api/v1', 'x', { fetch: f })).toBeUndefined();
   });
 
@@ -90,7 +101,8 @@ describe("ogni forma di incertezza cade sul ramo che non fa uscire niente", () =
   });
 
   it('un corpo che non è nemmeno JSON', async () => {
-    const f = (async () => new Response('<html>errore</html>', { status: 200 })) as unknown as typeof globalThis.fetch;
+    const f = (async () =>
+      new Response('<html>errore</html>', { status: 200 })) as unknown as typeof globalThis.fetch;
     expect(await audioAccettato('https://openrouter.ai/api/v1', 'x', { fetch: f })).toBeUndefined();
   });
 });
@@ -175,7 +187,11 @@ describe('la vista ha tre esiti, non due', () => {
    * di sempre, quindi qui è `undefined` e non `false`.
    */
   it('sì misurato, no misurato, non-misurabile', async () => {
-    const f = elenco([SENZA_AUDIO, CON_AUDIO, { id: 'solo/testo', architecture: { input_modalities: ['text'] } }]);
+    const f = elenco([
+      SENZA_AUDIO,
+      CON_AUDIO,
+      { id: 'solo/testo', architecture: { input_modalities: ['text'] } },
+    ]);
     const url = 'https://openrouter.ai/api/v1';
     expect(await immagineAccettata(url, 'qwen/qwen3.8-27b', { fetch: f })).toBe(true);
     expect(await immagineAccettata(url, 'solo/testo', { fetch: f })).toBe(false);
@@ -184,7 +200,9 @@ describe('la vista ha tre esiti, non due', () => {
 
   it('senza architecture (Ollama, vLLM) non si può misurare: undefined, non false', async () => {
     const f = elenco([{ id: 'llama3', object: 'model', owned_by: 'library' }]);
-    expect(await immagineAccettata('http://localhost:11434/v1', 'llama3', { fetch: f })).toBeUndefined();
+    expect(
+      await immagineAccettata('http://localhost:11434/v1', 'llama3', { fetch: f }),
+    ).toBeUndefined();
   });
 
   it('Anthropic nativo non si interroga proprio', async () => {

@@ -94,11 +94,17 @@ export function loadAudio(path: string): AudioLoad {
     }
     bytes = readFileSync(path);
   } catch (error) {
-    return { ok: false, why: `non leggibile: ${error instanceof Error ? error.message : String(error)}` };
+    return {
+      ok: false,
+      why: `non leggibile: ${error instanceof Error ? error.message : String(error)}`,
+    };
   }
   const mediaType = sniff(bytes);
   if (mediaType === null) {
-    return { ok: false, why: 'non è Ogg, WAV, MP3 o MP4/M4A — sono i soli formati audio che sappiamo nominare' };
+    return {
+      ok: false,
+      why: 'non è Ogg, WAV, MP3 o MP4/M4A — sono i soli formati audio che sappiamo nominare',
+    };
   }
   if (mediaType === 'audio/ogg' && !hasOggAudioHeader(bytes)) {
     return { ok: false, why: 'codec Ogg non riconosciuto per l’invio diretto' };
