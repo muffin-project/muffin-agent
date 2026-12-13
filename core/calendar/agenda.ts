@@ -10,6 +10,7 @@ import {
   resolvePinnedIp,
 } from '../net/pinned-fetch.js';
 import { redactText } from '../tracing/redact.js';
+import { civilDay as agendaDay } from './civil-day.js';
 import { calendarOAuthAccess, calendarOAuthStatus } from './oauth.js';
 import {
   type CalendarSelection,
@@ -110,21 +111,7 @@ export function calendarAgendaStatus(home: string): { detail: string; blocked: b
   return { detail: messages.credential, blocked: true };
 }
 
-function firstInstantOfDay(date: DateTime): DateTime {
-  const alternatives = date.startOf('day').getPossibleOffsets();
-  return alternatives.reduce((first, time) => (time.toMillis() < first.toMillis() ? time : first));
-}
-
-export function agendaDay(now: number, zone: string) {
-  const local = DateTime.fromMillis(now, { zone });
-  const date = local.toISODate();
-  if (date === null) throw new Error('Invalid calendar day');
-  return {
-    date,
-    start: firstInstantOfDay(local),
-    end: firstInstantOfDay(local.plus({ days: 1 })),
-  };
-}
+export { agendaDay };
 
 function eventInstant(value: string, fieldZone: string | undefined): DateTime | null {
   const hasOffset = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value);

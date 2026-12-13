@@ -109,9 +109,19 @@ function fireTenant(job: Job): string {
 // A terminal row without this marker predates journaled scheduled delivery.
 export const SCHEDULED_DELIVERY_VERSION = 1;
 
+// Telegram journals individual parts. The other scheduled text surfaces
+// share the bound Work's receipt for a single attempt at the entire answer.
+export function usesRoutineWorkReceipt(channel: string): boolean {
+  return channel === 'cli' || channel === 'discord' || channel.startsWith('discord:');
+}
+
 function jobReplyTo(job: Job) {
   const { channel } = job;
-  if (channel === 'telegram' || channel.startsWith('telegram:')) {
+  if (
+    channel === 'telegram' ||
+    channel.startsWith('telegram:') ||
+    (job.oncePerLocalDay && usesRoutineWorkReceipt(channel))
+  ) {
     return { channel, scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION };
   }
   return { channel };
@@ -222,6 +232,10 @@ async function runFresh(
   scope: ScriptScope | null,
   jobBudget: JobBudget | null,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
+  // Fault point 2. Even without a test delay, awaiting here yields to other
+  // work. Re-read the goal and cap after that yield, then create the Work
+  // without another await in either the goal or script path.
+  await testStall('MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS');
   // due() precedes claim/bind. An owner may have changed the spending cap
   // meanwhile. Both the winning bind and recovery before turn creation pass
   // here; a turn that already exists must keep its own checkpoint instead.
@@ -297,9 +311,6 @@ async function runGoal(
   turnId: string,
   signal: AbortSignal | undefined,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
-  // Fault point 2, made observable: a real `SIGKILL` here lands after the
-  // fire is bound and before the turn row exists at all.
-  await testStall('MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS');
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   const result = await runTurn(deps, {
     principal: { kind: 'system', source: 'scheduler' },
@@ -674,7 +685,6 @@ async function runScript(
   exec: JobExec | null,
   scope: ScriptScope | null,
 ): Promise<JobOutcome> {
-  await testStall('MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS');
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   // Tutti a zero, e sono la prova: nessuna iterazione, nessuna tool call,
   // nessun token — né in ingresso né in uscita — e nessuna spesa. La riga del

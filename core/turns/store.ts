@@ -1940,6 +1940,24 @@ export class TurnStore {
     return row === undefined ? null : toRecord(row);
   }
 
+  /** Until the terminal or Discord acknowledges the entire answer, a crash
+   * leaves this Work uncertain and ineligible for automatic replay. */
+  claimRoutineDelivery(id: string, jobId: string, channel: string): boolean {
+    const claim = this.db.prepare(`
+      UPDATE turns SET delivery = 'possibly_sent', updated_at = @now
+      WHERE id = @id AND job_id = @jobId AND status = 'done'
+        AND turn_outcome = 'answered' AND delivery = 'pending'
+        AND surface = @channel AND json_extract(reply_to, '$.channel') = @channel
+        AND (@channel IN ('cli', 'discord') OR @channel GLOB 'discord:*')
+        AND EXISTS (
+          SELECT 1 FROM job_fires f JOIN jobs j ON j.id = f.job_id
+          WHERE f.turn_id = @id AND f.job_id = @jobId AND f.silent = 0
+            AND j.channel = @channel AND j.kind = 'goal' AND j.once_per_local_day = 1
+            AND j.run_once = 0 AND j.delivery = 'deliver'
+        )`);
+    return claim.run({ id, jobId, channel, now: this.clock().toISOString() }).changes === 1;
+  }
+
   /** After this before-send fence, a crash cannot authorize replay of a possible delivery. */
   claimSoftwareUpdateDelivery(id: string, channel: 'telegram' | 'discord'): boolean {
     this.claimSoftwareUpdateStmt ??= this.db.prepare(

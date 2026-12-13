@@ -44,7 +44,7 @@ import {
   type StandDown,
 } from '../core/scheduler/scheduler.js';
 import { makeTraceRetentionTick } from '../core/scheduler/trace-retention.js';
-import { formatFileReady } from '../core/surface/cli.js';
+import { type CliWriter, formatFileReady, writeCliLine } from '../core/surface/cli.js';
 import { OWNER_SESSION_KEY } from '../core/surface/types.js';
 import { LANE_JOBS, LANE_TURNS, ModelLane } from '../core/turns/model-lane.js';
 import { describeAbort } from './abort/receipt.js';
@@ -163,12 +163,12 @@ export function makeReplCliWrite(
    * costruisce anche dove una riga di stato non esiste (i test, `muffin run`).
    */
   clear: () => void = () => {},
-): (text: string) => void {
-  return (text) => {
+): CliWriter {
+  return (text, confirm) => {
     try {
       clear();
       riquadro.cancella();
-      process.stdout.write(`\n⏰ ${text}\n`);
+      return writeCliLine(`\n⏰ ${text}\n`, confirm);
     } finally {
       // Nel `finally`, e non dopo la scrittura: una `write` che lancia (EPIPE)
       // lascerebbe il REPL senza prompt e con l'aria di essere piantato.

@@ -1,5 +1,7 @@
 import type Database from 'better-sqlite3';
+import { civilDay } from '../calendar/civil-day.js';
 import { ensureColumn } from '../lock/durable.js';
+import type { Job } from './jobs.js';
 
 /**
  * The identity/idempotency bridge from a due occurrence to a durable turn.
@@ -93,7 +95,7 @@ export class JobFireStore {
   private readonly getStmt: Database.Statement;
   private readonly bindStmt: Database.Statement;
   private readonly settleStmt: Database.Statement;
-  private pendingTelegramReplyStmt: Database.Statement | undefined;
+  private pendingScheduledReplyStmt: Database.Statement | undefined;
 
   constructor(
     private readonly db: Database.Database,
@@ -188,12 +190,66 @@ export class JobFireStore {
     return row ? toFire(row) : null;
   }
 
+  /** Under the cursor write lock, distinguish a settled lane handoff from
+   * a mere binding. Completed Work must still reconcile its own receipt. */
+  handoffAt(jobId: string, scheduledFor: string): Date | null {
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire?.settledAt || !fire.turnId || fire.silent) return null;
+    const pending = this.db
+      .prepare("SELECT 1 FROM turns WHERE id = ? AND job_id = ? AND status <> 'done'")
+      .get(fire.turnId, jobId);
+    return pending ? new Date(fire.settledAt) : null;
+  }
+
+  /** Called inside the job cursor transaction. A crash may have written a
+   * claim or binding but no Work. Leave any real Work to resolveBound. */
+  settleUnstarted(jobId: string, scheduledFor: string): boolean {
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire) return true;
+    if (
+      fire.turnId !== null &&
+      this.db.prepare('SELECT 1 FROM turns WHERE id = ?').get(fire.turnId)
+    )
+      return false;
+    this.settle(jobId, scheduledFor);
+    return true;
+  }
+
+  /** A wait may already have advanced jobs.next_fire_at. Only the binding
+   * identifies which local date this particular answer belongs to. */
+  expiredAnswer(job: Job, turnId: string): boolean {
+    if (!job.oncePerLocalDay) return false;
+    const fire = this.db
+      .prepare('SELECT scheduled_for, silent FROM job_fires WHERE job_id = ? AND turn_id = ?')
+      .get(job.id, turnId) as Pick<Row, 'scheduled_for' | 'silent'> | undefined;
+    if (!fire) throw new Error('Missing routine occurrence');
+    if (fire.silent === 1) return true;
+    const { start, end } = civilDay(this.clock().getTime(), job.timezone);
+    const at = Date.parse(fire.scheduled_for);
+    if (!Number.isFinite(at)) throw new Error('Invalid routine occurrence');
+    return at < start.toMillis() || at >= end.toMillis();
+  }
+
+  /** Record intentional silence after a wait without moving its settlement.
+   * Reconciliation of a prior send always precedes this write. */
+  silenceAnswer(jobId: string, turnId: string): void {
+    const result = this.db
+      .prepare(`
+      UPDATE job_fires SET silent = 1, settled_at = COALESCE(settled_at, @now)
+      WHERE job_id = @jobId AND turn_id = @turnId AND EXISTS (
+        SELECT 1 FROM turns WHERE id = @turnId AND job_id = @jobId
+          AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
+      )`)
+      .run({ jobId, turnId, now: this.clock().toISOString() });
+    if (result.changes !== 1) throw new Error('Cannot record routine silence');
+  }
+
   /**
    * The scheduler already advanced this occurrence. Its Work can still owe
    * a reply if the turn lane finished after a wait and died during delivery.
    */
-  pendingTelegramReply(): string | undefined {
-    this.pendingTelegramReplyStmt ??= this.db
+  pendingScheduledReply(): string | undefined {
+    this.pendingScheduledReplyStmt ??= this.db
       .prepare(`
       SELECT t.id
       FROM job_fires f
@@ -203,12 +259,15 @@ export class JobFireStore {
         AND t.status = 'done' AND t.delivery = 'pending'
         AND j.kind = 'goal'
         AND t.surface = j.channel
-        AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*')
+        AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*'
+          OR ((j.channel IN ('cli', 'discord') OR j.channel GLOB 'discord:*')
+              AND j.once_per_local_day = 1 AND j.run_once = 0
+              AND t.turn_outcome = 'answered' AND json_extract(t.reply_to, '$.channel') = j.channel))
         AND NOT (j.delivery = 'silent' AND t.turn_outcome IS 'answered')
       ORDER BY f.settled_at, t.id
       LIMIT 1
     `)
       .pluck();
-    return this.pendingTelegramReplyStmt.get() as string | undefined;
+    return this.pendingScheduledReplyStmt.get() as string | undefined;
   }
 }

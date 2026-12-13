@@ -115,6 +115,11 @@ export type RunJob = (
   signal: AbortSignal | undefined,
 ) => Promise<JobOutcome | FireDeferred | FireSettleOnly>;
 
+/** Only a job policy can choose a silent receipt. Surfaces report actual attempts. */
+export type ScheduledDelivery =
+  | DeliveryOutcome
+  | { delivered: false; silent: true; why: string; status?: never };
+
 /**
  * Delivers text to a surface, and **says whether it arrived**.
  *
@@ -134,7 +139,7 @@ export type Deliver = (
   channel: string,
   text: string,
   turn?: DeliveryTurn,
-) => Promise<DeliveryOutcome>;
+) => Promise<ScheduledDelivery>;
 
 /**
  * Writes how the delivery went onto the turn's row. Absent in tests that are
@@ -356,8 +361,8 @@ export class Scheduler {
       this.onEvent({ kind: 'deferred', reason: 'foreground' });
       return;
     }
-    const [job] = this.store.due(now);
-    if (!job) return;
+    const [due] = this.store.due(now);
+    if (!due) return;
 
     // Re-verified right before the job actually starts, the same point
     // `modelLane.take` is — a claim can be taken over between the hoisted
@@ -371,6 +376,14 @@ export class Scheduler {
       this.onEvent({ kind: 'deferred', reason: 'handover' });
       return;
     }
+    let job: Job | null;
+    try {
+      job = this.store.prepareDue(due, now);
+    } catch (error) {
+      this.onEvent({ kind: 'not_recorded', job: due, error: String(error) });
+      return;
+    }
+    if (!job) return;
     if (this.modelLane.take(LANE_JOBS) !== null) {
       // Somebody took it between the check above and here. Impossible on one
       // event loop today, and cheap insurance against the day it is not.
@@ -420,7 +433,7 @@ export class Scheduler {
     if ('settleOnly' in outcome) {
       try {
         this.settleFire(job);
-        this.store.markRan(job.id);
+        this.store.markRan(job.id, job.nextFireAt);
         this.onEvent({ kind: 'ran', job, stopped: outcome.outcome, delivered: outcome.delivered });
       } catch (error) {
         this.onEvent({
@@ -476,9 +489,8 @@ export class Scheduler {
      * two processes from racing to bind at once, only from *both* ending up
      * with a turn to run — `JobFireStore.bind` is `UPDATE … WHERE turn_id IS
      * NULL`, so exactly one of them wins and the other resolves the winner's
-     * id instead of minting its own. `markRan` stays the only writer of
-     * `next_fire_at`, unchanged — a killed gateway still loses no work, it
-     * just no longer risks paying for the same work twice on the way there.
+     * id instead of minting its own. Only unstarted, expired daily slots can
+     * advance without settling a Work first (`JobStore.prepareDue`).
      */
     if (this.standDown() || !this.stillOwner()) {
       this.onEvent({ kind: 'yielded', job });
@@ -517,7 +529,7 @@ export class Scheduler {
     if (outcome.stopped === 'suspended') {
       try {
         this.settleFire(job);
-        this.store.markRan(job.id);
+        this.store.markRan(job.id, job.nextFireAt);
         this.onEvent({ kind: 'ran', job, stopped: outcome.stopped, delivered: false });
       } catch (error) {
         this.onEvent({
@@ -551,7 +563,7 @@ export class Scheduler {
     if (outcome.text.trim() === '' && outcome.stopped !== 'error') {
       try {
         this.settleFire(job);
-        this.store.markRan(job.id);
+        this.store.markRan(job.id, job.nextFireAt);
         this.onEvent({ kind: 'ran', job, stopped: outcome.stopped, delivered: false });
       } catch (error) {
         this.onEvent({
@@ -581,21 +593,6 @@ export class Scheduler {
      * testo vuoto): `core/turns/*` non è di questa slice, e la ricevuta vive
      * sulla riga del fire, letta da `core/autonomy/run-status.ts`.
      */
-    if (job.delivery === 'silent' && outcome.stopped === 'answered') {
-      try {
-        this.settleFire(job, { silent: true });
-        this.store.markRan(job.id);
-        this.onEvent({ kind: 'ran', job, stopped: outcome.stopped, delivered: false });
-      } catch (error) {
-        this.onEvent({
-          kind: 'not_recorded',
-          job,
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-      return;
-    }
-
     // Deliver the answer, or — for a scheduler-principal ASK queued by the
     // kernel — the question the owner has to decide.
     //
@@ -608,7 +605,10 @@ export class Scheduler {
       outcome.turnId === null
         ? undefined
         : { id: outcome.turnId, ...(outcome.recovered ? { recovered: outcome.recovered } : {}) };
-    const delivery = await this.deliver(job.channel, outcome.text, turn);
+    const delivery: ScheduledDelivery =
+      job.delivery === 'silent' && outcome.stopped === 'answered'
+        ? { delivered: false, silent: true, why: 'Silent routine success' }
+        : await this.deliver(job.channel, outcome.text, turn);
     // Another attempt owns the connector's send claim. Leave the fire due for
     // reconciliation against the same Work and journal on the next beat.
     if (!delivery.delivered && delivery.status === 'deferred') return;
@@ -618,14 +618,8 @@ export class Scheduler {
   /**
    * The end of a fire: record the delivery, advance the schedule, announce it.
    *
-   * **The only caller of `markRan` in this class, and that is structural rather
-   * than tidy.** ADR-0035 makes `markRan` the single writer of
-   * `next_fire_at`; this makes the delivery's outcome the single thing you have
-   * to be holding in order to call it. A future branch that advances the
-   * schedule without knowing whether the message arrived does not compile,
-   * because there is no path to `markRan` that does not take a `DeliveryOutcome`.
-   * A suspended turn's fire never reaches this method at all — see the guard
-   * in `run` above — because there is no delivery outcome to hold yet.
+   * A suspended turn's fire never reaches this method. For an intentional
+   * non-send, the fire itself carries the receipt and delivery stays pending.
    *
    * **What it deliberately does not do is re-run the job.** A failed delivery
    * must not put the fire back: the model has already been paid for, and
@@ -639,11 +633,12 @@ export class Scheduler {
    * capability nothing calls (D3, judge, PR #42: this method had zero
    * callers and zero tests until that wiring existed).
    */
-  private settle(job: Job, outcome: JobOutcome, delivery: DeliveryOutcome): void {
+  private settle(job: Job, outcome: JobOutcome, delivery: ScheduledDelivery): void {
     // Before `markRan`, so a crash between the two leaves a fire that has not
     // advanced rather than a delivery nobody recorded — the same ordering the
     // Telegram connector uses, and the same reason.
-    if (outcome.turnId !== null) {
+    const silent = 'silent' in delivery && delivery.silent;
+    if (!silent && outcome.turnId !== null) {
       try {
         const state: DeliveryState = delivery.delivered
           ? 'sent'
@@ -663,7 +658,7 @@ export class Scheduler {
       }
     }
 
-    if (!delivery.delivered) {
+    if (!silent && !delivery.delivered) {
       this.onEvent({
         kind: delivery.status === 'possibly_sent' ? 'delivery_uncertain' : 'delivery_failed',
         job,
@@ -684,8 +679,8 @@ export class Scheduler {
     // branch already uses: B7's fault point 7 — "solo dopo il settlement
     // avanza la schedule" — is this line's ordering, not a separate mechanism.
     try {
-      this.settleFire(job);
-      this.store.markRan(job.id);
+      this.settleFire(job, silent ? { silent: true } : undefined);
+      this.store.markRan(job.id, job.nextFireAt);
       this.onEvent({ kind: 'ran', job, stopped: outcome.stopped, delivered: delivery.delivered });
     } catch (error) {
       this.onEvent({
