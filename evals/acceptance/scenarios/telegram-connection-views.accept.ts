@@ -68,9 +68,10 @@ describe('compiled Telegram · connection views', () => {
 
         tg.deliver(privateMessage(OWNER, '/help'));
         const ownerHelp = () =>
-          tg.messages().find(({ chatId, text }) => chatId === OWNER.id && text.includes('/yolo'));
+          tg.messages().find(({ chatId, text }) => chatId === OWNER.id && text.includes('/stop'));
         await until(() => ownerHelp() !== undefined, 10_000);
         expect(ownerHelp()?.text).toContain('/connettori');
+        expect(ownerHelp()?.text).not.toContain('/yolo');
 
         tg.deliver(privateMessage(OWNER, '/connettori'));
         const hub = () =>

@@ -138,7 +138,6 @@ function world(script: ChatResult[], conChiusa = false, boundApproval = false) {
     budgetExhausted: () => false,
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite in un gruppo.' },
     approvals,
-    delega,
     // Come la produzione senza approvatore sulla superficie del job
     // (`agent/runtime.ts`: superficie senza approvatore → 'unavailable'): la
     // riga di domanda resta scritta e il turno chiude `ask` — la consegna in

@@ -171,7 +171,6 @@ function harness(script: ChatResult[], conGiudizio?: Porto) {
     budgetExhausted: () => false,
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite in un gruppo.' },
     approvals,
-    delega,
     ...(judgment === undefined ? {} : { judgment }),
     approve: async (_request, where) => {
       chieste.push(where);
@@ -187,7 +186,7 @@ function harness(script: ChatResult[], conGiudizio?: Porto) {
       text: 'esegui echo ciao per favore',
       replyTo: { chatId: 4242, messageId: 7 },
     });
-  return { deps, judgmentStore, eseguito, chieste, parti };
+  return { deps, delega, judgmentStore, eseguito, chieste, parti };
 }
 
 const attesa = async (condizione: () => boolean, ms = 2000): Promise<void> => {
@@ -278,10 +277,10 @@ describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
     expect(h.judgmentStore.forApproval(approvalId)?.detail).toContain('provider giù');
   });
 
-  it('sotto yolo non si giudica: consumato per delega, nessuna domanda nuova', async () => {
+  it('historical yolo cannot bypass a new owner question or its shadow judgment', async () => {
     const p = porto(['ok']);
     const h = harness(
-      [chiamata('c1', 'stampa la parola ciao'), chiamata('c2'), risposta('fatto')],
+      [chiamata('c1', 'stampa la parola ciao'), chiamata('c2'), chiamata('c3')],
       p,
     );
     const primo = await h.parti();
@@ -293,15 +292,17 @@ describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
     await attesa(() => h.judgmentStore.forApproval(approvalId)?.status === 'ok');
     expect(h.judgmentStore.count()).toBe(1);
 
-    // Poi l'owner attiva yolo: la ripetizione della chiamata passa per
-    // delega — niente nuova domanda, e niente nuovo giudizio (non c'è
-    // decisione owner da calibrare).
-    h.deps.delega?.metti(primo.turnId, 'yolo', 'owner', new Date());
-    h.deps.turns.wake(primo.turnId, new Date());
-    const ripreso = await resumeTurn(h.deps, primo.turnId);
-    expect('stopped' in ripreso && ripreso.stopped).toBe('answered');
-    expect(h.eseguito.volte).toBe(1);
-    expect(h.chieste).toHaveLength(1);
-    expect(h.judgmentStore.count()).toBe(1);
+    h.delega.metti(primo.turnId, 'yolo', 'owner');
+    const now = new Date();
+    h.deps.approvals!.decide(approvalId, 'deny', now);
+    h.deps.turns.wake(primo.turnId, now);
+    const resumed = await resumeTurn(h.deps, primo.turnId);
+    expect(resumed).toMatchObject({ stopped: 'suspended' });
+    expect(h.eseguito.volte).toBe(0);
+    expect(h.chieste).toHaveLength(2);
+    const second = h.chieste[1]!.approvalId!;
+    await attesa(() => h.judgmentStore.forApproval(second)?.status === 'ok');
+    expect(h.judgmentStore.count()).toBe(2);
+    expect(h.judgmentStore.forApproval(second)?.delegationMode).toBe('manual');
   });
 });

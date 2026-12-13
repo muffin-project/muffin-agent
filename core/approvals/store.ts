@@ -68,10 +68,7 @@ CREATE TABLE IF NOT EXISTS approvals (
   decision    TEXT CHECK (decision IN ('allow','deny')),
   decided_at  TEXT,
   consumed_at TEXT,
-  -- Chi ha deciso: l'owner sul pulsante, oppure la sua delega attiva per
-  -- questo lavoro (issue #740: yolo consuma gli ask attraverso lo stesso
-  -- registro, non accanto). Righe decise prima di questa colonna: solo
-  -- l'owner poteva decidere, quindi leggono 'owner'.
+  -- Historical delegation decisions remain readable for audit only.
   decided_by  TEXT CHECK (decided_by IN ('owner','delegation')),
   -- Quando il turno è finito con la domanda ancora aperta: la riga non è
   -- cancellata (niente si cancella) e non è decisa (nessuno ha risposto), ma
@@ -251,24 +248,17 @@ export class ApprovalStore {
         WHERE turn_id = @turnId AND capability = @capability
           AND resource IS @resource
           AND tool_call_id IS NULL AND decision IS NOT NULL AND consumed_at IS NULL
-          AND (@ownerOnly = 0 OR (decided_by = 'owner' AND withdrawn_at IS NULL))
+          AND decided_by = 'owner' AND withdrawn_at IS NULL
         ORDER BY decided_at ASC`,
     );
     this.consumeStmt = db.prepare(
       `UPDATE approvals SET consumed_at = @at WHERE id = @id AND consumed_at IS NULL
-         AND decision IS NOT NULL AND withdrawn_at IS NULL`,
+         AND decision IS NOT NULL AND decided_by = 'owner' AND withdrawn_at IS NULL`,
     );
     this.openStmt = db.prepare(
       `SELECT * FROM approvals WHERE turn_id = ? AND decision IS NULL AND withdrawn_at IS NULL
         ORDER BY asked_at ASC LIMIT 1`,
     );
-    /**
-     * Tutte le domande aperte di un turno, dalla più vecchia.
-     *
-     * La usa `/yolo` su un lavoro sospeso: un giro può averne lasciate due
-     * (#741), e decidere solo la prima significherebbe risvegliare il turno
-     * su una barriera che resta aperta.
-     */
     this.openRowsStmt = db.prepare(
       `SELECT * FROM approvals WHERE turn_id = ? AND decision IS NULL AND withdrawn_at IS NULL
         ORDER BY asked_at ASC`,
@@ -363,12 +353,8 @@ export class ApprovalStore {
   }
 
   /**
-   * L'owner ha risposto — o la sua delega ha consumato la domanda (#740).
-   *
-   * `by` dice chi: `'owner'` il pulsante (anche il terminale), `'delegation'`
-   * l'ask consumato sotto `/yolo`. Il default è l'owner perché ogni chiamante
-   * esistente è un dito, e un dito che dimentica il parametro non deve
-   * diventare delega.
+   * Historical delegation answers can still be recorded for compatibility.
+   * Only explicit owner decisions may be consumed.
    *
    * Tre esiti distinti perché portano a tre messaggi diversi sul pulsante:
    * `ok` la risposta è stata presa, `already` qualcuno (o lo stesso dito) aveva
@@ -526,26 +512,21 @@ export class ApprovalStore {
           return null;
         }
         const turn = this.db
-          .prepare(
-            "SELECT job_id FROM turns WHERE id = ? AND status = 'running' AND claim_token = ?",
-          )
-          .get(expected.turnId, expected.claimToken) as { job_id: string | null } | undefined;
+          .prepare("SELECT 1 FROM turns WHERE id = ? AND status = 'running' AND claim_token = ?")
+          .get(expected.turnId, expected.claimToken);
         if (turn === undefined || row.decidedAt === null) return null;
 
         const askedAt = Date.parse(row.askedAt);
         const validUntil = askedAt + APPROVAL_WINDOW_MS;
         const decidedAt = Date.parse(row.decidedAt);
-        // The reader's legacy "owner" fallback is for display, never proof
-        // that a scheduled operation was explicitly approved.
-        if (
-          turn.job_id !== null &&
-          (raw.decided_by !== 'owner' || decidedAt < askedAt || decidedAt > now.getTime())
-        ) {
+        // The legacy display fallback is never proof of consent, even on interactive Work.
+        if (raw.decided_by !== 'owner' || decidedAt < askedAt) {
           return null;
         }
         if (!Number.isFinite(validUntil) || !Number.isFinite(decidedAt) || decidedAt > validUntil) {
           return 'expired';
         }
+        if (decidedAt > now.getTime()) return null;
         if (row.decision === 'allow') {
           const existing = this.db
             .prepare('SELECT 1 FROM turn_tool_calls WHERE turn_id = ? AND call_id = ?')
@@ -574,28 +555,23 @@ export class ApprovalStore {
       turnId: string;
       capability: string;
       resource?: string | undefined;
-      requireExplicitOwner?: boolean;
     },
     now: Date,
   ): 'allow' | 'deny' | null {
-    const ownerOnly = match.requireExplicitOwner === true;
     const params = {
       turnId: match.turnId,
       capability: match.capability,
       resource: match.resource ?? null,
-      ownerOnly: ownerOnly ? 1 : 0,
     };
-    const row = ownerOnly
-      ? (this.matchStmt.all(params) as Raw[]).find((candidate) => {
-          const askedAt = Date.parse(candidate.asked_at);
-          const decidedAt = Date.parse(candidate.decided_at ?? '');
-          return (
-            decidedAt >= askedAt &&
-            decidedAt <= askedAt + APPROVAL_WINDOW_MS &&
-            decidedAt <= now.getTime()
-          );
-        })
-      : (this.matchStmt.get(params) as Raw | undefined);
+    const row = (this.matchStmt.all(params) as Raw[]).find((candidate) => {
+      const askedAt = Date.parse(candidate.asked_at);
+      const decidedAt = Date.parse(candidate.decided_at ?? '');
+      return (
+        decidedAt >= askedAt &&
+        decidedAt <= askedAt + APPROVAL_WINDOW_MS &&
+        decidedAt <= now.getTime()
+      );
+    });
     if (row === undefined) return null;
     // Guardato dalla `WHERE`, non da una lettura precedente: due riprese dello
     // stesso turno in corsa sono possibili, e solo una può consumare.

@@ -49,7 +49,6 @@ import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
 import { type HardeningCheck, hardeningHolds, verify } from '../core/rot/verify.js';
-import { Delega } from '../core/runtime/delega.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
@@ -1201,12 +1200,6 @@ export function buildRuntime(
   const closeHooks: Array<() => Promise<void>> = [];
   const approvers = new Map<string, Approver>();
   const approvals = new ApprovalStore(db);
-  /**
-   * La delega dell'owner (issue #740), sullo stesso handle di tutto il resto
-   * (ADR-0022): il loop la legge a ogni ask, i comandi la scrivono, e un
-   * processo solo non è mai la verità.
-   */
-  const delega = new Delega(db);
 
   /**
    * System One in shadow (issue #740, fase 1; ADR-0096). Costruito **solo**
@@ -1363,10 +1356,6 @@ export function buildRuntime(
       // Fired autonomous runs with their 6-state answer (#598 S1): the same
       // read-only projection `sys.inspect` renders, over this same `db`.
       runs: () => listRunStatuses(db),
-      // La postura di delega del lavoro che sta chiedendo (issue #740): la
-      // stessa riga che il ramo ask del loop legge, così `sys_inspect` non ha
-      // una seconda risposta su «in che modalità sono».
-      delega: (turnId: string) => ({ modo: delega.modo(turnId), dal: delega.da(turnId) }),
       // System One, se attivo: visibile a `sys_inspect` come tutto il resto
       // della postura — mai una seconda fonte, la stessa istanza del loop.
       ...(judgment === undefined
@@ -1676,9 +1665,6 @@ export function buildRuntime(
       // non si può risolvere: nessun checkpoint, nessun altro cambiamento.
       ...(checkpointer === undefined ? {} : { checkpoints: checkpointer }),
       approvals,
-      // La postura che consuma gli ask di ogni lavoro: letta fresca dal
-      // registro a ogni domanda, mai copiata in memoria (issue #740).
-      delega,
       // System One in shadow (issue #740 fase 1): presente solo quando la
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
