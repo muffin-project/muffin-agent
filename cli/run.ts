@@ -37,36 +37,20 @@ export type RunExit = 0 | 1 | 3 | 4 | 5 | 6 | 7;
 export async function runHeadless(options: RunOptions): Promise<RunExit> {
   const home = options.home ?? paths().home;
   let runtime: ReturnType<typeof buildRuntime> | undefined;
+  let proprietario: Awaited<ReturnType<typeof resolveExecutionOwner>>;
   try {
-    if (options.project === undefined) runtime = buildRuntime(home);
+    // A live protocol-2 gateway owns the Home. A forwarding client must not
+    // open (or migrate) its database or attach a second EI store.
+    proprietario = await resolveExecutionOwner(home);
+    if (proprietario.kind === 'local' && options.project === undefined) {
+      runtime = buildRuntime(home);
+      // Preserve the durable-claim check when the socket does not answer.
+      proprietario = await resolveExecutionOwner(home, runtime.db);
+    }
   } catch (error) {
+    runtime?.close();
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     return 1;
-  }
-
-  if (runtime !== undefined) {
-    if (runtime.safeMode) {
-      process.stderr.write(
-        `! safe mode: root of trust diverged (${runtime.safeMode.reason}: ${runtime.safeMode.diverged.join(', ')})\n` +
-          `  capabilities above low risk are denied — \`muffin rot verify\` for detail\n`,
-      );
-    }
-
-    for (const line of runtime.bootLines) process.stderr.write(`${line}\n`);
-    // Same MCP surface as the REPL: headless work has the same hands, and a
-    // suspended server is reported on stderr where the script's operator looks.
-    const mcpStartup = await readMcpStartup(runtime, home);
-    if (!mcpStartup.ok) {
-      process.stderr.write(`${mcpStartup.refusal.message}\n`);
-      runtime.close();
-      return 1;
-    }
-    for (const line of mcpStartup.lines) process.stderr.write(`${line}\n`);
-    // `bootLines` above was rendered before `attachMcp` registered anything —
-    // `recomputeExposure` redoes the `maxToolsExposed` cut against what is
-    // actually registered now, so an MCP tool that tips a small profile over
-    // the line is named here instead of staying invisible until a turn hits it.
-    for (const line of runtime.recomputeExposure()) process.stderr.write(`! ${line}\n`);
   }
 
   // A headless turn gets its own thread unless asked to continue one: a script
@@ -74,8 +58,6 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
   const sessionId =
     options.sessionId ??
     `run-${new Date().toISOString().slice(0, 10)}-${randomBytes(3).toString('hex')}`;
-
-  const session = runtime?.deps.sessions.open(sessionId);
 
   // Le immagini si caricano **prima** di aprire qualunque cosa verso il
   // provider: un percorso sbagliato deve costare un messaggio, non un turno
@@ -104,7 +86,6 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
   // nessuno esegue qui: fail closed con il rimedio (solo l'hatch di test
   // MUFFIN_EXEC_LOCAL=1 ripristina l'esecuzione locale). Un conflitto non
   // esegue affatto.
-  const proprietario = await resolveExecutionOwner(home, runtime?.db);
   if (proprietario.kind === 'conflict') {
     process.stderr.write(`non eseguo: ${proprietario.reason}\n→ ${proprietario.remedy}\n`);
     if (timeout) clearTimeout(timeout);
@@ -124,6 +105,34 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     // vivo questo comando non eseguirebbe mai in proprio — se lo fa, lo dice.
     process.stderr.write(`esecuzione locale (hatch MUFFIN_EXEC_LOCAL=1, solo test)\n`);
   }
+
+  if (proprietario.kind === 'local' && runtime !== undefined) {
+    if (runtime.safeMode) {
+      process.stderr.write(
+        `! safe mode: root of trust diverged (${runtime.safeMode.reason}: ${runtime.safeMode.diverged.join(', ')})\n` +
+          `  capabilities above low risk are denied — \`muffin rot verify\` for detail\n`,
+      );
+    }
+
+    for (const line of runtime.bootLines) process.stderr.write(`${line}\n`);
+    // Same MCP surface as the REPL: headless work has the same hands, and a
+    // suspended server is reported on stderr where the script's operator looks.
+    const mcpStartup = await readMcpStartup(runtime, home);
+    if (!mcpStartup.ok) {
+      process.stderr.write(`${mcpStartup.refusal.message}\n`);
+      if (timeout) clearTimeout(timeout);
+      runtime.close();
+      return 1;
+    }
+    for (const line of mcpStartup.lines) process.stderr.write(`${line}\n`);
+    // `bootLines` above was rendered before `attachMcp` registered anything —
+    // `recomputeExposure` redoes the `maxToolsExposed` cut against what is
+    // actually registered now, so an MCP tool that tips a small profile over
+    // the line is named here instead of staying invisible until a turn hits it.
+    for (const line of runtime.recomputeExposure()) process.stderr.write(`! ${line}\n`);
+  }
+
+  const session = proprietario.kind === 'local' ? runtime?.deps.sessions.open(sessionId) : undefined;
 
   let result: TurnResult;
   try {
