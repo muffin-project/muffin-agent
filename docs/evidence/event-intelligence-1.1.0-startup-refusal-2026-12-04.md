@@ -62,7 +62,8 @@ copy, compares EI hashes and Turn IDs, and reads the old receipt on a separate
 copy using the actual pre-migration SQLite snapshot when the host schema advances.
 Headless forwarding is exercised through a real protocol-2 synthetic control socket
 without local runtime construction. Local headless startup still refuses an
-incompatible store. The REPL test releases a real gateway claim, ticks the
-production scheduler, and checks the wired surface ownership/ingress callbacks
-with no external polling provider; both must stay blocked and report the remedy.
+incompatible store. The REPL test enables Telegram, releases a real gateway claim, and advances
+the actual surface watcher and scheduler intervals. It checks that neither the
+registered connector's run boundary (stubbed to avoid network access) nor the
+job store is reached, and that both report the blocked state and remedy.
 These are candidate assertions, not results until the exact-head CI passes.
