@@ -384,12 +384,15 @@ export function gatewayStandDown(
   db: Database.Database,
   say: (line: string) => void,
   ownedAtBoot: boolean,
+  ingressReady: () => boolean = () => true,
 ): StandDown {
   const watch = gatewayTransition(db, say, ownedAtBoot, {
     taken: (pid) =>
       `scheduler: passato al gateway (pid ${pid}) — i job girano lì adesso, non più in questa finestra`,
     released: () =>
-      `scheduler: il gateway non risponde più — i job tornano a girare in questa finestra`,
+      ingressReady()
+        ? 'scheduler: il gateway non risponde più — i job tornano a girare in questa finestra'
+        : 'scheduler: il gateway non risponde più — job bloccati: Event Intelligence non verificato; ripristina il gateway compatibile',
   });
   return () => watch() !== null;
 }
@@ -429,12 +432,15 @@ export function surfaceStandDown(
   db: Database.Database,
   say: (line: string) => void,
   servingAtBoot: boolean,
+  ingressReady: () => boolean = () => true,
 ): () => { pid: number } | null {
   return gatewayTransition(db, say, servingAtBoot, {
     taken: (pid) =>
       `superfici: le serve il gateway (pid ${pid}) — questa finestra smette di ricevere, ma manda ancora`,
     released: () =>
-      `superfici: il gateway non risponde più — questa finestra ricomincia a ricevere`,
+      ingressReady()
+        ? 'superfici: il gateway non risponde più — questa finestra ricomincia a ricevere'
+        : 'superfici: il gateway non risponde più — ricezione bloccata: Event Intelligence non verificato; ripristina il gateway compatibile',
   });
 }
 
@@ -632,6 +638,7 @@ export async function runRepl(
         process.stderr.write(`\n${line}\n`);
       },
       gateway !== null,
+      localIngressReady,
     ),
     localIngressReady,
   );
@@ -944,6 +951,7 @@ export async function runRepl(
       process.stderr.write(`\n${line}\n`);
     },
     gateway !== null,
+    localIngressReady,
   );
   const commitments = makeCommitmentLane(runtime, deliver, {
     // Il REPL *e'* il terminale: se questa sessione esiste, l'owner e' davanti
