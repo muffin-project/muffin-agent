@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { cp, readdir, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import {
@@ -14,11 +15,15 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { cmdGatewayRun } from '../cli/gateway.js';
 import { runInit } from '../cli/init.js';
 import { runRepl } from '../cli/repl.js';
+import { runHeadless } from '../cli/run.js';
 import * as surfaces from '../cli/surface.js';
+import { schemaVersionOf } from '../core/db/migrate.js';
 import * as controlSocket from '../core/gateway/control-socket.js';
-import { readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
+import { GatewayLock, readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
 import { EXIT_PERMANENT } from '../core/gateway/unit.js';
 import { saveMcpRegistry } from '../core/mcp/registry.js';
+import { JobStore } from '../core/scheduler/jobs.js';
+import { Scheduler } from '../core/scheduler/scheduler.js';
 import { attachEventIntelligence, getAttachedEventIntelligence } from './event-intelligence.js';
 import { toolContext } from './fixtures/tool-context.js';
 import * as runtimeModule from './runtime.js';
@@ -85,6 +90,89 @@ function turnIds(home: string): string[] {
     );
   } finally {
     db.close();
+  }
+}
+
+function homeSchema(home: string): number {
+  const db = new Database(join(home, 'muffin.db'), { readonly: true, fileMustExist: true });
+  try {
+    const version = schemaVersionOf(db);
+    if (version === null) throw new Error('missing fixture database schema');
+    return version;
+  } finally {
+    db.close();
+  }
+}
+
+/** Exercise the production REPL with a real claim transition and scheduler.
+ * The surface connector is CLI-only; invoke its wired ownership/ingress
+ * callbacks at the polling boundary rather than contact a remote provider.
+ */
+async function checkBlockedHandover(home: string): Promise<void> {
+  const db = new Database(join(home, 'muffin.db'));
+  const lock = new GatewayLock(db);
+  const stdin = new PassThrough();
+  const lines: string[] = [];
+  const stderr = vi.spyOn(process.stderr, 'write').mockImplementation((chunk) => {
+    lines.push(String(chunk));
+    return true;
+  });
+  const connect = vi.spyOn(surfaces, 'connectSurfaces');
+  const startup = vi.spyOn(runtimeModule, 'readMcpStartup');
+  const due = vi.spyOn(JobStore.prototype, 'due');
+  const schedulers: Scheduler[] = [];
+  const tick = Scheduler.prototype.tick;
+  const ticking = vi.spyOn(Scheduler.prototype, 'tick').mockImplementation(function (
+    this: Scheduler,
+    ...args: Parameters<Scheduler['tick']>
+  ) {
+    schedulers.push(this);
+    return tick.apply(this, args);
+  });
+  const previousHatch = process.env.MUFFIN_EXEC_LOCAL;
+  delete process.env.MUFFIN_EXEC_LOCAL;
+  let running: Promise<number> | undefined;
+  try {
+    expect('release' in lock.claim(new Date(), 'synthetic gateway')).toBe(true);
+    running = runRepl(home, { stdin });
+    await vi.waitFor(() => expect(ticking).toHaveBeenCalled());
+    const gatewayServes = connect.mock.calls[0]?.[6];
+    const ingressReady = connect.mock.calls[0]?.[7];
+    const scheduler = schedulers[0];
+    if (!gatewayServes || !ingressReady || !scheduler) {
+      throw new Error('missing production handover wiring');
+    }
+    expect(gatewayServes()?.pid).toBe(process.pid);
+    expect(ingressReady()).toBe(false);
+    expect(startup).not.toHaveBeenCalled();
+    expect(lock.completeDrain(process.pid, new Date().toISOString(), 'synthetic-loss')).toBe(1);
+    expect(gatewayServes()).toBeNull();
+    expect(ingressReady()).toBe(false);
+    due.mockClear();
+    scheduler.tick();
+    expect(due).not.toHaveBeenCalled();
+    expect(startup).not.toHaveBeenCalled();
+    const output = lines.join('');
+    expect(output).toContain('job bloccati: Event Intelligence non verificato');
+    expect(output).toContain('ricezione bloccata: Event Intelligence non verificato');
+    expect(output).not.toContain('i job tornano a girare in questa finestra');
+    expect(output).not.toContain('questa finestra ricomincia a ricevere');
+    expect(output).toContain('ripristina il gateway compatibile');
+  } finally {
+    stdin.end();
+    try {
+      if (running) expect(await running).toBe(0);
+    } finally {
+      ticking.mockRestore();
+      due.mockRestore();
+      startup.mockRestore();
+      connect.mockRestore();
+      stderr.mockRestore();
+      if (previousHatch === undefined) delete process.env.MUFFIN_EXEC_LOCAL;
+      else process.env.MUFFIN_EXEC_LOCAL = previousHatch;
+      lock.release();
+      db.close();
+    }
   }
 }
 
@@ -287,6 +375,49 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
       oldRuntime.close();
       oldRuntime = null;
       const idsBefore = turnIds(original);
+      const schemaBefore = homeSchema(original);
+      const originalEi = await directoryHashes(join(original, 'event-intelligence'));
+
+      // A protocol-2 gateway can still serve the old Home. The modern headless
+      // client must forward without constructing a local runtime or migrating
+      // the gateway's SQLite database. Use the real control socket and frames.
+      process.env.MUFFIN_EVENT_INTELLIGENCE = '1';
+      const forwarded: unknown[] = [];
+      const server = await controlSocket.serveControlSocket(
+        original,
+        (verb) => (verb === 'identify' ? { protocol: 2, pid: process.pid } : null),
+        {
+          onStream(sock, request) {
+            forwarded.push(request.text);
+            sock.end(
+              `${JSON.stringify({
+                kind: 'result',
+                result: {
+                  text: 'legacy gateway answer',
+                  iterations: 1,
+                  traceId: 'legacy-gateway-trace',
+                  turnId: 'legacy-gateway-turn',
+                  stopped: 'answered',
+                  taint: 0,
+                  usage,
+                },
+              })}\n`,
+            );
+          },
+        },
+      );
+      const localBuild = vi.spyOn(runtimeModule, 'buildRuntime');
+      try {
+        expect(await runHeadless({ home: original, goal: 'forward to old gateway' })).toBe(0);
+        expect(forwarded).toEqual(['forward to old gateway']);
+        expect(localBuild).not.toHaveBeenCalled();
+      } finally {
+        localBuild.mockRestore();
+        await server.close();
+      }
+      expect(homeSchema(original)).toBe(schemaBefore);
+      expect(turnIds(original)).toEqual(idsBefore);
+      expect(await directoryHashes(join(original, 'event-intelligence'))).toEqual(originalEi);
 
       await cp(original, cold, { recursive: true });
       const before = await directoryHashes(join(cold, 'event-intelligence'));
@@ -362,12 +493,23 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
         expect(await runRepl(cold)).toBe(1);
         expect(startup).toHaveBeenCalledTimes(2);
         expect(connect).not.toHaveBeenCalled();
+        // The explicitly permitted local headless test path must refuse too.
+        const previousHatch = process.env.MUFFIN_EXEC_LOCAL;
+        process.env.MUFFIN_EXEC_LOCAL = '1';
+        try {
+          expect(await runHeadless({ home: cold, goal: 'must not execute locally' })).toBe(1);
+          expect(startup).toHaveBeenCalledTimes(3);
+        } finally {
+          if (previousHatch === undefined) delete process.env.MUFFIN_EXEC_LOCAL;
+          else process.env.MUFFIN_EXEC_LOCAL = previousHatch;
+        }
       } finally {
         socket.mockRestore();
         connect.mockRestore();
         startup.mockRestore();
       }
 
+      await checkBlockedHandover(cold);
       expect(await directoryHashes(join(cold, 'event-intelligence'))).toEqual(before);
       expect(
         existsSync(join(cold, 'event-intelligence', 'pattern-v2-signature-contract.json')),
@@ -377,7 +519,26 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
       );
       expect(turnIds(cold)).toEqual(idsBefore);
 
-      const reread = buildOldRuntime(cold, workspace);
+      // Muffin's independent SQLite schema can advance before EI refuses.
+      // Never reopen that upgraded database with old code or imply in-place
+      // rollback. Verify the real pre-migration backup on a separate copy of
+      // the original Home, including the historical TurnStore receipt.
+      const schemaAfter = homeSchema(cold);
+      const rollback = join(root, 'rollback');
+      await cp(original, rollback, { recursive: true });
+      if (schemaAfter !== schemaBefore) {
+        expect(schemaAfter).toBeGreaterThan(schemaBefore);
+        const backups = await readdir(join(cold, 'backups'));
+        const backup = backups.find((name) => name.startsWith(`pre-migrate-v${schemaBefore}-`));
+        if (!backup) throw new Error('missing pre-migration SQLite backup');
+        rmSync(join(rollback, 'muffin.db-wal'), { force: true });
+        rmSync(join(rollback, 'muffin.db-shm'), { force: true });
+        await cp(join(cold, 'backups', backup), join(rollback, 'muffin.db'));
+      }
+      expect(homeSchema(rollback)).toBe(schemaBefore);
+      expect(turnIds(rollback)).toEqual(idsBefore);
+      expect(await directoryHashes(join(rollback, 'event-intelligence'))).toEqual(originalEi);
+      const reread = buildOldRuntime(rollback, workspace);
       try {
         expect(reread.deps.turns.get(wake.id)?.principal).toMatchObject({
           kind: 'system',
@@ -389,6 +550,8 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
 
       const sourceDir = join(original, 'event-intelligence');
       const sourceBefore = await directoryHashes(sourceDir);
+      expect(sourceBefore).toEqual(originalEi);
+      expect(homeSchema(original)).toBe(schemaBefore);
       const inventory = await inspectLegacyJsonlStore(sourceDir, { declaredVersion: '0.11.0' });
       expect(inventory.status).toBe('blocked');
       expect(inventory.migrationPerformed).toBe(false);
