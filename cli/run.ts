@@ -147,7 +147,8 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     for (const line of runtime.recomputeExposure()) process.stderr.write(`! ${line}\n`);
   }
 
-  const session = proprietario.kind === 'local' ? runtime?.deps.sessions.open(sessionId) : undefined;
+  const session =
+    proprietario.kind === 'local' ? runtime?.deps.sessions.open(sessionId) : undefined;
 
   let result: TurnResult;
   try {
