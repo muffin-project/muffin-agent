@@ -1,4 +1,6 @@
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import Database from 'better-sqlite3';
 import { loadImage } from '../agent/images.js';
 import { runTurn, type TurnResult } from '../agent/loop.js';
 import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
@@ -43,9 +45,22 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     // open (or migrate) its database or attach a second EI store.
     proprietario = await resolveExecutionOwner(home);
     if (proprietario.kind === 'local' && options.project === undefined) {
-      runtime = buildRuntime(home);
-      // Preserve the durable-claim check when the socket does not answer.
-      proprietario = await resolveExecutionOwner(home, runtime.db);
+      // A silent socket is not proof of local ownership. Inspect the durable
+      // claim without constructing a runtime or upgrading the database.
+      const dbFile = paths(home).db;
+      if (existsSync(dbFile)) {
+        const db = new Database(dbFile, { readonly: true, fileMustExist: true });
+        try {
+          proprietario = await resolveExecutionOwner(home, db);
+        } finally {
+          db.close();
+        }
+      }
+      if (proprietario.kind === 'local' && localExecAllowed()) {
+        runtime = buildRuntime(home);
+        // A gateway may have appeared while we constructed the test runtime.
+        proprietario = await resolveExecutionOwner(home, runtime.db);
+      }
     }
   } catch (error) {
     runtime?.close();
