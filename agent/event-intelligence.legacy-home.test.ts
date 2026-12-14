@@ -21,7 +21,12 @@ import { TelegramConnector } from '../connectors/telegram/connector.js';
 import { loadConfig, saveConfig, writeSecret } from '../core/config/config.js';
 import { schemaVersionOf } from '../core/db/migrate.js';
 import * as controlSocket from '../core/gateway/control-socket.js';
-import { GatewayLock, HEARTBEAT_MS, readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
+import {
+  GatewayLock,
+  HEARTBEAT_MS,
+  readGateway,
+  readGatewayDeparture,
+} from '../core/gateway/lock.js';
 import { EXIT_PERMANENT } from '../core/gateway/unit.js';
 import { saveMcpRegistry } from '../core/mcp/registry.js';
 import { JobStore } from '../core/scheduler/jobs.js';
@@ -148,8 +153,9 @@ async function checkBlockedHandover(home: string): Promise<void> {
     expect('release' in lock.claim(new Date(), 'synthetic gateway')).toBe(true);
     running = runRepl(home, { stdin });
     await vi.waitFor(() => expect(ticking).toHaveBeenCalled());
-    const connected = connect.mock.results[0]?.value;
-    expect(connected?.registry.all().map((surface) => surface.id)).toContain('telegram');
+    const connected = connect.mock.results[0];
+    if (connected?.type !== 'return') throw new Error('missing surface registration');
+    expect(connected.value.registry.all().map((surface) => surface.id)).toContain('telegram');
     expect(startPolling).not.toHaveBeenCalled();
     expect(startup).not.toHaveBeenCalled();
     const ticksBefore = ticking.mock.calls.length;
