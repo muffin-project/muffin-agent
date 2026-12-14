@@ -415,7 +415,8 @@ export async function refuseLegacyEventIntelligenceStartup(
   }
   throw new EventIntelligenceLegacyStartupRefused(
     `Event Intelligence startup refused (${summary}) Action ABORT_AND_KEEP_OLD_RUNTIME. ` +
-      'Keep the previous SDK and the unaltered Home. No watch was paused, resumed, activated, or replaced. ' +
+      'Retain the previous runtime and original EI store; use a verified pre-upgrade Home backup if Muffin has migrated its database. ' +
+      'No watch was paused, resumed, activated, or replaced. ' +
       'safeToResumeOrDeploy is false. This is not a live migration.',
     { cause, sourceMutatedByDiagnosis },
   );
