@@ -17,9 +17,11 @@ import { runInit } from '../cli/init.js';
 import { runRepl } from '../cli/repl.js';
 import { runHeadless } from '../cli/run.js';
 import * as surfaces from '../cli/surface.js';
+import { TelegramConnector } from '../connectors/telegram/connector.js';
+import { loadConfig, saveConfig, writeSecret } from '../core/config/config.js';
 import { schemaVersionOf } from '../core/db/migrate.js';
 import * as controlSocket from '../core/gateway/control-socket.js';
-import { GatewayLock, readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
+import { GatewayLock, HEARTBEAT_MS, readGateway, readGatewayDeparture } from '../core/gateway/lock.js';
 import { EXIT_PERMANENT } from '../core/gateway/unit.js';
 import { saveMcpRegistry } from '../core/mcp/registry.js';
 import { JobStore } from '../core/scheduler/jobs.js';
@@ -104,11 +106,25 @@ function homeSchema(home: string): number {
   }
 }
 
-/** Exercise the production REPL with a real claim transition and scheduler.
- * The surface connector is CLI-only; invoke its wired ownership/ingress
- * callbacks at the polling boundary rather than contact a remote provider.
+/** Exercise the real REPL, surface watcher and scheduler with a live claim.
+ * Stub only the Telegram connector's run boundary to prevent network access.
+ * Removing ingressReady from shouldReceive must start the registered poller
+ * on the next heartbeat and fail this test.
  */
 async function checkBlockedHandover(home: string): Promise<void> {
+  const config = loadConfig(home);
+  writeSecret('telegram_token', '000:ei-handover-fixture', home, 'home');
+  saveConfig(
+    {
+      ...config,
+      surfaces: {
+        ...config.surfaces,
+        enabled: ['cli', 'telegram'],
+        telegram: { ownerUserId: 7, ownerChatId: 7, apiBase: 'http://127.0.0.1:1' },
+      },
+    },
+    home,
+  );
   const db = new Database(join(home, 'muffin.db'));
   const lock = new GatewayLock(db);
   const stdin = new PassThrough();
@@ -118,38 +134,32 @@ async function checkBlockedHandover(home: string): Promise<void> {
     return true;
   });
   const connect = vi.spyOn(surfaces, 'connectSurfaces');
+  const startPolling = vi.spyOn(TelegramConnector.prototype, 'run').mockResolvedValue(undefined);
   const startup = vi.spyOn(runtimeModule, 'readMcpStartup');
   const due = vi.spyOn(JobStore.prototype, 'due');
-  const schedulers: Scheduler[] = [];
-  const tick = Scheduler.prototype.tick;
-  const ticking = vi.spyOn(Scheduler.prototype, 'tick').mockImplementation(function (
-    this: Scheduler,
-    ...args: Parameters<Scheduler['tick']>
-  ) {
-    schedulers.push(this);
-    return tick.apply(this, args);
-  });
+  const ticking = vi.spyOn(Scheduler.prototype, 'tick');
   const previousHatch = process.env.MUFFIN_EXEC_LOCAL;
   delete process.env.MUFFIN_EXEC_LOCAL;
+  // Drive actual interval callbacks without advancing the wall clock or
+  // waiting thirty seconds. Leave stream I/O and timeouts real.
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   let running: Promise<number> | undefined;
   try {
     expect('release' in lock.claim(new Date(), 'synthetic gateway')).toBe(true);
     running = runRepl(home, { stdin });
     await vi.waitFor(() => expect(ticking).toHaveBeenCalled());
-    const gatewayServes = connect.mock.calls[0]?.[6];
-    const ingressReady = connect.mock.calls[0]?.[7];
-    const scheduler = schedulers[0];
-    if (!gatewayServes || !ingressReady || !scheduler) {
-      throw new Error('missing production handover wiring');
-    }
-    expect(gatewayServes()?.pid).toBe(process.pid);
-    expect(ingressReady()).toBe(false);
+    const connected = connect.mock.results[0]?.value;
+    expect(connected?.registry.all().map((surface) => surface.id)).toContain('telegram');
+    expect(startPolling).not.toHaveBeenCalled();
     expect(startup).not.toHaveBeenCalled();
+    const ticksBefore = ticking.mock.calls.length;
     expect(lock.completeDrain(process.pid, new Date().toISOString(), 'synthetic-loss')).toBe(1);
-    expect(gatewayServes()).toBeNull();
-    expect(ingressReady()).toBe(false);
     due.mockClear();
-    scheduler.tick();
+    vi.advanceTimersByTime(HEARTBEAT_MS);
+    expect(ticking.mock.calls.length).toBeGreaterThan(ticksBefore);
+    // Both the surface watcher and scheduler have observed the lost claim.
+    // No direct invocation of the callbacks: the production consumers decide.
+    expect(startPolling).not.toHaveBeenCalled();
     expect(due).not.toHaveBeenCalled();
     expect(startup).not.toHaveBeenCalled();
     const output = lines.join('');
@@ -163,9 +173,11 @@ async function checkBlockedHandover(home: string): Promise<void> {
     try {
       if (running) expect(await running).toBe(0);
     } finally {
+      vi.useRealTimers();
       ticking.mockRestore();
       due.mockRestore();
       startup.mockRestore();
+      startPolling.mockRestore();
       connect.mockRestore();
       stderr.mockRestore();
       if (previousHatch === undefined) delete process.env.MUFFIN_EXEC_LOCAL;
