@@ -46,3 +46,23 @@ shasum `9b62487836c6e341055ddd3dadf91a25b108f754`, from registry metadata after
 publish run
 [47236536472](https://github.com/sarooo17/event-intelligence/actions/runs/47236536472).
 This note does not certify production deployment or a live 0.11 cutover.
+
+## Upstream synchronization: ownership and host database boundary
+
+Against `dev@145786038a3aa22169aa11e2b4734f3e841a6780`, Muffin's own SQLite
+schema can advance before EI attachment is checked. The refusal preserves EI
+files and rejects local work; it is not a guarantee that the entire Home is
+byte-identical or that an older Muffin binary can reopen the upgraded database.
+Keep the original runtime and a verified, coeval whole-Home backup before any
+upgrade attempt. Never reopen an upgraded database with older code. No automatic
+rollback, migration, or live deployment is authorized here.
+
+The regression fixture retains the original Home, attempts startup on a separate
+copy, compares EI hashes and Turn IDs, and reads the old receipt on a separate
+copy using the actual pre-migration SQLite snapshot when the host schema advances.
+Headless forwarding is exercised through a real protocol-2 synthetic control socket
+without local runtime construction. Local headless startup still refuses an
+incompatible store. The REPL test releases a real gateway claim, ticks the
+production scheduler, and checks the wired surface ownership/ingress callbacks
+with no external polling provider; both must stay blocked and report the remedy.
+These are candidate assertions, not results until the exact-head CI passes.
