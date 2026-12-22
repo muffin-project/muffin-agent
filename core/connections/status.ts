@@ -5,8 +5,21 @@ import { gmailMetadataStatus } from '../gmail/metadata.js';
 import { loadMcpRegistry } from '../mcp/registry.js';
 import type { ConnectionProvider, LocalConnection } from './catalog.js';
 
+import type { ConnectionResult } from './controller.js';
+
 /** Offline projection only. Never return a grant, address, path, command or raw diagnostic. */
-export function localConnectionStatus(home: string, provider: ConnectionProvider): LocalConnection {
+export function localConnectionStatus(
+  home: string,
+  provider: ConnectionProvider,
+  host?: ConnectionResult['state'],
+): LocalConnection {
+  // An injected reader owns its grant. A manual credential cannot make it usable.
+  if (host && provider !== 'mcp') {
+    if (host === 'configured') return { provider, state: 'configured', reason: 'configured' };
+    if (host === 'awaiting-consent')
+      return { provider, state: 'needs-consent', reason: 'credential' };
+    return { provider, state: 'disconnected', reason: 'disconnected' };
+  }
   const invalid = { provider, state: 'failed', reason: 'invalid' } as const;
   try {
     if (provider === 'mcp') {

@@ -12,8 +12,13 @@ const details: Record<CheckableService, string> = {
   calendar: 'Ruolo e fuso orario confermati. Non ho richiesto i dati degli eventi.',
 };
 
-function resultText(provider: CheckableService, state: AccessState): string {
+function resultText({ provider, host }: PreparedCheck, state: AccessState): string {
   const service = services[provider];
+  if (host)
+    return (
+      service.name +
+      (state === 'usable' ? ' · Accesso verificato adesso' : ' · Verifica non riuscita')
+    );
   switch (state) {
     case 'usable':
       return service.name + ' · Accesso verificato adesso\n' + details[provider];
@@ -103,7 +108,7 @@ export class ConnectionChecks {
     const task = observation
       .then(async (state) => {
         if (canAttempt())
-          await notify(resultText(check.provider, signal.aborted ? 'failed' : state), canAttempt);
+          await notify(resultText(check, signal.aborted ? 'failed' : state), canAttempt);
       })
       // A failure to deliver this result is never a reason to repeat the check.
       .catch(() => {})

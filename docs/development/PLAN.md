@@ -247,6 +247,16 @@ sulla selezione corrente. L'esito riguarda quel controllo.
 Resta da provare il riscontro di un errore durante il lavoro e la ripresa
 dopo il rinnovo del consenso, anche con un servizio reale autorizzato.
 
+La [prova locale OAuth/MCP da Telegram](../evidence/telegram-oauth-mcp-2026-12-13.md)
+usa un host sintetico per GitHub, Gmail e Calendar. Aprire la scheda mostra
+solo lo stato locale. Il consenso separato abilita una lettura verificata
+per la risorsa selezionata dall’host. La verifica successiva usa il pulsante
+monouso della scheda privata e scade al cambio di autorizzazione.
+Il gateway compilato usa il client MCP 2.3.0 del lockfile nella prova.
+La CLI ordinaria non registra questi servizi automaticamente. Per una Home
+reale restano da convalidare il ritorno del browser, i contratti e i permessi
+della GitHub App e del progetto Google già previsti.
+
 ## Workstream U — Stato dell'attività (ADR-0118)
 
 Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da
@@ -319,6 +329,8 @@ prima fetta locale legge un campione dei metadati Gmail da una sola casella
 selezionata. Il consenso è manuale. La [guida Gmail](../user/GMAIL.md)
 descrive il contratto. Ricerca e lettura dei thread restano aperte; il
 trasporto MCP remoto segue [#673](https://github.com/muffin-project/muffin-agent/issues/673).
+Nella simulazione un mittente nel campione può portare al link del thread.
+La prova mantiene il limite di cinque messaggi, senza ricerca né corpo.
 
 ## Risultati MCP
 

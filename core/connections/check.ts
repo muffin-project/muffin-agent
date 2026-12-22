@@ -10,6 +10,7 @@ export type CheckableService = Exclude<ConnectionProvider, 'mcp'>;
 export type AccessState = 'usable' | 'needs-consent' | 'failed';
 export type PreparedCheck = {
   provider: CheckableService;
+  host?: true;
   current(): boolean;
   run(signal: AbortSignal): Promise<AccessState>;
 };

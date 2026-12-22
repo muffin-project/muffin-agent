@@ -17,6 +17,7 @@ import { makeCommitmentLane } from '../agent/commitment-run.js';
 import { runTurn } from '../agent/loop.js';
 import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
+import type { ServiceReads } from '../agent/service-reads.js';
 import {
   deliverSoftwareUpdateSummary,
   enqueueSoftwareUpdateSummary,
@@ -1064,10 +1065,12 @@ export async function cmdGatewayRun(
    * because nothing here called it. Verified: commenting out that argument left
    * `cli/gateway.test.ts` and `core/gateway/service.test.ts` fully green.
    */
-  gatewayOverrides: Pick<
-    GatewayDeps,
-    'signals' | 'tickMs' | 'sleep' | 'now' | 'pid' | 'drainBudgetMs'
-  > = {},
+  {
+    serviceReads,
+    ...gatewayOverrides
+  }: Pick<GatewayDeps, 'signals' | 'tickMs' | 'sleep' | 'now' | 'pid' | 'drainBudgetMs'> & {
+    serviceReads?: ServiceReads;
+  } = {},
   /**
    * Test-only: called once, the moment `turnLane` and `lock` exist below,
    * before `Gateway.start` ever ticks either.
@@ -1122,7 +1125,7 @@ export async function cmdGatewayRun(
      * One door decides where a turn works, for every surface, and a second
      * spelling of the same rule is a second rule.
      */
-    runtime = buildRuntime(home);
+    runtime = buildRuntime(home, undefined, serviceReads ? { serviceReads } : {});
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
     if (error instanceof ConfigError) {

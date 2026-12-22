@@ -92,7 +92,8 @@ import { audioDestination, configuredProvider, voiceTarget } from './providers/c
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
 import type { Provider } from './providers/types.js';
 import { diagnoseConfiguredSearch } from './search-readiness.js';
-import { calendarAgendaCapability, makeCalendarAgendaTool } from './tools/calendar-agenda.js';
+import { bindServiceReads, type ServiceReads } from './service-reads.js';
+import { calendarAgendaCapability } from './tools/calendar-agenda.js';
 import {
   capabilityDiscoveryCapability,
   makeCapabilitySearchTool,
@@ -101,8 +102,8 @@ import { type CapabilityGap, formatCapabilityGap } from './tools/capability-stat
 import { documentCapability, makeDocumentTool } from './tools/document.js';
 import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
-import { githubReadCapability, makeGithubReadTool } from './tools/github-read.js';
-import { gmailMetadataCapability, makeGmailMetadataTool } from './tools/gmail-metadata.js';
+import { githubReadCapability } from './tools/github-read.js';
+import { gmailMetadataCapability } from './tools/gmail-metadata.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
 import { buildMcpTools, type McpDeps } from './tools/mcp.js';
@@ -146,6 +147,7 @@ import { makeWorkMessageTool } from './tools/work-message.js';
 
 export type Runtime = {
   deps: LoopDeps;
+  serviceReads: ReturnType<typeof bindServiceReads>;
   config: Config;
   /**
    * La sandbox, o `null` se il contenimento non è disponibile qui.
@@ -448,6 +450,8 @@ export function buildRuntime(
      * first instrumented round, `docs/evidence/eval-fuga-filesystem-2026-09-07.md`).
      */
     extraDenyRead?: readonly string[];
+    /** Trusted host injection only. No automatic browser enrollment from Home or model input. */
+    serviceReads?: ServiceReads;
   } = {},
 ): Runtime {
   const p = paths(home);
@@ -1076,12 +1080,8 @@ export function buildRuntime(
   } catch {
     egress = { allow: [] };
   }
-  tools.push(
-    makeHttpTool(),
-    makeGithubReadTool(home),
-    makeCalendarAgendaTool(home),
-    makeGmailMetadataTool(home),
-  );
+  const serviceReads = bindServiceReads(home, opts.serviceReads);
+  tools.push(makeHttpTool(), ...serviceReads.tools);
 
   // Search is registered only when it is configured, so an unconfigured install
   // has no `web_search` in its tool list rather than one that fails at the first
@@ -1574,6 +1574,7 @@ export function buildRuntime(
   });
 
   const runtime: Runtime = {
+    serviceReads,
     executor: contained ? executor : null,
     workspace,
     config,
@@ -1723,6 +1724,7 @@ export function buildRuntime(
       // with the process — its lane lock goes stale on its own, and `markRan`'s
       // per-episode marker means a killed batch replays one episode, not many.
       consolidation.stop();
+      serviceReads.controller.close();
       // Async teardown is best-effort (srt registers its own exit hook, MCP
       // children die with the pipe); the DB close stays synchronous and
       // unconditional.

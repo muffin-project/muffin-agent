@@ -56,7 +56,7 @@ export function mcpStartupMessage(error: unknown): string {
 // request() still decodes each tools/list result against the negotiated schema.
 const MAX_TOOL_PAGES = 64;
 
-async function discoverTools(
+export async function discoverTools(
   client: Client,
   options: { signal: AbortSignal; timeout: number },
 ): Promise<Map<string, Tool>> {
@@ -84,6 +84,17 @@ async function discoverTools(
     seen.add(cursor);
   }
   throw new Error('Incomplete MCP inventory');
+}
+
+/** Only reviewed fields reach the pin and the reversible flag (ADR-0074). */
+export function reviewedTool(t: Tool): McpToolDef {
+  const annotations = normalizzaAnnotazioni(t.annotations);
+  return {
+    name: t.name,
+    description: t.description ?? '',
+    inputSchema: (t.inputSchema ?? { type: 'object' }) as Record<string, unknown>,
+    ...(annotations !== undefined ? { annotations } : {}),
+  };
 }
 
 export async function connectServer(
@@ -117,16 +128,7 @@ export async function connectServer(
     connected = true;
     definitions = await discoverTools(client, { signal, timeout });
     signal.throwIfAborted();
-    for (const t of definitions.values()) {
-      const annotations = normalizzaAnnotazioni(t.annotations);
-      tools.push({
-        name: t.name,
-        description: t.description ?? '',
-        inputSchema: (t.inputSchema ?? { type: 'object' }) as Record<string, unknown>,
-        // Only reviewed fields reach the pin and the reversible flag (ADR-0074).
-        ...(annotations !== undefined ? { annotations } : {}),
-      });
-    }
+    for (const t of definitions.values()) tools.push(reviewedTool(t));
   } catch {
     const timedOut = signal.aborted;
     // No attachment will be returned to own this transport.

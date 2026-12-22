@@ -49,15 +49,12 @@ import {
 } from '../core/config/config.js';
 import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
-import { prepareConnectionCheck } from '../core/connections/check.js';
-import { createConnectionController } from '../core/connections/controller.js';
 import { localConnectionStatus } from '../core/connections/status.js';
 import { openDb } from '../core/db/open.js';
 import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
-import { githubConnectionProvider } from '../core/github/connection.js';
 import { replyCapability } from '../core/policy/doors.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import {
@@ -1606,12 +1603,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     },
     ...(gatewayAtBoot === null && onWork !== undefined
       ? {
-          connectionStatus: (provider) => localConnectionStatus(home, provider),
+          connectionStatus: (provider, host) => localConnectionStatus(home, provider, host),
         }
       : {}),
-    serviceConnections: createConnectionController([githubConnectionProvider(home)], (id) =>
-      prepareConnectionCheck(home, id),
-    ),
+    serviceConnections: runtime.serviceReads.controller,
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.
