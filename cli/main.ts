@@ -226,6 +226,8 @@ La chiave si incolla al prompt nascosto o arriva da stdin, mai da un argomento.`
   muffin search off             la spegne`,
   run: `uso: muffin run [--session ID] [--project ID] [--json] [--timeout SECONDI] [--image FILE]... <obiettivo>
 Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va dopo «--».
+--preview-notes ID,ID sends only selected CLI notes and the request to the gateway model.
+It uses the normal model budget. No tools or saved conversation. Repeat the IDs with a correction.
 --project usa un ID da \`muffin progetto lista\` e avvia un turno senza strumenti sul gateway.`,
   update: UPDATE_USAGE,
   migrate: MIGRATION_PLAN_USAGE,
@@ -1623,6 +1625,7 @@ async function cmdRun(argv: string[]): Promise<number> {
       json: { type: 'boolean' },
       session: { type: 'string' },
       project: { type: 'string' },
+      'preview-notes': { type: 'string' },
       timeout: { type: 'string' },
       // Ripetibile: piu' immagini nello stesso turno sono un caso normale
       // («cosa e' cambiato fra queste due?») ed entrambe le API lo prevedono.
@@ -1641,6 +1644,13 @@ async function cmdRun(argv: string[]): Promise<number> {
   }
   return runHeadless({
     goal,
+    ...(values['preview-notes'] === undefined
+      ? {}
+      : {
+          previewNotes: values['preview-notes']
+            .split(',')
+            .map((id) => (/^[1-9]\d*$/.test(id) ? Number(id) : NaN)),
+        }),
     ...(values.project === undefined ? {} : { project: values.project }),
     ...(values.json ? { json: true } : {}),
     ...(values.session ? { sessionId: values.session } : {}),

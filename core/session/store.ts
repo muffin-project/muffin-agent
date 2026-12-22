@@ -137,10 +137,36 @@ export type NewConversationHooks = {
   afterRotate?: () => void;
 };
 
+const NO_TRANSCRIPT = Symbol('no transcript');
+
 export class SessionStore {
   private readonly dir: string;
 
-  constructor(homeDir: string) {
+  // Only this factory can opt out of transcript storage. No mkdir/chmod,
+  // metadata recovery, history, rotation or append for a one-shot preview.
+  static forPreview(): SessionStore {
+    return new (class extends SessionStore {
+      override open(): SessionRef {
+        return { id: randomBytes(16).toString('hex'), file: '', generation: 0 };
+      }
+      override generationOf() {
+        return 0;
+      }
+      override newConversation(): never {
+        throw new Error('No preview transcript');
+      }
+      override read(): SessionMessage[] {
+        return [];
+      }
+      override append() {}
+    })(NO_TRANSCRIPT);
+  }
+
+  constructor(homeDir: string | typeof NO_TRANSCRIPT) {
+    if (homeDir === NO_TRANSCRIPT) {
+      this.dir = '';
+      return;
+    }
     this.dir = join(homeDir, 'sessions');
     if (!ensurePrivateDir(this.dir)) {
       throw new Error(

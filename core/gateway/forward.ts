@@ -54,7 +54,8 @@ export function forwardIdOf(channel: string): string | null {
 
 /** Prima riga C→S. `id` è l'execution id coniato dal client. */
 export type RunRequest = {
-  verb: 'run' | 'run-project';
+  verb: 'run' | 'run-project' | 'run-preview';
+  previewNotes?: number[];
   project?: string;
   protocol: 2;
   id: string;
@@ -88,7 +89,15 @@ export type ExecutionQuery =
       turnId: string;
     };
 
+export type PreviewRequest = {
+  id: string;
+  text: string;
+  notes: number[];
+  signal: AbortSignal;
+};
+
 export type ForwardDeps = {
+  preview?: (request: PreviewRequest) => Promise<TurnResult>;
   modelLane: ModelLane;
   resolveProjectSelection?: (id: string) => ProjectSelection | undefined;
   /** La claim di *questo* gateway, riletta — lo stesso controllo che scheduler e lane usano (P20). */
@@ -110,6 +119,7 @@ type Observer = { send: (event: ServerEvent) => void; sock: Socket };
 
 type Execution = {
   id: string;
+  preview: boolean;
   project?: string;
   abort: AbortController;
   observers: Set<Observer>;
@@ -252,6 +262,12 @@ export class ForwardHost {
       return;
     }
     const known = this.executions.get(req.id);
+    // Previews cannot attach to another execution or return a cached answer.
+    if (known && (known.preview || req.previewNotes !== undefined)) {
+      sendLine(sock, { kind: 'error', error: 'preview id in use', outcome: 'failed' });
+      sock.end();
+      return;
+    }
     if (known && known.project !== req.project) {
       sendLine(sock, {
         kind: 'error',
@@ -290,6 +306,7 @@ export class ForwardHost {
       return;
     }
     const exec: Execution = {
+      preview: req.previewNotes !== undefined,
       id: req.id,
       ...(req.project === undefined ? {} : { project: req.project }),
       abort: new AbortController(),
@@ -399,6 +416,7 @@ export class ForwardHost {
       }
     }
     exec.observers.clear();
+    if (exec.preview) this.executions.delete(exec.id);
     // Dedup oltre la connessione: gli esiti finiti restano interrogabili per
     // id anche dopo che ogni socket si è chiuso.
     while (this.executions.size > DONE_KEEP) {
@@ -411,9 +429,10 @@ export class ForwardHost {
   }
 
   private async run(req: RunRequest, exec: Execution): Promise<void> {
-    this.deps.log(
-      `forward ${req.id.slice(0, 12)}: richiesta da terminale — sessione ${req.sessionId}`,
-    );
+    if (!exec.preview)
+      this.deps.log(
+        `forward ${req.id.slice(0, 12)}: richiesta da terminale — sessione ${req.sessionId}`,
+      );
     // La corsia, prima della riga: niente è partito finché non la teniamo, e
     // un client che si stacca qui non lascia niente alle spalle — l'errore è
     // deterministico (`failed`), mai `unknown`.
@@ -456,23 +475,39 @@ export class ForwardHost {
 
     let result: TurnResult;
     try {
-      result = await this.deps.execute({
-        principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
-        tenant: 'host',
-        surface: 'cli',
-        session: this.deps.openSession(req.sessionId),
-        text: req.text,
-        id: req.id,
-        ...(selection === undefined ? {} : { projectSelection: selection }),
-        signal: exec.abort.signal,
-        replyChannel: forwardChannel(req.id),
-        onDelta: (delta) => this.emit(exec, { kind: 'delta', delta }),
-        onProgress: (event) => this.emit(exec, { kind: 'progress', event }),
-        ...(req.images !== undefined ? { images: req.images } : {}),
-        ...(req.audios !== undefined ? { audios: req.audios } : {}),
-      });
+      if (req.previewNotes !== undefined) {
+        if (!this.deps.preview) throw new Error('preview unavailable');
+        result = await this.deps.preview({
+          id: req.id,
+          notes: req.previewNotes,
+          text: req.text,
+          signal: exec.abort.signal,
+        });
+      } else
+        result = await this.deps.execute({
+          principal: { kind: 'owner', connector: 'cli', externalId: 'local' },
+          tenant: 'host',
+          surface: 'cli',
+          session: this.deps.openSession(req.sessionId),
+          text: req.text,
+          id: req.id,
+          ...(selection === undefined ? {} : { projectSelection: selection }),
+          signal: exec.abort.signal,
+          replyChannel: forwardChannel(req.id),
+          onDelta: (delta) => this.emit(exec, { kind: 'delta', delta }),
+          onProgress: (event) => this.emit(exec, { kind: 'progress', event }),
+          ...(req.images !== undefined ? { images: req.images } : {}),
+          ...(req.audios !== undefined ? { audios: req.audios } : {}),
+        });
     } catch (error) {
       this.deps.modelLane.release(LANE_TURNS);
+      if (exec.preview) {
+        return this.finish(exec, {
+          kind: 'error',
+          error: 'Preview unavailable. Check the selected notes and permissions.',
+          outcome: 'failed',
+        });
+      }
       // Dopo l'inizio l'esito è ambiguo per costruzione: potrebbe aver
       // eseguito effetti. Mai `failed`, mai un retry automatico.
       const row = this.deps.turns.get(req.id);
@@ -487,16 +522,30 @@ export class ForwardHost {
       });
     }
     this.deps.modelLane.release(LANE_TURNS);
-    this.deps.log(
-      `forward ${req.id.slice(0, 12)}: esito ${result.stopped} dopo ${result.iterations} passaggi`,
-    );
+    if (!exec.preview)
+      this.deps.log(
+        `forward ${req.id.slice(0, 12)}: esito ${result.stopped} dopo ${result.iterations} passaggi`,
+      );
     this.finish(exec, { kind: 'result', result });
   }
 }
 
+export function validPreviewIds(value: unknown): value is number[] {
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((id) => Number.isSafeInteger(id) && id > 0)
+  );
+}
+
 function readRunRequest(first: Record<string, unknown>): RunRequest | null {
   const verb = first.verb;
-  if (verb !== 'run' && verb !== 'run-project') return null;
+  if (verb !== 'run' && verb !== 'run-project' && verb !== 'run-preview') return null;
+  const notes = first.previewNotes;
+  if (verb === 'run-preview') {
+    if (!validPreviewIds(notes) || first.images !== undefined || first.audios !== undefined)
+      return null;
+  } else if (notes !== undefined) return null;
   const project = first.project;
   if (verb === 'run-project') {
     if (!ProjectIdSchema.safeParse(project).success) return null;
@@ -515,6 +564,7 @@ function readRunRequest(first: Record<string, unknown>): RunRequest | null {
   if (!isSafeControlToken(sessionId)) return null;
   return {
     verb,
+    ...(validPreviewIds(notes) ? { previewNotes: [...new Set(notes)] } : {}),
     protocol: 2,
     id,
     text,
@@ -571,6 +621,7 @@ export async function runViaGateway(
   home: string,
   req: {
     id?: string;
+    previewNotes?: number[];
     project?: string;
     text: string;
     sessionId: string;
@@ -584,7 +635,13 @@ export async function runViaGateway(
   if (!existsSync(path)) throw new Error('il gateway non risponde sul socket di controllo');
   const first: Record<string, unknown> = {
     // Old gateways safely reject this distinct verb before starting a turn.
-    verb: req.project === undefined ? 'run' : 'run-project',
+    verb:
+      req.previewNotes !== undefined
+        ? 'run-preview'
+        : req.project === undefined
+          ? 'run'
+          : 'run-project',
+    ...(req.previewNotes === undefined ? {} : { previewNotes: req.previewNotes }),
     protocol: 2,
     id,
     text: req.text,
@@ -642,6 +699,13 @@ export async function runViaGateway(
         }
         const kind = event.kind;
         if (
+          req.previewNotes !== undefined &&
+          event.verb === 'run-preview' &&
+          event.ok === true &&
+          event.data === null
+        ) {
+          done(() => reject(new Error('Gateway does not support --preview-notes.')));
+        } else if (
           req.project !== undefined &&
           event.verb === 'run-project' &&
           event.ok === true &&

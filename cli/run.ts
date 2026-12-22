@@ -5,7 +5,12 @@ import { loadImage } from '../agent/images.js';
 import { runTurn, type TurnResult } from '../agent/loop.js';
 import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
 import { paths } from '../core/config/config.js';
-import { mintExecutionId, runViaGateway, UnknownOutcomeError } from '../core/gateway/forward.js';
+import {
+  mintExecutionId,
+  runViaGateway,
+  UnknownOutcomeError,
+  validPreviewIds,
+} from '../core/gateway/forward.js';
 import {
   localExecAllowed,
   NO_GATEWAY_REMEDY,
@@ -24,6 +29,7 @@ import { describeAbort } from './abort/receipt.js';
 
 export type RunOptions = {
   goal: string;
+  previewNotes?: number[];
   project?: string;
   json?: boolean;
   sessionId?: string;
@@ -37,6 +43,18 @@ export type RunOptions = {
 export type RunExit = 0 | 1 | 3 | 4 | 5 | 6 | 7;
 
 export async function runHeadless(options: RunOptions): Promise<RunExit> {
+  if (
+    options.previewNotes !== undefined &&
+    (!validPreviewIds(options.previewNotes) ||
+      options.sessionId !== undefined ||
+      options.project !== undefined ||
+      options.images !== undefined)
+  ) {
+    process.stderr.write(
+      'Use --preview-notes with positive episode IDs only, without session, project or images.\n',
+    );
+    return 1;
+  }
   const home = options.home ?? paths().home;
   let runtime: ReturnType<typeof buildRuntime> | undefined;
   let proprietario: Awaited<ReturnType<typeof resolveExecutionOwner>>;
@@ -44,7 +62,11 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     // A live protocol-2 gateway owns the Home. A forwarding client must not
     // open (or migrate) its database or attach a second EI store.
     proprietario = await resolveExecutionOwner(home);
-    if (proprietario.kind === 'local' && options.project === undefined) {
+    if (
+      proprietario.kind === 'local' &&
+      options.project === undefined &&
+      options.previewNotes === undefined
+    ) {
       // A silent socket is not proof of local ownership. Inspect the durable
       // claim without constructing a runtime or upgrading the database.
       const dbFile = paths(home).db;
@@ -107,7 +129,10 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
     runtime?.close();
     return 1;
   }
-  if (proprietario.kind === 'local' && (options.project !== undefined || !localExecAllowed())) {
+  if (
+    proprietario.kind === 'local' &&
+    (options.project !== undefined || options.previewNotes !== undefined || !localExecAllowed())
+  ) {
     process.stderr.write(`non eseguo: ${NO_GATEWAY_REMEDY}\n`);
     if (timeout) clearTimeout(timeout);
     runtime?.close();
@@ -157,6 +182,7 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
         home,
         {
           id: mintExecutionId(),
+          ...(options.previewNotes === undefined ? {} : { previewNotes: options.previewNotes }),
           ...(options.project === undefined ? {} : { project: options.project }),
           text: options.goal,
           sessionId,
@@ -204,7 +230,9 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
   }
 
   if (options.json) {
-    process.stdout.write(`${JSON.stringify({ ...result, session: sessionId }, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ...result, session: options.previewNotes ? null : sessionId }, null, 2)}\n`,
+    );
   } else {
     process.stdout.write(`${result.text}\n`);
   }
@@ -215,7 +243,9 @@ export async function runHeadless(options: RunOptions): Promise<RunExit> {
       // The write line is what stops the first turn reading as "cache broken":
       // it pays to fill the cache the next turn reads from.
       `${result.usage.cacheWriteTokens > 0 ? ` · ${result.usage.cacheWriteTokens} scritti in cache` : ''}` +
-      ` · sessione ${sessionId} · trace ${result.traceId.slice(0, 12)}\n`,
+      (options.previewNotes
+        ? ' · preview (no saved session)\n'
+        : ` · sessione ${sessionId} · trace ${result.traceId.slice(0, 12)}\n`),
   );
 
   switch (result.stopped) {

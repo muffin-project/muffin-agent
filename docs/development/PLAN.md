@@ -142,6 +142,11 @@ sono in [proattività e salienza](../design/proactivity-salience-design.md#decis
 | C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; applica D6 e D9 | proposta | — |
 | C5 | ADR «la proattività è una considerazione del modello, i rail sono invarianti»; aggiornamento H3/H5 in `docs/product/COGNITIVE-DESIGN.md` | C4 | proposta | — |
 
+Specchio (#1089, #852) copre una sola richiesta esplicita del proprietario
+con `muffin run --preview-notes`. La prova sintetica verifica fonti, controesempio
+e rettifica limitata all’anteprima. Restano fuori la consegna proattiva e la
+valutazione del modello.
+
 Il calcolo dei segnali per le routine private e le fixture di salienza di
 #1060 sono su `dev`. Restano la baseline complessiva di C1 (#1089) e la
 calibrazione per famiglia di C2 (#1157). La routine al risveglio segue il
