@@ -260,6 +260,24 @@ describe('muffin doctor: auxiliary', () => {
     expect(auto?.detail).toContain('il compito viene saltato');
   });
 
+  it('distinguishes pending automatic summaries from missing credentials and explicit opt-out', () => {
+    const checks = diagnoseAuxiliary(
+      config({ auxiliary: { compaction: { model: 'summary' } } }),
+      home,
+    );
+    expect(checks.find((c) => c.name === 'auxiliary compaction')).toMatchObject({
+      level: 'fail',
+      detail: expect.stringContaining('riassunto automatico non attivo'),
+      remedy: expect.stringContaining('muffin auth login openrouter'),
+    });
+    expect(checks.filter((c) => c.detail.includes('riassunto automatico'))).toHaveLength(1);
+    const off = diagnoseAuxiliary(config({ auxiliary: { compaction: 'off' } }), home);
+    expect(off.find((c) => c.name === 'auxiliary compaction')).toMatchObject({
+      level: 'ok',
+      detail: 'disattivato per scelta (off)',
+    });
+  });
+
   it('says off is a choice, and lists every task', () => {
     const checks = diagnoseAuxiliary(config({ auxiliary: { rerank: 'off' } }), home);
     expect(checks.map((c) => c.name)).toEqual([
