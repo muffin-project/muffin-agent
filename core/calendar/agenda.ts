@@ -2,7 +2,6 @@ import { lookup } from 'node:dns/promises';
 import { DateTime } from 'luxon';
 import { z } from 'zod';
 import { locateSecret, readSecret } from '../config/config.js';
-import { credentialIsCurrent } from '../connections/credential.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
 import {
   buildPinnedUrl,
@@ -254,7 +253,7 @@ async function calendarRequest(
     try {
       // A new browser session takes precedence over the old static credential.
       if (calendarOAuthStatus(home, selection)) return 'changed';
-      return credentialIsCurrent(home, SECRET, token) ? null : 'credential';
+      return readSecret(SECRET, home) === token ? null : 'credential';
     } catch {
       return 'credential';
     }

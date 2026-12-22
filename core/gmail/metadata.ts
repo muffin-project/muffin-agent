@@ -2,7 +2,6 @@ import { lookup } from 'node:dns/promises';
 import { debuglog } from 'node:util';
 import { z } from 'zod';
 import { locateSecret, readSecret } from '../config/config.js';
-import { credentialIsCurrent } from '../connections/credential.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
 import {
   buildPinnedUrl,
@@ -72,7 +71,11 @@ function currentGrantFailure(home: string, expected: GmailGrant, token: string):
   if (current.revision !== expected.revision || current.account !== expected.account)
     return 'changed';
   if (!allowsApi(home)) return 'egress';
-  return credentialIsCurrent(home, SECRET, token) ? null : 'credential';
+  try {
+    return readSecret(SECRET, home) === token ? null : 'credential';
+  } catch {
+    return 'credential';
+  }
 }
 
 export function gmailMetadataStatus(home: string): {

@@ -13,7 +13,6 @@ import { join } from 'node:path';
 import { request } from '@octokit/request';
 import { z } from 'zod';
 import { locateSecret, readSecret } from '../config/config.js';
-import { credentialIsCurrent } from '../connections/credential.js';
 import { acquireSqliteMutexSync } from '../lock/sqlite-mutex.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
 import { redactText } from '../tracing/redact.js';
@@ -175,19 +174,22 @@ export function githubReadStatus(
 /** The only sink for the dedicated credential. The model never supplies a URL or header. */
 function adapter(home: string, grant?: Grant, signal?: AbortSignal) {
   requireEgress(home);
-  let token: string;
-  try {
-    token = readSecret(CREDENTIAL, home);
-    if (!token || /\s/.test(token)) throw new ReadError('credential');
-  } catch {
-    throw new ReadError('credential');
-  }
+  const credential = () => {
+    try {
+      const value = readSecret(CREDENTIAL, home);
+      if (!value || /\s/.test(value)) throw new ReadError('credential');
+      return value;
+    } catch {
+      throw new ReadError('credential');
+    }
+  };
+  const token = credential();
   const deadline = AbortSignal.timeout(15_000);
   const scopedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const checkGrant = () => {
     if (grant && requireGrant(home).revision !== grant.revision) throw new ReadError('repository');
     requireEgress(home);
-    if (!credentialIsCurrent(home, CREDENTIAL, token)) throw new ReadError('credential');
+    if (credential() !== token) throw new ReadError('credential');
   };
   const client = request.defaults({
     baseUrl: API,
