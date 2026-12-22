@@ -964,7 +964,14 @@ export async function continueTurn(
         ...patch,
         ...(invitation === undefined
           ? {}
-          : { dispatchAdmission: { expected: existing, authorize: invitation.authorize } }),
+          : {
+              dispatchAdmission: {
+                expected: existing,
+                authorize: () =>
+                  !deps.turns.retiredInvitation(turnId, invitation.leaseIndex) &&
+                  invitation.authorize(),
+              },
+            }),
       });
   if (granted === null) {
     return {

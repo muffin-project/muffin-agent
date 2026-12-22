@@ -315,6 +315,12 @@ export type ConnectorDeps = {
    * dalla prima il giorno che qualcuno tocca una sola delle due.
    */
   comandi?: EseguiComando;
+  saved?: (
+    chat: number,
+    input: string,
+    quote: number | undefined,
+    authorize: (t: TurnRecord) => boolean,
+  ) => { receipt: string; text: string } | null;
   activity?: {
     overview: (audience: ActivityAudience) => { text: string; ids: string[] };
     detail: (audience: ActivityAudience, id: string) => string | null;
@@ -1370,6 +1376,77 @@ export class TelegramConnector {
       owner: { kind: 'owner', connector: 'telegram', externalId: String(fromId) },
       ...(threadId === undefined ? {} : { threadId }),
     };
+  }
+
+  private async trySaved(incoming: Incoming, quoted?: Message): Promise<boolean> {
+    const control = this.deps.saved;
+    if (
+      !control ||
+      !incoming.originalDirectMessage ||
+      !incoming.textFromSender ||
+      incoming.attachment ||
+      incoming.posizione ||
+      !this.isConnectionOwnerDm(incoming) ||
+      this.stopping
+    )
+      return false;
+    const { chatId, updateId, messageId } = incoming;
+    const quote =
+      quoted?.chat?.type === 'private' &&
+      quoted.chat.id === chatId &&
+      this.meId !== undefined &&
+      quoted.from?.id === this.meId &&
+      quoted.from.is_bot &&
+      Number.isSafeInteger(quoted.message_id) &&
+      quoted.message_id > 0
+        ? quoted.message_id
+        : undefined;
+    const id = `saved-update:${updateId}`;
+    const prior = this.deps.delivery.parts(id, 0)[0];
+    if (prior && prior.status !== 'pending') return true;
+    const response =
+      control(chatId, incoming.text, quote, (t) => this.canSendWork(t, chatId)) ??
+      (/^conferma$/i.test(incoming.text.trim()) &&
+      quoted?.text?.endsWith('Rispondi a questo messaggio con «conferma».')
+        ? { receipt: 'invalid', text: 'Conferma non disponibile.' }
+        : null);
+    if (!response) return false;
+    if (prior && prior.html !== response.receipt) return true;
+    const outcome = await deliverTelegram(
+      this.deps.delivery,
+      this.deps.api,
+      id,
+      [
+        {
+          operation: 'send',
+          chatId,
+          threadId: null,
+          replyTo: messageId,
+          editMessageId: null,
+          html: response.receipt,
+        },
+      ],
+      () => this.now(),
+      0,
+      (part) =>
+        !this.stopping &&
+        this.isConnectionOwnerDm(incoming) &&
+        part.chatId === chatId &&
+        part.replyTo === messageId &&
+        part.html === response.receipt &&
+        part.threadId === null,
+      true,
+      () =>
+        this.deps.api.sendMessage(chatId, escapeHtml(response.text), {
+          replyTo: messageId,
+          requirePrivateReceipt: true,
+          silent: true,
+          singleAttempt: true,
+        }),
+    );
+    if (outcome === 'deferred' && this.isConnectionOwnerDm(incoming))
+      throw Error('Saved Work response deferred');
+    return true;
   }
 
   private async showActivity(
@@ -3591,7 +3668,7 @@ export class TelegramConnector {
       ...(PASSIVE_GROUP_OBSERVATION_ENABLED && !incoming.isPrivate
         ? { remember: () => this.ricordaSenzaRispondere(incoming, log) }
         : {}),
-      command: () => this.tryCommand(incoming),
+      command: async () => (await this.trySaved(incoming, quoted)) || this.tryCommand(incoming),
       laneState: () => ({
         inPausa: this.deps.pausa?.attiva() === true,
         vivo: this.corsie.isLive(this.corsia(incoming.chatId)),

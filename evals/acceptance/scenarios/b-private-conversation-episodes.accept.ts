@@ -1,7 +1,9 @@
-import { readFileSync } from 'node:fs';
+import { copyFileSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { expect, it } from 'vitest';
+import { migrate, SchemaAheadError, schemaVersionOf } from '../../../core/db/migrate.js';
+import { TurnStore } from '../../../core/turns/store.js';
 import { install, until } from '../harness.js';
 import { privateMessage, startFakeTelegram } from '../telegram.js';
 
@@ -127,6 +129,8 @@ it('keeps private conversation replies in the conversation and resumes the same 
 }, 150_000);
 
 it.each([
+  'upgrade historical Home',
+  'archive via DM',
   'reply to A',
   'reply to A after re-pair',
   'generic within window',
@@ -251,6 +255,54 @@ it.each([
 
       await gateway?.stop();
       gateway = undefined;
+      if (variant === 'upgrade historical Home') {
+        // Recreate the v14 schema on this stopped disposable Home only.
+        const legacy = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+        const history = (db: Database.Database) =>
+          ['turns', 'turn_leases', 'turn_tool_calls', 'approvals', 'telegram_delivery_parts'].map(
+            (table) => db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+          );
+        const before = history(legacy);
+        try {
+          expect(schemaVersionOf(legacy)).toBe(15);
+          legacy.exec('DROP TABLE turn_visibility; DELETE FROM schema_version WHERE version=15');
+          expect(schemaVersionOf(legacy)).toBe(14);
+        } finally {
+          legacy.close();
+        }
+        gateway = await start();
+        expect(inst.db(schemaVersionOf)).toBe(15);
+        expect(inst.db(history)).toEqual(before);
+        await gateway.stop();
+        const backups = join(inst.home, 'backups');
+        const snapshots = () =>
+          readdirSync(backups).filter((f) => f.startsWith('pre-migrate-v14-'));
+        expect(snapshots()).toHaveLength(1);
+        const snap = snapshots()[0];
+        if (!snap) throw Error('Missing pre-upgrade snapshot');
+        const copy = join(inst.home, 'rollback-copy.db');
+        copyFileSync(join(backups, snap), copy);
+        const restored = new Database(copy, { fileMustExist: true });
+        const current = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+        const v14 = {
+          backupDir: backups,
+          migrations: [{ version: 14, description: 'old writer', up: () => {} }],
+        };
+        try {
+          expect(() => migrate(current, v14)).toThrow(SchemaAheadError);
+          expect(migrate(restored, v14).applied).toEqual([]);
+          expect(restored.pragma('integrity_check', { simple: true })).toBe('ok');
+          expect(history(restored)).toEqual(before);
+          expect(schemaVersionOf(restored)).toBe(14);
+        } finally {
+          current.close();
+          restored.close();
+        }
+        gateway = await start();
+        expect(snapshots()).toHaveLength(1);
+        expect(inst.db(history)).toEqual(before);
+        return;
+      }
       if (variant === 'generic after window') {
         // Only age these two synthetic rows. Both stay within the 24-hour eligibility window.
         const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
@@ -264,6 +316,132 @@ it.each([
       }
       gateway = await start();
       answer = true;
+      if (variant === 'archive via DM') {
+        const history = () =>
+          inst.db((db) => [
+            ...['turns', 'turn_leases', 'turn_tool_calls', 'approvals'].map((table) =>
+              db.prepare(`SELECT * FROM ${table} ORDER BY rowid`).all(),
+            ),
+            db
+              .prepare(
+                'SELECT * FROM telegram_delivery_parts WHERE turn_id IN (?,?) ORDER BY rowid',
+              )
+              .all(a.id, b.id),
+          ]);
+        const original = history();
+        const requests = inst.provider.main().length;
+        const dm = async (
+          text: string,
+          quote?: { id: number; text: string },
+          sender = owner.id,
+        ) => {
+          const n = telegram.sent().length;
+          const base = invitationReply(sender, undefined, quote?.id).message;
+          telegram.deliver({
+            message: {
+              ...base,
+              text,
+              reply_to_message: quote ? { ...base.reply_to_message, text: quote.text } : undefined,
+            },
+          });
+          const find = () =>
+            telegram
+              .sent()
+              .slice(n)
+              .find((c) => c.method === 'sendMessage' && Number(c.payload.chat_id) === sender);
+          await until(() => !!find(), 12000);
+          const call = find();
+          if (!call?.messageId) throw Error('missing receipt');
+          expect(history()).toEqual(original);
+          expect(inst.provider.main()).toHaveLength(requests);
+          return { id: call.messageId, text: String(call.payload.text) };
+        };
+        expect((await dm('Cosa posso archiviare?')).text).toContain(a.id);
+        expect((await dm('archivia ' + a.id + ' ' + b.id)).text).toContain('non disponibile');
+        const preview = await dm('archivia ' + a.id);
+        expect((await dm('conferma', { ...preview, id: preview.id + 70000 })).text).toContain(
+          'non disponibile',
+        );
+        expect(preview.text).toContain('conferma');
+        expect((await dm('conferma', preview)).text).toContain('Archiviato');
+        expect(
+          inst.db((db) =>
+            new TurnStore(db, undefined, undefined, { readOnly: true })
+              .continuableFor(
+                'owner',
+                { kind: 'owner', connector: 'telegram', externalId: String(owner.id) },
+                '2000-01-01',
+                'host',
+              )
+              .map((row) => row.id),
+          ),
+        ).toEqual([b.id]);
+        const status = await dm('/stato');
+        expect(status.text).not.toContain(a.id);
+        expect(status.text).toContain(b.id);
+        expect((await dm('/stato ' + a.id)).text).toContain(a.id);
+        const old = { id: invitationId, text: invitationText };
+        expect((await dm(phrase, old)).text).toContain('Invito');
+        const restore = await dm('ripristina ' + a.id);
+        await gateway.stop();
+        await pair(owner.id + 1);
+        gateway = await start();
+        // Consume the old owner's real reply while the binding belongs to another DM.
+        const revoked = invitationReply(owner.id, undefined, restore.id).message;
+        const beforeSent = telegram.messages().length;
+        const nextId = inst.db(
+          (db) =>
+            (
+              db.prepare('SELECT MAX(update_id)+1 AS id FROM telegram_updates').get() as {
+                id: number;
+              }
+            ).id,
+        );
+        telegram.deliver({
+          update_id: nextId,
+          message: {
+            ...revoked,
+            text: 'conferma',
+            reply_to_message: { ...revoked.reply_to_message, text: restore.text },
+          },
+        });
+        await until(
+          () =>
+            inst.db(
+              (db) =>
+                !!db
+                  .prepare(
+                    'SELECT 1 FROM telegram_updates WHERE update_id=? AND processed_at IS NOT NULL',
+                  )
+                  .get(nextId),
+            ),
+          12000,
+        );
+        expect(telegram.messages()).toHaveLength(beforeSent);
+        expect(inst.db((db) => db.prepare('SELECT action FROM turn_visibility').all())).toEqual([
+          { action: 'archive' },
+        ]);
+        expect((await dm('Cosa posso ripristinare?', undefined, owner.id + 1)).text).not.toContain(
+          a.id,
+        );
+        expect((await dm('conferma', restore, owner.id + 1)).text).toContain('non disponibile');
+        await gateway.stop();
+        await pair(owner.id);
+        gateway = await start();
+        expect((await dm('conferma', restore)).text).toContain('Ripristinato');
+        expect((await dm('conferma', preview)).text).toContain('non disponibile');
+        expect((await dm(phrase, old)).text).toContain('Invito');
+        expect((await dm('/stato')).text).toContain(a.id);
+        expect(
+          inst.db((db) =>
+            db.prepare('SELECT turn_id,action FROM turn_visibility ORDER BY seq').all(),
+          ),
+        ).toEqual([
+          { turn_id: a.id, action: 'archive' },
+          { turn_id: a.id, action: 'restore' },
+        ]);
+        return;
+      }
       if (variant === 'reply to A') {
         const expectPaused = () => {
           expect(rows().find((row) => row.id === a.id)).toMatchObject({

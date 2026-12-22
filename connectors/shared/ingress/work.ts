@@ -261,6 +261,9 @@ async function runAgentWork(
         : req.projectSelection !== undefined
           ? { kind: 'none' as const }
           : resolveContinuation(selectionAt);
+    const bound = deps.loop.turns.get(req.workId);
+    if (bound?.status === 'continuable' && match.kind === 'ambiguous')
+      throw new ContinuationGone(req.workId);
     if (match.kind === 'ambiguous') {
       return askWhichContinuation(
         {
@@ -290,6 +293,7 @@ async function runAgentWork(
         : null;
     const target = match.kind === 'single' ? match.turnId : follow?.turnId;
     if (target !== undefined) {
+      if (bound !== null && target !== req.workId) throw new ContinuationGone(req.workId);
       const row = deps.loop.turns.get(target);
       // Bound to a row that is no longer continuable (completed or claimed
       // elsewhere since the bind): never recompute under a foreign identity —
