@@ -221,6 +221,15 @@ del singolo Work e aggiornamento dello stato su terminale e Telegram.
 Per completare il percorso del lavoro staccato restano i produttori F8/F12
 e la lettura del registro nelle viste di attività (#1112, #1113).
 
+## Consegna su Discord
+
+Per [#916](https://github.com/muffin-project/muffin-agent/issues/916), i
+[tentativi dello stesso invio](../evidence/discord-message-retry-2026-12-22.md)
+riusano un identificativo che Discord controlla per pochi minuti. Due
+messaggi distinti, anche con testo identico, hanno identificativi diversi.
+Restano separate la gestione di un esito ancora incerto e la ripresa dopo
+un riavvio.
+
 ## Inferenza locale e modelli ausiliari
 
 Il [tracker dell'inferenza locale](https://github.com/muffin-project/muffin-agent/issues/1179)
