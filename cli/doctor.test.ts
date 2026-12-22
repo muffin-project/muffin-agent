@@ -1254,6 +1254,7 @@ describe('doctor asks whether a supervisor, not just a process, is behind the ga
         : {
             unitFileExists: () => true,
             systemdHome: () => ({ directory: dir, matches: true }),
+            systemdBindingLoaded: () => true,
             systemdEnabled: () => true,
             lingerEnabled: () => true,
           };

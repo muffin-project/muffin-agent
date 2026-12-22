@@ -87,6 +87,11 @@ function unitName(id: string): string {
   return `${SERVICE_NAME}-${id}.service`;
 }
 
+/** Use the same ownership and no-symlink checks for publication and readback. */
+export function readSystemdUnit(path: string): string | undefined {
+  return readOwned(path, 0o022);
+}
+
 function readRegistration(home: string): Registration | undefined {
   const content = readOwned(join(home, REGISTRATION), 0o077);
   if (content === undefined) return undefined;
@@ -218,7 +223,7 @@ function reserve(record: Registration): Registration {
 
 function publishUnit(path: string, text: string): void {
   const staged = `${path}.pending`;
-  const current = readOwned(path, 0o022);
+  const current = readSystemdUnit(path);
   if (current !== undefined && current !== text)
     throw new Error('Gateway unit binding conflicts with pending registration');
   if (current === undefined) {
@@ -228,7 +233,7 @@ function publishUnit(path: string, text: string): void {
     } catch (error) {
       if (
         !['EEXIST', 'ENOENT'].includes((error as NodeJS.ErrnoException).code ?? '') ||
-        readOwned(path, 0o022) !== text
+        readSystemdUnit(path) !== text
       ) {
         throw error;
       }

@@ -1118,6 +1118,7 @@ describe('muffin gateway restart', () => {
   const engaged = {
     unitFileExists: () => true,
     systemdHome: (home: string) => ({ directory: home, matches: true }),
+    systemdBindingLoaded: () => true,
     systemdEnabled: () => true,
     systemdFailed: () => false,
     lingerEnabled: () => true,
@@ -1395,6 +1396,7 @@ describe('muffin gateway install --start', () => {
         homeDir: dir,
         configHome: join(dir, '.config'),
         identity: { user: 'owner', uid: 1000 },
+        unitLoaded: () => true,
         run: (argv) => {
           visti.push(argv);
           return { status: 0, stderr: '' };
@@ -1502,6 +1504,7 @@ describe('muffin gateway install --start', () => {
         identity: { user: 'owner', uid: 1000 },
         env,
         runtimeDirExists: (p) => p === '/run/user/1000',
+        unitLoaded: () => true,
         run: (argv) => {
           visti.push(argv);
           return { status: 0, stderr: '' };
@@ -1559,6 +1562,7 @@ describe('muffin gateway install --start', () => {
         homeDir: dir,
         configHome: join(dir, '.config'),
         identity: { user: 'owner', uid: 1000 },
+        unitLoaded: () => true,
         run: () => ({ status: 0, stderr: '' }),
         // Questo test prova solo la scrittura del file, non l'esito
         // dell'accensione — un tentativo solo, senza attesa reale.

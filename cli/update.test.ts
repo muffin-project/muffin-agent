@@ -980,6 +980,7 @@ describe('offerGatewayRestart', () => {
         supervisorProbes: {
           unitFileExists: () => true,
           systemdHome: (home) => ({ directory: home, matches: true }),
+          systemdBindingLoaded: () => true,
           systemdEnabled: () => true,
           systemdFailed: () => false,
           lingerEnabled: () => true,
@@ -1048,6 +1049,7 @@ describe('offerGatewayRestart', () => {
     const engaged = {
       unitFileExists: () => true,
       systemdHome: (home: string) => ({ directory: home, matches: true }),
+      systemdBindingLoaded: () => true,
       systemdEnabled: () => true,
       systemdFailed: () => false,
       lingerEnabled: () => true,
@@ -1103,12 +1105,45 @@ describe('offerGatewayRestart', () => {
         }));
         const restart = vi.fn(() => ({ status: 0, stdout: '', stderr: '' }));
         const systemdHome = vi.fn(engaged.systemdHome);
+        const systemdBindingLoaded = vi.fn(() => true).mockReturnValueOnce(false);
+        const supervisorProbes = { ...engaged, systemdHome, systemdBindingLoaded };
+        const refused = await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: true,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes,
+            restart,
+          }),
+        );
+        expect(refused).toContain('FragmentPath');
+        expect(systemdBindingLoaded).toHaveBeenCalledWith(
+          home,
+          identity.serviceName,
+          join(units, identity.serviceName),
+        );
+        expect(restart).not.toHaveBeenCalled();
+        const changed = await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: false,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes,
+            promptFn: async () => {
+              systemdBindingLoaded.mockReturnValueOnce(false);
+              return 'y';
+            },
+            restart,
+          }),
+        );
+        expect(changed).toContain('Riavvio rinviato');
+        expect(restart).not.toHaveBeenCalled();
         await captureErr(() =>
           offerGatewayRestart(home, {
             yes: true,
             platform: 'linux',
             gatewayRunning: true,
-            supervisorProbes: { ...engaged, systemdHome },
+            supervisorProbes,
             restart,
             readGatewayPid: pidSequence([88175, 65671]),
             readGatewaySocketPid: async () => 65671,

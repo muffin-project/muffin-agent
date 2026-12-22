@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -5,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -71,6 +73,8 @@ const { join, basename } = require('node:path');
 const { syncBuiltinESMExports } = require('node:module');
 const configOverride = join(__dirname, 'config-override');
 if (fs.existsSync(configOverride)) process.env.XDG_CONFIG_HOME = fs.readFileSync(configOverride, 'utf8');
+const launcher = join(__dirname, 'launcher dir');
+if (fs.existsSync(launcher)) process.env.MUFFIN_BINDIR = launcher;
 const rename = fs.renameSync;
 const exists = fs.existsSync;
 fs.existsSync = (path) =>
@@ -111,9 +115,18 @@ case "$1 $2 $3 $4" in
     case "$6" in */*) exit 1 ;; esac
     unit="$XDG_CONFIG_HOME/systemd/user/$6"
     test -f "$unit" || exit 1
-    printf 'Id=%s\nLoadState=loaded\nFragmentPath=%s\nNeedDaemonReload=no\nDropInPaths=\n' "$6" "$unit"
+    fragment="$unit"
+    environment=$(sed -n 's/^Environment=//p' "$unit" | paste -sd ' ' -)
+    if [ -f "$FIXTURE_READBACK.override" ]; then
+      case "$6 $(cat "$FIXTURE_READBACK.override")" in
+        'muffin-gateway.service legacy') environment=$(sed -n 's/^Environment=//p' "$XDG_CONFIG_HOME/systemd/user/"muffin-gateway-*.service | paste -sd ' ' -) ;;
+        muffin-gateway-*.service' environment') environment=$(sed -n 's/^Environment=//p' "$XDG_CONFIG_HOME/systemd/user/muffin-gateway.service" | paste -sd ' ' -) ;;
+        muffin-gateway-*.service' fragment') fragment="$XDG_CONFIG_HOME/systemd/user/muffin-gateway.service" ;;
+      esac
+    fi
+    printf 'Id=%s\nLoadState=loaded\nFragmentPath=%s\nNeedDaemonReload=no\nDropInPaths=\n' "$6" "$fragment"
     sed -n '/^WorkingDirectory=/p' "$unit"
-    printf 'Environment=%s\nUnsetEnvironment=\nPAMName=\n' "$(sed -n 's/^Environment=//p' "$unit" | paste -sd ' ' -)"
+    printf 'Environment=%s\nUnsetEnvironment=\nPAMName=\n' "$environment"
     ;;
   '--user show --property=WorkingDirectory --value')
     case "$5" in muffin-*.service) ;; *) exit 1 ;; esac
@@ -130,7 +143,7 @@ case "$1 $2 $3 $4" in
   '--user is-failed --quiet 'muffin-*.service) exit 1 ;;
   '--user daemon-reload  ')
     printf '%s\n' "$*" >> "$FIXTURE_REQUESTS"
-    if [ -n "$FIXTURE_MANAGER_RUNTIME" ]; then exit 0; fi
+    if [ -n "$FIXTURE_MANAGER_RUNTIME" ] || [ -f "$FIXTURE_READBACK.override" ]; then exit 0; fi
     exit 42 ;;
   '--user enable --now 'muffin-*.service)
     printf '%s\n' "$*" >> "$FIXTURE_REQUESTS"; exit 42 ;;
@@ -207,6 +220,112 @@ fi
     }
   }
 }
+
+it.runIf(process.platform === 'linux')(
+  'refuses ambiguous systemd values before reserving a second Home, including through an alias',
+  async () =>
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, requests, bin }) => {
+      // The unquoted value would be truncated to the existing legacy Home.
+      const spaced = `${inst.home} Test`;
+      renameSync(homeB, spaced);
+      const alias = join(inst.workspace, 'plain-alias');
+      symlinkSync(spaced, alias);
+      const markerB = join(spaced, 'gateway.stopped');
+      writeFileSync(markerB, 'second fixture stopped\n');
+      const prior = [legacy, marker, markerB].map(snapshot);
+      const entriesB = homeEntries(spaced);
+      for (const [home, args] of [
+        [spaced, write],
+        [alias, [...write, '--force']],
+        [alias, [...write, '--force', '--start']],
+      ] as const) {
+        const rejected = await inst.muffinAt(home, [...args]);
+        expect(rejected.code, rejected.err).toBe(2);
+        expect(rejected.err).toContain('Per systemd usa percorsi assoluti');
+        expect(homeEntries(spaced)).toEqual(entriesB);
+        expect(readdirSync(units)).toEqual([legacyName]);
+      }
+      // Reproduce a pending reservation made by an older installer before
+      // publication. Even an exact digest cannot make this Home unambiguous.
+      const registration = join(spaced, 'gateway-service.json');
+      const id = 'a'.repeat(32);
+      const priorPlan = readFileSync(legacy, 'utf8').replaceAll(inst.home, spaced);
+      writeFileSync(
+        registration,
+        JSON.stringify({
+          version: 2,
+          home: realpathSync(spaced),
+          id,
+          phase: 'pending',
+          unitPath: join(units, `muffin-gateway-${id}.service`),
+          digest: createHash('sha256').update(priorPlan).digest('hex'),
+        }),
+        { mode: 0o600 },
+      );
+      const pending = snapshot(registration);
+      const retry = await inst.muffinAt(alias, [...write, '--start', '--force']);
+      expect(retry.code, retry.err).toBe(2);
+      expect(retry.err).toContain('Per systemd usa percorsi assoluti');
+      expect(snapshot(registration)).toEqual(pending);
+      expect(readdirSync(units)).toEqual([legacyName]);
+      rmSync(registration);
+      renameSync(spaced, homeB);
+      const launcher = join(bin, 'launcher dir');
+      mkdirSync(launcher);
+      symlinkSync(join(process.cwd(), 'dist/cli/main.js'), join(launcher, 'muffin'));
+      const emptyConfig = join(bin, 'new-config');
+      writeFileSync(join(bin, 'config-override'), emptyConfig);
+      const refused = await inst.muffinAt(homeB, [...write, '--start', '--force']);
+      expect(refused.code, refused.err).toBe(2);
+      expect(refused.err).toContain('Per systemd usa percorsi assoluti');
+      expect(existsSync(emptyConfig)).toBe(false);
+      expect(homeEntries(homeB)).toEqual(entriesB);
+      expect([legacy, marker, join(homeB, 'gateway.stopped')].map(snapshot)).toEqual(prior);
+      expect(readdirSync(units)).toEqual([legacyName]);
+      expect(existsSync(requests)).toBe(false);
+      expect(existsSync(unexpected)).toBe(false);
+    }),
+  90_000,
+);
+
+it.runIf(process.platform === 'linux')(
+  'refuses a registered unit when only the working directory still agrees',
+  async () =>
+    withTwoHomes(async ({ inst, homeB, units, legacy, marker, unexpected, requests, readback }) => {
+      writeFileSync(`${readback}.override`, 'environment');
+      const install = await inst.muffinAt(homeB, [...write, '--start']);
+      expect(install.code, install.err).toBe(3);
+      expect(readFileSync(requests, 'utf8')).toBe('--user daemon-reload\n');
+      rmSync(requests);
+      const binding = resolveSystemdIdentity(homeB, { kind: 'verified', home: inst.home });
+      if (binding.kind !== 'registered') throw new Error('expected a registered Home');
+      const files = [
+        legacy,
+        marker,
+        join(units, binding.serviceName),
+        join(homeB, 'gateway-service.json'),
+      ];
+      const prior = files.map(snapshot);
+      for (const mismatch of ['environment', 'fragment']) {
+        writeFileSync(`${readback}.override`, mismatch);
+        const restart = await inst.muffinAt(homeB, ['gateway', 'restart']);
+        expect(restart.code, restart.err).toBe(1);
+        expect(supervisor((await inst.muffinAt(homeB, doctor)).out)).toMatchObject({
+          level: 'warn',
+        });
+        expect(files.map(snapshot)).toEqual(prior);
+        expect(existsSync(requests)).toBe(false);
+        expect(existsSync(unexpected)).toBe(false);
+      }
+      writeFileSync(`${readback}.override`, 'legacy');
+      const legacyRestart = await inst.muffin(['gateway', 'restart']);
+      expect(legacyRestart.code, legacyRestart.err).toBe(1);
+      expect(legacyRestart.err).toContain('FragmentPath');
+      expect(files.map(snapshot)).toEqual(prior);
+      expect(existsSync(requests)).toBe(false);
+    }),
+  90_000,
+);
 
 it.runIf(process.platform === 'linux')(
   'recovers the user bus before attesting an existing legacy Home',

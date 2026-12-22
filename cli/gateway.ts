@@ -62,6 +62,7 @@ import {
   type SupervisorProbes,
 } from '../core/gateway/supervisor.js';
 import {
+  readSystemdUnit,
   registerSystemdIdentity,
   systemdRegistrationPending,
   withSystemdIdentity,
@@ -487,24 +488,14 @@ function supervisorStart(home: string): string[] | null {
       : null;
   }
   if (process.platform !== 'linux') return null;
-  let options: UnitOptions;
   try {
-    options = withSystemdIdentity(gatewayUnitOptions(home, currentLauncher().argv, {}));
+    const options = withSystemdIdentity(gatewayUnitOptions(home, currentLauncher().argv, {}));
+    const plan = gatewayUnitPlan(options);
+    if (!isPlannedSystemdUnitLoaded(options.home, plan)) return null;
+    return ['systemctl', '--user', 'start', plan.serviceName];
   } catch {
     return null;
   }
-  // The generated unit uses unquoted values. Decline inputs that would need
-  // systemd escaping before treating the generated text as a literal binding.
-  const values = [options.home, ...options.exec, options.interpreterDir, options.toolBinDir];
-  if (
-    !isAbsolute(home) ||
-    values.some((value) => value !== undefined && /[^\p{L}\p{N}_.:/+@-]/u.test(value))
-  ) {
-    return null;
-  }
-  const plan = planUnit(options);
-  if (!isPlannedSystemdUnitLoaded(options.home, plan)) return null;
-  return ['systemctl', '--user', 'start', plan.serviceName];
 }
 
 export async function cmdGatewayStop(home: string): Promise<number> {
@@ -671,6 +662,25 @@ function gatewayUnitOptions(
   };
 }
 
+// Environment= and ExecStart= split unquoted values. Check the actual Home
+// used by a reservation too, even when the caller supplied a simple alias.
+function gatewayUnitPlan(options: UnitOptions): UnitPlan {
+  if (options.platform === 'linux') {
+    const values = [options.home, ...options.exec, options.interpreterDir, options.toolBinDir];
+    if (lstatSync(options.home, { throwIfNoEntry: false })) values.push(realpathSync(options.home));
+    if (
+      !isAbsolute(options.home) ||
+      !isAbsolute(options.exec[0] ?? '') ||
+      values.some((value) => value !== undefined && /[^\p{L}\p{N}_.:/+@-]/u.test(value))
+    ) {
+      throw new Error(
+        'Per systemd usa percorsi assoluti senza spazi o caratteri speciali per la Home, il launcher e il PATH.',
+      );
+    }
+  }
+  return planUnit(options);
+}
+
 /** Esce 3 quando la unit è al suo posto e il servizio no: né rifiuto (2) né avvertenza (1). */
 export const EXIT_NOT_ACTIVATED = 3;
 
@@ -682,13 +692,13 @@ function unverifiedSystemdInstall(plan: UnitPlan): Error {
 
 function readInstallUnit(plan: UnitPlan): string | undefined {
   if (plan.kind === 'systemd') {
-    const file = lstatSync(plan.path, { throwIfNoEntry: false });
-    if (!file) return undefined;
-    if (!file.isFile()) throw unverifiedSystemdInstall(plan);
-  } else if (!existsSync(plan.path)) {
-    return undefined;
+    try {
+      return readSystemdUnit(plan.path);
+    } catch {
+      throw unverifiedSystemdInstall(plan);
+    }
   }
-  return readFileSync(plan.path, 'utf8');
+  return existsSync(plan.path) ? readFileSync(plan.path, 'utf8') : undefined;
 }
 
 function verifiedLegacyOwner(
@@ -697,7 +707,7 @@ function verifiedLegacyOwner(
   env: NodeJS.ProcessEnv,
 ): string {
   const home = realpathSync(directory);
-  const plan = planUnit({ ...options, home });
+  const plan = gatewayUnitPlan({ ...options, home });
   if (!isPlannedSystemdUnitLoaded(home, plan, env)) throw unverifiedSystemdInstall(plan);
   return home;
 }
@@ -707,6 +717,8 @@ export async function cmdGatewayInstall(
   argv: string[],
   deps: {
     run?: StepRunner;
+    /** Read back the unit the user manager actually loaded after daemon-reload. */
+    unitLoaded?: typeof isPlannedSystemdUnitLoaded;
     identity?: { user: string; uid: number };
     platform?: NodeJS.Platform;
     /**
@@ -776,13 +788,18 @@ export async function cmdGatewayInstall(
     }
   }
   const planCandidate = (candidate: { home: string; serviceName: string }) =>
-    planUnit({ ...options, home: candidate.home, systemdServiceName: candidate.serviceName });
+    gatewayUnitPlan({
+      ...options,
+      home: candidate.home,
+      systemdServiceName: candidate.serviceName,
+    });
   let plan: UnitPlan;
+  let selected: UnitOptions;
   let existing: string | undefined;
   try {
     const resuming = write && options.platform === 'linux' && systemdRegistrationPending(home);
     if (resuming) {
-      const stock = planUnit(options);
+      const stock = gatewayUnitPlan(options);
       if (readInstallUnit(stock) !== undefined) {
         const binding = readSystemdHome(home, stock.serviceName, env);
         if (!binding) throw unverifiedSystemdInstall(stock);
@@ -795,7 +812,8 @@ export async function cmdGatewayInstall(
         registerSystemdIdentity(home, { kind: 'missing' }, planCandidate);
       }
     }
-    plan = planUnit(withSystemdIdentity(options));
+    selected = withSystemdIdentity(options);
+    plan = gatewayUnitPlan(selected);
     if (write || (plan.kind === 'systemd' && plan.serviceName === `${SERVICE_NAME}.service`))
       existing = readInstallUnit(plan);
     if (resuming && existing !== plan.text) throw unverifiedSystemdInstall(plan);
@@ -814,21 +832,15 @@ export async function cmdGatewayInstall(
           { kind: 'verified', home: verifiedLegacyOwner(options, binding.directory, env) },
           planCandidate,
         );
-        plan = planUnit(withSystemdIdentity(options));
+        selected = withSystemdIdentity(options);
+        plan = gatewayUnitPlan(selected);
         existing = readInstallUnit(plan);
         if (existing !== plan.text) throw unverifiedSystemdInstall(plan);
-      } else {
-        const directories = existing
-          .split('\n')
-          .filter((line) => line.startsWith('WorkingDirectory='));
-        if (
-          !binding.matches ||
-          directories.length !== 1 ||
-          directories[0] !== `WorkingDirectory=${binding.directory}` ||
-          !isPlannedSystemdUnitLoaded(binding.directory, { ...plan, text: existing }, env)
-        ) {
-          throw unverifiedSystemdInstall(plan);
-        }
+      } else if (
+        !binding.matches ||
+        !isPlannedSystemdUnitLoaded(binding.directory, { ...plan, text: existing }, env)
+      ) {
+        throw unverifiedSystemdInstall(plan);
       }
     }
   } catch (error) {
@@ -885,6 +897,16 @@ export async function cmdGatewayInstall(
     const run = deps.run ?? ((argv: string[]) => REAL_RUNNER(argv, env));
     process.stderr.write(`\nl'accendo:\n`);
     for (const step of plan.activation) {
+      // Reload may have selected a different fragment or a drop-in. The
+      // written bytes alone cannot establish the Home that enable would start.
+      if (
+        plan.kind === 'systemd' &&
+        step.argv[2] === 'enable' &&
+        !(deps.unitLoaded ?? isPlannedSystemdUnitLoaded)(selected.home, plan, env)
+      ) {
+        process.stderr.write(`\n! ${unverifiedSystemdInstall(plan).message}\n`);
+        return EXIT_NOT_ACTIVATED;
+      }
       // Stampato PRIMA di eseguirlo, non dopo: se il passo si pianta (systemctl
       // che attende un bus che non c'è) l'owner vede su cosa, non un cursore.
       process.stderr.write(`  ${step.argv.join(' ')}   # ${step.why}\n`);

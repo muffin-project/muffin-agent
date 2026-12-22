@@ -1097,15 +1097,13 @@ export async function offerGatewayRestart(
 ): Promise<GatewayRestartOffer> {
   const promptFn = opts.promptFn ?? promptLine;
   const readGatewayPid = opts.readGatewayPid ?? (() => currentGatewayPid(home));
-  const status = checkSupervisor(
-    opts.platform,
-    home,
-    opts.gatewayRunning ?? readGatewayPid() !== null,
-    {
+  const gatewayRunning = opts.gatewayRunning ?? readGatewayPid() !== null;
+  const supervisor = () =>
+    checkSupervisor(opts.platform, home, gatewayRunning, {
       ...realSupervisorProbes(),
       ...opts.supervisorProbes,
-    },
-  );
+    });
+  const status = supervisor();
 
   const carryOn = (): void => {
     process.stderr.write(
@@ -1151,6 +1149,14 @@ export async function offerGatewayRestart(
     process.stderr.write(`Va bene. Quando vuoi:\n  ${printable}\n`);
     carryOn();
     return { outcome: 'deferred' };
+  }
+  // The prompt can stay open while a service is rebound or replaced.
+  if (opts.platform === 'linux') {
+    const current = supervisor();
+    if (!current.engaged || current.serviceName !== status.serviceName) {
+      process.stderr.write('Riavvio rinviato. Verifica di nuovo la unità e la Home del gateway.\n');
+      return { outcome: 'deferred' };
+    }
   }
   return doRestart();
 }
