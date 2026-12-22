@@ -4,20 +4,30 @@ import {
   loadGmailGrant,
   selectGmailAccount,
 } from '../core/gmail/grant.js';
-import { gmailMetadataStatus } from '../core/gmail/metadata.js';
+import { gmailMetadataStatus, verifyGmailProfile } from '../core/gmail/metadata.js';
 
 export const GMAIL_USAGE = `usage:
   muffin gmail select EMAIL
-  muffin gmail status
+  muffin gmail status [--verify]     verify the selected profile without listing mail
   muffin gmail disconnect
 
 Select the exact address of the authorized Gmail account. Google consent and
-credential provisioning are manual. The Gmail API host must be allowed in
-the Home’s egress policy.
+credential provisioning are manual. Use a gmail.metadata access token with
+muffin secret set gmail_metadata_token. Allow gmail.googleapis.com in the
+Home’s egress policy.
 `;
 
-export function cmdGmail(home: string, args: string[]): number {
+export async function cmdGmail(home: string, args: string[]): Promise<number> {
   const [command, address] = args;
+  if (args.length === 2 && command === 'status' && args[1] === '--verify') {
+    const result = await verifyGmailProfile(home);
+    if (!result.ok) {
+      process.stderr.write(result.message + '\n');
+      return 1;
+    }
+    process.stdout.write(result.content + '\n');
+    return 0;
+  }
   if (args.length === 0 || (command === 'status' && args.length === 1)) {
     process.stdout.write(`${gmailMetadataStatus(home).detail}\n`);
     try {

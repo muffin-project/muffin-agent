@@ -7,6 +7,7 @@ import {
   interimDestination,
   qualifyInterimPreamble,
 } from './interim-preamble.js';
+import { voiceSessionBinding } from './private-history.js';
 import type { LoopDeps, TurnEvent, TurnInput } from './types.js';
 
 export type DeliveredInterimBudget = {
@@ -89,17 +90,10 @@ export async function recordDeliveredInterim(
 ): Promise<void> {
   const already = deliveredInterimBudget(deps.sessions, input.session, args.traceId);
   if (already.texts.includes(args.text)) return;
-  deps.sessions.append(
-    input.session,
-    interimSessionMessage({
-      text: args.text,
-      source: args.source,
-      surface: input.surface,
-      createdAt: args.createdAt,
-      traceId: args.traceId,
-      tier: args.tier,
-    }),
-  );
+  deps.sessions.append(input.session, {
+    ...interimSessionMessage({ ...args, surface: input.surface }),
+    ...voiceSessionBinding(input),
+  });
   await emitInterim(input.onProgress, args.text, args.source);
 }
 

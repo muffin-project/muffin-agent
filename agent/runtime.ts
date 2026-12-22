@@ -49,10 +49,9 @@ import { loadSealedBudgets } from '../core/rot/budgets.js';
 import { mandatoryGuards } from '../core/rot/guards.js';
 import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
 import { type HardeningCheck, hardeningHolds, verify } from '../core/rot/verify.js';
-import { Delega } from '../core/runtime/delega.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
-import { JobFireStore } from '../core/scheduler/job-fires.js';
+import type { JobFireStore } from '../core/scheduler/job-fires.js';
 import { JobStore } from '../core/scheduler/jobs.js';
 import type { QuietHours } from '../core/scheduler/proactivity.js';
 import { SessionStore } from '../core/session/store.js';
@@ -73,6 +72,10 @@ import {
   type SystemPromptBlocks,
 } from './context/assemble.js';
 import { resolveIdentityLayers } from './context/identity.js';
+import {
+  type EventIntelligenceLegacyStartupRefused,
+  isEventIntelligenceLegacyStartupRefusal,
+} from './event-intelligence-startup.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
 import type { Approver, LoopDeps, RegisteredTool, SpendEntry, TurnRuntimeInfo } from './loop.js';
 import {
@@ -85,7 +88,7 @@ import {
 } from './profiles/profile.js';
 import { buildAuxiliaryReranker } from './providers/auxiliary.js';
 import type { ChainEvent } from './providers/chain.js';
-import { configuredProvider } from './providers/configured.js';
+import { audioDestination, configuredProvider, voiceTarget } from './providers/configured.js';
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
 import type { Provider } from './providers/types.js';
 import { diagnoseConfiguredSearch } from './search-readiness.js';
@@ -103,7 +106,7 @@ import { githubReadCapability } from './tools/github-read.js';
 import { gmailMetadataCapability } from './tools/gmail-metadata.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
-import { buildMcpTools } from './tools/mcp.js';
+import { buildMcpTools, type McpDeps } from './tools/mcp.js';
 import {
   memoryCapability,
   memorySearchSpec,
@@ -565,7 +568,7 @@ export function buildRuntime(
   // The identity/idempotency bridge from a due occurrence to a durable turn
   // (B7, ADR-0035 emendamento №5). Same connection as `jobs`/`turns`, same
   // `CREATE TABLE IF NOT EXISTS` additivity as every other store here.
-  const jobFires = new JobFireStore(db);
+  const jobFires = jobs.fires;
   // The plan, on the same connection as everything else (ADR-0022). Built here
   // rather than inside the loop because two things read it — the tool that
   // writes rows and `buildContext`, which shows them back on every turn — and a
@@ -1201,12 +1204,6 @@ export function buildRuntime(
   const closeHooks: Array<() => Promise<void>> = [];
   const approvers = new Map<string, Approver>();
   const approvals = new ApprovalStore(db);
-  /**
-   * La delega dell'owner (issue #740), sullo stesso handle di tutto il resto
-   * (ADR-0022): il loop la legge a ogni ask, i comandi la scrivono, e un
-   * processo solo non è mai la verità.
-   */
-  const delega = new Delega(db);
 
   /**
    * System One in shadow (issue #740, fase 1; ADR-0096). Costruito **solo**
@@ -1363,10 +1360,6 @@ export function buildRuntime(
       // Fired autonomous runs with their 6-state answer (#598 S1): the same
       // read-only projection `sys.inspect` renders, over this same `db`.
       runs: () => listRunStatuses(db),
-      // La postura di delega del lavoro che sta chiedendo (issue #740): la
-      // stessa riga che il ramo ask del loop legge, così `sys_inspect` non ha
-      // una seconda risposta su «in che modalità sono».
-      delega: (turnId: string) => ({ modo: delega.modo(turnId), dal: delega.da(turnId) }),
       // System One, se attivo: visibile a `sys_inspect` come tutto il resto
       // della postura — mai una seconda fonte, la stessa istanza del loop.
       ...(judgment === undefined
@@ -1637,6 +1630,11 @@ export function buildRuntime(
     vault,
     deps: {
       resolveProjectSelection: (id) => projects.select(id),
+      // Snapshotted with the turn's provider. Text cannot be pinned across a chain.
+      get voiceTranscriptDestination() {
+        const target = voiceTarget(config);
+        return target && audioDestination(target);
+      },
       prepareTurn: () => {
         refreshMainModel();
         refreshLightModel();
@@ -1677,9 +1675,6 @@ export function buildRuntime(
       // non si può risolvere: nessun checkpoint, nessun altro cambiamento.
       ...(checkpointer === undefined ? {} : { checkpoints: checkpointer }),
       approvals,
-      // La postura che consuma gli ask di ogni lavoro: letta fresca dal
-      // registro a ogni domanda, mai copiata in memoria (issue #740).
-      delega,
       // System One in shadow (issue #740 fase 1): presente solo quando la
       // config e il segreto lo dicono — assente, il ramo ask non cambia.
       ...(judgment === undefined ? {} : { judgment }),
@@ -1749,10 +1744,14 @@ export function buildRuntime(
  * async, and a runtime for `muffin memory why` has no reason to pay it.
  * Returns the report lines for the surface to print.
  */
-export async function attachMcp(runtime: Runtime, home = paths().home): Promise<string[]> {
+export async function attachMcp(
+  runtime: Runtime,
+  home = paths().home,
+  mcp: McpDeps = {},
+): Promise<string[]> {
   const registry = loadMcpRegistry(home);
   if (Object.keys(registry.servers).length === 0) return [];
-  const attachment = await buildMcpTools(registry);
+  const attachment = await buildMcpTools(registry, { ...mcp, home });
   // **Ordine deterministico, e non è pedanteria.** Nella gerarchia della cache
   // di prompt i `tools` vengono **prima** del `system` (documentazione
   // Anthropic sul prompt caching: «tools, system, then messages»), quindi un
@@ -1774,6 +1773,18 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
       const { attachEventIntelligence } = await import('./event-intelligence.js');
       report.push(...(await attachEventIntelligence(runtime, attachment.eventConnections, home)));
     } catch (error) {
+      // A populated 0.11 home fails the Pattern signature check before any
+      // watch is hydrated. Continuing here would leave chat up and those
+      // watches unwoken. Close the new MCP sessions and refuse startup.
+      // The legacy directory is not rewritten, paused, or replaced.
+      if (isEventIntelligenceLegacyStartupRefusal(error)) {
+        try {
+          await attachment.close();
+        } catch {
+          // The startup refusal stays authoritative.
+        }
+        throw error;
+      }
       report.push(
         `event-intelligence — unavailable: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -1781,6 +1792,27 @@ export async function attachMcp(runtime: Runtime, home = paths().home): Promise<
   }
   runtime.onClose(() => attachment.close());
   return report;
+}
+
+/**
+ * The startup seam gateway, REPL and headless run share.
+ * A legacy-home refusal is not an MCP report line: the process must stop
+ * before it serves a turn. Every other attachment failure stays a report line.
+ */
+export async function readMcpStartup(
+  runtime: Runtime,
+  home = paths().home,
+  mcp: McpDeps = {},
+): Promise<
+  { ok: true; lines: string[] } | { ok: false; refusal: EventIntelligenceLegacyStartupRefused }
+> {
+  try {
+    return { ok: true, lines: await attachMcp(runtime, home, mcp) };
+  } catch (error) {
+    if (isEventIntelligenceLegacyStartupRefusal(error)) return { ok: false, refusal: error };
+    const message = error instanceof Error ? error.message : String(error);
+    return { ok: true, lines: [`mcp: ${message}`] };
+  }
 }
 
 /**

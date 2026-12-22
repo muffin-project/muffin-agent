@@ -126,7 +126,9 @@ function readTurn(db: Database.Database, turnId: string): TurnShape | null {
   try {
     const row = db
       .prepare(`SELECT status, turn_outcome AS outcome, delivery FROM turns WHERE id = ?`)
-      .get(turnId) as { status: string; outcome: string | null; delivery: string | null } | undefined;
+      .get(turnId) as
+      | { status: string; outcome: string | null; delivery: string | null }
+      | undefined;
     if (row === undefined) return null;
     return {
       status: row.status as TurnStatus,
@@ -159,7 +161,8 @@ function hasDecidedUnconsumed(db: Database.Database, turnId: string): boolean {
     const row = db
       .prepare(
         `SELECT 1 AS one FROM approvals
-          WHERE turn_id = ? AND decision IS NOT NULL AND consumed_at IS NULL LIMIT 1`,
+          WHERE turn_id = ? AND decision IS NOT NULL AND consumed_at IS NULL
+            AND decided_by = 'owner' AND withdrawn_at IS NULL LIMIT 1`,
       )
       .get(turnId) as { one: number } | undefined;
     return row !== undefined;
@@ -169,7 +172,11 @@ function hasDecidedUnconsumed(db: Database.Database, turnId: string): boolean {
   }
 }
 
-function countCalls(db: Database.Database, turnId: string, which: 'settled' | 'uncertain' | 'undone'): number {
+function countCalls(
+  db: Database.Database,
+  turnId: string,
+  which: 'settled' | 'uncertain' | 'undone',
+): number {
   const clause =
     which === 'settled'
       ? `ended_at IS NOT NULL AND undone_at IS NULL`

@@ -23,6 +23,7 @@ import { TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
 import {
   type ApprovalWhere,
+  enqueueTurn,
   type LoopDeps,
   type RegisteredTool,
   resumeTurn,
@@ -171,7 +172,6 @@ function harness(script: ChatResult[], conGiudizio?: Porto) {
     budgetExhausted: () => false,
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite in un gruppo.' },
     approvals,
-    delega,
     ...(judgment === undefined ? {} : { judgment }),
     approve: async (_request, where) => {
       chieste.push(where);
@@ -187,7 +187,7 @@ function harness(script: ChatResult[], conGiudizio?: Porto) {
       text: 'esegui echo ciao per favore',
       replyTo: { chatId: 4242, messageId: 7 },
     });
-  return { deps, judgmentStore, eseguito, chieste, parti };
+  return { deps, delega, judgmentStore, eseguito, chieste, parti };
 }
 
 const attesa = async (condizione: () => boolean, ms = 2000): Promise<void> => {
@@ -233,6 +233,31 @@ describe('buildRuntime: il giudice senza segreto si dice, non si rompe', () => {
 });
 
 describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
+  it('keeps the queued voice transcript out of the optional judge without suppressing the ask', async () => {
+    const port = porto(['ok']);
+    const judge = vi.spyOn(port, 'judge');
+    const h = harness([chiamata('voice', 'stampa la parola ciao')], port);
+    h.deps.voiceTranscriptDestination = 'synthetic-route';
+    h.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+    const id = enqueueTurn(h.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'telegram',
+      session: h.deps.sessions.open('owner'),
+      replyTo: { chatId: 4242, messageId: 7, channel: 'telegram:4242' },
+      text: 'synthetic voice transcript',
+      contentTaint: 2,
+      authoredText: '',
+      voiceTranscriptDestination: 'synthetic-route',
+    });
+    expect(await resumeTurn(h.deps, id)).toMatchObject({ stopped: 'suspended' });
+    expect(h.chieste).toHaveLength(1);
+    expect(h.chieste[0]?.approvalId).toBeDefined();
+    expect(h.eseguito.volte).toBe(0);
+    expect(judge).not.toHaveBeenCalled();
+    expect(h.judgmentStore.count()).toBe(0);
+  });
+
   it('riga ok: judgment per l ask della famiglia shell, join per approval id', async () => {
     const p = porto(['ok']);
     const h = harness([chiamata('c1', 'stampa la parola ciao')], p);
@@ -278,12 +303,9 @@ describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
     expect(h.judgmentStore.forApproval(approvalId)?.detail).toContain('provider giù');
   });
 
-  it('sotto yolo non si giudica: consumato per delega, nessuna domanda nuova', async () => {
+  it('historical yolo cannot bypass a new owner question or its shadow judgment', async () => {
     const p = porto(['ok']);
-    const h = harness(
-      [chiamata('c1', 'stampa la parola ciao'), chiamata('c2'), risposta('fatto')],
-      p,
-    );
+    const h = harness([chiamata('c1', 'stampa la parola ciao'), chiamata('c2'), chiamata('c3')], p);
     const primo = await h.parti();
     expect(primo.stopped).toBe('suspended');
 
@@ -293,15 +315,17 @@ describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
     await attesa(() => h.judgmentStore.forApproval(approvalId)?.status === 'ok');
     expect(h.judgmentStore.count()).toBe(1);
 
-    // Poi l'owner attiva yolo: la ripetizione della chiamata passa per
-    // delega — niente nuova domanda, e niente nuovo giudizio (non c'è
-    // decisione owner da calibrare).
-    h.deps.delega?.metti(primo.turnId, 'yolo', 'owner', new Date());
-    h.deps.turns.wake(primo.turnId, new Date());
-    const ripreso = await resumeTurn(h.deps, primo.turnId);
-    expect('stopped' in ripreso && ripreso.stopped).toBe('answered');
-    expect(h.eseguito.volte).toBe(1);
-    expect(h.chieste).toHaveLength(1);
-    expect(h.judgmentStore.count()).toBe(1);
+    h.delega.metti(primo.turnId, 'yolo', 'owner');
+    const now = new Date();
+    h.deps.approvals!.decide(approvalId, 'deny', now);
+    h.deps.turns.wake(primo.turnId, now);
+    const resumed = await resumeTurn(h.deps, primo.turnId);
+    expect(resumed).toMatchObject({ stopped: 'suspended' });
+    expect(h.eseguito.volte).toBe(0);
+    expect(h.chieste).toHaveLength(2);
+    const second = h.chieste[1]!.approvalId!;
+    await attesa(() => h.judgmentStore.forApproval(second)?.status === 'ok');
+    expect(h.judgmentStore.count()).toBe(2);
+    expect(h.judgmentStore.forApproval(second)?.delegationMode).toBe('manual');
   });
 });

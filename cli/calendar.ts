@@ -1,5 +1,5 @@
 import { debuglog } from 'node:util';
-import { calendarAgendaStatus } from '../core/calendar/agenda.js';
+import { calendarAgendaStatus, verifyCalendarAccess } from '../core/calendar/agenda.js';
 import {
   connectCalendarOAuth,
   disconnectCalendarOAuth,
@@ -16,15 +16,27 @@ import { promptLine } from './prompt.js';
 export const CALENDAR_USAGE = `usage:
   muffin calendar select CALENDAR_ID --timezone IANA_ZONE
   muffin calendar connect [--confirm]
-  muffin calendar status
+  muffin calendar status [--verify]   check role and time zone without fetching event fields
   muffin calendar disconnect
 
 Select an owned calendar and its time zone. Connect with the owner's Google
-Desktop client in a browser on this host. Status checks local authorization.
+Desktop client in a browser on this host. Save the client with
+muffin secret set google_calendar_desktop_client < /path/to/client.json.
+Allow oauth2.googleapis.com and www.googleapis.com in the Home’s egress policy.
+Status is local. An explicit check may refresh the saved access token.
 `;
 
 export async function cmdCalendar(home: string, args: string[]): Promise<number> {
   const [command, id, timezoneFlag, timezone] = args;
+  if (args.length === 2 && command === 'status' && args[1] === '--verify') {
+    const result = await verifyCalendarAccess(home);
+    if (!result.ok) {
+      process.stderr.write(result.message + '\n');
+      return 1;
+    }
+    process.stdout.write(result.content + '\n');
+    return 0;
+  }
   if (args.length === 0 || (command === 'status' && args.length === 1)) {
     const { detail } = calendarAgendaStatus(home);
     process.stdout.write(`${detail}\n`);

@@ -1,12 +1,11 @@
-import { calendarAgendaStatus } from '../core/calendar/agenda.js';
+import { prepareConnectionCheck } from '../core/connections/check.js';
 import {
   type ConnectionProvider,
   createConnectionController,
 } from '../core/connections/controller.js';
 import type { ServiceReader } from '../core/connections/mcp-read.js';
 import { githubConnectionProvider } from '../core/github/connection.js';
-import { githubReadStatus, type readGithub } from '../core/github/read.js';
-import { gmailMetadataStatus } from '../core/gmail/metadata.js';
+import type { readGithub } from '../core/github/read.js';
 import { makeCalendarAgendaTool } from './tools/calendar-agenda.js';
 import { makeGithubReadTool } from './tools/github-read.js';
 import { makeGmailMetadataTool } from './tools/gmail-metadata.js';
@@ -36,12 +35,7 @@ export function bindServiceReads(home: string, readers: ServiceReads = {}) {
   }
   if (!readers.github) providers.push(githubConnectionProvider(home));
   return {
-    controller: createConnectionController(providers),
-    status: {
-      github: () => githubReadStatus(home).detail,
-      gmail: () => gmailMetadataStatus(home).detail,
-      calendar: () => calendarAgendaStatus(home).detail,
-    },
+    controller: createConnectionController(providers, (id) => prepareConnectionCheck(home, id)),
     tools: [
       makeGithubReadTool(readers.github ?? home),
       makeCalendarAgendaTool(readers.calendar ?? home),

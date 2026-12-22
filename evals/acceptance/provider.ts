@@ -46,6 +46,8 @@ export type ScriptedReply = {
    * production file, not the test double). Not used by any other scenario.
    */
   delayMs?: number;
+  /** Optional wire barrier, released explicitly by a concurrent acceptance scenario. */
+  waitUntil?: Promise<void>;
 };
 
 export type RecordedRequest = {
@@ -83,6 +85,9 @@ export type FakeProviderOptions = {
   main: ScriptedReply[] | ((request: RecordedRequest) => ScriptedReply);
   /** The advertised audio-capable model for scenarios that exercise direct listening. */
   audioModel?: string;
+  nonAudioModel?: string;
+  /** Script changing capability declarations without restarting the gateway. */
+  modelCatalogue?: (requestBody: string) => unknown[];
   /**
    * HTTP-level failures for main-lane calls, consumed in order before the
    * scripted replies begin (#496: 429 + `Retry-After`). Each entry answers
@@ -271,18 +276,22 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
       // bodyless "main" call, exactly the corruption the `/embeddings` comment
       // above already names, and it would silently eat one of a scenario's
       // scripted main replies. An empty `data` array is enough: `audioAccettato`
-      // finds no entry for the configured model and returns `false` — the
+      // finds no entry for the configured model and returns `undefined` — the
       // conservative branch, and also the true answer for every model this
       // suite configures. `muffin model` reads the same list on a generic
       // endpoint (#763): empty, it warns that the slug is not listed and
       // still writes it (E7).
       if (req.method === 'GET' && req.url?.endsWith('/models')) {
         res.writeHead(200, { 'content-type': 'application/json' });
-        const data =
-          options.audioModel === undefined
+        const data = [
+          ...(options.audioModel === undefined
             ? []
-            : [{ id: options.audioModel, architecture: { input_modalities: ['text', 'audio'] } }];
-        res.end(JSON.stringify({ data }));
+            : [{ id: options.audioModel, architecture: { input_modalities: ['text', 'audio'] } }]),
+          ...(options.nonAudioModel === undefined
+            ? []
+            : [{ id: options.nonAudioModel, architecture: { input_modalities: ['text'] } }]),
+        ];
+        res.end(JSON.stringify({ data: options.modelCatalogue?.(raw) ?? data }));
         return;
       }
 
@@ -450,7 +459,8 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
       // See `ScriptedReply.delayMs`'s own comment: held here, on the wire,
       // rather than faked inside `transcript.ts` — the file under test never
       // learns this scenario exists.
-      if (reply.delayMs !== undefined && reply.delayMs > 0) setTimeout(respond, reply.delayMs);
+      if (reply.waitUntil !== undefined) void reply.waitUntil.then(respond, () => res.destroy());
+      else if (reply.delayMs !== undefined && reply.delayMs > 0) setTimeout(respond, reply.delayMs);
       else respond();
     });
   });

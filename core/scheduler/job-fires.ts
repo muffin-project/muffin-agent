@@ -1,5 +1,7 @@
 import type Database from 'better-sqlite3';
+import { civilDay } from '../calendar/civil-day.js';
 import { ensureColumn } from '../lock/durable.js';
+import type { Job } from './jobs.js';
 
 /**
  * The identity/idempotency bridge from a due occurrence to a durable turn.
@@ -93,7 +95,7 @@ export class JobFireStore {
   private readonly getStmt: Database.Statement;
   private readonly bindStmt: Database.Statement;
   private readonly settleStmt: Database.Statement;
-  private pendingTelegramReplyStmt: Database.Statement | undefined;
+  private pendingScheduledReplyStmt: Database.Statement | undefined;
 
   constructor(
     private readonly db: Database.Database,
@@ -188,12 +190,155 @@ export class JobFireStore {
     return row ? toFire(row) : null;
   }
 
+  /** Skip the cursor lock on the ordinary runner path, including a replay
+   * of completed Work. Revalidate any candidate under the lock. */
+  mayHaveHandoff(jobId: string, scheduledFor: string): boolean {
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire?.turnId || fire.silent) return false;
+    return (
+      fire.settledAt !== null ||
+      this.db
+        .prepare("SELECT 1 FROM turns WHERE id = ? AND status = 'waiting'")
+        .get(fire.turnId) !== undefined
+    );
+  }
+
+  /** Called under the cursor write lock. A suspension commits before both
+   * scheduler writes. Completed Work still needs its own delivery recovery. */
+  recoverHandoff(job: Job): Date | null {
+    const jobId = job.id;
+    const scheduledFor = job.nextFireAt.toISOString();
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire?.turnId || fire.silent) return null;
+    if (fire.settledAt) {
+      const pending = this.db
+        .prepare("SELECT 1 FROM turns WHERE id = ? AND job_id = ? AND status <> 'done'")
+        .get(fire.turnId, jobId);
+      return pending ? new Date(fire.settledAt) : null;
+    }
+
+    // Recover a missing receipt only for a released scheduler wait with a
+    // successful tool outcome. An unverified binding or pending effect still
+    // belongs to normal recovery. Never change the Work or its delivery.
+    const suspendedAt = this.db
+      .prepare(`
+        SELECT updated_at FROM turns t
+        WHERE t.id = @turnId AND t.job_id = @jobId AND t.tenant = @tenant
+          AND t.surface = @channel AND json_extract(t.reply_to, '$.channel') = @channel
+          AND json_extract(t.principal, '$.kind') = 'system'
+          AND json_extract(t.principal, '$.source') = 'scheduler'
+          AND t.status = 'waiting' AND t.delivery = 'pending' AND t.turn_outcome IS NULL
+          AND t.claimed_by IS NULL AND t.claim_token IS NULL AND t.wake_at IS NOT NULL
+          AND (t.wait_for IS NULL OR t.wait_for GLOB 'process_exit:*')
+          AND EXISTS (SELECT 1 FROM turn_tool_calls WHERE turn_id = t.id
+            AND tool = 'wait' AND capability = 'turn.wait' AND ended_at IS NOT NULL AND is_error = 0)
+          AND NOT EXISTS (SELECT 1 FROM turn_tool_calls WHERE turn_id = t.id AND ended_at IS NULL)
+      `)
+      .pluck()
+      .get({ turnId: fire.turnId, jobId, tenant: job.origin.tenant, channel: job.channel });
+    if (typeof suspendedAt !== 'string') return null;
+    const result = this.settleStmt.run({ jobId, scheduledFor, now: suspendedAt, silent: 0 });
+    if (result.changes !== 1) throw new Error('Cannot settle suspended occurrence');
+    return new Date(suspendedAt);
+  }
+
+  /** Called inside the job cursor transaction. A crash may have written a
+   * claim or binding but no Work. Leave any real Work to resolveBound. */
+  settleUnstarted(jobId: string, scheduledFor: string): boolean {
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire) return true;
+    if (
+      fire.turnId !== null &&
+      this.db.prepare('SELECT 1 FROM turns WHERE id = ?').get(fire.turnId)
+    )
+      return false;
+    this.settle(jobId, scheduledFor);
+    return true;
+  }
+
+  /** A wait may already have advanced jobs.next_fire_at. Only the binding
+   * identifies which local date this particular answer belongs to. */
+  answerWindow(job: Job, turnId: string): 'current' | 'expired' | 'silent' {
+    if (!job.oncePerLocalDay) return 'current';
+    const fire = this.db
+      .prepare('SELECT scheduled_for, silent FROM job_fires WHERE job_id = ? AND turn_id = ?')
+      .get(job.id, turnId) as Pick<Row, 'scheduled_for' | 'silent'> | undefined;
+    if (!fire) throw new Error('Missing routine occurrence');
+    if (fire.silent === 1) return 'silent';
+    const at = Date.parse(fire.scheduled_for);
+    if (!Number.isFinite(at)) throw new Error('Invalid routine occurrence');
+    // Read the clock last, after SQLite and local calendar resolution.
+    const { start, end } = civilDay(at, job.timezone);
+    const now = this.clock().getTime();
+    return now >= start.toMillis() && now < end.toMillis() ? 'current' : 'expired';
+  }
+
+  expiredAnswer(job: Job, turnId: string): boolean {
+    return this.answerWindow(job, turnId) !== 'current';
+  }
+
+  /** Only the winning terminal/Discord caller, before its first write,
+   * can undo its own claim. Never expose a replayable pending answer. */
+  silenceUnsentClaim(jobId: string, turnId: string, claimedAt: string): boolean {
+    return this.db
+      .transaction(() => {
+        const released = this.db
+          .prepare(`
+        UPDATE turns SET delivery = 'pending', updated_at = @now
+        WHERE id = @turnId AND job_id = @jobId AND updated_at = @claimedAt
+          AND delivery = 'possibly_sent' AND status = 'done' AND turn_outcome = 'answered'
+          AND (surface IN ('cli', 'discord') OR surface GLOB 'discord:*')
+      `)
+          .run({ jobId, turnId, claimedAt, now: this.clock().toISOString() });
+        if (released.changes !== 1) return false;
+        this.silenceAnswer(jobId, turnId);
+        return true;
+      })
+      .immediate();
+  }
+
+  /** A journal receipt or pre-send refusal can only close the still-pending
+   * answer of this lease on a non-silent daily occurrence. */
+  recordPendingAnswer(
+    jobId: string,
+    turnId: string,
+    lease: number,
+    delivery: 'sent' | 'possibly_sent' | `failed:${string}`,
+  ): boolean {
+    const result = this.db
+      .prepare(`
+      UPDATE turns SET delivery = @delivery, updated_at = @now
+      WHERE id = @turnId AND job_id = @jobId AND COALESCE(lease_index, 0) = @lease
+        AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
+        AND EXISTS (
+          SELECT 1 FROM job_fires f JOIN jobs j ON j.id = f.job_id
+          WHERE f.job_id = @jobId AND f.turn_id = @turnId AND f.silent = 0
+            AND j.once_per_local_day = 1 AND j.kind = 'goal' AND j.delivery = 'deliver'
+        )`)
+      .run({ jobId, turnId, lease, delivery, now: this.clock().toISOString() });
+    return result.changes === 1;
+  }
+
+  /** Record intentional silence after a wait without moving its settlement.
+   * Reconciliation of a prior send always precedes this write. */
+  silenceAnswer(jobId: string, turnId: string): void {
+    const result = this.db
+      .prepare(`
+      UPDATE job_fires SET silent = 1, settled_at = COALESCE(settled_at, @now)
+      WHERE job_id = @jobId AND turn_id = @turnId AND silent = 0 AND EXISTS (
+        SELECT 1 FROM turns WHERE id = @turnId AND job_id = @jobId
+          AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
+      )`)
+      .run({ jobId, turnId, now: this.clock().toISOString() });
+    if (result.changes !== 1) throw new Error('Cannot record routine silence');
+  }
+
   /**
    * The scheduler already advanced this occurrence. Its Work can still owe
    * a reply if the turn lane finished after a wait and died during delivery.
    */
-  pendingTelegramReply(): string | undefined {
-    this.pendingTelegramReplyStmt ??= this.db
+  pendingScheduledReply(): string | undefined {
+    this.pendingScheduledReplyStmt ??= this.db
       .prepare(`
       SELECT t.id
       FROM job_fires f
@@ -203,12 +348,15 @@ export class JobFireStore {
         AND t.status = 'done' AND t.delivery = 'pending'
         AND j.kind = 'goal'
         AND t.surface = j.channel
-        AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*')
+        AND (j.channel = 'telegram' OR j.channel GLOB 'telegram:*'
+          OR ((j.channel IN ('cli', 'discord') OR j.channel GLOB 'discord:*')
+              AND j.once_per_local_day = 1 AND j.run_once = 0
+              AND t.turn_outcome = 'answered' AND json_extract(t.reply_to, '$.channel') = j.channel))
         AND NOT (j.delivery = 'silent' AND t.turn_outcome IS 'answered')
       ORDER BY f.settled_at, t.id
       LIMIT 1
     `)
       .pluck();
-    return this.pendingTelegramReplyStmt.get() as string | undefined;
+    return this.pendingScheduledReplyStmt.get() as string | undefined;
   }
 }

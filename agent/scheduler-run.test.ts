@@ -22,6 +22,7 @@ import { CONSERVATIVE } from './profiles/profile.js';
 import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { jobOutcomeFromTurn, makeJobRunner } from './scheduler-run.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
+import { makeWaitTool, waitCapability } from './tools/wait.js';
 
 const base: TurnResult = {
   text: '',
@@ -319,6 +320,237 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(result).toMatchObject({ stopped: 'budget' });
   });
 
+  it('honors a cap committed while a bound routine still has no Work', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('stale budget')]);
+    const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+    const run = makeJobRunner({ ...deps, jobs, now: () => job.nextFireAt }, fires, null, null, {
+      jobMonthUsd: () => 0,
+    });
+    const pending = run(job, undefined);
+    const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+    if (!id) throw new Error('Missing routine binding');
+    expect(deps.turns.get(id)).toBeNull();
+    expect(jobs.setPerJobUsd(job.id, 0)).toBe(true);
+    expect(await pending).toMatchObject({ stopped: 'budget', turnId: id });
+    expect(provider.calls).toBe(0);
+  });
+
+  it('keeps the midnight occurrence bound if the wall clock steps back into yesterday', async () => {
+    const { deps, db, provider } = fixture([answer('Monday')]);
+    let now = new Date('2027-03-28T21:59:55Z');
+    const clock = () => now;
+    const jobs = new JobStore(db, clock);
+    const job = jobs.add({ ...SPEC, cron: '0 0 * * *', oncePerLocalDay: true });
+    const slot = job.nextFireAt.toISOString();
+    expect(slot).toBe('2027-03-28T22:00:00.000Z');
+    now = job.nextFireAt;
+    const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires);
+    const pending = run(job, undefined);
+    const id = jobs.fires.get(job.id, slot)?.turnId;
+    if (!id) throw new Error('Missing Monday binding');
+    now = new Date(now.getTime() - 1000);
+    expect(await pending).toEqual({ deferred: true });
+    expect(provider.calls).toBe(0);
+    expect(deps.turns.get(id)).toBeNull();
+    expect(jobs.due(now)).toEqual([]);
+    expect(jobs.fires.get(job.id, slot)).toMatchObject({ turnId: id, settledAt: null });
+    now = job.nextFireAt;
+    expect(await run(job, undefined)).toMatchObject({ stopped: 'answered', turnId: id });
+    expect(provider.calls).toBe(1);
+    expect(jobs.fires.expiredAnswer(job, id)).toBe(false);
+  });
+
+  it.each([false, true])(
+    'checks the local day after binding and before creating Work (cross midnight = %s)',
+    async (crossMidnight) => {
+      const { deps, db, provider } = fixture([answer('Sunday')]);
+      let now = new Date('2027-03-28T21:58:00Z');
+      const clock = () => now;
+      const jobs = new JobStore(db, clock);
+      const job = jobs.add({ ...SPEC, cron: '59 23 * * *', oncePerLocalDay: true });
+      now = new Date('2027-03-28T21:59:59.999Z');
+      const slot = job.nextFireAt.toISOString();
+      const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires);
+      const pending = run(job, undefined);
+      const id = jobs.fires.get(job.id, slot)?.turnId;
+      if (!id) throw new Error('Missing Sunday binding');
+      expect(deps.turns.get(id)).toBeNull();
+      if (crossMidnight) now = new Date('2027-03-28T22:00:00Z');
+      const outcome = await pending;
+      if (!crossMidnight) {
+        expect(outcome).toMatchObject({ stopped: 'answered', turnId: id });
+        expect(provider.calls).toBe(1);
+        return;
+      }
+      expect(outcome).toEqual({ deferred: true });
+      expect(provider.calls).toBe(0);
+      expect(deps.turns.get(id)).toBeNull();
+      expect(jobs.prepareDue(job, now)).toBeNull();
+      expect(jobs.get(job.id)).toMatchObject({
+        lastRunAt: null,
+        nextFireAt: new Date('2027-03-29T21:59:00Z'),
+      });
+      expect(jobs.fires.get(job.id, slot)).toMatchObject({
+        turnId: id,
+        settledAt: now.toISOString(),
+      });
+    },
+  );
+
+  it.each([
+    ['expired routine', true, true, null],
+    ['expired capped routine', true, true, 0],
+    ['in-time routine', true, false, null],
+    ['in-time capped routine', true, false, 0],
+    ['ordinary reminder', false, true, null],
+  ] as const)(
+    'checks admission after acquiring the SQLite writer for a new Work (%s)',
+    async (_, daily, late, cap) => {
+      const home = mkdtempSync(join(tmpdir(), 'muffin-admission-'));
+      const path = join(home, 'work.db');
+      const db = new DatabaseCtor(path);
+      db.pragma('journal_mode = WAL');
+      const peer = new DatabaseCtor(path, { timeout: 0 });
+      try {
+        const { deps, provider } = fixture([answer('Lesson')], home, db);
+        let now = new Date('2027-03-28T21:58:00Z');
+        const boundary = new Date(late ? '2027-03-28T22:00:00Z' : '2027-03-28T21:59:59.999Z');
+        let bound = false;
+        let checkedUnderLock = false;
+        let inserts = 0;
+        // Move time only once this connection actually owns the writer.
+        // A deferred transaction with a read lock would still let the peer in.
+        const clock = () => {
+          if (bound && !inserts && db.inTransaction) {
+            try {
+              peer.exec('BEGIN IMMEDIATE; ROLLBACK');
+            } catch (error) {
+              if (!(error instanceof DatabaseCtor.SqliteError) || error.code !== 'SQLITE_BUSY')
+                throw error;
+              checkedUnderLock = true;
+              now = boundary;
+            }
+          }
+          return now;
+        };
+        db.function('observe_insert', () => {
+          inserts++;
+          now = boundary;
+          return 1;
+        });
+        db.exec(
+          'CREATE TEMP TRIGGER opening BEFORE INSERT ON turns BEGIN SELECT observe_insert(); END',
+        );
+        const jobs = new JobStore(db, clock);
+        const job = jobs.add({
+          ...SPEC,
+          cron: '59 23 * * *',
+          oncePerLocalDay: daily,
+          perJobUsd: cap,
+        });
+        now = new Date('2027-03-28T21:59:59.800Z');
+        const slot = job.nextFireAt.toISOString();
+        const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires, null, null, {
+          jobMonthUsd: () => 0,
+        });
+        const chat = provider.chat.bind(provider);
+        provider.chat = (call) => {
+          peer.exec('BEGIN IMMEDIATE; ROLLBACK');
+          return chat(call);
+        };
+        const pending = run(job, undefined);
+        const id = jobs.fires.get(job.id, slot)?.turnId;
+        if (!id) throw new Error('Missing binding before Work admission');
+        bound = true;
+        const outcome = await pending;
+        if (daily && late) {
+          expect(outcome).toEqual({ deferred: true });
+          expect(inserts).toBe(0);
+          expect(provider.calls).toBe(0);
+          expect(deps.turns.get(id)).toBeNull();
+          expect(deps.turns.leaseStartedAt(id, 0)).toBeNull();
+          expect(jobs.prepareDue(job, now)).toBeNull();
+          expect(jobs.get(job.id)?.nextFireAt).toEqual(new Date('2027-03-29T21:59:00Z'));
+        } else {
+          expect(outcome).toMatchObject({ stopped: cap === 0 ? 'budget' : 'answered', turnId: id });
+          expect(inserts).toBe(1);
+          expect(provider.calls).toBe(cap === 0 ? 0 : 1);
+        }
+        expect(checkedUnderLock).toBe(daily);
+      } finally {
+        peer.close();
+        db.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['cap', 'disable'] as const)(
+    'rechecks a routine %s committed after preparation but before Work insertion',
+    async (change) => {
+      const { deps, jobs, fires, provider } = fixture([answer('Stale answer')]);
+      const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+      const prepareTurn = () => {
+        if (change === 'cap') jobs.setPerJobUsd(job.id, 0);
+        else jobs.disable(job.id);
+      };
+      const run = makeJobRunner(
+        { ...deps, jobs, now: () => job.nextFireAt, prepareTurn },
+        fires,
+        null,
+        null,
+        { jobMonthUsd: () => 0 },
+      );
+      expect(await run(job, undefined)).toEqual({ deferred: true });
+      const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+      if (!id) throw new Error('Missing binding');
+      expect(deps.turns.get(id)).toBeNull();
+      const next = await run(job, undefined);
+      if (change === 'cap') expect(next).toMatchObject({ stopped: 'budget', turnId: id });
+      else expect(next).toEqual({ deferred: true });
+      expect(provider.calls).toBe(0);
+    },
+  );
+
+  it('defers a routine writer timeout without consuming the binding or reporting a job error', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-admission-busy-'));
+    const path = join(home, 'work.db');
+    const db = new DatabaseCtor(path, { timeout: 0 });
+    db.pragma('journal_mode = WAL');
+    const peer = new DatabaseCtor(path);
+    try {
+      const { deps, jobs, fires, provider } = fixture([answer('Lesson')], home, db);
+      const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+      const run = makeJobRunner({ ...deps, jobs, now: () => job.nextFireAt }, fires);
+      const pending = run(job, undefined);
+      const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+      if (!id) throw new Error('Missing binding');
+      peer.exec('BEGIN IMMEDIATE');
+      expect(await pending).toEqual({ deferred: true });
+      expect(deps.turns.get(id)).toBeNull();
+      expect(provider.calls).toBe(0);
+      peer.exec('ROLLBACK');
+      expect(await run(job, undefined)).toMatchObject({ stopped: 'answered', turnId: id });
+      expect(provider.calls).toBe(1);
+    } finally {
+      peer.close();
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('defers the second caller opening the same bound routine and recovers the first Work', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('One lesson')]);
+    const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+    const run = makeJobRunner({ ...deps, jobs, now: () => job.nextFireAt }, fires);
+    const [first, second] = await Promise.all([run(job, undefined), run(job, undefined)]);
+    const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+    expect(first).toMatchObject({ stopped: 'answered', turnId: id });
+    expect(second).toEqual({ deferred: true });
+    expect(await run(job, undefined)).toMatchObject({ recovered: true, turnId: id });
+    expect(provider.calls).toBe(1);
+  });
+
   it('a fresh occurrence creates exactly one turn and binds the fire to it', async () => {
     const { deps, db, jobs, fires, provider } = fixture([answer('ecco il brief')]);
     const job = jobs.add(SPEC);
@@ -483,6 +715,231 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(outcome.text).toBe('la risposta che il crash non ha mai consegnato');
     expect(outcome.turnId).toBe(turnId);
   });
+
+  it('advances a settled weekly routine across the Lord Howe rollback before the next reminder', async ({
+    onTestFinished,
+  }) => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-weekly-'));
+    const { deps, db, provider } = fixture([answer('Sunday'), answer('Ordinary reminder')], home);
+    onTestFinished(() => {
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    let now = new Date('2027-03-26T23:00:00Z');
+    const clock = () => now;
+    const jobs = new JobStore(db, clock);
+    const weekly = jobs.add({
+      ...SPEC,
+      cron: '0 10 * * 0',
+      timezone: 'Australia/Lord_Howe',
+      oncePerLocalDay: true,
+    });
+    const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires);
+    now = weekly.nextFireAt;
+    expect(now).toEqual(new Date('2027-03-27T23:00:00Z'));
+    const result = await run(weekly, undefined);
+    expect(result).toMatchObject({ stopped: 'answered', text: 'Sunday' });
+    if (!('turnId' in result) || !result.turnId) throw new Error('Missing weekly Work');
+    deps.turns.delivered(result.turnId, 'sent');
+    const slot = now.toISOString();
+    jobs.fires.settle(weekly.id, slot);
+    const settled = jobs.fires.get(weekly.id, slot);
+    expect(settled).toMatchObject({ turnId: result.turnId, settledAt: slot });
+    // Simulate a restart after settlement, before the schedule cursor moved.
+    const reminder = jobs.add({ ...SPEC, timezone: 'UTC', cron: '0 0 * * *' });
+    now = new Date('2027-03-28T00:15:00Z');
+    const deliver = vi.fn(async () => DELIVERED);
+    const events: SchedulerEvent[] = [];
+    const lane = new ModelLane();
+    const scheduler = new Scheduler(
+      jobs,
+      run,
+      deliver,
+      undefined,
+      (event) => events.push(event),
+      clock,
+      undefined,
+      (id, state) => deps.turns.delivered(id, state),
+      lane,
+      undefined,
+      (j, opts) => jobs.fires.settle(j.id, j.nextFireAt.toISOString(), opts),
+    );
+    for (let tick = 0; tick < 3; tick++) {
+      scheduler.tick();
+      await vi.waitFor(() => expect(lane.busy()).toBe(false));
+    }
+    expect(events).toMatchObject([
+      { kind: 'ran', job: { id: weekly.id } },
+      { kind: 'ran', job: { id: reminder.id } },
+    ]);
+    expect(jobs.get(weekly.id)?.nextFireAt).toEqual(new Date('2027-04-03T23:30:00Z'));
+    expect(jobs.fires.get(weekly.id, slot)).toEqual(settled);
+    expect(jobs.get(reminder.id)?.lastRunAt).toEqual(now);
+    expect(deliver).toHaveBeenCalledExactlyOnceWith('cli', 'Ordinary reminder', expect.anything());
+    expect(provider.calls).toBe(2);
+  });
+
+  it('repairs only the bound scheduler wait, atomically with the cursor', async ({
+    onTestFinished,
+  }) => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-wait-'));
+    const { deps, db, provider } = fixture(
+      [
+        {
+          ...answer(''),
+          stopReason: 'tool_use',
+          toolCalls: [{ id: 'pause', name: 'wait', args: { seconds: 180_000 } }],
+        },
+      ],
+      home,
+    );
+    onTestFinished(() => {
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    let now = new Date('2027-03-28T08:00:00Z');
+    const clock = () => now;
+    const jobs = new JobStore(db, clock);
+    const turns = new TurnStore(db, clock);
+    const capabilities = new Map([[waitCapability.id, waitCapability]]);
+    const run = makeJobRunner(
+      {
+        ...deps,
+        jobs,
+        turns,
+        now: clock,
+        tools: [makeWaitTool(turns, clock)],
+        capabilities,
+        decide: createDecide({
+          matrix: POLICY_FLOOR,
+          capabilities,
+          budgetExhausted: () => false,
+          hardened: true,
+        }),
+      },
+      jobs.fires,
+    );
+    const job = jobs.add({ ...SPEC, cron: '30 10 * * *', oncePerLocalDay: true });
+    now = job.nextFireAt;
+    const slot = now.toISOString();
+    const result = await run(job, undefined);
+    expect(result).toMatchObject({ stopped: 'suspended' });
+    if (!('turnId' in result) || !result.turnId) throw new Error('Missing suspended Work');
+    const waiting = turns.get(result.turnId);
+    const fire = jobs.fires.get(job.id, slot);
+    expect(fire).toMatchObject({ settledAt: null, turnId: result.turnId });
+    // A restart while the slot is still current must also free the scheduler.
+    db.exec('SAVEPOINT same_day');
+    expect(jobs.prepareDue(job, now)).toBeNull();
+    expect(jobs.fires.get(job.id, slot)).toEqual({ ...fire, settledAt: slot });
+    expect(jobs.get(job.id)?.nextFireAt).toEqual(new Date('2027-03-29T08:30:00Z'));
+    db.exec('ROLLBACK TO same_day; RELEASE same_day');
+    now = new Date('2027-03-29T08:45:00Z');
+    for (const change of [
+      "UPDATE turns SET job_id = 'other'",
+      "UPDATE turns SET tenant = 'other'",
+      "UPDATE turns SET principal = json_set(principal, '$.source', 'automation')",
+      "UPDATE turns SET surface = 'other'",
+      "UPDATE turns SET reply_to = json_set(reply_to, '$.channel', 'other')",
+      "UPDATE turns SET delivery = 'possibly_sent'",
+      "UPDATE turns SET status = 'running'",
+      "UPDATE turns SET wait_for = 'approval:ab12'",
+      "UPDATE turns SET claim_token = 'held'",
+      'UPDATE turns SET wake_at = NULL',
+      'UPDATE turn_tool_calls SET is_error = 1',
+      'UPDATE turn_tool_calls SET ended_at = NULL',
+      `INSERT INTO turn_tool_calls
+         (turn_id, call_id, tool, capability, rerunnable, args_digest, started_at)
+       SELECT turn_id, 'other', 'other', 'other', 0, 'digest', started_at FROM turn_tool_calls`,
+    ]) {
+      db.exec('SAVEPOINT fault');
+      db.exec(change);
+      expect(jobs.prepareDue(job, now), change).toEqual(job);
+      expect(jobs.fires.get(job.id, slot)).toEqual(fire);
+      db.exec('ROLLBACK TO fault; RELEASE fault');
+    }
+
+    db.exec(`CREATE TRIGGER stop_cursor BEFORE UPDATE OF next_fire_at ON jobs
+      BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END;`);
+    expect(() => jobs.prepareDue(job, now)).toThrow('fixture cursor failure');
+    expect(jobs.fires.get(job.id, slot)).toEqual(fire);
+    expect(jobs.get(job.id)).toEqual(job);
+    db.exec('DROP TRIGGER stop_cursor');
+    expect(jobs.prepareDue(job, now)).toBeNull();
+    expect(jobs.fires.get(job.id, slot)).toEqual({ ...fire, settledAt: slot });
+    expect(jobs.get(job.id)).toMatchObject({
+      lastRunAt: job.nextFireAt,
+      nextFireAt: new Date('2027-03-29T08:30:00Z'),
+    });
+    expect(turns.get(result.turnId)).toEqual(waiting);
+    expect(provider.calls).toBe(1);
+  });
+
+  it.each(['daily', 'ordinary', 'one-shot'])(
+    'requires settlement for a wait without a tool receipt and preserves the next slot for %s',
+    (kind) => {
+      const { deps, db } = fixture([]);
+      let now = new Date('2027-03-28T08:00:00Z');
+      const jobs = new JobStore(db, () => now);
+      const job = jobs.add({
+        ...SPEC,
+        cron: '30 10 * * *',
+        oncePerLocalDay: kind === 'daily',
+        once: kind === 'one-shot',
+      });
+      now = job.nextFireAt;
+      const at = now.toISOString();
+      jobs.fires.claim(job.id, at);
+      const id = jobs.fires.bind(job.id, at, 'sunday');
+      const turn = deps.turns.create({
+        id,
+        jobId: job.id,
+        principal: { kind: 'system', source: 'scheduler' },
+        tenant: 'host',
+        surface: 'cli',
+        sessionId: id,
+        model: 'fixture',
+        messages: [],
+        taint: 0,
+        counters: counters(),
+        replyTo: { channel: 'cli' },
+      });
+      expect(
+        deps.turns.suspend(
+          id,
+          {
+            messages: [],
+            taint: 0,
+            counters: turn.counters,
+            wakeAt: '2027-03-30T10:30:00Z',
+            waitFor: null,
+          },
+          turn.claimToken,
+        ),
+      ).toBe(true);
+      const waiting = deps.turns.get(id);
+      const monday = new Date('2027-03-29T08:30:00Z');
+      // A waiting turn alone is insufficient proof of scheduler settlement.
+      expect(jobs.prepareDue(job, monday)).toEqual(job);
+      jobs.fires.settle(job.id, at);
+      const fire = jobs.fires.get(job.id, at);
+      now = new Date('2027-03-29T08:45:00Z');
+      jobs.setPerJobUsd(job.id, 0);
+      expect(jobs.prepareDue(job, now)).toBeNull();
+      const repaired = jobs.get(job.id);
+      expect(repaired).toEqual({
+        ...job,
+        perJobUsd: 0,
+        lastRunAt: job.nextFireAt,
+        active: kind !== 'one-shot',
+        nextFireAt: kind === 'one-shot' ? job.nextFireAt : monday,
+      });
+      expect(jobs.prepareDue(job, now)).toBeNull();
+      expect(jobs.get(job.id)).toEqual(repaired);
+      expect(jobs.fires.get(job.id, at)).toEqual(fire);
+      expect(deps.turns.get(id)).toEqual(waiting);
+    },
+  );
 
   it.each(['running', 'interrupted', 'waiting'] as const)(
     "a fire bound to a turn that is still '%s' defers — belongs to the turn lane, not this call (fault point 4)",

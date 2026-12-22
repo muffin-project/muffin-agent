@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { it } from 'vitest';
+import { it, vi } from 'vitest';
 import { head, repository, syntheticService } from './services.mjs';
 import { owner, telegram } from './telegram.mjs';
 
@@ -25,7 +25,7 @@ async function connect(t, fx, name) {
   assert.equal(opened.receipt.tier, 0);
   assert.equal(opened.receipt.is_error, 0);
   assert.match(t.card().rich.html, /sola lettura/);
-  assert.ok(t.card().rich.html.includes(fx.connection.resource));
+  assert.ok(!t.card().rich.html.includes(fx.connection.resource));
   assert.deepEqual(fx.events, []);
   assert.match(await t.press(t.button('Collega')), /attesa/);
   assert.deepEqual(fx.events, ['challenge', 'browser']);
@@ -63,7 +63,26 @@ it('answers a PR question in the owner DM using the selected repository and no s
     await menu(t, 'GitHub');
     assert.match(t.card().rich.html, /Configurato/);
     assert.deepEqual(fx.events, calls);
-    assert.match(await t.press(t.button('Verifica')), /riuscita/);
+    const ticket = t.button('Verifica accesso');
+    assert.match(ticket, /^check:/);
+    assert.match(
+      await t.press(ticket, undefined, { message_id: t.card().messageId + 1 }),
+      /scaduta/,
+    );
+    assert.deepEqual(fx.events, calls);
+    assert.match(await t.press(ticket), /in corso/);
+    await vi.waitFor(() =>
+      assert.ok(t.records.some((r) => r.rich?.html?.includes('Accesso verificato adesso'))),
+    );
+    assert.deepEqual(fx.events.slice(calls.length), [
+      'list',
+      'get_me',
+      'installation',
+      'search_repositories',
+    ]);
+    const checked = fx.events.slice();
+    assert.match(await t.press(ticket), /scaduta/);
+    assert.deepEqual(fx.events, checked);
 
     const result = await t.ask('Perché è ferma la PR #42?', 'github_read', pr, problem);
     assert.equal(result.receipt.tier, 3);
@@ -233,13 +252,13 @@ it('retains the manual status path with no browser offer in an ordinary Home', a
   try {
     for (const name of ['GitHub', 'Gmail', 'Calendar']) {
       await menu(t, name);
-      assert.match(t.card().rich.html, /manca un flusso/);
+      assert.match(t.card().rich.html, /Nessuna verifica online/);
       assert.deepEqual(
         t
           .card()
           .keyboard.flat()
           .map((b) => b.text),
-        ['Connettori'],
+        ['Aggiorna stato', 'Connettori'],
       );
     }
     assert.equal(t.requests.length, 0);

@@ -377,3 +377,184 @@ for (const fault of ['drift', 'reflect', 'refusal', 'tool-error', 'stall']) {
     }
   });
 }
+
+it('HTTP rejects a repeated nonterminal cursor even with every expected pin', async () => {
+  const fx = direct();
+  try {
+    fx.settings.fault = 'repeat-page';
+    const pending = await fx.act('begin');
+    fx.consent();
+    const result = await fx.act('complete', pending.requestId);
+    const read = await fx.read();
+    assert.equal(result.state, 'failed');
+    assert.equal(read.ok, false);
+    assert.deepEqual(fx.events, ['challenge', 'browser', 'pkce', 'list', 'list', 'close']);
+  } finally {
+    fx.close();
+  }
+});
+
+it('HTTP ignores a positive TTL before reading a changed catalogue', async () => {
+  const fx = direct();
+  try {
+    fx.settings.fault = 'cache';
+    await fx.connect();
+    const count = fx.events.length;
+    fx.settings.fault = 'drift';
+    const read = await fx.read();
+    assert.equal(read.ok, false);
+    assert.deepEqual(fx.events.slice(count), ['list', 'close']);
+  } finally {
+    fx.close();
+  }
+});
+
+it('HTTP retains SDK output validation on the fresh descriptor', async () => {
+  const fx = direct();
+  try {
+    await fx.connect();
+    const count = fx.events.length;
+    fx.settings.fault = 'invalid-output';
+    assert.equal((await fx.read()).ok, false);
+    assert.deepEqual(fx.events.slice(count), ['list', 'get_me', 'close']);
+  } finally {
+    fx.close();
+  }
+});
+
+it('HTTP checks all pages at consent, read and release', async () => {
+  const fx = direct();
+  try {
+    fx.settings.fault = 'pages';
+    await fx.connect();
+    const read = await fx.read();
+    assert.ok(read.ok && read.content.includes(head));
+    assert.equal(fx.events.filter((e) => e === 'list').length, 6);
+  } finally {
+    fx.close();
+  }
+});
+
+for (const phase of ['before', 'after']) {
+  for (const fault of ['revoked', 'resource', 'drift']) {
+    it('HTTP drops the receipt payload on ' + fault + ' ' + phase + ' reading', async () => {
+      const fx = syntheticService('github');
+      const t = telegram([fx]);
+      try {
+        fx.settings.fault = 'cache';
+        const done = await start(t);
+        fx.consent();
+        assert.match(await t.press(done), /riuscita/);
+        const startIndex = fx.events.length;
+        const change = () => {
+          if (fault === 'resource') fx.settings.installation.repositoryId++;
+          else fx.settings.fault = fault;
+        };
+        let reads = 0;
+        fx.settings.onEvent = (event) => {
+          if (event === 'pull_request_read' && ++reads === 3 && phase === 'after') change();
+        };
+        if (phase === 'before') change();
+        const result = await t.ask('Leggi #42', 'github_read', pull, text);
+        assert.equal(result.receipt.is_error, 1);
+        assert.equal(result.receipt.tier, 0);
+        assert.ok(!JSON.stringify(result).includes(head));
+        const proof = ['list', 'get_me', 'installation', 'search_repositories'];
+        const refused =
+          fault === 'resource' ? proof.slice(0, 3) : fault === 'drift' ? ['list'] : ['refused'];
+        assert.deepEqual(fx.events.slice(startIndex), [
+          ...(phase === 'after' ? [...proof, ...Array(3).fill('pull_request_read')] : []),
+          ...refused,
+          'close',
+        ]);
+        const events = fx.events.slice();
+        assert.equal((await fx.connection.read(turn, pull)).ok, false);
+        assert.deepEqual(fx.events, events);
+      } finally {
+        await t.close();
+      }
+    });
+  }
+}
+
+for (const point of ['search_repositories', 'last-read', 'last-proof']) {
+  it('HTTP stops at a local grant rotation during ' + point, async () => {
+    const fx = direct();
+    try {
+      await fx.connect();
+      let searches = 0;
+      let reads = 0;
+      let count;
+      fx.settings.onEvent = (event) => {
+        if (event === 'search_repositories') searches++;
+        if (event === 'pull_request_read') reads++;
+        if (
+          count === undefined &&
+          ((point === 'search_repositories' && searches === 1) ||
+            (point === 'last-read' && reads === 3) ||
+            (point === 'last-proof' && searches === 2))
+        ) {
+          count = fx.events.length;
+          fx.settings.withdraw();
+        }
+      };
+      const result = await fx.read();
+      assert.equal(result.ok, false);
+      assert.ok(!JSON.stringify(result).includes(head));
+      assert.equal(reads, point === 'search_repositories' ? 0 : 3);
+      assert.ok(count);
+      assert.equal((await fx.act('status')).state, 'disconnected');
+      assert.equal((await fx.read()).ok, false);
+      assert.deepEqual(fx.events.slice(count), ['close']);
+    } finally {
+      fx.close();
+    }
+  });
+}
+
+it('HTTP rejects an invalid header even if the input schema is pinned', async () => {
+  const fx = syntheticService('github');
+  const { pinTools } = await import('../../core/mcp/registry.js');
+  const inputSchema = {
+    type: 'object',
+    properties: { a: { type: 'string', 'x-mcp-header': 'bad header' } },
+  };
+  const pins = {
+    ...fx.pins,
+    ...pinTools([
+      {
+        name: 'get_me',
+        description: 'Fixture read for get_me',
+        inputSchema,
+        annotations: { readOnlyHint: true },
+      },
+    ]),
+  };
+  const test = direct({ pins });
+  try {
+    test.settings.editTools = (tools) => {
+      tools[0].inputSchema = inputSchema;
+    };
+    const pending = await test.act('begin');
+    test.consent();
+    assert.equal((await test.act('complete', pending.requestId)).state, 'failed');
+    assert.deepEqual(test.events, ['challenge', 'browser', 'pkce', 'list', 'close']);
+  } finally {
+    test.close();
+  }
+});
+
+it('HTTP retires an idle binding immediately and cannot reuse it', async () => {
+  const fx = direct();
+  try {
+    await fx.connect();
+    const count = fx.events.length;
+    fx.settings.withdraw();
+    await Promise.resolve();
+    assert.deepEqual(fx.events.slice(count), ['close']);
+    assert.equal((await fx.read()).ok, false);
+    assert.deepEqual(fx.events.slice(count), ['close']);
+  } finally {
+    fx.close();
+  }
+});

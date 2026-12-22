@@ -446,39 +446,52 @@ describe('approval messages', () => {
           `no:${input.approvalId}`,
         ]);
       }
-      const messageId = calls.find(isSend)?.messageId;
+      const sent = calls.filter(isSend);
+      expect(sent).toHaveLength(2);
+      const messageFor = (id: string) =>
+        sent.find((c) => callbacks(c)?.includes('ok:' + id))!.messageId!;
+      expect(messageFor('aaaa')).not.toBe(messageFor('bbbb'));
       expect(onAsked.mock.calls).toEqual([
-        [{ approvalId: 'aaaa', messageId }],
-        [{ approvalId: 'bbbb', messageId }],
+        [{ approvalId: 'aaaa', messageId: messageFor('aaaa') }],
+        [{ approvalId: 'bbbb', messageId: messageFor('bbbb') }],
       ]);
 
       const [decided, pending] = firstId === first.approvalId ? [first, second] : [second, first];
+      const decidedId = messageFor(firstId);
+      const pendingId = messageFor(pending.approvalId);
+      const forMessage = (id: number) => calls.filter((c) => c.messageId === id);
       t.resolveAsk({ approvalId: firstId, capability: request.capability }, true);
       await vi.advanceTimersByTimeAsync(DM.editEveryMs);
-      expect(callbacks(lastKeyboard(calls))).toEqual([
+      expect(callbacks(lastKeyboard(forMessage(pendingId)))).toEqual([
         `ok:${pending.approvalId}`,
         `no:${pending.approvalId}`,
       ]);
-      const entries = visibleText(calls.filter(isEdit).at(-1)).split(/(?=[⏸✓✗]\s)/u);
-      const resolved = entries.find((entry) => entry.includes(decided.request.resource));
-      const waiting = entries.find((entry) => entry.includes(pending.request.resource));
+      const resolved = visibleText(forMessage(decidedId).filter(isEdit).at(-1));
+      const waiting = visibleText(forMessage(pendingId).at(-1));
+      expect(resolved).toContain(decided.request.resource);
+      expect(resolved).not.toContain(pending.request.resource);
       expect(resolved).toMatch(/^✓[\s\S]*consentito/);
       expect(waiting).toMatch(/^⏸/);
+      expect(waiting).toContain(pending.request.resource);
       expect(waiting).not.toContain('consentito');
+      expect(waiting).not.toContain(decided.request.resource);
 
       t.resolveAsk({ approvalId: pending.approvalId, capability: request.capability }, false);
       await vi.advanceTimersByTimeAsync(DM.editEveryMs);
       expect(removeKeyboard(calls)).toEqual([
-        { method: 'editMessageReplyMarkup', messageId, keyboard: [] },
+        { method: 'editMessageReplyMarkup', messageId: decidedId, keyboard: [] },
+        { method: 'editMessageReplyMarkup', messageId: pendingId, keyboard: [] },
       ]);
-      expect(visibleText(calls.filter(isEdit).at(-1))).toContain('comando: rifiutato');
-      expect(visibleText(calls.filter(isEdit).at(-1))).not.toContain('sys.shell');
+      const denied = visibleText(forMessage(pendingId).filter(isEdit).at(-1));
+      expect(denied).toContain('comando: rifiutato');
+      expect(denied).not.toContain('sys.shell');
       await t.stop();
-      expect(calls.filter(isSend)).toHaveLength(1);
+      expect(calls.filter(isSend)).toHaveLength(2);
+      expect(t.handoff()?.messageId).toBe(messageFor('bbbb'));
     },
   );
 
-  it('reattaches and deduplicates a re-asked approval with the same id', async () => {
+  it('reuses an already visible approval without a second keyboard write', async () => {
     const { api, calls } = recordingApi();
     const t = startTranscript(api, 1, { negotiation: DM });
     const input = { request, approvalId };
@@ -486,7 +499,8 @@ describe('approval messages', () => {
     const messageId = calls.find(isSend)?.messageId;
     const beforeReask = calls.length;
     await expect(t.ask(input)).resolves.toBe(true);
-    expect(lastKeyboard(calls.slice(beforeReask))?.messageId).toBe(messageId);
+    expect(calls).toHaveLength(beforeReask);
+    expect(lastKeyboard(calls)?.messageId).toBe(messageId);
     expect(callbacks(lastKeyboard(calls))).toEqual(['ok:aabb', 'no:aabb']);
 
     t.resolveAsk({ approvalId, capability: request.capability }, true);

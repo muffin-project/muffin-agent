@@ -19,6 +19,7 @@ import { CONTROL_PROTOCOL, serveControlSocket } from '../core/gateway/control-so
 import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { GatewayLock } from '../core/gateway/lock.js';
 import { markSoftwareUpdateActivated } from '../core/gateway/software-update.js';
+import { registerSystemdIdentity } from '../core/gateway/systemd-identity.js';
 import { STOP_TIMEOUT_SEC } from '../core/gateway/unit.js';
 import {
   arrivalsSummary,
@@ -597,6 +598,57 @@ describe('runUpdate — dry-run and already-updated', () => {
     expect(readFileSync(join(f.installed, 'version.txt'), 'utf8').trim()).toBe('v1');
   });
 
+  it('installs the previewed SHA and refuses a later tip before changing the installation', () => {
+    const f = makeFixture();
+    const { bindir } = seedLauncher(f.installed);
+    const home = dir('muffin-update-home-pinned-');
+    const npmCi = vi.fn(compiled);
+    const deps = {
+      moduleDir: join(f.installed, 'cli'),
+      home,
+      bindirs: [bindir],
+      npmCi,
+      smokeTest: ok,
+    };
+    const preview = (version: string) => {
+      pushNewVersion(f, version);
+      const sha = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+      const result = runUpdate({ ...deps, dryRun: true });
+      expect(result.code).toBe(0);
+      expect(result.steps.find((s) => s.name === 'target')?.detail).toContain(
+        `muffin update --channel main --expect-sha ${sha}`,
+      );
+      return sha;
+    };
+    expect(runUpdate({ ...deps, expectedTargetSha: preview('v2') })).toMatchObject({
+      code: 0,
+      activated: true,
+    });
+    const releases = join(f.installed, '.releases');
+    const launcher = join(bindir, 'muffin');
+    const before = {
+      markers: ['current', 'previous'].map((name) => readFileSync(join(releases, name))),
+      releases: readdirSync(releases),
+      launcher: readlinkSync(launcher),
+      home: readdirSync(home),
+    };
+    const expectedTargetSha = preview('v3');
+    pushNewVersion(f, 'v4');
+    const observed = sh('git', ['rev-parse', 'HEAD'], f.seed).trim();
+    const rejected = runUpdate({ ...deps, expectedTargetSha });
+    expect(rejected).toMatchObject({ code: 1 });
+    expect(rejected.steps.at(-1)).toMatchObject({ name: 'target', done: false });
+    expect(rejected.steps.at(-1)?.detail).toContain(observed);
+    expect(sh('git', ['rev-parse', 'origin/main'], f.installed).trim()).toBe(observed);
+    expect(npmCi).toHaveBeenCalledTimes(1);
+    expect(['current', 'previous'].map((name) => readFileSync(join(releases, name)))).toEqual(
+      before.markers,
+    );
+    expect(readdirSync(releases)).toEqual(before.releases);
+    expect(readlinkSync(launcher)).toBe(before.launcher);
+    expect(readdirSync(home)).toEqual(before.home);
+  });
+
   it('reports already-updated and does nothing when there is nothing new on origin/main', () => {
     const f = makeFixture(); // never pushed a second commit
     const home = dir('muffin-update-home-');
@@ -978,6 +1030,8 @@ describe('offerGatewayRestart', () => {
         gatewayRunning: false,
         supervisorProbes: {
           unitFileExists: () => true,
+          systemdHome: (home) => ({ directory: home, matches: true }),
+          systemdBindingLoaded: () => true,
           systemdEnabled: () => true,
           systemdFailed: () => false,
           lingerEnabled: () => true,
@@ -1045,10 +1099,115 @@ describe('offerGatewayRestart', () => {
   describe('verifying the restart by state, not by exit code', () => {
     const engaged = {
       unitFileExists: () => true,
+      systemdHome: (home: string) => ({ directory: home, matches: true }),
+      systemdBindingLoaded: () => true,
       systemdEnabled: () => true,
       systemdFailed: () => false,
       lingerEnabled: () => true,
     };
+
+    it.runIf(process.platform === 'linux')(
+      'leaves a pending installation alone during update restart',
+      async () => {
+        const home = dir('muffin-update-home-');
+        registerSystemdIdentity(home, { kind: 'missing' }, (candidate) => ({
+          path: join(home, candidate.serviceName),
+          text: `WorkingDirectory=${candidate.home}\n`,
+        }));
+        const registry = join(home, 'gateway-service.json');
+        const pending = JSON.stringify({
+          ...JSON.parse(readFileSync(registry, 'utf8')),
+          phase: 'pending',
+        });
+        writeFileSync(registry, pending);
+
+        const unitFileExists = vi.fn(engaged.unitFileExists);
+        const restart = vi.fn();
+        const out = await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: true,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes: { ...engaged, unitFileExists },
+            restart,
+          }),
+        );
+        expect(out).toMatch(/nessun gateway supervisionato/);
+        expect(unitFileExists).not.toHaveBeenCalled();
+        expect(restart).not.toHaveBeenCalled();
+        expect(readFileSync(registry, 'utf8')).toBe(pending);
+      },
+    );
+
+    it.runIf(process.platform === 'linux')(
+      'targets the registered Home during update restart',
+      async ({ onTestFinished }) => {
+        const home = dir('muffin-update-home-');
+        const config = dir('muffin-update-config-');
+        vi.stubEnv('XDG_CONFIG_HOME', config);
+        onTestFinished(() => {
+          vi.unstubAllEnvs();
+        });
+        const units = join(config, 'systemd', 'user');
+        mkdirSync(units, { recursive: true });
+        const identity = registerSystemdIdentity(home, { kind: 'missing' }, (candidate) => ({
+          path: join(units, candidate.serviceName),
+          text: `WorkingDirectory=${candidate.home}\n`,
+        }));
+        const restart = vi.fn(() => ({ status: 0, stdout: '', stderr: '' }));
+        const systemdHome = vi.fn(engaged.systemdHome);
+        const systemdBindingLoaded = vi.fn(() => true).mockReturnValueOnce(false);
+        const supervisorProbes = { ...engaged, systemdHome, systemdBindingLoaded };
+        const refused = await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: true,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes,
+            restart,
+          }),
+        );
+        expect(refused).toContain('FragmentPath');
+        expect(systemdBindingLoaded).toHaveBeenCalledWith(
+          home,
+          identity.serviceName,
+          join(units, identity.serviceName),
+        );
+        expect(restart).not.toHaveBeenCalled();
+        const changed = await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: false,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes,
+            promptFn: async () => {
+              systemdBindingLoaded.mockReturnValueOnce(false);
+              return 'y';
+            },
+            restart,
+          }),
+        );
+        expect(changed).toContain('Riavvio rinviato');
+        expect(restart).not.toHaveBeenCalled();
+        await captureErr(() =>
+          offerGatewayRestart(home, {
+            yes: true,
+            platform: 'linux',
+            gatewayRunning: true,
+            supervisorProbes,
+            restart,
+            readGatewayPid: pidSequence([88175, 65671]),
+            readGatewaySocketPid: async () => 65671,
+            sleep: noSleep,
+          }),
+        );
+        expect(systemdHome).toHaveBeenCalledWith(home, identity.serviceName);
+        expect(restart).toHaveBeenCalledExactlyOnceWith(
+          ['systemctl', '--user', 'restart', identity.serviceName],
+          STOP_TIMEOUT_SEC * 1000,
+        );
+      },
+    );
 
     it('1. restarted and verified — regardless of the command also saying 0', async () => {
       const out = await captureErr(() =>
@@ -1227,6 +1386,27 @@ describe('update gateway readback', () => {
 });
 
 describe('cmdUpdate — argument parsing', () => {
+  it('rejects repeated preview pins in all accepted option forms', async () => {
+    const first = 'a'.repeat(40);
+    const second = 'b'.repeat(40);
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      for (const args of [
+        ['--expect-sha', first, '--expect-sha', second],
+        [`--expect-sha=${first}`, `--expect-sha=${first}`],
+        [`--expect-sha=${first}`, '--expect-sha', second],
+        ['--expect-sha', first, `--expect-sha=${second}`],
+      ]) {
+        expect(await cmdUpdate(args)).toBe(78);
+      }
+      expect(spy.mock.calls).toEqual(
+        Array.from({ length: 4 }, () => ['Indica `--expect-sha` una sola volta.\n']),
+      );
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('returns 78 on an unrecognized flag, before touching anything', async () => {
     const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     try {
@@ -1590,7 +1770,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
       {
         'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
         'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-        'rev-parse --short refs/remotes/origin/main': {
+        [`rev-parse --short ${MAIN}`]: {
           status: 0,
           stdout: `${MAIN.slice(0, 7)}\n`,
         },
@@ -1646,7 +1826,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
         {
           'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },
           'rev-parse refs/remotes/origin/main': { status: 0, stdout: `${MAIN}\n` },
-          'rev-parse --short refs/remotes/origin/main': {
+          [`rev-parse --short ${MAIN}`]: {
             status: 0,
             stdout: `${MAIN.slice(0, 7)}\n`,
           },
@@ -1675,7 +1855,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
         {
           'fetch origin +refs/heads/dev:refs/remotes/origin/dev': { status: 0, stdout: '' },
           'rev-parse refs/remotes/origin/dev': { status: 0, stdout: `${MAIN}\n` },
-          'rev-parse --short refs/remotes/origin/dev': { status: 0, stdout: 'aaaaaaa\n' },
+          [`rev-parse --short ${MAIN}`]: { status: 0, stdout: 'aaaaaaa\n' },
           'rev-parse HEAD': { status: 0, stdout: `${MAIN}\n` },
           [`rev-list --count ${MAIN}..${MAIN}`]: { status: 0, stdout: '0\n' },
         },

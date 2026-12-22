@@ -39,7 +39,9 @@ import {
 export const JOBS_USAGE = `usage:
   muffin jobs list
   muffin jobs add --cron "<expr>" [--tz <IANA>] [--channel <surface>]
-                  [--per-job-usd <dollari>] [--silent] "<obiettivo>"
+                  [--per-job-usd <dollari>] [--silent] [--once-per-local-day] "<obiettivo>"
+                                 --once-per-local-day runs a recurring goal at most
+                                 once per local date and skips missed days.
   muffin jobs add --cron "<expr>" --script "<comando>" [--tz] [--channel]
                                  un comando nella sandbox, senza chiamare il
                                  modello: costa zero token, e parla solo quando
@@ -122,7 +124,8 @@ function fmt(job: Job, spesoUsd: number): string {
   const quando = job.once ? 'una volta' : `${job.cron.padEnd(14)} ${job.timezone.padEnd(16)}`;
   const legacy = job.delegation === 'manual' ? '' : ', delega precedente inattiva';
   const silent = job.delivery === 'silent' ? ', silent' : '';
-  return `${job.id.slice(0, 8)}  ${quando} →${job.channel.padEnd(9)} prossima ${next}${legacy}${silent}\n            ${che}${jobPayload(job)}${tetto}`;
+  const daily = job.oncePerLocalDay ? ', una volta per giorno locale' : '';
+  return `${job.id.slice(0, 8)}  ${quando} →${job.channel.padEnd(9)} prossima ${next}${legacy}${silent}${daily}\n            ${che}${jobPayload(job)}${tetto}`;
 }
 
 export function cmdJobsList(home: string): number {
@@ -154,6 +157,7 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
           script: { type: 'string' },
           'per-job-usd': { type: 'string' },
           once: { type: 'boolean', default: false },
+          'once-per-local-day': { type: 'boolean', default: false },
           delegation: { type: 'string' },
           silent: { type: 'boolean', default: false },
         },
@@ -222,6 +226,7 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
       channel: values.channel ?? config.surfaces.default,
       perJobUsd,
       delivery,
+      oncePerLocalDay: values['once-per-local-day'],
       ...(once ? { once: true as const } : {}),
     };
     const job = store.add(
@@ -233,6 +238,7 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
       timeStyle: 'short',
     });
     const conTetto = job.perJobUsd === null ? '' : `, tetto $${job.perJobUsd}/mese`;
+    const daily = job.oncePerLocalDay ? ', una volta per giorno locale' : '';
     const conSilent =
       job.delivery === 'silent' ? ', silent (il successo ordinario non manda messaggi)' : '';
     if (values.delegation !== undefined) {
@@ -243,7 +249,7 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
     process.stdout.write(
       once
         ? `job ${job.id.slice(0, 8)} armato una volta — esegue ${next} (${job.timezone}) su ${job.channel}${conTetto}${conSilent}\n`
-        : `job ${job.id.slice(0, 8)} creato — prossima esecuzione ${next} (${job.timezone}) su ${job.channel}${conTetto}${conSilent}\n`,
+        : `job ${job.id.slice(0, 8)} creato — prossima esecuzione ${next} (${job.timezone}) su ${job.channel}${conTetto}${conSilent}${daily}\n`,
     );
     return 0;
   } catch (error) {

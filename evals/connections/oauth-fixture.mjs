@@ -30,6 +30,8 @@ export function oauthFixture(service, pinTools, mcpAuthorization) {
   let callback;
 
   function authorize() {
+    const binding = new AbortController();
+    settings.withdraw = () => binding.abort();
     const state = randomUUID();
     const code = randomUUID();
     const access = randomUUID();
@@ -180,7 +182,23 @@ export function oauthFixture(service, pinTools, mcpAuthorization) {
       if (rpc.method === 'tools/list') {
         record('list');
         const tools = structuredClone(definitions);
+        settings.editTools?.(tools);
         if (settings.fault === 'drift') tools[0].annotations.readOnlyHint = false;
+        if (settings.fault === 'repeat-page')
+          return reply({ tools: rpc.params?.cursor ? [] : tools, nextCursor: 'again' });
+        if (settings.fault === 'cache') return reply({ tools, ttlMs: 60000 });
+        if (settings.fault === 'pages') {
+          if (rpc.params?.cursor === undefined)
+            return reply({ tools: tools.slice(0, 1), nextCursor: 'second' });
+          assert.equal(rpc.params.cursor, 'second');
+          return reply({ tools: tools.slice(1) });
+        }
+        if (settings.fault === 'invalid-output')
+          tools[0].outputSchema = {
+            type: 'object',
+            required: ['missing'],
+            properties: { missing: { type: 'string' } },
+          };
         return reply({ tools });
       }
       assert.equal(rpc.method, 'tools/call');
@@ -200,6 +218,7 @@ export function oauthFixture(service, pinTools, mcpAuthorization) {
 
     return mcpAuthorization({
       endpoint: new URL(endpoint),
+      binding: binding.signal,
       authProvider,
       fetch: wire,
       confirmChallenge() {

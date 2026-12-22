@@ -6,6 +6,7 @@ import {
   type ApprovalStore,
 } from '../../core/approvals/store.js';
 import { sleep } from '../../core/net/sleep.js';
+import { armsReminder } from '../../core/policy/decide.js';
 import type { Decision, PermissionSnapshot, TrustTier } from '../../core/policy/types.js';
 import type { SessionMessage } from '../../core/session/store.js';
 import { redactText } from '../../core/tracing/redact.js';
@@ -16,6 +17,7 @@ import type { WaitSpec } from '../../core/turns/wait.js';
 import { reserveActivityAttempt } from '../providers/activity-allowance.js';
 import type { ContentBlock } from '../providers/types.js';
 import { memoryProposeCapability } from '../tools/memory-propose.js';
+import { reminderScope } from '../tools/todo.js';
 import { WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { denyText, resourceFor } from './permissions.js';
 import {
@@ -271,7 +273,10 @@ export async function runTool(
 
   let args = (call.args ?? {}) as Record<string, unknown>;
   let displayArgs = args;
-  if (tool.approvalScope !== undefined) {
+  const approvalScope = armsReminder(tool.capability, args)
+    ? (value: unknown) => reminderScope(deps.todos, ctx.tenant, ctx.sessionId, value)
+    : tool.approvalScope;
+  if (approvalScope !== undefined) {
     const subject = summarizeCallArgs(args) ?? '';
     const description = descriptionOf(args) ?? '';
     const serialized = JSON.stringify(args);
@@ -509,7 +514,7 @@ export async function runTool(
       let preparedScope: PreparedApprovalScope | undefined;
       let preparedInvocation: ApprovalInvocation | undefined;
       try {
-        preparedScope = tool.approvalScope?.(call.args);
+        preparedScope = approvalScope?.(call.args);
         if (preparedScope !== undefined) {
           const details = preparedScope.context ?? '';
           if (redactText(details) !== details) {
@@ -604,70 +609,17 @@ export async function runTool(
        * su questa risorsa. Senza, si richiederebbe la stessa cosa all'infinito
        * e il sì dell'owner non arriverebbe mai a valere.
        */
-      const scheduled = ctx.jobId !== undefined;
       const gia = deps.approvals?.take(
         {
           turnId: ctx.turnId,
           capability,
-          ...(scheduled ? { requireExplicitOwner: true } : {}),
           ...(request.resource === undefined ? {} : { resource: request.resource }),
         },
         (deps.now ?? (() => new Date()))(),
       );
       if (gia === 'deny') return nega();
-      /**
-       * La delega dell'owner consuma l'ask (issue #740).
-       *
-       * Il kernel ha già detto la sua: questo ramo si raggiunge solo per un
-       * verdetto `ask`, cioè un'azione che il proprietario potrebbe approvare.
-       * Un `deny` non arriva qui — lo `switch` lo ritorna prima — quindi **la
-       * delega non trasforma mai un divieto in permesso**: cambia solo come
-       * l'ask viene consumato.
-       *
-       * `yolo`: l'owner ha pre-approvato ogni ask di questo lavoro. La domanda
-       * si registra e si consuma **attraverso lo stesso registro** (`ask` poi
-       * `decide` poi `take`, come la risposta immediata del terminale) — mai
-       * accanto: la coda resta l'unica storia di cosa è passato, con
-       * `decided_by: 'delegation'` a dire chi ha deciso. Il loop prosegue come
-       * un ask approvato, e la riga d'intento sotto registra `decision: 'ask'`
-       * — il kernel aveva chiesto, e la delega ha risposto.
-       *
-       * Senza registro non si consuma: una domanda senza traccia è la forma che
-       * questa repo rifiuta dal giorno in cui esiste la coda.
-       */
-      const delega = scheduled ? 'manual' : (deps.delega?.modo(ctx.turnId) ?? 'manual');
-      const adesso = (deps.now ?? (() => new Date()))();
-      if (delega === 'yolo' && gia !== 'allow' && deps.approvals !== undefined) {
-        const consumato = deps.approvals.ask(
-          {
-            turnId: ctx.turnId,
-            capability,
-            ...(request.resource === undefined ? {} : { resource: request.resource }),
-            prompt: request.prompt,
-            taint: request.taint,
-          },
-          adesso,
-        );
-        deps.approvals.decide(consumato, 'allow', adesso, 'delegation');
-        deps.approvals.take(
-          {
-            turnId: ctx.turnId,
-            capability,
-            ...(request.resource === undefined ? {} : { resource: request.resource }),
-          },
-          adesso,
-        );
-        span.setAttributes({
-          'muffin.policy.approval': 'allow',
-          'muffin.policy.delegation': 'yolo',
-        });
-      } else if (gia !== 'allow') {
-        // `auto`: la busta di System One è vuota finché il giudizio semantico
-        // non è calibrato (#740, fase 3: «unknown classes escalate») — quindi
-        // ogni ask sale all'owner, che è il comportamento sicuro della
-        // modalità, non una sua imitazione. Il giudice si innesta in questo
-        // ramo, mai nel kernel.
-        if (delega === 'auto') span.setAttributes({ 'muffin.policy.delegation': 'auto' });
+      if (gia !== 'allow') {
+        const adesso = (deps.now ?? (() => new Date()))();
         if (!deps.approve) {
           // No channel on this surface: the turn stops and says what it wanted,
           // rather than the tool reporting a failure it did not have.
@@ -707,11 +659,13 @@ export async function runTool(
          * `ask_judgments` che la fase 2 confronterà con la decisione reale
          * dell'owner. L'intenzione si rilegge dalla riga del turno (una
          * SELECT su un indice: l'ask è raro per definizione, non una corsia
-         * calda). Sotto `/yolo` non si giudica: non c'è domanda, quindi non
-         * c'è decisione owner da calibrare.
+         * calda).
          */
         if (
           deps.judgment !== undefined &&
+          // The optional judge receives owner_request on a separate route.
+          input.voiceTranscriptDestination === undefined &&
+          !input.audios?.length &&
           approvalId !== undefined &&
           deps.judgment.capabilities.has(capability)
         ) {
@@ -730,7 +684,8 @@ export async function runTool(
               taintOrigin: snapshot.taintOrigin(),
               principal: ctx.principal.kind,
               tenant: ctx.tenant,
-              delegationMode: delega,
+              // Keep the historical shadow envelope compatible with owner asks.
+              delegationMode: 'manual',
               askPrompt: policyPrompt,
             },
             { approvalId, turnId: ctx.turnId },
@@ -800,7 +755,7 @@ export async function runTool(
         if (preparedScope !== undefined) {
           let sameInvocation = false;
           try {
-            const current = tool.approvalScope?.(call.args);
+            const current = approvalScope?.(call.args);
             if (
               current?.binding === preparedScope.binding &&
               approvalInvocation(call, current.binding).digest === preparedInvocation?.digest

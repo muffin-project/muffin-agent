@@ -5,7 +5,9 @@ import type { Principal } from '../policy/types.js';
 import type { ConnectionActor, ConnectionProvider, ConnectionResult } from './controller.js';
 
 type Client = Pick<McpConnection, 'call'>;
-type AuthorizedClient = Client & { list(): Promise<McpConnection['tools']> };
+type AuthorizedClient = {
+  discover(signal: AbortSignal, timeout: number): Promise<Pick<McpConnection, 'tools' | 'call'>>;
+};
 type OwnerTurn = {
   tenant: string;
   principal: Principal;
@@ -23,6 +25,8 @@ export type ServiceReader<Id extends string, Input = void> = {
 
 /** The host retains browser state, SDK transport and credentials for one attempt. */
 export type Authorization = {
+  /** Permanently invalidated by host withdrawal or a change of selected resource. */
+  readonly binding: AbortSignal;
   start(signal: AbortSignal): Promise<void>;
   finish(signal: AbortSignal): Promise<'pending' | 'denied' | AuthorizedClient>;
   close(): Promise<void>;
@@ -76,6 +80,7 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
   function live(session: Session) {
     return (
       current === session &&
+      !session.authorization.binding.aborted &&
       (session.client !== undefined || now() < session.view.expiresAt) &&
       session.actor.isCurrentOwnerDm()
     );
@@ -84,7 +89,7 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
   async function verified(session: Session, source: AuthorizedClient, signal: AbortSignal) {
     signal.throwIfAborted();
     if (!live(session)) throw new Error(failure);
-    const tools = await source.list();
+    const { tools, call } = await source.discover(signal, timeoutMs);
     signal.throwIfAborted();
     if (
       tools.length !== count ||
@@ -97,7 +102,7 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
       async call(name, args) {
         signal.throwIfAborted();
         if (!live(session) || !Object.hasOwn(pins, name)) throw new Error(failure);
-        const result = await source.call(name, args);
+        const result = await call(name, args);
         signal.throwIfAborted();
         if (!live(session) || result.isError) throw new Error(failure);
         return result;
@@ -115,7 +120,7 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
   ): Promise<T> {
     const deadline = new AbortController();
     const timer = setTimeout(() => deadline.abort(), timeoutMs);
-    const signals = [deadline.signal, session.controller.signal];
+    const signals = [deadline.signal, session.controller.signal, session.authorization.binding];
     if (caller) signals.push(caller);
     const signal = AbortSignal.any(signals);
     let abort: () => void = () => {};
@@ -136,7 +141,15 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
     }
   }
 
+  function snapshot(actor: ConnectionActor): ConnectionResult {
+    // Observing a lost binding invalidates the old session even if that owner returns.
+    if (current && !live(current)) retire();
+    if (!current || current.actor.key !== actor.key || !actor.isCurrentOwnerDm())
+      return { state: 'disconnected' };
+    return current.client ? { state: 'configured', resource } : current.view;
+  }
   const provider: ConnectionProvider = {
+    snapshot,
     id,
     resource,
     browserConsentAvailable: true,
@@ -147,10 +160,7 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
         retire();
         return { state: 'disconnected' };
       }
-      if (action.kind === 'status') {
-        if (current?.client) return { state: 'configured', resource };
-        return current?.view ?? { state: 'disconnected' };
-      }
+      if (action.kind === 'status') return snapshot(actor);
       if (action.kind === 'begin') {
         if (action.resource !== resource) return { state: 'failed', detail: failure };
         if (current?.client) return { state: 'configured', resource };
@@ -170,6 +180,10 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
         };
         current = session;
         try {
+          session.authorization.binding.addEventListener('abort', () => retire(session), {
+            once: true,
+            signal: session.controller.signal,
+          });
           await bounded(session, (signal) => session.authorization.start(signal));
           return session.view;
         } catch {
@@ -184,7 +198,7 @@ export function mcpReadConnection<Id extends string, Input = void>(service: {
         if (!session?.client) return { state: 'disconnected' };
         const client = session.client;
         try {
-          await bounded(session, (signal) => verified(session, client, signal));
+          await bounded(session, (signal) => verified(session, client, signal), action.signal);
           if (live(session)) return { state: 'verified', resource };
         } catch {
           // A refused or timed-out verification is never proof of access.

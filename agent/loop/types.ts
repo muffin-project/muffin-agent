@@ -13,7 +13,6 @@ import type {
   TrustTier,
 } from '../../core/policy/types.js';
 import type { ProjectSelection } from '../../core/projects/registry.js';
-import type { Delega } from '../../core/runtime/delega.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
@@ -619,10 +618,14 @@ export type LoopDeps = {
     | undefined;
   /** Read the effective owner binding on demand, including a newly paired owner. */
   workMessageOwner?: (() => { userId?: number; chatId?: number }) | undefined;
+  /** Public ID of the paired account at the opening of a daily Work. */
+  routineOwner?: ((channel: string) => string | null) | undefined;
   /** Read the schedule that owns a fire when building its context. */
   jobs?: Pick<JobStore, 'get'> | undefined;
   /** Refresh persisted main-model settings immediately before a turn enters execution. */
   prepareTurn?: (() => void) | undefined;
+  /** Single destination admitted for transcript delivery in this turn snapshot. */
+  voiceTranscriptDestination?: string | undefined;
   /** The active runtime facts; entry points snapshot these before running. */
   runtimeInfo?: TurnRuntimeInfo | undefined;
   provider: Provider;
@@ -681,16 +684,6 @@ export type LoopDeps = {
    * una superficie dove l'owner non è davanti allo schermo.
    */
   approvals?: ApprovalStore | undefined;
-  /**
-   * La delega dell'owner per **questo** lavoro (issue #740): quale postura
-   * consuma gli `ask` — `manual` (chiede), `auto` (chiede finché la busta
-   * semantica è vuota), `yolo` (pre-approvati).
-   *
-   * Opzionale, e il verso in cui degrada è quello giusto: assente = `manual`
-   * ovunque, cioè domande come oggi. Un loop che si dimentica di passarla
-   * perde la comodità, non la sicurezza.
-   */
-  delega?: Delega | undefined;
   /**
    * System One in shadow (issue #740, fase 1; ADR-0096): giudica gli ask
    * **accanto** alla domanda all'owner — mai davanti, mai al posto.
@@ -914,6 +907,8 @@ export type TurnInput = {
    */
   audios?: AudioBlock[];
   privateVoiceEvidence?: PrivateVoiceEvidence;
+  /** Internal route fingerprint of a locally transcribed note, never authority. */
+  voiceTranscriptDestination?: string;
   signal?: AbortSignal;
   /**
    * Le correzioni dell'owner arrivate mentre il turno gira (`/steer`,

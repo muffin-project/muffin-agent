@@ -1,5 +1,14 @@
 import { statSync } from 'node:fs';
-import { DELIVERED, MUTA, type DeliveryOutcome, type FileSpec, type Negotiation, type Place, type StreamingCapability, type Surface } from './types.js';
+import {
+  DELIVERED,
+  type DeliveryOutcome,
+  type FileSpec,
+  MUTA,
+  type Negotiation,
+  type Place,
+  type StreamingCapability,
+  type Surface,
+} from './types.js';
 
 /**
  * The terminal, as a surface like any other.
@@ -26,8 +35,22 @@ import { DELIVERED, MUTA, type DeliveryOutcome, type FileSpec, type Negotiation,
  * Where the terminal's copy goes. Injected because the three callers write to
  * three different places — the REPL has to reprint its prompt afterwards, the
  * gateway's stdout is the journal under a supervisor, and a test wants an array.
+ * Existing writers can return arbitrary values (e.g. Array.push). Only the
+ * explicit 'written' receipt counts for a requested confirmation.
  */
-export type CliWriter = (text: string) => void;
+export type CliWriter = (text: string, confirm?: true) => unknown;
+
+/** Ordinary terminal writes retain their synchronous contract. Only a claimed
+ * single attempt needs a receipt from the stream for this specific line. */
+export function writeCliLine(line: string, confirm?: true): undefined | Promise<'written'> {
+  if (!confirm) {
+    process.stdout.write(line);
+    return;
+  }
+  return new Promise((resolve, reject) => {
+    process.stdout.write(line, (error) => (error ? reject(error) : resolve('written')));
+  });
+}
 
 /**
  * Come un file si annuncia sul terminale — la stessa riga ovunque: qui, e nel
@@ -35,7 +58,10 @@ export type CliWriter = (text: string) => void;
  * sola forma perché due forme divergono.
  */
 export function formatFileReady(absolutePath: string, bytes: number, caption?: string): string {
-  return `[allegato pronto: ${absolutePath} (${Math.round(bytes / 1024)}KB)]` + (caption ? `\n${caption}` : '');
+  return (
+    `[allegato pronto: ${absolutePath} (${Math.round(bytes / 1024)}KB)]` +
+    (caption ? `\n${caption}` : '')
+  );
 }
 
 /**
@@ -58,7 +84,9 @@ export function cliSurface(
     streaming?: StreamingCapability;
   } = {},
 ): Surface {
-  const streaming: StreamingCapability = opts.streaming ?? { transport: process.stdout.isTTY === true ? 'stdout' : 'off' };
+  const streaming: StreamingCapability = opts.streaming ?? {
+    transport: process.stdout.isTTY === true ? 'stdout' : 'off',
+  };
   return {
     id: 'cli',
     limits: {
@@ -93,11 +121,23 @@ export function cliSurface(
           }
         : MUTA,
     handles: (channel) => channel === 'cli',
-    deliver: async (_channel, text): Promise<DeliveryOutcome> => {
-      write(text);
-      // The one surface that can honestly say this without asking anyone: the
-      // bytes are on the file descriptor, and there is no second hop that can
-      // fail after this function returns.
+    deliver: async (_channel, text, turn): Promise<DeliveryOutcome> => {
+      if (turn?.singleAttempt) {
+        if (turn.claimRoutine && !turn.claimRoutine())
+          return { delivered: false, status: 'deferred', why: 'Terminal attempt not claimed' };
+        if (turn.canAttemptRoutine?.() === false)
+          return {
+            delivered: false,
+            status: 'deferred',
+            why: 'Routine expired before terminal write',
+          };
+        if ((await write(text, true)) !== 'written')
+          return {
+            delivered: false,
+            status: 'possibly_sent',
+            why: 'Terminal write was not acknowledged',
+          };
+      } else write(text);
       return DELIVERED;
     },
     deliverFile: async (_channel, file: FileSpec): Promise<DeliveryOutcome> => {
@@ -108,7 +148,10 @@ export function cliSurface(
       try {
         bytes = statSync(file.absolutePath).size;
       } catch (error) {
-        return { delivered: false, why: `${file.absolutePath} non è leggibile: ${error instanceof Error ? error.message : String(error)}` };
+        return {
+          delivered: false,
+          why: `${file.absolutePath} non è leggibile: ${error instanceof Error ? error.message : String(error)}`,
+        };
       }
       write(formatFileReady(file.absolutePath, bytes, file.caption));
       return DELIVERED;

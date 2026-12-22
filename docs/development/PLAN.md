@@ -69,14 +69,22 @@ catena di modelli configurabile, embedder governabile, topic come agenti,
 reazioni, livelli di test. Il dettaglio di ogni slice (contenuto, profilo di
 verifica, scenario) è nell'ADR.
 
+Per [#469](https://github.com/muffin-project/muffin-agent/issues/469) il caso
+L1 di B14 in `b-telegram-journey.accept.ts` controlla il menu a ogni chiamata.
+Dopo altre selezioni e una ricerca senza risultati, `send_file` resta
+disponibile. La prova verifica scrittura, rilettura e un solo allegato con
+gli stessi byte nella chat iniziale. La scelta spontanea del modello e la
+consegna sul bot installato richiedono ancora una prova separata.
+
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
 | A13 | Cambio di menu rispetto all'ultima richiesta della sessione (#1058), impronte di strumenti, sistema e cronologia e stima dei token del prefisso comune | — | `agent/session-tool-menu.test.ts`: quattro turni distinguono menu stabile e ampliato; `agent/context/prefix-trace.test.ts`: la stima si ferma alla prima differenza | su dev | #1084 |
 | A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 (traccia del menu) | E12 | su dev | #1058 |
 | A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
-| A0 | Livelli di test e istanze: scenari E1…E11 come fixture; etichetta di servizio per istanza | — | un secondo servizio con home diversa parte senza toccare il primo | proposta | — |
+| A0 | Livelli di test e istanze. Su Linux il secondo servizio ha un nome persistente per Home. Restano gli scenari E1…E11 e la verifica su un gestore reale | — | `legacy-and-second-gateway-install.accept.ts` verifica l'isolamento tra Home, il recupero e il rifiuto di associazioni ambigue con systemd simulato | proposta | #1259 |
 | A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno ed estratti vocali locali confinati alla cronologia privata associata | A12 | E1, E2 | proposta | #1074 |
+| A1, vocali | Verifica del destinatario per audio anche nei video, trascrizioni locali e risposte dopo `/new`. Esclusione della trascrizione dal richiamo automatico tramite embedder e dal giudizio facoltativo | A1, estratti privati | C8, cambio di destinazione dopo il riavvio e rotazione durante la risposta | su dev | #1275 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
 | A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | #1077 |
@@ -130,7 +138,7 @@ sono in [proattività e salienza](../design/proactivity-salience-design.md#decis
 |---|---|---|---|---|
 | C1 | Eval harness con gli scenari di proattività e la baseline della fondazione v3 *prima* del meccanismo | A0 | proposta | — |
 | C2 | Segnali tipizzati per evento (routine/singolare, peso, delicato, filo aperto) in **shadow**, con la calibrazione per famiglia | C1; D1 dell'owner | proposta | #1090 |
-| C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | — |
+| C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | #1091 |
 | C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; applica D6 e D9 | proposta | — |
 | C5 | ADR «la proattività è una considerazione del modello, i rail sono invarianti»; aggiornamento H3/H5 in `docs/product/COGNITIVE-DESIGN.md` | C4 | proposta | — |
 
@@ -144,7 +152,46 @@ routine private. La fixture L1 `evals/salience/routine-creation.test.ts` control
 il contesto ricevuto dal modello, la separazione tra destinatari e il ripiego
 per le righe senza testo verificabile.
 
+Per [#1091](https://github.com/muffin-project/muffin-agent/issues/1091) il
+[recupero delle routine giornaliere](../evidence/routine-local-day-2026-12-12.md)
+copre il vincolo esplicito di una consegna per giorno locale (#1267). La prova
+L1 usa gateway compilato, provider e Bot API simulati e controlla gli orari
+di Roma, Nuuk e Lord Howe al cambio dell'ora. Verifica anche il riavvio
+dopo un errore di scrittura subito dopo `wait` e la scadenza a mezzanotte
+fra due tentativi Telegram o durante l'attesa del lock SQLite, prima di
+aprire il Work o di inviare la risposta su terminale, Telegram e Discord.
+La verifica include la revoca del canale mentre SQLite attende e due
+processi che riprendono lo stesso invio Telegram. Dopo il riavvio controlla
+anche il cambio del destinatario e la ricevuta di un messaggio parziale.
+Il vincolo sull'account vale per la singola risposta. Ogni nuova occorrenza
+risolve di nuovo l'alias del canale.
+La prova con due istanze sulla stessa Home copre anche il rifiuto tardivo
+di Discord e due tentativi che scadono insieme a mezzanotte.
+Per Telegram la registrazione finale rilegge le parti del messaggio.
+La conferma dell'intero testo prevale sul risultato parziale già letto
+dall'altra istanza.
+L'anteprima e la prova su una routine reale di C3 restano da fare.
+
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
+
+Per #740 ([ADR-0120](../decisions/0120-ordinary-work-approval.md)) la prova locale in `agent/delega.test.ts` riprende lo stesso Work
+interattivo con una concessione di lettura, verifica la richiesta di conferma
+per un nuovo effetto e riprova la lettura dopo la revoca. La regola per le
+approvazioni dei job (#1231) vale anche in presenza di una modalità storica.
+L1 in `interactive-work-740.accept.ts` verifica sul gateway compilato che il
+consenso dell’owner dopo il riavvio valga una volta e che la CLI e Telegram
+lascino aperta la domanda successiva. La rimozione di `/new` resta in A6.
+Per #1013 il gateway ricontrolla la risposta registrata anche se il
+segnale di ripresa si perde. La stessa prova interrompe il gateway fra le
+due scritture e verifica una sola esecuzione dopo il riavvio, senza un
+secondo tocco. La scansione prosegue oltre le prime 50 attese. Un tocco
+anticipato, una conferma Telegram in ritardo o un nuovo tentativo dopo un
+429 lasciano visibili i pulsanti della domanda successiva sullo stesso
+messaggio.
+Per due domande contemporanee (#745, #741), ogni azione conserva i propri
+pulsanti anche se il gateway riparte prima della decisione o perde un edit.
+Le domande in sequenza continuano a usare lo stesso messaggio
+([ADR-0121](../decisions/0121-concurrent-telegram-approvals.md)).
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
 coding su un progetto, poi pubblicazione. L'ADR-0117 supera ADR-0027 e aggiorna
@@ -189,10 +236,22 @@ GitHub in sola lettura. Il menu può renderizzare lo stato e inviare le azioni
 tipizzate. Il completamento nel browser richiede una GitHub App autorizzata e
 la verifica della sua installazione sul repository scelto.
 
+Per #968, la [vista dei connettori](../user/CONNECTIONS.md) distingue la
+configurazione locale dalla verifica esplicita di accesso per servizio.
+La vista privata e la CLI usano la stessa proiezione senza identificatori
+personali. [Confronto e prove](../evidence/service-connections-2026-12-22.md).
+Il pulsante [Verifica accesso](../evidence/telegram-connection-checks-2026-12-22.md)
+sulla scheda confermata permette al proprietario di controllare GitHub,
+Gmail o Calendar una volta. Funziona solo nella conversazione privata e
+sulla selezione corrente. L'esito riguarda quel controllo.
+Resta da provare il riscontro di un errore durante il lavoro e la ripresa
+dopo il rinnovo del consenso, anche con un servizio reale autorizzato.
+
 La [prova locale OAuth/MCP da Telegram](../evidence/telegram-oauth-mcp-2026-12-13.md)
 usa un host sintetico per GitHub, Gmail e Calendar. Aprire la scheda mostra
 solo lo stato locale. Il consenso separato abilita una lettura verificata
-per la risorsa mostrata, fino allo scollegamento o alla chiusura del runtime.
+per la risorsa selezionata dall’host. La verifica successiva usa il pulsante
+monouso della scheda privata e scade al cambio di autorizzazione.
 Il gateway compilato usa il client MCP 2.3.0 del lockfile nella prova.
 La CLI ordinaria non registra questi servizi automaticamente. Per una Home
 reale restano da convalidare il ritorno del browser, i contratti e i permessi
@@ -208,6 +267,7 @@ alla chat di origine, notifiche quiete di default.
 |---|---|---|---|---|
 | U1 | Proiezione di sola lettura (`core/activity`), `/stato`, riga in `muffin status` | — | su dev | #1072 |
 | U1, dettaglio | Riepilogo in chat e apertura del singolo Work per ID nella superficie autorizzata | U1 | deciso | #1110 |
+| U1, scorciatoia | Durante un turno Telegram attivo, `/stato` legge il riepilogo senza bloccare `/stop` | U1 | in verifica | #1265 |
 | U2 | Presa d'atto con `react` e `ack` per canale | A8 | proposta | — |
 | U3 | Registro del lavoro staccato e notifica di fine alla chat di origine | — | su dev | #1142 |
 | U4 | Contatore «N in corso · M aspetta te» al prompt successivo, dalla proiezione di U1 | U1 | su dev | #1143 |
@@ -273,6 +333,14 @@ Nella simulazione un mittente nel campione può portare al link del thread.
 La prova mantiene il limite di cinque messaggi, senza ricerca né corpo.
 
 ## Risultati MCP
+
+Per #968, la [verifica dei server locali](../evidence/mcp-discovery-2026-12-22.md)
+copre anche l'avvio e la lettura delle definizioni. Un server indisponibile
+rilascia il trasporto senza registrare strumenti parziali. Se un cursore si
+ripete, la verifica si ferma anche quando la prima pagina coincide con le
+definizioni già approvate. Dalla CLI
+`muffin mcp list --verify NAME` controlla il solo programma scelto. L'audit
+di tutti i programmi resta disponibile omettendo il nome.
 
 La prima slice di [#725](https://github.com/muffin-project/muffin-agent/issues/725)
 conserva i tipi restituiti dal server stdio e mostra al modello testo limitato

@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { isAbsolute } from 'node:path';
-import { planUnit, type UnitPlan } from './unit.js';
+import { readSystemdUnit, withSystemdIdentity } from './systemd-identity.js';
+import { planUnit, type UnitOptions, type UnitPlan } from './unit.js';
 
 /**
  * "Is the supervisor actually holding this up" — `doctor`'s missing half.
@@ -33,6 +34,8 @@ export type SupervisorProbes = {
   unitFileExists: (path: string) => boolean;
   /** Linux doctor: read back the Home binding, or return undefined when unverified. */
   systemdHome?: (home: string, unit: string) => { directory: string; matches: boolean } | undefined;
+  /** Confirm the loaded fragment and effective environment before claiming this service. */
+  systemdBindingLoaded?: (home: string, unit: string, path: string) => boolean;
   /** Linux: `systemctl --user is-enabled <service>` exited 0. */
   systemdEnabled?: (unit: string) => boolean;
   /**
@@ -55,7 +58,7 @@ export type SupervisorProbes = {
 };
 
 export type SupervisorStatus =
-  | { engaged: true; detail: string }
+  | { engaged: true; detail: string; serviceName?: string }
   | { engaged: false; detail: string; remedy: string };
 
 /**
@@ -74,13 +77,23 @@ export function checkSupervisor(
   // `exec`'s content never reaches `.path` (systemdPlan/launchdPlan in
   // unit.ts compute it from platform/home/homeDir/configHome alone) — a
   // placeholder here cannot make this check look at the wrong file.
-  const plan = planUnit({
-    platform,
-    home,
-    exec: ['muffin', 'gateway', 'run'],
-    homeDir,
-    ...(configHome ? { configHome } : {}),
-  });
+  let options: UnitOptions;
+  try {
+    options = withSystemdIdentity({
+      platform,
+      home,
+      exec: ['muffin', 'gateway', 'run'],
+      homeDir,
+      ...(configHome ? { configHome } : {}),
+    });
+  } catch {
+    return {
+      engaged: false,
+      detail: `identità del servizio non verificabile per la Home ${home}`,
+      remedy: 'verifica il registro del servizio prima di riprovare',
+    };
+  }
+  const plan = planUnit(options);
 
   if (!probes.unitFileExists(plan.path)) {
     return gatewayRunning
@@ -109,6 +122,7 @@ export function checkSupervisor(
   }
 
   const failedRemedy = `systemctl --user status ${serviceName}, e journalctl --user -u ${serviceName} -n 50 per il perché`;
+  let boundHome = options.home;
   if (probes.systemdHome !== undefined) {
     const binding = probes.systemdHome(home, serviceName);
     const readbackRemedy = `verifica con systemctl --user show --property=WorkingDirectory ${serviceName}`;
@@ -131,6 +145,20 @@ export function checkSupervisor(
         remedy: readbackRemedy,
       };
     }
+    // Older units may have been installed via an alias. Registered units
+    // always name the canonical Home recorded during installation.
+    if (options.systemdServiceName === undefined) boundHome = binding.directory;
+  }
+
+  if (
+    (options.systemdServiceName !== undefined || probes.systemdBindingLoaded !== undefined) &&
+    !probes.systemdBindingLoaded?.(boundHome, serviceName, plan.path)
+  ) {
+    return {
+      engaged: false,
+      detail: `unità ${serviceName} non verificabile per la Home ${home}`,
+      remedy: `verifica FragmentPath, WorkingDirectory e MUFFIN_HOME con systemctl --user show ${serviceName}`,
+    };
   }
 
   if (!(probes.systemdEnabled?.(serviceName) ?? false)) {
@@ -159,18 +187,19 @@ export function checkSupervisor(
       remedy: 'loginctl enable-linger "$USER"',
     };
   }
-  return { engaged: true, detail: `${plan.path} — enabled, linger attivo` };
+  return { engaged: true, detail: `${plan.path} — enabled, linger attivo`, serviceName };
 }
 
 /** The generated Linux unit sets WorkingDirectory to its data Home. */
 export function readSystemdHome(
   home: string,
   unit: string,
+  env?: NodeJS.ProcessEnv,
 ): { directory: string; matches: boolean } | undefined {
   const result = spawnSync(
     'systemctl',
     ['--user', 'show', '--property=WorkingDirectory', '--value', unit],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env },
   );
   if (result.error || result.status !== 0) return undefined;
   const directory = result.stdout.replace(/\r?\n$/, '');
@@ -184,29 +213,48 @@ export function readSystemdHome(
 }
 
 /** Only a stock unit with a matching, current manager definition can be started. */
-export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolean {
-  if (plan.kind !== 'systemd' || !isAbsolute(plan.path) || /[\r\n]/.test(plan.path)) return false;
+export function isPlannedSystemdUnitLoaded(
+  home: string,
+  plan: UnitPlan,
+  env?: NodeJS.ProcessEnv,
+): boolean {
+  return (
+    plan.kind === 'systemd' &&
+    matchesSystemdBinding(home, plan.serviceName, plan.path, plan.text, env)
+  );
+}
+
+// Restart uses the installed unit, which can refer to an earlier build's
+// launcher. Installation and start additionally require the planned bytes.
+function matchesSystemdBinding(
+  home: string,
+  serviceName: string,
+  path: string,
+  expectedText?: string,
+  env?: NodeJS.ProcessEnv,
+): boolean {
+  if (!isAbsolute(path) || /[\r\n]/.test(path)) return false;
+  let text: string | undefined;
   try {
-    const file = lstatSync(plan.path);
-    const expectedFile = Buffer.from(plan.text);
-    if (!file.isFile() || file.uid !== process.getuid?.() || (file.mode & 0o022) !== 0)
-      return false;
-    if (file.size !== expectedFile.length || !readFileSync(plan.path).equals(expectedFile))
-      return false;
+    text = readSystemdUnit(path);
   } catch {
     return false;
   }
-
-  const environment = plan.text
-    .split('\n')
+  if (text === undefined || (expectedText !== undefined && text !== expectedText)) return false;
+  const directives = text.split('\n');
+  const directories = directives.filter((line) => line.startsWith('WorkingDirectory='));
+  if (directories.length !== 1 || directories[0] !== `WorkingDirectory=${home}`) return false;
+  const environment = directives
     .filter((line) => line.startsWith('Environment='))
     .map((line) => line.slice('Environment='.length));
+  // A second assignment on one line could override the registered Home.
+  if (environment.some((assignment) => /\s/.test(assignment))) return false;
   const homes = environment.filter((assignment) => assignment.startsWith('MUFFIN_HOME='));
   if (homes.length !== 1 || homes[0] !== `MUFFIN_HOME=${home}`) return false;
   const required = {
-    Id: plan.serviceName,
+    Id: serviceName,
     LoadState: 'loaded',
-    FragmentPath: plan.path,
+    FragmentPath: path,
     NeedDaemonReload: 'no',
     DropInPaths: '',
     WorkingDirectory: home,
@@ -217,8 +265,8 @@ export function isPlannedSystemdUnitLoaded(home: string, plan: UnitPlan): boolea
   const properties = [...Object.keys(required), 'EnvironmentFiles'];
   const result = spawnSync(
     'systemctl',
-    ['--user', 'show', '--all', `--property=${properties.join(',')}`, '--', plan.serviceName],
-    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 },
+    ['--user', 'show', '--all', `--property=${properties.join(',')}`, '--', serviceName],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000, env },
   );
   if (result.error || result.status !== 0) return false;
   const lines = result.stdout.replace(/\n$/, '').split('\n');
@@ -251,6 +299,8 @@ export function realSupervisorProbes(): SupervisorProbes {
   };
   return {
     unitFileExists: (path) => existsSync(path),
+    systemdHome: readSystemdHome,
+    systemdBindingLoaded: matchesSystemdBinding,
     systemdEnabled: (unit) => ok('systemctl', ['--user', 'is-enabled', '--quiet', unit]),
     // Polarità invertita rispetto a tutte le altre sonde: `is-failed` esce 0
     // **quando è fallito**. Quindi qui `ok(...) === true` significa "rotto", e

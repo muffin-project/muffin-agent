@@ -101,6 +101,32 @@ describe("the REPL's cli surface", () => {
     expect(rl.redraw).toHaveBeenCalledTimes(1);
   });
 
+  it('needs the write callback to confirm a claimed terminal delivery', async () => {
+    const rl = { cancella: vi.fn(), redraw: vi.fn() };
+    let acknowledge: (() => void) | undefined;
+    vi.spyOn(process.stdout, 'write').mockImplementation((_chunk, callback) => {
+      if (typeof callback === 'function') acknowledge = callback;
+      return true;
+    });
+    const registry = new SurfaceRegistry([cliSurface(makeReplCliWrite(rl))]);
+    const turn = { id: 'routine', singleAttempt: true } as const;
+    const complete = vi.fn();
+    const receipt = registry.deliver('cli', 'La lezione.', turn).then(complete);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(complete).not.toHaveBeenCalled();
+    expect(rl.redraw).toHaveBeenCalledTimes(1);
+    if (!acknowledge) throw new Error('Missing terminal callback');
+    acknowledge();
+    await receipt;
+    expect(complete).toHaveBeenCalledWith({ delivered: true });
+    // A writer returning a success-looking boolean offers no such receipt.
+    const unconfirmed = new SurfaceRegistry([cliSurface(() => true)]);
+    await expect(unconfirmed.deliver('cli', 'La lezione.', turn)).resolves.toMatchObject({
+      delivered: false,
+      status: 'possibly_sent',
+    });
+  });
+
   it('re-prompts even if writing throws, so the REPL never looks hung', async () => {
     const rl = { cancella: vi.fn(), redraw: vi.fn() };
     vi.spyOn(process.stdout, 'write').mockImplementation(() => {

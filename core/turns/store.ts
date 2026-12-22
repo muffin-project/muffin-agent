@@ -1002,13 +1002,6 @@ export class TurnStore {
                @replyTo, @jobId, @status, @pid, @claimedAt, @claimToken, @delivery, @now, @now)`,
           );
     this.getStmt = db.prepare(`SELECT * FROM turns WHERE id = ?`);
-    /**
-     * L'ultimo lavoro attivo di una conversazione, per la delega (issue #740).
-     *
-     * Attivo = non finito: in coda, in corso, sospeso, interrotto o
-     * continuabile. Un lavoro `done` è finito e non si delega più — la delega
-     * vale per il lavoro a cui la si dà, non per «questa chat da ora in poi».
-     */
     this.latestActiveOfSessionStmt = db.prepare(
       `SELECT * FROM turns
         WHERE session_id = ? AND status IN ('runnable','running','waiting','interrupted','continuable')
@@ -1189,7 +1182,8 @@ export class TurnStore {
     /** Only barriers evaluated by the lane; owner replies have their own ingress. */
     this.armedStmt = db.prepare(
       `SELECT * FROM turns WHERE status = 'waiting' AND wait_for NOT GLOB ${OWNER_REPLY_GLOB}
-       ORDER BY updated_at LIMIT @limit`,
+         AND (@since IS NULL OR (updated_at, id) > (@since, @id))
+       ORDER BY updated_at, id LIMIT @limit`,
     );
     this.wakeStmt = db.prepare(
       `UPDATE turns SET status = 'runnable', updated_at = @now
@@ -1373,6 +1367,12 @@ export class TurnStore {
     return this.insert(spec, 'running', pid);
   }
 
+  /** Recheck a fresh start after waiting for the writer. Refusal creates
+   * neither a Work nor a lease. An existing Work belongs to recovery. */
+  createIf(spec: NewTurn, admit: () => boolean): TurnRecord | null {
+    return this.insert(spec, 'running', process.pid, admit);
+  }
+
   /**
    * The same row, written by a caller that is **not** going to run it.
    *
@@ -1392,7 +1392,19 @@ export class TurnStore {
     return this.insert(spec, 'runnable', null);
   }
 
-  private insert(spec: NewTurn, status: TurnStatus, pid: number | null): TurnRecord {
+  private insert(spec: NewTurn, status: TurnStatus, pid: number | null): TurnRecord;
+  private insert(
+    spec: NewTurn,
+    status: TurnStatus,
+    pid: number,
+    admit: () => boolean,
+  ): TurnRecord | null;
+  private insert(
+    spec: NewTurn,
+    status: TurnStatus,
+    pid: number | null,
+    admit?: () => boolean,
+  ): TurnRecord | null {
     const now = this.clock().toISOString();
     const providerLease =
       spec.providerLease ??
@@ -1409,7 +1421,7 @@ export class TurnStore {
     const insertStmt = this.insertStmt;
     if (insertStmt === null) throw new Error('turn store is read-only');
     const tx = this.db.transaction(() => {
-      insertStmt.run({
+      const row = {
         id: spec.id,
         principal: JSON.stringify(spec.principal),
         tenant: spec.tenant,
@@ -1444,7 +1456,9 @@ export class TurnStore {
         claimedAt: pid === null ? null : now,
         claimToken: token,
         now,
-      });
+      };
+      if (admit && (this.getStmt.get(spec.id) !== undefined || !admit())) return false;
+      insertStmt.run(row);
       // Lease 0 opens with the row: the close needs the start allowance, and
       // only the remainder is observable at close time — so the allowance is
       // recorded here, from these exact counters, never re-derived later.
@@ -1454,8 +1468,19 @@ export class TurnStore {
         now,
         allowance: spec.counters.transportRetriesLeft,
       });
+      return true;
     });
-    tx();
+    if (admit === undefined) tx();
+    else {
+      try {
+        if (!tx.immediate()) return null;
+      } catch (error) {
+        // A writer timeout leaves no new Work. The same binding can retry
+        // admission or expire on the next beat without reporting a job error.
+        if (error instanceof Error && 'code' in error && error.code === 'SQLITE_BUSY') return null;
+        throw error;
+      }
+    }
     const created = this.get(spec.id);
     if (created === null) throw new Error(`turn ${spec.id} non scritto`);
     return created;
@@ -1908,8 +1933,13 @@ export class TurnStore {
     });
   }
 
-  armed(limit = 50): TurnRecord[] {
-    return (this.armedStmt.all({ limit }) as Row[]).map(toRecord);
+  armed(limit = 50, after?: Pick<TurnRecord, 'updatedAt' | 'id'>): TurnRecord[] {
+    const rows = this.armedStmt.all({
+      limit,
+      since: after?.updatedAt ?? null,
+      id: after?.id ?? null,
+    }) as Row[];
+    return rows.map(toRecord);
   }
 
   /** Waiting question rows only; delivery and ingress routing remain surface concerns. */
@@ -1938,6 +1968,26 @@ export class TurnStore {
       | Row
       | undefined;
     return row === undefined ? null : toRecord(row);
+  }
+
+  /** Until the terminal or Discord acknowledges the entire answer, a crash
+   * leaves this Work uncertain and ineligible for automatic replay. The
+   * winner gets the update time for a conditional release before output. */
+  claimRoutineDelivery(id: string, jobId: string, channel: string): string | null {
+    const claim = this.db.prepare(`
+      UPDATE turns SET delivery = 'possibly_sent', updated_at = @now
+      WHERE id = @id AND job_id = @jobId AND status = 'done'
+        AND turn_outcome = 'answered' AND delivery = 'pending'
+        AND surface = @channel AND json_extract(reply_to, '$.channel') = @channel
+        AND (@channel IN ('cli', 'discord') OR @channel GLOB 'discord:*')
+        AND EXISTS (
+          SELECT 1 FROM job_fires f JOIN jobs j ON j.id = f.job_id
+          WHERE f.turn_id = @id AND f.job_id = @jobId AND f.silent = 0
+            AND j.channel = @channel AND j.kind = 'goal' AND j.once_per_local_day = 1
+            AND j.run_once = 0 AND j.delivery = 'deliver'
+        )`);
+    const now = this.clock().toISOString();
+    return claim.run({ id, jobId, channel, now }).changes === 1 ? now : null;
   }
 
   /** After this before-send fence, a crash cannot authorize replay of a possible delivery. */
@@ -2072,12 +2122,7 @@ export class TurnStore {
     }
   }
 
-  /**
-   * L'ultimo lavoro non finito di una conversazione — vedi
-   * `latestActiveOfSessionStmt`. È il lavoro a cui `/yolo` e soci si legano:
-   * quello che l'owner vede in flight (o in attesa di continuazione), mai uno
-   * `done`.
-   */
+  /** Latest unfinished Work in this session. */
   latestActiveOfSession(sessionId: string): TurnRecord | null {
     const row = this.latestActiveOfSessionStmt.get(sessionId) as Row | undefined;
     return row ? toRecord(row) : null;

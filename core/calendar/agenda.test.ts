@@ -4,6 +4,13 @@ import { agendaDay } from './agenda.js';
 describe('calendar civil-day boundaries', () => {
   it.each([
     [
+      '2027-03-27T01:30:00.000Z',
+      'America/Nuuk',
+      '2027-03-26',
+      '2027-03-26T02:00:00.000Z',
+      '2027-03-27T02:00:00.000Z',
+    ],
+    [
       '2026-03-29T21:59:59.999Z',
       'Europe/Rome',
       '2026-03-29',

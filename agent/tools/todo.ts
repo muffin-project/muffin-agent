@@ -1,6 +1,12 @@
 import { z } from 'zod';
 import { armingTier, type CapabilityDecl } from '../../core/policy/types.js';
-import { MAX_OPEN_TODOS, planTaint, renderTodos, TODO_STATES, type TodoStore } from '../../core/turns/todo.js';
+import {
+  MAX_OPEN_TODOS,
+  planTaint,
+  renderTodos,
+  TODO_STATES,
+  type TodoStore,
+} from '../../core/turns/todo.js';
 import { todoSection } from '../context/assemble.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
@@ -45,7 +51,7 @@ export const todoCapability: CapabilityDecl = {
    * and, at its moment, makes Muffin speak first on the owner's channel. A row
    * is still never *executed* — the message is the row's own text, no tool runs,
    * nothing on the host changes — which is why the effect row stays `context`
-   * and the kernel's decision for this capability is unchanged.
+   * while the kernel requires owner authorization to arm a future message.
    *
    * What guards the new consumer is not this declaration and could not be: the
    * policy kernel decides what a *turn* may do, and the promise is delivered a
@@ -119,22 +125,22 @@ export const todoCapability: CapabilityDecl = {
 const todoSpec: ToolSpec = {
   name: 'todo',
   description:
-    'The persistent plan for this conversation. It survives restarts; read it with `list` when you need it — ' +
-    'it is not pushed into every turn. `plan` writes the steps (restate the whole list — repeating a step you ' +
+    'The persistent plan or personal list ("lista personale") for this conversation. ' +
+    'Read it on demand with `list` before changing an existing item, including after a restart. ' +
+    '`plan` writes the steps (restate the whole list — repeating a step you ' +
     'already wrote does not duplicate it); `set` moves one step to ' +
-    `${TODO_STATES.join(' | ')}; \`list\` shows the rows. Use it for work that takes more than one turn. ` +
-    'When the owner changes topic, close or block the steps that no longer belong to it instead of leaving ' +
-    'them open — a plan that only grows stops describing the work. ' +
+    `${TODO_STATES.join(' | ')}; \`list\` shows the rows. Use it when work takes more than one turn. ` +
+    'When the owner changes topic, close or block obsolete work steps. Keep personal list items until the owner changes them. ' +
     'Not for a single step you are about to do right now — planning what you will do in the next call adds ' +
     'bookkeeping with no benefit; just do it. Nothing here executes anything: it records what you intend to do. ' +
-    '`due` is the one exception and the only way to remember something for a moment that is not now: ' +
-    'it puts a date and time on a step, and at that moment Muffin says the step back to the owner, ' +
-    'once, on their own channel — even in a conversation nobody has opened since. Use it when the owner ' +
-    'commits to something dated ("il 3 ottobre devo…"), not to pace your own work; a step whose moment ' +
-    'passed while nothing was running is still delivered, late, saying when it was for. ' +
+    '`due` sets a one-time reminder ("promemoria") on an open step for the owner’s default channel. ' +
+    'For a requested reminder use the matching step number and the time chosen by the owner, ' +
+    'in the same turn if both are clear. Otherwise ask. A list alone sets no alerts; ' +
+    'if a reminder could help, offer it and leave the choice to the owner. ' +
+    'Setting or changing a reminder requires owner authorization. Confirm only after success. A late reminder says when it was due. ' +
     '`at` is an absolute ISO 8601 instant and must carry an offset or Z (2026-10-03T09:00:00+02:00), ' +
     'because a naked local time means a different moment on every machine that reads it back; ' +
-    '`at: null` takes the moment off again.',
+    '`at: null` cancels the reminder without deleting or completing the item.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -144,9 +150,15 @@ const todoSpec: ToolSpec = {
         items: { type: 'string' },
         description: 'plan: the steps, in order, whole list',
       },
-      step: { type: 'number', description: 'set/due: the number of the step, as shown in the list' },
+      step: {
+        type: 'number',
+        description: 'set/due: the number of the step, as shown in the list',
+      },
       state: { type: 'string', enum: [...TODO_STATES], description: 'set: the new state' },
-      note: { type: 'string', description: 'set: why — what blocked it, what it waits for, what failed' },
+      note: {
+        type: 'string',
+        description: 'set: why — what blocked it, what it waits for, what failed',
+      },
       at: {
         type: ['string', 'null'],
         description: 'due: ISO 8601 with offset or Z, or null to remove the moment',
@@ -177,12 +189,37 @@ const listArgs = z.object({ action: z.literal('list') });
  * shape is required at the boundary instead of guessed at in the store.
  */
 const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?(\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+const calendarDate = z.iso.date();
 const dueArgs = z.object({
   action: z.literal('due'),
   step: z.number().int().positive(),
   at: z.union([z.string().regex(ISO_INSTANT).max(40), z.null()]),
 });
 const todoArgs = z.discriminatedUnion('action', [planArgs, setArgs, listArgs, dueArgs]);
+
+// A Date alone would silently roll February 30 into March.
+function validInstant(at: string): boolean {
+  return calendarDate.safeParse(at.slice(0, 10)).success && !Number.isNaN(Date.parse(at));
+}
+
+// Bind the approval to the resolved item, including any date it replaces.
+// The approval store separately binds the exact arguments and call id.
+export function reminderScope(todos: TodoStore, tenant: string, sessionId: string, args: unknown) {
+  const parsed = dueArgs.safeParse(args);
+  if (!parsed.success || parsed.data.at === null) throw new Error('Scadenza non valida.');
+  const { step, at } = parsed.data;
+  if (!validInstant(at)) {
+    throw new Error(`\`${at}\` non è un istante reale — usa ISO 8601 con offset.`);
+  }
+  const item = todos.list(tenant, sessionId).find((row) => row.seq === step);
+  if (!item || item.state === 'done') throw new Error('Voce non disponibile o già completata.');
+  return {
+    binding: JSON.stringify([tenant, sessionId, item, at]),
+    context:
+      `Promemoria sul canale predefinito per ${at}: ${JSON.stringify(item.text)}` +
+      (item.dueAt ? `\nSostituisce la scadenza ${item.dueAt}.` : ''),
+  };
+}
 
 export function makeTodoTool(todos: TodoStore): RegisteredTool {
   return {
@@ -293,8 +330,7 @@ export function makeTodoTool(todos: TodoStore): RegisteredTool {
         }
         case 'due': {
           const { step, at } = parsed.data;
-          const when = at === null ? null : new Date(at);
-          if (when !== null && Number.isNaN(when.getTime())) {
+          if (at !== null && !validInstant(at)) {
             return {
               content: `\`${at}\` non è un istante reale — usa ISO 8601 con offset, per esempio 2026-10-03T09:00:00+02:00`,
               isError: true,
@@ -318,6 +354,17 @@ export function makeTodoTool(todos: TodoStore): RegisteredTool {
            * and a spelled-out `max` does not depend on that staying true.
            */
           const arming = armingTier(ctx.taint(), tier);
+          if (
+            ctx.approvedScope !== undefined &&
+            reminderScope(todos, tenant, sessionId, args).binding !== ctx.approvedScope
+          ) {
+            return {
+              content: 'La voce è cambiata. Promemoria non impostato.',
+              isError: true,
+              tier: CLEAN,
+            };
+          }
+          const when = at === null ? null : new Date(at);
           const dated = todos.setDue(tenant, sessionId, step, when, { intrinsic: tier, arming });
           if (!dated) {
             return {
@@ -334,7 +381,8 @@ export function makeTodoTool(todos: TodoStore): RegisteredTool {
           return {
             // The same framing the per-turn push used to carry: the rows are
             // evidence the model asked for, never an obligation of this turn.
-            content: items.length === 0 ? 'Nessun piano per questa conversazione.' : todoSection(items),
+            content:
+              items.length === 0 ? 'Nessun piano per questa conversazione.' : todoSection(items),
             tier: planTaint(items),
           };
         }

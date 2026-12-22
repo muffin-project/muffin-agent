@@ -5,7 +5,7 @@ import {
   ChatGPTReauthenticationRequired,
 } from '../../core/config/chatgpt-oauth.js';
 import { isThinkingEffort } from '../../core/config/thinking.js';
-import { clientForDispatch } from './dispatch-guard.js';
+import { clientForDispatch, type DispatchOptions } from './dispatch-guard.js';
 import {
   ReasoningConfigurationError,
   type ReasoningResolution,
@@ -49,9 +49,7 @@ export type ChatGPTConnection = {
 
 type HostedSearchHit = { title: string; url: string; snippet: string };
 
-export type ChatGPTProviderOptions = {
-  fetch?: typeof fetch;
-};
+export type ChatGPTProviderOptions = DispatchOptions;
 
 /**
  * ChatGPT plan inference over the public Responses API. Each call creates a
@@ -316,7 +314,7 @@ export class OpenAIChatGPTProvider implements Provider {
         ...(this.options.fetch === undefined ? {} : { fetch: this.options.fetch }),
       });
       const requestStartedAt = performance.now();
-      const stream = await clientForDispatch(client, call, this.options.fetch).responses.create(
+      const stream = await clientForDispatch(client, call, this.options).responses.create(
         params,
         call.signal ? { signal: call.signal } : {},
       );

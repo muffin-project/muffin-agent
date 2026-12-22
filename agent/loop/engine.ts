@@ -57,6 +57,7 @@ import {
   openingPrivateHistoryAdmission,
   sessionHistoryForOwner,
   visiblePrivateHistoryScope,
+  voiceSessionBinding,
 } from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
@@ -65,6 +66,7 @@ import {
   recentEventsBlock,
   routineCreationBlock,
   routineMayRecallOwnerMemory,
+  routineTimeZone,
 } from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
@@ -314,6 +316,9 @@ async function runClaimedTurn(
     // `TurnInput` di `runTurn` sparirebbe fra le due funzioni senza un errore,
     // e il modello risponderebbe a una nota vocale che non ha mai sentito.
     ...(userAudios(messages).length > 0 ? { audios: userAudios(messages) } : {}),
+    ...(persistedInput?.voiceTranscriptDestination === undefined
+      ? {}
+      : { voiceTranscriptDestination: persistedInput.voiceTranscriptDestination }),
     ...(options.signal ? { signal: options.signal } : {}),
     // **Dal record**, come il testo e le immagini qui sopra, e non dal
     // `TurnInput` di `runTurn`: `drive` ricostruisce l'input, quindi un
@@ -693,6 +698,21 @@ async function runClaimedTurn(
   if (options.projectIsCurrent?.() === false)
     return finish(scope, 'error', PROJECT_UNAVAILABLE, 'project_unavailable');
 
+  // A never-started queued turn can move to a new model. A transcript cannot.
+  // Check the snapshot before recall, session projection or provider dispatch.
+  const transcriptDestination = persistedInput?.voiceTranscriptDestination;
+  if (
+    transcriptDestination !== undefined &&
+    transcriptDestination !== deps.voiceTranscriptDestination
+  ) {
+    return finish(
+      scope,
+      'error',
+      'La destinazione è cambiata. Ho conservato il vocale senza inviare la trascrizione al nuovo modello.',
+      'voice_destination_changed',
+    );
+  }
+
   if (!run.contextBuilt && record.projectSelection !== undefined) {
     run.messages.length = 0;
     run.messages.push(
@@ -704,6 +724,7 @@ async function runClaimedTurn(
         inputOrigin,
         input.authoredText,
         input.hasVerifiedInputText,
+        input.voiceTranscriptDestination,
       ),
     );
     run.contextBuilt = true;
@@ -721,10 +742,14 @@ async function runClaimedTurn(
     const privateHistory = sessionHistoryForOwner(
       deps.sessions.read(input.session),
       currentHistoryScope,
+      deps.voiceTranscriptDestination,
     );
     // Another binding's previously admitted history can also enter through
     // tenant recall. Unattested turns never write those shared episodes.
     const mayRecallHistory =
+      // Automatic recall may use a separate embedding provider. The voice
+      // destination does not authorize sending a transcript to that service.
+      transcriptDestination === undefined &&
       !privateHistory.hasForeignBinding &&
       (sourceHistoryScope === undefined || sourceHistoryScope === currentHistoryScope);
     const spoken = reinjectedHistory(
@@ -793,6 +818,7 @@ async function runClaimedTurn(
     // remember-then-act path: a fact a stranger planted months ago raises the
     // taint of this turn exactly as if they had just spoken.
     const recalled: ContentBlock[] = [];
+    const timeZone = routineTimeZone(deps, input);
     const creation = routineCreationBlock(deps, input);
     if (creation !== null) recalled.push(creation);
     // Both local recall ranking and the transcript must know which effects undo put back.
@@ -866,7 +892,7 @@ async function runClaimedTurn(
         if (rendered !== '') recalled.push({ type: 'text', text: rendered });
         // Una routine all'owner riceve anche gli eventi importanti recenti, che il
         // recall (guidato dal testo del compito) non può vedere. Vedi routine-context.ts.
-        const events = await recentEventsBlock(deps, input, now());
+        const events = await recentEventsBlock(deps, input, now(), timeZone);
         if (events !== null) recalled.push(events);
         recallSpan.end();
       } catch (error) {
@@ -920,7 +946,7 @@ async function runClaimedTurn(
       deps.model,
       deps.profile.name,
       deps.istanza?.(),
-      deps.timeZone,
+      timeZone,
       undoneTraceIds,
       turnClass === 'owner' &&
         deps.memory !== undefined &&
@@ -954,8 +980,12 @@ async function runClaimedTurn(
     // (`agent/context/history-taint.ts`, ADR-0044 §"la history non lava la
     // provenienza").
     const voiceEvidence = persistedInput?.privateVoiceEvidence;
+    const recordingRoute = input.audios?.length === 1 ? input.audios[0]?.destination : undefined;
     const privateExcerpt =
-      typeof sourceHistoryScope === 'string' && voiceEvidence?.scope === sourceHistoryScope
+      recordingRoute !== undefined &&
+      recordingRoute === deps.voiceTranscriptDestination &&
+      typeof sourceHistoryScope === 'string' &&
+      voiceEvidence?.scope === sourceHistoryScope
         ? voiceEvidence
         : undefined;
     deps.sessions.appendTurnIngress(input.session, {
@@ -970,6 +1000,7 @@ async function runClaimedTurn(
           ? privateExcerpt.tier
           : record.taint,
       ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
+      ...voiceSessionBinding(input),
     });
     // Marked before the first model call, so a crash inside recall replays the
     // preamble (one duplicated episode, absorbed by consolidation) while a

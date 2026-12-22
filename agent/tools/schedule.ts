@@ -130,6 +130,11 @@ const scheduleSpec: ToolSpec = {
         type: 'string',
         description: "IANA timezone the cron is interpreted in (default: the owner's own zone)",
       },
+      once_per_local_day: {
+        type: 'boolean',
+        description:
+          'Only when the owner wants one routine per local date and no past-day catch-up. Omit for ordinary reminders, even daily ones.',
+      },
     },
     required: ['cron', 'goal'],
   },
@@ -139,6 +144,7 @@ const scheduleArgs = z.object({
   cron: z.string().min(1).max(100),
   goal: z.string().min(1).max(500),
   timezone: z.string().min(1).max(60).optional(),
+  once_per_local_day: z.boolean().optional(),
 });
 
 const onceSpec: ToolSpec = {
@@ -165,6 +171,7 @@ const onceArgs = z.strictObject({ goal: scheduleArgs.shape.goal }).transform(({ 
   goal,
   cron: undefined,
   timezone: undefined,
+  once_per_local_day: undefined,
 }));
 
 export function makeScheduleTool(
@@ -246,7 +253,9 @@ export function makeScheduleTool(
       let job: Job;
       try {
         job =
-          cron === undefined ? deps.jobs.addOnce(jobInput) : deps.jobs.add({ ...jobInput, cron });
+          cron === undefined
+            ? deps.jobs.addOnce(jobInput)
+            : deps.jobs.add({ ...jobInput, cron, oncePerLocalDay: parsed.data.once_per_local_day });
       } catch (error) {
         if (error instanceof JobError) {
           return { content: `promemoria non creato: ${error.message}`, isError: true, tier: CLEAN };
@@ -266,7 +275,7 @@ export function makeScheduleTool(
       });
       return {
         content:
-          `job ${job.id.slice(0, 8)} creato (${job.id}) — prossima esecuzione ${next} (${job.timezone}) su ${job.channel}\n` +
+          `job ${job.id.slice(0, 8)} creato (${job.id}) — prossima esecuzione ${next} (${job.timezone}) su ${job.channel}${job.oncePerLocalDay ? ', una volta per giorno locale senza recuperare i giorni precedenti' : ''}\n` +
           `${goal}`,
         tier: CLEAN,
       };

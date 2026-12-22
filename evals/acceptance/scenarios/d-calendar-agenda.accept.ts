@@ -163,6 +163,14 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
       }
       expect(requests).toHaveLength(0);
 
+      respond = (reply) => reply(page([]));
+      const check = await run(['calendar', 'status', '--verify']);
+      expect(check.code, check.err).toBe(0);
+      expect(check.out).toContain('Calendar access and time zone verified');
+      expect(check.out).not.toContain(calendar);
+      expect(requests).toHaveLength(1);
+      expect(requests[0]?.url.searchParams.get('fields')).toBe('kind,timeZone,accessRole');
+      expect(requests[0]?.url.searchParams.get('maxResults')).toBe('1');
       respond = (reply) =>
         reply(
           page(
@@ -238,9 +246,26 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
       respond = (reply) => reply({}, 302, '/some-other-resource');
       await turn('is unavailable for this agenda read', 1);
       respond = (reply) => reply(page([], { accessRole: 'freeBusyReader' }));
+      const refused = await run(['calendar', 'status', '--verify']);
+      expect(refused.code).toBe(1);
+      expect(refused.err).toContain('event-read access');
       await turn('event-read access', 1);
       respond = (reply) => reply(page([], { timeZone: 'UTC' }));
       await turn('different calendar time zone', 1);
+
+      const tokenPath = join(inst.xdg, 'muffin', 'secrets', 'google_calendar_read_token');
+      respond = (reply) => {
+        rmSync(tokenPath);
+        reply(page([]));
+      };
+      try {
+        const stale = await run(['calendar', 'status', '--verify']);
+        expect(stale.code).toBe(1);
+        expect(stale.err).toContain('credential');
+        expect(stale.out).not.toContain('verified');
+      } finally {
+        writeFileSync(tokenPath, token, { mode: 0o600 });
+      }
 
       let release: (() => void) | undefined;
       respond = (reply) => {

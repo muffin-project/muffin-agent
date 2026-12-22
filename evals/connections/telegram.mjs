@@ -62,11 +62,11 @@ function boot(services, fixture) {
   const api = {
     async sendRichMessage(chatId, rich, options) {
       records.push({ chatId, messageId: ++messageId, rich, keyboard: options?.keyboard });
-      return { message_id: messageId };
+      return { message_id: messageId, chat };
     },
     async editMessageRichText(chatId, messageId, rich, options) {
       records.push({ chatId, messageId, rich, keyboard: options?.keyboard });
-      return true;
+      return { message_id: messageId, chat };
     },
     async answerCallbackQuery(id, text) {
       records.push({ callback: id, text });
@@ -155,7 +155,7 @@ function boot(services, fixture) {
   const button = (text) => {
     const entry = card()
       ?.keyboard.flat()
-      .find((b) => b.text === text);
+      .find((b) => b.text === text || b.callback_data === 'view:' + text.toLowerCase());
     assert.ok(entry, 'Missing Telegram button ' + text);
     assert.ok(Buffer.byteLength(entry.callback_data) <= 64);
     return entry.callback_data;

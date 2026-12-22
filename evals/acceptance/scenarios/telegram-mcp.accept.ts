@@ -23,12 +23,21 @@ const github = {
 
 const cases = [
   { ...github, fault: '' },
-  ...['wrong-exchange', 'wrong-owner', 'wrong-app', 'wrong-repo', 'revoked', 'disconnect'].map(
-    (fault) => ({
-      ...github,
-      fault,
-    }),
-  ),
+  ...[
+    'wrong-exchange',
+    'wrong-owner',
+    'wrong-app',
+    'wrong-repo',
+    'revoked',
+    'disconnect',
+    'wrong-cursor',
+    'drift',
+    'changed-repo',
+    'late-revocation',
+  ].map((fault) => ({
+    ...github,
+    fault,
+  })),
   {
     id: 'gmail',
     name: 'Gmail',
@@ -169,6 +178,10 @@ it.each(cases)('compiled gateway with synthetic MCP · $id $fault', async (test)
         const ack = () => tg.sent().find((c) => c.payload.callback_query_id === id);
         const before = tg.sent().length;
         tg.deliver(update);
+        if (button.callback_data.startsWith('check:')) {
+          await wait(() => !!ack());
+          return String(ack()?.payload.text);
+        }
         await wait(
           () =>
             !!ack() &&
@@ -181,7 +194,8 @@ it.each(cases)('compiled gateway with synthetic MCP · $id $fault', async (test)
       };
       tg.deliver(privateMessage(owner, 'Collega ' + test.name));
       await wait(() => !!card() && messages().some((m) => m.includes('Scheda aperta.')));
-      expect(card()?.payload.text).toContain(
+      expect(card()?.payload.text).toContain('Da configurare');
+      expect(card()?.payload.text).not.toContain(
         test.id === 'github' ? 'fixture-owner/fixture-repo' : 'owner@example.invalid',
       );
       expect(trace()).toEqual([]);
@@ -189,6 +203,7 @@ it.each(cases)('compiled gateway with synthetic MCP · $id $fault', async (test)
       expect(await press('Verifica accesso')).toContain('attesa');
       expect(trace()).toEqual(expected(['challenge', 'browser']));
       if (test.fault.startsWith('wrong')) mark(test.fault);
+      if (test.fault === 'drift') mark('cache');
       mark('approved');
       const result = await press('Verifica accesso');
       const denied = test.fault.startsWith('wrong');
@@ -199,17 +214,27 @@ it.each(cases)('compiled gateway with synthetic MCP · $id $fault', async (test)
         ...test.identity.slice(
           0,
           new Map([
+            ['wrong-cursor', 0],
             ['wrong-exchange', 0],
             ['wrong-owner', 2],
             ['wrong-app', 3],
           ]).get(test.fault),
         ),
       ];
+      if (test.fault === 'wrong-cursor') granted.push('list', 'list');
       if (denied) granted.push('close');
       expect(result).toContain(denied ? 'non riuscita' : 'controllo riuscita');
       expect(trace()).toEqual(expected(granted));
+      if (!test.fault) {
+        expect(await press('Verifica accesso')).toContain('in corso');
+        await wait(() => messages().some((m) => m.includes('Accesso verificato adesso')));
+        granted.push(...test.identity);
+        expect(await press('Verifica accesso')).toContain('scaduta');
+        expect(trace()).toEqual(expected(granted));
+      }
       if (test.fault === 'disconnect') expect(await press('Scollega')).toContain('Scollegato');
-      if (test.fault === 'revoked') mark('revoked');
+      if (['revoked', 'drift', 'changed-repo', 'late-revocation'].includes(test.fault))
+        mark(test.fault);
       read = true;
       tg.deliver(privateMessage(owner, test.question));
       const answer = test.fault ? 'Lettura non disponibile.' : test.answer;
@@ -226,6 +251,19 @@ it.each(cases)('compiled gateway with synthetic MCP · $id $fault', async (test)
         expect(reply).not.toContain(test.source);
         if (test.fault === 'revoked') granted.push('refused', 'close');
         if (test.fault === 'disconnect') granted.push('close');
+        if (test.fault === 'drift') granted.push('list', 'close');
+        if (test.fault === 'late-revocation')
+          granted.push(...github.identity, ...github.reads, 'refused', 'close');
+        if (test.fault === 'changed-repo')
+          granted.push(
+            ...github.identity,
+            ...github.reads,
+            ...github.identity.slice(0, 3),
+            'close',
+          );
+        expect(JSON.stringify([inst.provider.requests, tg.sent()])).not.toContain(
+          '6fa8d4ba6c83d25c0b4d793f14cef2b94358b20e',
+        );
         expect(trace()).toEqual(expected(granted));
       } else {
         expect(reply).toContain(test.source);

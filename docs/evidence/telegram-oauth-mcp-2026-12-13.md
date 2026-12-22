@@ -1,6 +1,7 @@
 # Telegram consent and a useful read, 2026-12-13
 
-**CRITICAL**, synthetic acceptance on `cdf3fefec69716454fcbe74ba6422a05f862f79a`.
+**CRITICAL**, synthetic composition on dev `258e9dee132c9695532798c5c7d18e49e10f6c2a`.
+The original synthetic acceptance ran on `cdf3fefec69716454fcbe74ba6422a05f862f79a`.
 The original experiment `070dbc00d8f91e03e151d5e4a112b9264798c1f6` was
 based on `695aac41b9e9e113342f4ebf2a157293d74daf24`. Its patch applied cleanly
 to an isolated checkout of the pinned dev commit. The lockfile is unchanged.
@@ -51,7 +52,7 @@ revocation. The regular manual readers remain independent.
 ## Compiled gateway evidence
 
 The existing acceptance install starts the compiled CLI for initialization,
-secret setup and pairing. For the nine cases with a synthetic host it spawns the test host
+secret setup and pairing. For the thirteen cases with a synthetic host it spawns the test host
 `evals/acceptance/fixtures/telegram-mcp-host.mjs` as the gateway child. This
 host supplies the three fixture readers to the compiled `cmdGatewayRun` in
 `dist/cli/gateway.js`. The ordinary CLI entry point does not supply these
@@ -74,8 +75,10 @@ For PR #42 the expected order is
    leaves the trace unchanged.
 3. PKCE, tool listing, owner ID, independent App installation evidence and
    repository identity after the separate browser decision.
-4. Repeat verification, read PR, commit statuses and PR again, repeat verification.
-5. Deliver the observed status, exact head and source to the owner.
+4. Check access from the configured card. Only the private keyboard receipt
+   enables this single-use check. Replaying it produces no service request.
+5. Repeat verification, read PR, commit statuses and PR again, repeat verification.
+6. Deliver the observed status, exact head and source to the owner.
 
 A rejected code exchange or a wrong account, App or repository stops before any PR read. Local disconnect
 leads to zero more service calls. A simulated remote 401 produces refusal
@@ -133,6 +136,27 @@ zero additional service calls. Approving a later request resumed only that
 invocation. With no prior service mention, the runtime discovered
 `github_read` through `capability_search`. No shell tool was exposed or used.
 
+## Binding and revalidation on integrated dev
+
+The owner menu and card use the same offline status projection. An injected
+reader uses its own grant even if a manual credential exists. The browser
+completion refers to one pending request. A later access check uses the
+existing private-message ticket and captures the current offer revision.
+Disconnecting and reconnecting the same resource invalidates that revision.
+
+The HTTP adapter now uses the same bounded page walk as stdio. Repeated
+nonterminal cursors and a changed catalogue concealed by a positive SDK cache
+TTL previously let a read through. The new probes expect zero PR calls in
+both cases. Each check owns the fresh tool descriptors used for SDK result
+validation. Raw pages bypass the SDK aggregate header filter, so invalid
+header declarations invalidate the inventory before dispatch.
+
+A host must invalidate its binding signal on withdrawal or resource change.
+The synthetic peer can also refuse access or change the installation after
+the last PR call. The final proof then blocks release to the model, and
+the error receipt and DM contain no PR head. This cannot establish what
+happens if authority changes after release to the model and before delivery.
+
 ## Failure evidence
 
 - A foreign actor, group, topic, stale binding, scheduler job, different
@@ -166,7 +190,7 @@ npm test -- evals/connections
 npm run test:acceptance -- telegram-mcp telegram-connection-views d-github-connection
 ```
 
-The SDK 2.3.0 run passed the 33 connection cases and all eleven compiled gateway
+The original SDK 2.3.0 run passed the 33 connection cases and all eleven compiled gateway
 cases. The nine synthetic cases check the tool receipts in the gateway
 child. A wider targeted run including the 33 connection cases passed 155 tests
 and skipped the runtime shell hook test in `agent/runtime-wiring.test.ts`.

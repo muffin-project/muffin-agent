@@ -27,7 +27,6 @@ import type {
 } from '../../agent/loop.js';
 import { CONTINUATION_TTL_MS, routeContinuationTarget } from '../../agent/loop.js';
 import { recoveredText } from '../../agent/recovered-text.js';
-import type { ConnectionProvider } from '../../agent/tools/open-view.js';
 import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import {
@@ -35,8 +34,10 @@ import {
   type ActivityAudience,
   isActivityId,
 } from '../../core/activity/snapshot.js';
+import type { ApprovalRow } from '../../core/approvals/store.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import type { ConnectionProvider } from '../../core/connections/catalog.js';
 import type { ConnectionController, ConnectionResult } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
 import { fence } from '../../core/memory/spotlight.js';
@@ -44,7 +45,6 @@ import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import type { TrustTier } from '../../core/policy/types.js';
 import { ProjectIdSchema, projectSelectionNotice } from '../../core/projects/registry.js';
-import { levaDelega } from '../../core/runtime/delega.js';
 import type { SessionStore } from '../../core/session/store.js';
 import {
   type IncomingIdentity,
@@ -89,6 +89,7 @@ import {
 import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
 import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
+import { CHECK_CALLBACK, ConnectionChecks } from './connection-checks.js';
 import {
   CONNECTIONS_CALLBACK,
   CONNECTIONS_COMMAND,
@@ -131,13 +132,19 @@ type ApprovalDecide = (
   now: Date,
   by?: 'owner' | 'delegation',
 ) => 'ok' | 'already' | 'unknown' | 'withdrawn';
-type ApprovalGet = (id: string) => {
-  id: string;
-  turnId: string;
-  capability: string;
-  resource: string | null;
-  telegramQuestionPending: boolean;
-} | null;
+type ApprovalGet = (
+  id: string,
+) => Pick<
+  ApprovalRow,
+  | 'id'
+  | 'turnId'
+  | 'capability'
+  | 'resource'
+  | 'telegramQuestionPending'
+  | 'decision'
+  | 'decidedBy'
+  | 'withdrawnAt'
+> | null;
 type ApprovalOpenRows = (turnId: string) => { id: string }[];
 /**
  * Solo i due metodi che la chiusura orfana usa (#784): registrare dove una
@@ -1208,6 +1215,8 @@ export class TelegramConnector {
   /** Lo svuotamento in corso, se c'è: uno solo alla volta, e chi arriva dopo lo rimette in coda. */
   private draining: Promise<void> | null = null;
   private drainAgain = false;
+  /** Serialize live overview replies without holding the next poll (including /stop). */
+  private statusReplies: Promise<void> = Promise.resolve();
   /** Gli update già serviti dal poller (i comandi di controllo): il drain li salta. */
   private readonly gestiti = new Set<number>();
   /** Gli update a cui è già stato detto «in coda» o «in pausa»: una volta sola, **per update** e non per drain. */
@@ -1306,7 +1315,7 @@ export class TelegramConnector {
    * alla strada autonoma — che è anche quella giusta, perché dopo un riavvio
    * la trascrizione viva non esiste più.
    */
-  private readonly approvalSulTurno = new Set<string>();
+  private readonly approvalSulTurno = new Map<string, 'posting' | 'shown'>();
 
   /**
    * The approval message a just-finished turn can reuse. An ordinary turn
@@ -1332,6 +1341,7 @@ export class TelegramConnector {
   }
 
   private readonly activityButtons = new Map<string, readonly string[]>();
+  private readonly connectionChecks = new ConnectionChecks();
 
   constructor(private readonly deps: ConnectorDeps) {
     this.port = telegramPort(deps.api, deps.config.ownerChatId);
@@ -2010,7 +2020,7 @@ export class TelegramConnector {
               // non veniva chiamato: un `/stop` arrivava a turno finito. Ora i
               // comandi di controllo si servono **qui**, subito, e il resto va
               // in coda — con una conferma, così l'owner sa che è arrivato.
-              await this.controlla(updates.filter((u) => nuovi.has(u.update_id)));
+              await this.controlla(updates.filter((u) => nuovi.delete(u.update_id)));
               this.scheduleDrain();
             }
           }
@@ -2129,6 +2139,7 @@ export class TelegramConnector {
     this.running = false;
     this.stopping = true;
     this.abortController.abort();
+    const checks = this.connectionChecks.drain();
     const deadline = Date.now() + budgetMs;
     let finished = await awaitWithBudget(this.runDone, Math.max(0, deadline - Date.now()));
     // `this.draining` can be reassigned by `scheduleDrain()`'s own chained
@@ -2136,6 +2147,12 @@ export class TelegramConnector {
     // snapshotting a single promise that could be stale by the time it settles.
     while (finished && this.draining !== null) {
       finished = await awaitWithBudget(this.draining, Math.max(0, deadline - Date.now()));
+    }
+    if (finished) {
+      finished = await awaitWithBudget(
+        Promise.all([this.statusReplies, checks]),
+        Math.max(0, deadline - Date.now()),
+      );
     }
     if (!finished) {
       log(
@@ -2201,24 +2218,34 @@ export class TelegramConnector {
     if (status === undefined || !canAttempt()) return false;
     const services = this.deps.serviceConnections;
     const offer = provider && services?.offer(provider);
-    let state = actionResult;
-    if (offer && provider && services) {
-      // Opening a card can only inspect local state, including an outstanding request.
-      const current = await services.handle(
+    const actor = { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt };
+    const current = provider && services?.snapshot(actor, provider);
+    const state =
+      current?.state === 'configured' &&
+      actionResult?.state === 'verified' &&
+      actionResult.resource === current.resource
+        ? actionResult
+        : current;
+    const project = (id: ConnectionProvider) =>
+      status(id, (id === provider ? current : services?.snapshot(actor, id))?.state);
+    if (editMessageId !== undefined) this.connectionChecks.forget(chatId, editMessageId);
+    const check =
+      provider &&
+      this.deps.serviceConnections?.prepareCheck(
         { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt },
         provider,
-        { kind: 'status' },
       );
-      if (!current || !canAttempt()) return false;
-      if (current.state !== 'configured' || state?.state !== 'verified') state = current;
-    }
-    const { text, keyboard } = connectionView(status, provider, offer, state);
+    const ticket = check ? this.connectionChecks.prepare(chatId, check, editMessageId) : undefined;
+    const { text, keyboard } = connectionView(project, provider, ticket?.button, offer, state);
     const outcome = await present(
       this.deps.api,
       {
         chatId,
         keyboard,
         canAttempt,
+        ...(ticket && keyboard.some((row) => row.includes(ticket.button))
+          ? { onKeyboardReceipt: ticket.confirm }
+          : {}),
         ...(editMessageId === undefined ? {} : { editMessageId }),
       },
       presentationOfHtml(escapeHtml(text)),
@@ -2384,14 +2411,17 @@ export class TelegramConnector {
     });
 
     const canAttempt =
-      checkAuthority !== undefined || questionScope !== undefined
+      checkAuthority !== undefined ||
+      questionScope !== undefined ||
+      api.canAttemptRoutine !== undefined
         ? (part: { chatId: number }) =>
             (checkAuthority?.(part.chatId) ?? true) &&
             (questionScope === undefined ||
               (part.chatId === chatId &&
                 questionScope === `telegram:${chatId}` &&
                 record !== null &&
-                this.canSendWork(record, chatId)))
+                this.canSendWork(record, chatId))) &&
+            (api.canAttemptRoutine?.() ?? true)
         : undefined;
     const send = async (plan: TelegramDeliveryPlanPart[]) => {
       if (questionScope !== undefined && canAttempt?.({ chatId }) === false) return 'deferred';
@@ -2454,7 +2484,7 @@ export class TelegramConnector {
       if (canAttempt === undefined || !(error instanceof TelegramError) || error.status !== 429)
         throw error;
       // Only a definitive rejection is retryable. Re-enter the frozen plan to
-      // skip any delivered parts and check live authority before another write.
+      // skip delivered parts and check live authority and date before another write.
       await this.sleep(((error.retryAfter ?? 1) + 1) * 1000, this.abortController?.signal);
       if (this.stopping) return 'deferred';
       return send(plan);
@@ -2570,7 +2600,8 @@ export class TelegramConnector {
         // mostra, come nel percorso fresco qui sotto.
         onAsked: (mostrata) => this.notaDomanda(mostrata.approvalId, mostrata.messageId),
       });
-    this.transcriptInSospeso.delete(record.id);
+    // A second answer may arrive while the lane checks the next barrier.
+    // Keep an existing per-Work binding until finalization removes it.
     this.transcriptVivi.set(chatId, transcript);
     const presencePromise = startPresence(this.deps.api, chatId, threadId);
 
@@ -2625,21 +2656,18 @@ export class TelegramConnector {
         release();
         const presence = await presencePromise;
         await presence.stop();
-        // Un turno ripreso che sospende **di nuovo su un'approvazione** non ha
-        // finito: la trascrizione resta viva e azionabile, come nel percorso
-        // fresco (`apriIlVivo.ran`), o `transcript.stop()` toglie la tastiera
-        // alla domanda appena mostrata e il passo si congela mentre il turno
-        // aspetta (issue #746). La riga durevole è la prova: `waiting` con
-        // barriera `approval:<id>`. `makeLaneRunner` chiama `stop()` sempre,
-        // anche sull'esito sospeso, quindi è qui che si decide di non chiudere.
+        // A callback can wake this Work while we wait for presence cleanup.
+        // `wake` keeps the approval barrier until the next claim. Other asks
+        // in that batch still own their keyboards in both states (#745, #746).
         const dopo = this.deps.loop.turns.get(record.id);
         if (dopo?.outcome === 'answered' && activityIds.length > 0) {
           this.activityButtons.set(record.id, activityIds);
         }
         if (
           dopo !== null &&
-          dopo.status === 'waiting' &&
-          decodeWaitFor(dopo.waitFor)?.kind === 'approval'
+          decodeWaitFor(dopo.waitFor)?.kind === 'approval' &&
+          (dopo.status === 'waiting' ||
+            (dopo.status === 'runnable' && this.deps.approvals?.openRows(record.id).length))
         ) {
           this.transcriptInSospeso.set(record.id, transcript);
           return;
@@ -2717,19 +2745,40 @@ export class TelegramConnector {
     const transcript = canAttempt === undefined ? this.transcriptVivi.get(chatId) : undefined;
     if (transcript !== undefined) {
       let began = false;
-      const presa = await transcript.ask({
-        request,
-        approvalId,
-        begin: () => (began = attempt.begin()),
-      });
+      let presa: boolean | 'uncertain';
+      try {
+        presa = await transcript.ask({
+          request,
+          approvalId,
+          begin: () => {
+            began = attempt.begin();
+            // A button can be clicked before Telegram returns its message id.
+            if (began) this.approvalSulTurno.set(approvalId, 'posting');
+            return began;
+          },
+        });
+      } finally {
+        if (began) this.approvalSulTurno.delete(approvalId);
+      }
       // Telegram may already have posted the question. Wait for its callback
       // on the existing approval row; do not post a second keyboard.
       if (presa === 'uncertain') return 'asked';
+      const answer = began || presa ? approvals.get(approvalId) : null;
+      const answered = answer?.decidedBy === 'owner' && answer.withdrawnAt === null;
       if (presa) {
-        this.approvalSulTurno.add(approvalId);
         this.transcriptInSospeso.set(turnId, transcript);
+        if (answered) {
+          // The early callback left this step to the writer that owns it.
+          transcript.resolveAsk(
+            { approvalId, capability: answer.capability },
+            answer.decision === 'allow',
+          );
+        } else {
+          this.approvalSulTurno.set(approvalId, 'shown');
+        }
         return 'asked';
       }
+      if (answered) return 'asked';
       if (began) attempt.reject();
     }
     // La domanda esce come messaggio autonomo: la registrazione di dove si è
@@ -2837,9 +2886,21 @@ export class TelegramConnector {
       if (!incoming) continue;
       const { principal } = principalFor(incoming, this.deps.config.ownerUserId);
       if (principal.kind !== 'owner') continue;
-      if (CONTROLLO.has(comandoPerNoi(incoming.text, this.meUsername))) {
+      const command = comandoPerNoi(incoming.text, this.meUsername);
+      if (CONTROLLO.has(command)) {
         this.gestiti.add(incoming.updateId);
         controlli.push(incoming);
+      } else if (
+        command === 'stato' &&
+        this.deps.activity !== undefined &&
+        incoming.isPrivate &&
+        incoming.textFromSender &&
+        !/\s/.test(incoming.text.trim()) &&
+        this.corsie.isLive(this.corsia(incoming.chatId))
+      ) {
+        // Reserve only the bare shortcut. Details keep their ordinary ingress.
+        this.gestiti.add(incoming.updateId);
+        this.statusReplies = this.statusReplies.then(() => this.replyToLiveStatus(incoming));
       }
     }
 
@@ -2907,6 +2968,26 @@ export class TelegramConnector {
       if (principal.kind !== 'owner') continue;
       if (comandoPerNoi(incoming.text, this.meUsername) !== '') continue;
       await this.avvisa(incoming);
+    }
+  }
+
+  private async replyToLiveStatus(incoming: Incoming): Promise<void> {
+    const log = this.deps.log ?? (() => {});
+    const { updateId } = incoming;
+    try {
+      if (this.stopping) return;
+      if (this.staleOwnerDM(incoming.chatId, incoming.fromId)) {
+        this.discardPrivateDM(updateId, log);
+        return;
+      }
+      // The ordinary command checks the current audience and journals the
+      // attempt. Only consume the inbox row once delivery has settled.
+      if (await this.tryCommand(incoming)) this.markProcessedQuietly(updateId, log);
+    } catch {
+      // Leave it pending for normal drain/recovery using the same journal key.
+      log(`telegram: update ${updateId} — consegna dello stato non confermata`);
+    } finally {
+      this.gestiti.delete(updateId);
     }
   }
 
@@ -3071,11 +3152,28 @@ export class TelegramConnector {
     );
   }
 
+  /**
+   * A page can consist entirely of reserved /stato replies, paused inputs or
+   * failed deliveries. Advance by the last ID read even when none settled.
+   * The cursor lives for one drain only. A scheduled rerun starts at the
+   * oldest pending row again, including any reservation released meanwhile.
+   */
+  private *pendingUpdates(): Generator<StoredUpdate> {
+    const pageSize = 50;
+    let afterId: number | undefined;
+    do {
+      const page = this.deps.inbox.pending(pageSize, afterId);
+      yield* page;
+      if (page.length < pageSize) return;
+      afterId = page.at(-1)!.updateId;
+    } while (!this.stopping && !this.drainAgain);
+  }
+
   /** Everything not yet answered, oldest first. Also the crash-recovery path. */
   private async drain(): Promise<void> {
     const log = this.deps.log ?? (() => {});
     await this.publishQuestions();
-    for (const stored of this.deps.inbox.pending()) {
+    for (const stored of this.pendingUpdates()) {
       if (this.gestiti.has(stored.updateId)) continue;
       const update = JSON.parse(stored.payload) as Update;
       // Prima di `parseUpdate`, che di un `callback_query` non sa niente e
@@ -4006,6 +4104,35 @@ export class TelegramConnector {
       return;
     }
 
+    if (query.data?.startsWith(CHECK_CALLBACK)) {
+      const message = query.message;
+      if (!message || !(message.date > 0) || this.stopping) return rispondi();
+      const address = messageAddress(message);
+      if (
+        !address?.isPrivate ||
+        address.threadId !== undefined ||
+        address.chatId !== query.from.id ||
+        this.currentOwnerChat() !== address.chatId
+      )
+        return rispondi();
+      const { chatId } = address;
+      return rispondi(
+        this.connectionChecks.start(
+          query.data,
+          chatId,
+          message.message_id,
+          this.abortController.signal,
+          async (text, canAttempt) => {
+            await present(
+              this.deps.api,
+              { chatId, canAttempt },
+              presentationOfHtml(escapeHtml(text)),
+            );
+          },
+        ),
+      );
+    }
+
     if (query.data?.startsWith(CONNECTIONS_CALLBACK) || query.data?.startsWith('svc:')) {
       const message = query.message;
       const address = message && messageAddress(message);
@@ -4035,6 +4162,11 @@ export class TelegramConnector {
       const services = this.deps.serviceConnections;
       const connection = parseConnectionAction(query.data, services);
       if (!services || !connection) return rispondi();
+      if (
+        connection.action.kind === 'verify' ||
+        (connection.action.kind === 'disconnect' && !services.offer(connection.provider))
+      )
+        return rispondi('Pulsante scaduto. Riapri la scheda con /connettori.');
       const result = await services.handle(
         {
           key: `telegram:${chatId}`,
@@ -4078,15 +4210,41 @@ export class TelegramConnector {
       return;
     }
 
-    await rispondi(decisione === 'allow' ? 'Consentito.' : 'Rifiutato.');
-
     const riga = this.deps.approvals.get(id);
     // Se la domanda è stata presa in carico dalla trascrizione del turno, la
     // tastiera e il passo sono suoi: `resolveAsk` la toglie per costruzione e
     // risolve la riga dentro il Processo. Un edit autonomo qui scriverebbe
     // dentro il messaggio del turno, e il primo render della ripresa lo
     // sovrascriverebbe comunque.
-    const presaDallaTrascrizione = this.approvalSulTurno.delete(id);
+    const presaDallaTrascrizione = this.approvalSulTurno.get(id);
+    this.approvalSulTurno.delete(id);
+
+    // Il verdetto rientra nel passo che lo aveva chiesto. La ricerca è **per
+    // turno** e la chiave del passo è l'**id dell'approvazione**: un ripiego
+    // per chat risolverebbe il passo di un altro turno con la stessa
+    // capability, e una chiave per capability risolverebbe la domanda
+    // sbagliata quando due `sys.shell` su comandi diversi sono in attesa
+    // (#745).
+    if (riga !== null && presaDallaTrascrizione !== 'posting') {
+      this.transcriptInSospeso
+        .get(riga.turnId)
+        ?.resolveAsk({ approvalId: riga.id, capability: riga.capability }, decisione === 'allow');
+    }
+    if (riga !== null && this.deps.loop.turns.wake(riga.turnId, now)) {
+      // Solo se la riga si è davvero mossa: svegliare la corsia per un turno
+      // che qualcun altro ha già preso è lavoro per niente.
+      try {
+        this.deps.onWork?.();
+      } catch (error) {
+        (this.deps.log ?? (() => {}))(
+          `telegram: corsia non svegliata — ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    // The lane also reconciles recorded answers on restart. Never wake the
+    // Work after a Bot API await: it may already be waiting on a different ask.
+    await rispondi(decisione === 'allow' ? 'Consentito.' : 'Rifiutato.');
 
     // I pulsanti spariscono e il messaggio dice cosa è stato deciso: una
     // tastiera che resta premibile dopo la risposta invita a rispondere due
@@ -4097,7 +4255,7 @@ export class TelegramConnector {
     // che `parseMessage` già legge. Guardare solo `text` salterebbe l'edit
     // proprio per le domande che manda Muffin, e la tastiera resterebbe viva.
     const testo = query.message;
-    if (!presaDallaTrascrizione && testo !== undefined) {
+    if (presaDallaTrascrizione === undefined && testo !== undefined) {
       const base =
         'text' in testo && typeof testo.text === 'string'
           ? testo.text
@@ -4127,29 +4285,6 @@ export class TelegramConnector {
         } catch {
           /* il messaggio può essere troppo vecchio per essere modificato: la decisione è già presa */
         }
-      }
-    }
-
-    // Il verdetto rientra nel passo che lo aveva chiesto. La ricerca è **per
-    // turno** e la chiave del passo è l'**id dell'approvazione**: un ripiego
-    // per chat risolverebbe il passo di un altro turno con la stessa
-    // capability, e una chiave per capability risolverebbe la domanda
-    // sbagliata quando due `sys.shell` su comandi diversi sono in attesa
-    // (#745).
-    if (riga !== null) {
-      this.transcriptInSospeso
-        .get(riga.turnId)
-        ?.resolveAsk({ approvalId: riga.id, capability: riga.capability }, decisione === 'allow');
-    }
-    if (riga !== null && this.deps.loop.turns.wake(riga.turnId, now)) {
-      // Solo se la riga si è davvero mossa: svegliare la corsia per un turno
-      // che qualcun altro ha già preso è lavoro per niente.
-      try {
-        this.deps.onWork?.();
-      } catch (error) {
-        (this.deps.log ?? (() => {}))(
-          `telegram: corsia non svegliata — ${error instanceof Error ? error.message : String(error)}`,
-        );
       }
     }
   }
@@ -4197,32 +4332,13 @@ export class TelegramConnector {
     // archiviare la conversazione che il turno successivo riaprirà, non
     // un'altra con lo stesso nome.
     const sessione = this.deps.sessions.open(sessionKey);
-    // La delega (issue #740) si lega al lavoro attivo di questa conversazione:
-    // la leva legge gli stessi store del loop, quindi un comando e un ask
-    // vedono la stessa verità anche dopo un riavvio. Assente dove il runtime
-    // non l'ha cablata, e i comandi lo dicono invece di fingere.
-    const delega =
-      this.deps.loop.delega !== undefined && this.deps.approvals !== undefined
-        ? levaDelega({
-            delega: this.deps.loop.delega,
-            approvals: this.deps.approvals,
-            turns: this.deps.loop.turns,
-            sessionId: () => sessione.id,
-            ...(this.deps.onWork === undefined ? {} : { onWork: this.deps.onWork }),
-          })
-        : undefined;
     return tryControlCommand({
       principal,
       text: incoming.text,
       sessionId: sessione.id,
       // Le leve di ADR-0054, per **questa** chat: il turno vivo è quello della
       // sua corsia, e `/stop` dal gruppo non ferma il turno della privata.
-      controlli: controlliPerCorsia(
-        this.corsie,
-        this.corsia(incoming.chatId),
-        this.deps.pausa,
-        delega,
-      ),
+      controlli: controlliPerCorsia(this.corsie, this.corsia(incoming.chatId), this.deps.pausa),
       esegui: this.deps.comandi,
       ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
       // Il dialetto resta qui. La politica di presentazione (rich-first, con
@@ -4482,6 +4598,7 @@ export class TelegramConnector {
     }
 
     let audio: Arrivo['audio'];
+    let voiceTranscriptDestination: Arrivo['voiceTranscriptDestination'];
     const righeAudio: string[] = [];
     if (this.deps.voce !== undefined && tipoAudio(assoluto) !== null) {
       const esito = await this.deps.voce(assoluto);
@@ -4491,6 +4608,8 @@ export class TelegramConnector {
         );
         audio = esito.blocco;
       } else if (esito.modo === 'trascritto') {
+        // The extracted track follows the same route as a standalone voice note.
+        voiceTranscriptDestination = esito.destination;
         righeAudio.push(
           `[video ricevuto: ${quanto} — l'audio è trascritto qui senza farlo uscire]\n${
             fence(
@@ -4512,6 +4631,7 @@ export class TelegramConnector {
       line: [...righe, ...righeAudio].join('\n'),
       ...(immagine === undefined ? {} : { image: immagine }),
       ...(audio === undefined ? {} : { audio }),
+      ...(voiceTranscriptDestination === undefined ? {} : { voiceTranscriptDestination }),
     };
   }
 }

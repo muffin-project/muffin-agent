@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { civilDay } from '../core/calendar/civil-day.js';
 import type { TrustTier } from '../core/policy/types.js';
 import type { ExecResult } from '../core/sandbox/executor.js';
 import type { JobFireStore } from '../core/scheduler/job-fires.js';
@@ -11,6 +12,7 @@ import type {
 } from '../core/scheduler/scheduler.js';
 import {
   CAPPED_MODEL,
+  type NewTurn,
   SCRIPT_MODEL,
   type TurnCounters,
   type TurnOutcome,
@@ -23,7 +25,7 @@ import {
   type RuntimeEvent,
 } from './automation.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
-import { type LoopDeps, runTurn, type TurnResult } from './loop.js';
+import { type LoopDeps, runTurn, type TurnInput, type TurnResult } from './loop.js';
 import { recoveredText } from './recovered-text.js';
 
 /**
@@ -109,10 +111,28 @@ function fireTenant(job: Job): string {
 // A terminal row without this marker predates journaled scheduled delivery.
 export const SCHEDULED_DELIVERY_VERSION = 1;
 
-function jobReplyTo(job: Job) {
+// Telegram journals individual parts. The other scheduled text surfaces
+// share the bound Work's receipt for a single attempt at the entire answer.
+export function usesRoutineWorkReceipt(channel: string): boolean {
+  return channel === 'cli' || channel === 'discord' || channel.startsWith('discord:');
+}
+
+function jobReplyTo(job: Job, deps: LoopDeps) {
   const { channel } = job;
-  if (channel === 'telegram' || channel.startsWith('telegram:')) {
-    return { channel, scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION };
+  if (
+    channel === 'telegram' ||
+    channel.startsWith('telegram:') ||
+    (job.oncePerLocalDay && usesRoutineWorkReceipt(channel))
+  ) {
+    return {
+      channel,
+      scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION,
+      // Resolve aliases afresh for each occurrence. A later pairing cannot
+      // inherit this Work's answer, including after a wait or a restart.
+      ...(job.oncePerLocalDay && channel !== 'cli'
+        ? { routineOwner: deps.routineOwner?.(channel) ?? null }
+        : {}),
+    };
   }
   return { channel };
 }
@@ -222,11 +242,37 @@ async function runFresh(
   scope: ScriptScope | null,
   jobBudget: JobBudget | null,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
+  // Fault point 2. Even without a test delay, awaiting here yields to other
+  // work. Re-read the goal and cap after that yield, then create the Work
+  // without another await in either the goal or script path.
+  await testStall('MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS');
   // due() precedes claim/bind. An owner may have changed the spending cap
   // meanwhile. Both the winning bind and recovery before turn creation pass
   // here; a turn that already exists must keep its own checkpoint instead.
   const job = currentOccurrence(deps, selected);
   if (!job) return { deferred: true };
+  // Both the bind and the wait for SQLite's writer can cross midnight.
+  // Check before doing any preparation and again just before the INSERT.
+  let admit: (() => boolean) | undefined;
+  if (job.oncePerLocalDay) {
+    const { start, end } = civilDay(job.nextFireAt.getTime(), job.timezone);
+    const inTime = () => {
+      const now = deps.now?.().getTime() ?? Date.now();
+      return now >= start.toMillis() && now < end.toMillis();
+    };
+    if (!inTime()) return { deferred: true };
+    admit = () => {
+      // The writer ahead of us may itself have retired the job or
+      // changed its spending cap. Re-evaluate that decision next tick.
+      const current = currentOccurrence(deps, job);
+      return (
+        current?.oncePerLocalDay === true &&
+        current.timezone === job.timezone &&
+        current.perJobUsd === job.perJobUsd &&
+        inTime()
+      );
+    };
+  }
   /**
    * **Il tetto per-job, e sta qui perché qui è l'unico punto che chiama il
    * modello** (DAY-1 E1, ADR-0035 emendamento №2).
@@ -245,10 +291,11 @@ async function runFresh(
    */
   if (job.perJobUsd !== null) {
     if (jobBudget === null) {
-      return skipForBudget(deps, job, turnId, null, job.perJobUsd);
+      return skipForBudget(deps, job, turnId, null, job.perJobUsd, admit);
     }
     const spent = jobBudget.jobMonthUsd(job.id);
-    if (spent >= job.perJobUsd) return skipForBudget(deps, job, turnId, spent, job.perJobUsd);
+    if (spent >= job.perJobUsd)
+      return skipForBudget(deps, job, turnId, spent, job.perJobUsd, admit);
   }
   const runtimeEvent: RuntimeEvent = {
     occurrenceId: turnId,
@@ -271,7 +318,7 @@ async function runFresh(
         }
       : {
           mode: 'agent',
-          run: () => runGoal(deps, job, turnId, signal),
+          run: () => runGoal(deps, job, turnId, signal, admit),
         };
 
   // The durable job row is already the rule definition for schedule.fire:
@@ -296,12 +343,10 @@ async function runGoal(
   job: Extract<Job, { kind: 'goal' }>,
   turnId: string,
   signal: AbortSignal | undefined,
+  admit: (() => boolean) | undefined,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
-  // Fault point 2, made observable: a real `SIGKILL` here lands after the
-  // fire is bound and before the turn row exists at all.
-  await testStall('MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS');
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
-  const result = await runTurn(deps, {
+  const input: TurnInput = {
     principal: { kind: 'system', source: 'scheduler' },
     tenant: fireTenant(job),
     surface: job.channel,
@@ -349,13 +394,15 @@ async function runGoal(
      * doctor` can see it — which is a different and more useful fact than
      * "no record either way".
      */
-    replyTo: jobReplyTo(job),
+    replyTo: jobReplyTo(job, deps),
     // `job.channel` is already a `SurfaceRegistry` address — the exact same
     // string `Deliver` uses — so a tool call mid-job (`send_file`) reaches
     // the same destination the job's own text answer will.
     replyChannel: job.channel,
     ...(signal ? { signal } : {}),
-  });
+  };
+  const result = await runTurn(deps, input, admit);
+  if (!result) return { deferred: true };
   // Fault point 5, made observable: a real `SIGKILL` here lands after the
   // turn reaches `done` and before `Scheduler` ever calls `deliver`/`markRan`.
   // Skipped for a turn that suspended — there is nothing "done" about it yet,
@@ -580,7 +627,8 @@ function skipForBudget(
   /** Quanto ha speso questo mese, o `null` quando non c'è modo di misurarlo. */
   spentUsd: number | null,
   capUsd: number,
-): JobOutcome {
+  admit: (() => boolean) | undefined,
+): JobOutcome | FireDeferred {
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   // Tutti a zero, e sono la prova: nessun giro, nessuna tool call, nessun
   // token, nessuna spesa. La riga *dichiara* che il modello non è stato
@@ -612,7 +660,7 @@ function skipForBudget(
         `\`muffin jobs cap ${breve} none\` per toglierlo.`;
   // La riga prima dell'esito, come ovunque in questo file: `create` apre e
   // conia il claim token, `finish` chiude solo la riga di cui è titolare.
-  const aperta = deps.turns.create({
+  const opening: NewTurn = {
     id: turnId,
     principal: { kind: 'system', source: 'scheduler' },
     tenant: fireTenant(job),
@@ -634,8 +682,10 @@ function skipForBudget(
     // resta attribuito alla provenance che l'ha chiesto.
     taint: fireTaint(job),
     counters,
-    replyTo: jobReplyTo(job),
-  });
+    replyTo: jobReplyTo(job, deps),
+  };
+  const aperta = admit ? deps.turns.createIf(opening, admit) : deps.turns.create(opening);
+  if (!aperta) return { deferred: true };
   deps.turns.finish(
     turnId,
     {
@@ -674,7 +724,6 @@ async function runScript(
   exec: JobExec | null,
   scope: ScriptScope | null,
 ): Promise<JobOutcome> {
-  await testStall('MUFFIN_JOB_FIRES_STALL_AFTER_BIND_MS');
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   // Tutti a zero, e sono la prova: nessuna iterazione, nessuna tool call,
   // nessun token — né in ingresso né in uscita — e nessuna spesa. La riga del
@@ -730,7 +779,7 @@ async function runScript(
     jobId: job.id,
     taint: fireTaint(job),
     counters,
-    replyTo: jobReplyTo(job),
+    replyTo: jobReplyTo(job, deps),
   });
 
   const chiudi = (outcome: TurnOutcome, text: string): JobOutcome => {

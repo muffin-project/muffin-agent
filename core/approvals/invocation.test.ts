@@ -81,6 +81,19 @@ describe('deferred exact approvals', () => {
     expect(turns.uncertainCalls(proof.turnId).map((entry) => entry.callId)).toEqual(['shell-1']);
   });
 
+  it('rejects historical delegation before recording an interactive intent', () => {
+    const { approvals, turns, proof, markIntent } = fixture();
+    expect(approvals.decide(proof.id, 'allow', now, 'delegation')).toBe('ok');
+    expect(approvals.answered(proof.id)).toBe(false);
+    expect(approvals.decidedUnconsumed(proof.turnId)).toBe(false);
+    const start = vi.fn(markIntent);
+    expect(approvals.startInvocation(proof, now, start)).toBeNull();
+    expect(start).not.toHaveBeenCalled();
+    expect(approvals.consumeInline(proof.id, now)).toBe(false);
+    expect(turns.uncertainCalls(proof.turnId)).toEqual([]);
+    expect(approvals.get(proof.id)).toMatchObject({ decidedBy: 'delegation', consumedAt: null });
+  });
+
   it('rolls back the grant and the intent together on a failed write', () => {
     const { approvals, turns, proof, markIntent } = fixture();
     expect(approvals.decide(proof.id, 'allow', now)).toBe('ok');

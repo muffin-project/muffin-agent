@@ -166,12 +166,42 @@ Two more doors carry bytes off the disk that **cannot** be fenced at all:
 `loadImage` (`agent/images.ts`) and the voice path
 (`connectors/telegram/connector.ts`) hand the model an image or audio block, and
 a block of media has no text frame to put a marker in. Their tier is right
-(`maxTier(tierOf(principal), contentTaint)`), and that is the whole defence.
+(`maxTier(tierOf(principal), contentTaint)`).
 
 So **the absence of a fence is not a statement that content is trusted**, and
 the operating block of the system prompt says so to the model in those words —
 which is the load-bearing half of that sentence, precisely because these four
 doors exist.
+
+For incoming voice notes, `voceFor` checks the current route again after
+model discovery. An unknown capability leaves the recording in the vault.
+A configured audio adapter checks the recording's destination at dispatch,
+including the model, endpoint, credential reference and upstream routing
+preferences. A recording queued before this binding existed cannot be sent
+through that adapter. For Anthropic, a missing endpoint resolves to the SDK's
+environment override or its default. The adapter uses the endpoint captured
+at construction. Changing the secret behind an unchanged reference
+does not change the identifier.
+
+Local fallback transcription requires a verified single route. New transcript
+checkpoints and session entries carry its identity across restarts. The same
+rule covers a private local excerpt of a directly heard recording and local
+transcripts of Telegram video, video note and animation soundtracks. Replay
+requires the original binding and recipient. Interim and final replies on
+the same turn carry the destination themselves. If `/new` archives the
+opening request while a reply is in flight, the orphaned reply stays out of
+model history. Automatic recall skips a transcript query to avoid disclosing
+it to a separate embedding service. Voice turns also skip optional shadow
+judgment while preserving owner approval. Voice inputs stay out of shared episodic
+memory. Earlier plain text has no such marker and cannot be identified
+retrospectively. This check covers the marked evidence and its original turn,
+not independent later messages or tool arguments derived from it.
+
+The shared SDK dispatch guard checks the adapter and model for each request
+and disables redirects for bound transcripts and recordings at the point
+of [fetch](https://developer.mozilla.org/en-US/docs/Web/API/Response/redirected#disallowing_redirects).
+The binding covers the configured route. A router may still choose among
+the upstreams allowed by that configuration.
 
 History must preserve the taint of content that is reinjected later. A session
 transcript is not a trust laundromat. Speaker/actor metadata must also survive
@@ -308,21 +338,19 @@ only place that knows which part of the turn raised the level. That line is
 context and never the cause: since ADR-0074 the tier produces no `ask` on the
 host row, and since ADR-0075 it produces no `deny` there either.
 
-### Who may consume an `ask` without interrupting: owner delegation (ADR-0095)
+### Owner approval for interactive and scheduled Work (#740, #1231)
 
-An `ask` is owner-approvable by construction — the kernel said so when it
-asked instead of refusing. The owner can pre-consume the asks of **one piece
-of work** (`/yolo`), recorded per turn row in `delegation_modes`, resolved in
-the loop's `ask` branch after already-given answers and before any surface is
-asked. What delegation never does: turn a deterministic `deny` into an allow
-(the `deny` branch returns before the delegation hook), approve across works,
-sessions or tenants (a new work is a new row and inherits nothing), or let the
-model enable itself (only owner commands write the table; there is no
-capability for it). Every consumed ask still passes through the single
-`approvals` queue — one-use, withdrawn on turn end — marked
-`decided_by: 'delegation'`. `/manual` revokes from the next ask; `/auto`
-records the posture but keeps asking until a calibrated semantic judgment
-exists, so an uncalibrated envelope cannot silently execute.
+The kernel evaluates each action under the current policy. A granted read
+uses the current file scope, including revocations. An `ask` requires an
+explicit owner decision for that operation. The approval store checks the
+recorded author, decision time and single use. A bound approval also requires
+the same invocation and active turn claim. A deterministic denial still stops
+before approval or execution.
+
+Historical `delegation_modes`, job modes and approval provenance remain
+available for audit. Neither an old mode nor a delegated or unattributed
+answer can authorize execution. The `manual` field value in new shadow
+envelopes represents an owner question for compatibility with ADR-0096.
 
 ### What leaves the machine for a shadow judgment (ADR-0096)
 

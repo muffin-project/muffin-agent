@@ -1054,11 +1054,17 @@ describe('muffin gateway install', () => {
     expect(readFileSync(path, 'utf8')).toBe('# mio\n');
   });
 
-  it('replaces an edited unit with explicit --force', async () => {
+  it('requires a verified Linux Home even with explicit --force', async () => {
     const { dir, path } = await editedUnit();
     const forced = muffin(dir, ['gateway', 'install', '--write', '--force']);
-    expect(forced.code).not.toBe(2);
-    expect(readFileSync(path, 'utf8')).not.toBe('# mio\n');
+    if (process.platform === 'linux') {
+      expect(forced.code).toBe(2);
+      expect(forced.err).toContain('Home della unità');
+      expect(readFileSync(path, 'utf8')).toBe('# mio\n');
+    } else {
+      expect(forced.code).not.toBe(2);
+      expect(readFileSync(path, 'utf8')).not.toBe('# mio\n');
+    }
   });
 });
 
@@ -1111,6 +1117,8 @@ describe('muffin gateway restart', () => {
   const noSleep = async (): Promise<void> => {};
   const engaged = {
     unitFileExists: () => true,
+    systemdHome: (home: string) => ({ directory: home, matches: true }),
+    systemdBindingLoaded: () => true,
     systemdEnabled: () => true,
     systemdFailed: () => false,
     lingerEnabled: () => true,
@@ -1388,6 +1396,7 @@ describe('muffin gateway install --start', () => {
         homeDir: dir,
         configHome: join(dir, '.config'),
         identity: { user: 'owner', uid: 1000 },
+        unitLoaded: () => true,
         run: (argv) => {
           visti.push(argv);
           return { status: 0, stderr: '' };
@@ -1495,6 +1504,7 @@ describe('muffin gateway install --start', () => {
         identity: { user: 'owner', uid: 1000 },
         env,
         runtimeDirExists: (p) => p === '/run/user/1000',
+        unitLoaded: () => true,
         run: (argv) => {
           visti.push(argv);
           return { status: 0, stderr: '' };
@@ -1552,6 +1562,7 @@ describe('muffin gateway install --start', () => {
         homeDir: dir,
         configHome: join(dir, '.config'),
         identity: { user: 'owner', uid: 1000 },
+        unitLoaded: () => true,
         run: () => ({ status: 0, stderr: '' }),
         // Questo test prova solo la scrittura del file, non l'esito
         // dell'accensione — un tentativo solo, senza attesa reale.

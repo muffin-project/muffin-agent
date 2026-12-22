@@ -1,4 +1,5 @@
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
+import type { RoutineReceipt } from '../core/scheduler/scheduler.js';
 import { isOwnerActivityAutonomous } from '../core/turns/activity-allowance.js';
 import type { LaneEvent, LaneRun } from '../core/turns/lane.js';
 import {
@@ -46,7 +47,7 @@ export type LaneDeliver = (
   turn: TurnRecord,
   text: string,
   recovered?: true,
-) => Promise<void | 'possibly_sent' | 'deferred'>;
+) => Promise<void | 'possibly_sent' | 'deferred' | 'silent' | 'failure_recorded' | RoutineReceipt>;
 
 /**
  * Opens a live sink for a row the lane is about to resume, addressed at its
@@ -313,7 +314,12 @@ export function makeLaneRunner(
   ): Promise<void> {
     try {
       const outcome = await deliver(record, text, recovered);
-      if (outcome === 'deferred') return;
+      if (typeof outcome === 'object') {
+        outcome.commitReceipt();
+        return;
+      }
+      // A deliberate non-send or conditional refusal has its own receipt.
+      if (outcome === 'deferred' || outcome === 'silent' || outcome === 'failure_recorded') return;
       mark(d, record.id, outcome === 'possibly_sent' ? 'possibly_sent' : 'sent');
     } catch (error) {
       mark(d, record.id, `failed:${error instanceof Error ? error.message : String(error)}`);

@@ -122,11 +122,13 @@ export class DiscordApi {
     path: string,
     payload?: Record<string, unknown>,
     attempt = 0,
+    redirect?: 'error',
   ): Promise<T> {
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
         method,
+        ...(redirect ? { redirect } : {}),
         headers: {
           authorization: `Bot ${this.token}`,
           'user-agent': USER_AGENT,
@@ -179,13 +181,14 @@ export class DiscordApi {
   sendMessage(
     channelId: string,
     content: string,
-    options?: { singleAttempt: true },
+    options?: { singleAttempt: true; redirect?: 'error' },
   ): Promise<DiscordMessage> {
     return this.call(
       'POST',
       `/channels/${channelId}/messages`,
       { content },
       options?.singleAttempt ? 1 : 0,
+      options?.redirect,
     );
   }
 
