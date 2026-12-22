@@ -61,9 +61,11 @@ for ref in origin/dev origin/main; do
   fi
 done
 
-# Reuse TypeScript's project graph between pushes. npm ci clears this local cache.
+# Separate physical checkouts even when their node_modules resolves to the same
+# directory. Alias paths for one checkout still reuse a single graph.
+checkout_key=$(node -e 'process.stdout.write(require("node:crypto").createHash("sha256").update(require("node:fs").realpathSync(process.cwd())).digest("hex"))')
 passo "typecheck (tsc --noEmit)" npx tsc --noEmit --incremental \
-  --tsBuildInfoFile node_modules/.cache/muffin-pre-push.tsbuildinfo
+  --tsBuildInfoFile "node_modules/.cache/muffin-pre-push-${checkout_key}.tsbuildinfo"
 
 if [ -z "$base_ref" ]; then
   echo "pre-push: nessun origin/dev o origin/main da confrontare; salto lint e test"

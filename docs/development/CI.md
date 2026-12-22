@@ -160,8 +160,11 @@ The decision logic is `scripts/ci/release-gate.mjs`, unit-tested.
 ## Local hook
 
 The pre-push typecheck uses TypeScript's incremental project graph in
-`node_modules/.cache/muffin-pre-push.tsbuildinfo`. Each push still checks the
-project with `--noEmit`. Reinstalling with `npm ci` clears the graph. The hosted
+`node_modules/.cache/muffin-pre-push-<checkout-key>.tsbuildinfo`. The key is
+the SHA-256 of the physical checkout path, so linked checkouts can share
+`node_modules` without overwriting each other’s graph; aliases of the same
+checkout reuse its graph. Each push still checks the project with `--noEmit`.
+Reinstalling with `npm ci` clears the graph. The hosted
 typecheck starts from scratch.
 
 `npm run prepare` runs `scripts/install-git-hooks.mjs`, which sets
