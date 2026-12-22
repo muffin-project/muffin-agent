@@ -102,6 +102,39 @@ delivers the overdue ordinary reminder once, and the original receipt stays
 unchanged. The compiled scenarios check both zones through the next two
 fires with the host time zone set to Honolulu.
 
+### Interrupted wait handoff
+
+The two scheduler writes after a suspension have distinct failure windows.
+On `fd0f3ee5`, a failure of `UPDATE OF settled_at ON job_fires` after the
+Sunday wait leaves the oldest job due. A restart can then block Monday's
+routine and an unrelated reminder until the original wait expires.
+
+| Option | Evidence and risk |
+| --- | --- |
+| Treat any waiting row as a handoff | A binding and an arbitrary wait lack proof that the scheduler successfully suspended this job. |
+| Couple every turn suspension to scheduler settlement | This would put scheduler writes inside the turn store. A failed settlement could then discard the wait, and an existing interrupted handoff would remain stuck. |
+| Reconcile a verified wait under the existing cursor lock | The bound scheduler Work and its completed wait already survive the crash. The cursor and missing receipt can commit together while the lane retains the original Work. |
+
+The third option follows the [turn suspension evidence](turno-sospendibile.md)
+and ADR-0035 amendment 5. The checkpoint, occurrence and eventual delivery
+have separate lifetimes. Recovery reconstructs a missing settlement only
+for a released scheduler wait with a matching job, tenant and channel,
+pending delivery, a successful wait receipt and no open tool intent.
+Other barriers and unverified waits still use the turn lane.
+
+The compiled test timed out waiting for Monday's two sends on `fd0f3ee5`.
+After the repair, interrupting either write produced one wait, five distinct
+Work IDs, six provider calls and four deliveries across Sunday to Tuesday.
+The original Work stayed pending until its deadline, then answered silently.
+The SQLite test also fails the cursor update during repair. The receipt
+rolls back with it and the subsequent retry uses the suspension timestamp.
+
+A separate boundary check advances Rome's clock by one millisecond between
+binding and Work creation. The old runner called the provider on Monday
+for Sunday's 23:59 slot. The runner now checks the local date again before
+spending. At midnight the next tick expires the unstarted binding, while
+one millisecond earlier the Sunday goal still runs.
+
 ### Mutation checks and limits
 
 Four one-at-a-time changes to the compiled fixture each turned its check

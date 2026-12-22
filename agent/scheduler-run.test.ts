@@ -22,6 +22,7 @@ import { CONSERVATIVE } from './profiles/profile.js';
 import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { jobOutcomeFromTurn, makeJobRunner } from './scheduler-run.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
+import { makeWaitTool, waitCapability } from './tools/wait.js';
 
 const base: TurnResult = {
   text: '',
@@ -332,6 +333,43 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(provider.calls).toBe(0);
   });
 
+  it.each([false, true])(
+    'checks the local day after binding and before creating Work (cross midnight = %s)',
+    async (crossMidnight) => {
+      const { deps, db, provider } = fixture([answer('Sunday')]);
+      let now = new Date('2027-03-28T21:58:00Z');
+      const clock = () => now;
+      const jobs = new JobStore(db, clock);
+      const job = jobs.add({ ...SPEC, cron: '59 23 * * *', oncePerLocalDay: true });
+      now = new Date('2027-03-28T21:59:59.999Z');
+      const slot = job.nextFireAt.toISOString();
+      const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires);
+      const pending = run(job, undefined);
+      const id = jobs.fires.get(job.id, slot)?.turnId;
+      if (!id) throw new Error('Missing Sunday binding');
+      expect(deps.turns.get(id)).toBeNull();
+      if (crossMidnight) now = new Date('2027-03-28T22:00:00Z');
+      const outcome = await pending;
+      if (!crossMidnight) {
+        expect(outcome).toMatchObject({ stopped: 'answered', turnId: id });
+        expect(provider.calls).toBe(1);
+        return;
+      }
+      expect(outcome).toEqual({ deferred: true });
+      expect(provider.calls).toBe(0);
+      expect(deps.turns.get(id)).toBeNull();
+      expect(jobs.prepareDue(job, now)).toBeNull();
+      expect(jobs.get(job.id)).toMatchObject({
+        lastRunAt: null,
+        nextFireAt: new Date('2027-03-29T21:59:00Z'),
+      });
+      expect(jobs.fires.get(job.id, slot)).toMatchObject({
+        turnId: id,
+        settledAt: now.toISOString(),
+      });
+    },
+  );
+
   it('a fresh occurrence creates exactly one turn and binds the fire to it', async () => {
     const { deps, db, jobs, fires, provider } = fixture([answer('ecco il brief')]);
     const job = jobs.add(SPEC);
@@ -515,7 +553,7 @@ describe('makeJobRunner — B7 identity resolution', () => {
       timezone: 'Australia/Lord_Howe',
       oncePerLocalDay: true,
     });
-    const run = makeJobRunner({ ...deps, jobs }, jobs.fires);
+    const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires);
     now = weekly.nextFireAt;
     expect(now).toEqual(new Date('2027-03-27T23:00:00Z'));
     const result = await run(weekly, undefined);
@@ -560,8 +598,104 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(provider.calls).toBe(2);
   });
 
+  it('repairs only the bound scheduler wait, atomically with the cursor', async ({
+    onTestFinished,
+  }) => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-wait-'));
+    const { deps, db, provider } = fixture(
+      [
+        {
+          ...answer(''),
+          stopReason: 'tool_use',
+          toolCalls: [{ id: 'pause', name: 'wait', args: { seconds: 180_000 } }],
+        },
+      ],
+      home,
+    );
+    onTestFinished(() => {
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    let now = new Date('2027-03-28T08:00:00Z');
+    const clock = () => now;
+    const jobs = new JobStore(db, clock);
+    const turns = new TurnStore(db, clock);
+    const capabilities = new Map([[waitCapability.id, waitCapability]]);
+    const run = makeJobRunner(
+      {
+        ...deps,
+        jobs,
+        turns,
+        now: clock,
+        tools: [makeWaitTool(turns, clock)],
+        capabilities,
+        decide: createDecide({
+          matrix: POLICY_FLOOR,
+          capabilities,
+          budgetExhausted: () => false,
+          hardened: true,
+        }),
+      },
+      jobs.fires,
+    );
+    const job = jobs.add({ ...SPEC, cron: '30 10 * * *', oncePerLocalDay: true });
+    now = job.nextFireAt;
+    const slot = now.toISOString();
+    const result = await run(job, undefined);
+    expect(result).toMatchObject({ stopped: 'suspended' });
+    if (!('turnId' in result) || !result.turnId) throw new Error('Missing suspended Work');
+    const waiting = turns.get(result.turnId);
+    const fire = jobs.fires.get(job.id, slot);
+    expect(fire).toMatchObject({ settledAt: null, turnId: result.turnId });
+    // A restart while the slot is still current must also free the scheduler.
+    db.exec('SAVEPOINT same_day');
+    expect(jobs.prepareDue(job, now)).toBeNull();
+    expect(jobs.fires.get(job.id, slot)).toEqual({ ...fire, settledAt: slot });
+    expect(jobs.get(job.id)?.nextFireAt).toEqual(new Date('2027-03-29T08:30:00Z'));
+    db.exec('ROLLBACK TO same_day; RELEASE same_day');
+    now = new Date('2027-03-29T08:45:00Z');
+    for (const change of [
+      "UPDATE turns SET job_id = 'other'",
+      "UPDATE turns SET tenant = 'other'",
+      "UPDATE turns SET principal = json_set(principal, '$.source', 'automation')",
+      "UPDATE turns SET surface = 'other'",
+      "UPDATE turns SET reply_to = json_set(reply_to, '$.channel', 'other')",
+      "UPDATE turns SET delivery = 'possibly_sent'",
+      "UPDATE turns SET status = 'running'",
+      "UPDATE turns SET wait_for = 'approval:ab12'",
+      "UPDATE turns SET claim_token = 'held'",
+      'UPDATE turns SET wake_at = NULL',
+      'UPDATE turn_tool_calls SET is_error = 1',
+      'UPDATE turn_tool_calls SET ended_at = NULL',
+      `INSERT INTO turn_tool_calls
+         (turn_id, call_id, tool, capability, rerunnable, args_digest, started_at)
+       SELECT turn_id, 'other', 'other', 'other', 0, 'digest', started_at FROM turn_tool_calls`,
+    ]) {
+      db.exec('SAVEPOINT fault');
+      db.exec(change);
+      expect(jobs.prepareDue(job, now), change).toEqual(job);
+      expect(jobs.fires.get(job.id, slot)).toEqual(fire);
+      db.exec('ROLLBACK TO fault; RELEASE fault');
+    }
+
+    db.exec(`CREATE TRIGGER stop_cursor BEFORE UPDATE OF next_fire_at ON jobs
+      BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END;`);
+    expect(() => jobs.prepareDue(job, now)).toThrow('fixture cursor failure');
+    expect(jobs.fires.get(job.id, slot)).toEqual(fire);
+    expect(jobs.get(job.id)).toEqual(job);
+    db.exec('DROP TRIGGER stop_cursor');
+    expect(jobs.prepareDue(job, now)).toBeNull();
+    expect(jobs.fires.get(job.id, slot)).toEqual({ ...fire, settledAt: slot });
+    expect(jobs.get(job.id)).toMatchObject({
+      lastRunAt: job.nextFireAt,
+      nextFireAt: new Date('2027-03-29T08:30:00Z'),
+    });
+    expect(turns.get(result.turnId)).toEqual(waiting);
+    expect(provider.calls).toBe(1);
+  });
+
   it.each(['daily', 'ordinary', 'one-shot'])(
-    'repairs only a settled handoff and preserves the next slot for %s',
+    'requires settlement for a wait without a tool receipt and preserves the next slot for %s',
     (kind) => {
       const { deps, db } = fixture([]);
       let now = new Date('2027-03-28T08:00:00Z');

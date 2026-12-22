@@ -651,16 +651,16 @@ export class JobStore {
       ? civilDay(now.getTime(), job.timezone).start.toMillis()
       : null;
     const expired = start !== null && job.nextFireAt.getTime() < start;
-    if (!expired && !this.fires.get(job.id, slot)?.settledAt) return job;
+    if (!expired && !this.fires.mayHaveHandoff(job.id, slot)) return job;
     return this.db
       .transaction(() => {
         const cursor = this.get(job.id);
         if (!cursor?.active || cursor.nextFireAt.getTime() !== job.nextFireAt.getTime())
           return null;
-        // A crash can commit the handoff but miss markRan. Finish only that
-        // cursor write, from the original settlement time. Let the next tick
+        // A crash can miss settlement or markRan after a durable wait. Finish
+        // both from the original handoff time under this lock. Let the next tick
         // select the oldest due job and revalidate it before any new Work.
-        const handedOff = this.fires.handoffAt(cursor.id, slot);
+        const handedOff = this.fires.recoverHandoff(cursor);
         if (handedOff) {
           this.recordRun(cursor, handedOff);
           return null;

@@ -4,6 +4,7 @@ import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import { recoveredText } from '../../../agent/recovered-text.js';
 import { seal } from '../../../core/rot/verify.js';
+import { JobFireStore } from '../../../core/scheduler/job-fires.js';
 import { SessionStore } from '../../../core/session/store.js';
 import { TurnStore } from '../../../core/turns/store.js';
 import { type Install, install, until } from '../harness.js';
@@ -234,7 +235,7 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
     }
   }, 60_000);
 
-  it('repairs a settled wait before it can strand the next routine and an overdue reminder', async () => {
+  async function checkWaitRecovery(fault: 'settlement' | 'cursor') {
     const goal = 'Lezione di botanica.';
     const reminder = 'Ricordami la serra.';
     const late = 'Risposta tardiva di domenica.';
@@ -259,22 +260,33 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
       await pair(inst, telegram);
       const added = await inst.muffin([...schedule, '--once-per-local-day', goal]);
       expect(added.code, added.err).toBe(0);
-      // Only the second write fails. Preserve the exact committed handoff
-      // that the next process must distinguish from an unsettled binding.
+      // Interrupt either scheduler write after the turn committed its wait.
+      const target = fault === 'settlement' ? 'settled_at ON job_fires' : 'next_fire_at ON jobs';
       const db = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
       try {
-        db.exec(`CREATE TRIGGER stop_cursor BEFORE UPDATE OF next_fire_at ON jobs
-          BEGIN SELECT RAISE(ABORT, 'fixture cursor failure'); END;`);
+        // The CLI only creates jobs. Install the gateway's lazy journal before the trigger.
+        new JobFireStore(db);
+        db.exec(`CREATE TRIGGER stop_handoff BEFORE UPDATE OF ${target}
+          BEGIN SELECT RAISE(ABORT, 'fixture handoff failure'); END;`);
         const first = await boot(inst, sunday);
-        await until(() => typeof settlement() === 'string');
+        await until(() =>
+          fault === 'settlement'
+            ? receipts(inst)[0]?.status === 'waiting'
+            : typeof settlement() === 'string',
+        );
         await first.kill();
-        db.exec('DROP TRIGGER stop_cursor');
+        db.exec('DROP TRIGGER stop_handoff');
       } finally {
         db.close();
       }
-      const settled = settlement();
+      const before = settlement();
+      if (fault === 'settlement') expect(before).toBeNull();
+      else expect(before).toEqual(expect.any(String));
       const paused = receipts(inst)[0];
       expect(paused).toMatchObject({ slot: sunday, status: 'waiting', delivery: 'pending' });
+      const suspendedAt = inst.db((db) =>
+        db.prepare('SELECT updated_at FROM turns WHERE id = ?').pluck().get(paused?.id),
+      );
       expect(nextSlots(inst)).toEqual([sunday]);
       const other = await inst.muffin([
         ...schedule.map((arg) => (arg === '30 10 * * *' ? '35 10 * * *' : arg)),
@@ -284,6 +296,8 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
       const second = await boot(inst, '2027-03-29T08:45:00Z');
       await until(() => receipts(inst).filter((r) => r.delivery === 'sent').length === 2);
       await second.stop();
+      const settled = settlement();
+      expect(settled).toEqual(before ?? suspendedAt);
       expect(nextSlots(inst)).toEqual([tuesday, '2027-03-30T08:35:00.000Z']);
       expect(receipts(inst)).toMatchObject([
         { id: paused?.id, goal, status: 'waiting', delivery: 'pending' },
@@ -324,7 +338,13 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
       await inst.cleanup();
       await telegram.close();
     }
-  }, 60_000);
+  }
+
+  it.each(['settlement', 'cursor'] as const)(
+    'repairs a wait after a failed %s write',
+    checkWaitRecovery,
+    60_000,
+  );
 
   it.each([
     { daily: true, resumeFirst: false },

@@ -190,15 +190,56 @@ export class JobFireStore {
     return row ? toFire(row) : null;
   }
 
-  /** Under the cursor write lock, distinguish a settled lane handoff from
-   * a mere binding. Completed Work must still reconcile its own receipt. */
-  handoffAt(jobId: string, scheduledFor: string): Date | null {
+  /** Skip the cursor lock on the ordinary runner path, including a replay
+   * of completed Work. Revalidate any candidate under the lock. */
+  mayHaveHandoff(jobId: string, scheduledFor: string): boolean {
     const fire = this.get(jobId, scheduledFor);
-    if (!fire?.settledAt || !fire.turnId || fire.silent) return null;
-    const pending = this.db
-      .prepare("SELECT 1 FROM turns WHERE id = ? AND job_id = ? AND status <> 'done'")
-      .get(fire.turnId, jobId);
-    return pending ? new Date(fire.settledAt) : null;
+    if (!fire?.turnId || fire.silent) return false;
+    return (
+      fire.settledAt !== null ||
+      this.db
+        .prepare("SELECT 1 FROM turns WHERE id = ? AND status = 'waiting'")
+        .get(fire.turnId) !== undefined
+    );
+  }
+
+  /** Called under the cursor write lock. A suspension commits before both
+   * scheduler writes. Completed Work still needs its own delivery recovery. */
+  recoverHandoff(job: Job): Date | null {
+    const jobId = job.id;
+    const scheduledFor = job.nextFireAt.toISOString();
+    const fire = this.get(jobId, scheduledFor);
+    if (!fire?.turnId || fire.silent) return null;
+    if (fire.settledAt) {
+      const pending = this.db
+        .prepare("SELECT 1 FROM turns WHERE id = ? AND job_id = ? AND status <> 'done'")
+        .get(fire.turnId, jobId);
+      return pending ? new Date(fire.settledAt) : null;
+    }
+
+    // Recover a missing receipt only for a released scheduler wait with a
+    // successful tool outcome. An unverified binding or pending effect still
+    // belongs to normal recovery. Never change the Work or its delivery.
+    const suspendedAt = this.db
+      .prepare(`
+        SELECT updated_at FROM turns t
+        WHERE t.id = @turnId AND t.job_id = @jobId AND t.tenant = @tenant
+          AND t.surface = @channel AND json_extract(t.reply_to, '$.channel') = @channel
+          AND json_extract(t.principal, '$.kind') = 'system'
+          AND json_extract(t.principal, '$.source') = 'scheduler'
+          AND t.status = 'waiting' AND t.delivery = 'pending' AND t.turn_outcome IS NULL
+          AND t.claimed_by IS NULL AND t.claim_token IS NULL AND t.wake_at IS NOT NULL
+          AND (t.wait_for IS NULL OR t.wait_for GLOB 'process_exit:*')
+          AND EXISTS (SELECT 1 FROM turn_tool_calls WHERE turn_id = t.id
+            AND tool = 'wait' AND capability = 'turn.wait' AND ended_at IS NOT NULL AND is_error = 0)
+          AND NOT EXISTS (SELECT 1 FROM turn_tool_calls WHERE turn_id = t.id AND ended_at IS NULL)
+      `)
+      .pluck()
+      .get({ turnId: fire.turnId, jobId, tenant: job.origin.tenant, channel: job.channel });
+    if (typeof suspendedAt !== 'string') return null;
+    const result = this.settleStmt.run({ jobId, scheduledFor, now: suspendedAt, silent: 0 });
+    if (result.changes !== 1) throw new Error('Cannot settle suspended occurrence');
+    return new Date(suspendedAt);
   }
 
   /** Called inside the job cursor transaction. A crash may have written a

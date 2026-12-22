@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { civilDay } from '../core/calendar/civil-day.js';
 import type { TrustTier } from '../core/policy/types.js';
 import type { ExecResult } from '../core/sandbox/executor.js';
 import type { JobFireStore } from '../core/scheduler/job-fires.js';
@@ -241,6 +242,15 @@ async function runFresh(
   // here; a turn that already exists must keep its own checkpoint instead.
   const job = currentOccurrence(deps, selected);
   if (!job) return { deferred: true };
+  // The bind can straddle local midnight. No Work exists yet, so the next
+  // tick can still expire this slot without spending budget or calling the model.
+  if (
+    job.oncePerLocalDay &&
+    (deps.now?.().getTime() ?? Date.now()) >=
+      civilDay(job.nextFireAt.getTime(), job.timezone).end.toMillis()
+  ) {
+    return { deferred: true };
+  }
   /**
    * **Il tetto per-job, e sta qui perché qui è l'unico punto che chiama il
    * modello** (DAY-1 E1, ADR-0035 emendamento №2).
