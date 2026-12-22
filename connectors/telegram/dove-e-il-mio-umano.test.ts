@@ -1,19 +1,19 @@
-import DatabaseCtor from 'better-sqlite3';
-import type { Update } from '@grammyjs/types';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
+import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runInit } from '../../cli/init.js';
-import { buildRuntime } from '../../agent/runtime.js';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
-import { TelegramConnector, type TelegramConfig } from './connector.js';
+import { buildRuntime } from '../../agent/runtime.js';
+import { runInit } from '../../cli/init.js';
 import { ModelLane } from '../../core/turns/model-lane.js';
-import { TelegramApi } from './api.js';
-import { UpdateInbox } from './updates.js';
+import { TelegramApi, TelegramError } from './api.js';
+import { type TelegramConfig, TelegramConnector } from './connector.js';
 import { TelegramDeliveryStore } from './delivery.js';
 import { avvisoAllOwner, decidiInvito, type Invito } from './invito.js';
+import { UpdateInbox } from './updates.js';
 
 /**
  * Aggiungere Muffin a un gruppo dove il suo umano non c'è.
@@ -113,10 +113,21 @@ function harness(config: TelegramConfig, ownerStatus: string | Error = 'member')
     kind: 'openai-compat',
     chat: async (call: ChatCall) => {
       seen.push(call);
-      return { text: 'Ok.', toolCalls: [], stopReason: 'end', usage: USAGE, model: 'test' } as ChatResult;
+      return {
+        text: 'Ok.',
+        toolCalls: [],
+        stopReason: 'end',
+        usage: USAGE,
+        model: 'test',
+      } as ChatResult;
     },
   };
-  const loop: LoopDeps = { ...runtime.deps, provider };
+  const loop: LoopDeps = {
+    ...runtime.deps,
+    provider,
+    workMessageOwner: () =>
+      config.ownerUserId === undefined ? {} : { userId: config.ownerUserId },
+  };
 
   const inviati: { method: string; chatId: number; testo: string }[] = [];
   const usciteDa: number[] = [];
@@ -128,7 +139,11 @@ function harness(config: TelegramConfig, ownerStatus: string | Error = 'member')
     // La lane rich si registra come il suo gemello legacy: le asserzioni
     // restano sul testo visibile.
     sendRichMessage: async (chatId: number, rich: { html?: string; blocks?: unknown[] }) => {
-      inviati.push({ method: 'sendRichMessage', chatId, testo: rich.html ?? JSON.stringify(rich.blocks ?? []) });
+      inviati.push({
+        method: 'sendRichMessage',
+        chatId,
+        testo: rich.html ?? JSON.stringify(rich.blocks ?? []),
+      });
       return { message_id: inviati.length } as never;
     },
     editMessageText: async () => ({}) as never,
@@ -153,7 +168,7 @@ function harness(config: TelegramConfig, ownerStatus: string | Error = 'member')
     api,
     config,
   });
-  return { connector, seen, inviati, usciteDa, runtime };
+  return { connector, loop, api, seen, inviati, usciteDa, runtime };
 }
 
 async function deliver(h: ReturnType<typeof harness>, updates: Update[]): Promise<void> {
@@ -164,6 +179,56 @@ async function deliver(h: ReturnType<typeof harness>, updates: Update[]): Promis
 
 describe('un invito che arriva dal filo', () => {
   const config: TelegramConfig = { token: 't', ownerUserId: OWNER, ownerChatId: OWNER };
+
+  it.each([
+    [{ status: 'restricted', is_member: true }, true],
+    [{ status: 'restricted', is_member: false }, false],
+    [{ status: 'restricted' }, false],
+    [{ status: 'unknown' }, false],
+  ] as const)('requires positive membership for %j', async (member, stays) => {
+    const h = harness(config);
+    try {
+      vi.spyOn(h.api, 'getChatMember').mockResolvedValue(member);
+      await deliver(h, [aggiuntoDa(1)]);
+      expect(h.usciteDa).toEqual(stays ? [] : [GRUPPO]);
+      expect(h.inviati.map((m) => m.chatId)).toEqual(stays ? [] : [GRUPPO, OWNER]);
+      expect(h.seen).toEqual([]);
+    } finally {
+      h.runtime.close();
+    }
+  });
+
+  it.each(['before lookup', 'during lookup', 'before fallback'])(
+    'leaves without disclosing invitation details when pairing changes %s',
+    async (phase) => {
+      const h = harness(config, 'member');
+      try {
+        let bound = phase !== 'before lookup';
+        h.loop.workMessageOwner = () => ({ userId: bound ? OWNER : ESTRANEO });
+        const lookup = vi.spyOn(h.api, 'getChatMember').mockImplementation(async () => {
+          if (phase === 'during lookup') bound = false;
+          return { status: phase === 'before fallback' ? 'left' : 'member' };
+        });
+        const send = h.api.sendRichMessage;
+        vi.spyOn(h.api, 'sendRichMessage').mockImplementation(async (...args) => {
+          if (args[0] === OWNER && phase === 'before fallback') {
+            bound = false;
+            throw new TelegramError(400, 'unsupported format');
+          }
+          return send(...args);
+        });
+        await deliver(h, [aggiuntoDa(1)]);
+        expect(lookup).toHaveBeenCalledTimes(phase === 'before lookup' ? 0 : 1);
+        expect(bound).toBe(false);
+        expect(h.usciteDa).toEqual([GRUPPO]);
+        expect(h.inviati.map((m) => m.chatId)).toEqual([GRUPPO]);
+        expect(h.inviati[0]?.testo).not.toContain('stanza altrui');
+        expect(h.seen).toEqual([]);
+      } finally {
+        h.runtime.close();
+      }
+    },
+  );
 
   it("saluta, avvisa l'umano e se ne va — in quest'ordine", async () => {
     const h = harness(config, 'left');
@@ -196,7 +261,10 @@ describe('un invito che arriva dal filo', () => {
     const h = harness(config, 'left');
     try {
       await deliver(h, [aggiuntoDa(1)]);
-      const nelGruppo = h.inviati.filter((m) => m.chatId === GRUPPO).map((m) => m.testo).join('\n');
+      const nelGruppo = h.inviati
+        .filter((m) => m.chatId === GRUPPO)
+        .map((m) => m.testo)
+        .join('\n');
       expect(nelGruppo).not.toContain(String(OWNER));
       expect(nelGruppo).not.toContain('@tizio');
     } finally {
@@ -236,8 +304,16 @@ describe('un invito che arriva dal filo', () => {
       h.inviati.push({ method: 'sendRichMessage', chatId, testo: '(privato)' });
       return { message_id: 1 } as never;
     };
-    (h.connector as unknown as { deps: { api: { sendMessage: unknown; sendRichMessage: unknown } } }).deps.api.sendMessage = muto;
-    (h.connector as unknown as { deps: { api: { sendMessage: unknown; sendRichMessage: unknown } } }).deps.api.sendRichMessage = muto;
+    (
+      h.connector as unknown as {
+        deps: { api: { sendMessage: unknown; sendRichMessage: unknown } };
+      }
+    ).deps.api.sendMessage = muto;
+    (
+      h.connector as unknown as {
+        deps: { api: { sendMessage: unknown; sendRichMessage: unknown } };
+      }
+    ).deps.api.sendRichMessage = muto;
     try {
       await deliver(h, [aggiuntoDa(1)]);
       expect(h.usciteDa).toEqual([GRUPPO]);
@@ -261,7 +337,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-describe('il pezzo senza cui tutto il resto e\' codice morto', () => {
+describe("il pezzo senza cui tutto il resto e' codice morto", () => {
   it("getUpdates chiede `my_chat_member`, o l'invito non arriva affatto", async () => {
     // Il difetto di partenza, e la ragione per cui questa asserzione vale piu'
     // delle dodici sopra: `allowed_updates` era esplicito e non lo elencava,

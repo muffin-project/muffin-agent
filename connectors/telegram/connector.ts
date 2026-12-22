@@ -3028,15 +3028,20 @@ export class TelegramConnector {
     // domanda — un bot non appaiato non ha un umano da cercare in nessuna
     // stanza, quindi `false` e non `undefined`.
     let ownerPresente: boolean | undefined;
-    const ownerId = this.deps.config.ownerUserId;
+    const ownerId = this.currentOwnerChat();
     if (invito.tipo === 'private') {
       ownerPresente = undefined;
-    } else if (ownerId === undefined) {
+    } else if (ownerId === null) {
       ownerPresente = false;
     } else {
       try {
         const stato = await this.deps.api.getChatMember(chat.id, ownerId);
-        ownerPresente = stato.status !== 'left' && stato.status !== 'kicked';
+        ownerPresente =
+          this.currentOwnerChat() === ownerId &&
+          (stato.status === 'creator' ||
+            stato.status === 'administrator' ||
+            stato.status === 'member' ||
+            (stato.status === 'restricted' && stato.is_member === true));
       } catch (error) {
         log(
           `telegram: non ho potuto chiedere se l'owner è in ${chat.id} — ${error instanceof Error ? error.message : String(error)}`,
@@ -3061,12 +3066,12 @@ export class TelegramConnector {
       );
     }
 
-    const ownerChat = this.deps.config.ownerChatId;
-    if (ownerChat !== undefined) {
+    // Keep the invitation bound to the original pairing across the greeting and any fallback.
+    if (ownerId !== null) {
       try {
         await present(
           this.deps.api,
-          { chatId: ownerChat },
+          { chatId: ownerId, canAttempt: () => this.currentOwnerChat() === ownerId },
           presentationOfHtml(escapeHtml(avvisoAllOwner(invito, esito))),
         );
       } catch (error) {

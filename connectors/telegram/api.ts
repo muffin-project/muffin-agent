@@ -278,7 +278,7 @@ export interface TelegramApiLike {
     privateChatId?: number,
   ): Promise<boolean>;
   answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
-  getChatMember(chatId: number, userId: number): Promise<{ status: string }>;
+  getChatMember(chatId: number, userId: number): Promise<{ status: string; is_member?: boolean }>;
   leaveChat(chatId: number): Promise<boolean>;
 }
 
@@ -694,8 +694,11 @@ export class TelegramApi implements TelegramApiLike {
    * è* qualcuno: l'identità la decide `identify`, e un ruolo di gruppo non è
    * un'identità (ADR-0065).
    */
-  getChatMember(chatId: number, userId: number): Promise<{ status: string }> {
-    return this.call<{ status: string }>('getChatMember', { chat_id: chatId, user_id: userId });
+  getChatMember(chatId: number, userId: number): Promise<{ status: string; is_member?: boolean }> {
+    return this.call<{ status: string; is_member?: boolean }>('getChatMember', {
+      chat_id: chatId,
+      user_id: userId,
+    });
   }
 
   /** Esce dalla chat. Vedi `connectors/telegram/invito.ts` per quando. */
