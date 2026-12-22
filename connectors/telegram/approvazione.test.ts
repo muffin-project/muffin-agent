@@ -1103,68 +1103,124 @@ describe('#745 review — stessa capability su risorse diverse', () => {
     return { record, stream };
   }
 
+  async function askTogether(h: ReturnType<typeof harness>) {
+    const { record, stream } = turnoVivo(h, 'c'.repeat(32));
+    const uno: ApprovalRequest = {
+      capability: 'sys.shell.write',
+      prompt: 'non si torna indietro: cambia questa macchina — sys.shell.write',
+      resource: 'command: echo uno',
+      taint: 0,
+    };
+    const due: ApprovalRequest = { ...uno, resource: 'command: echo due' };
+    const id1 = h.approvals.ask(
+      {
+        turnId: record.id,
+        capability: uno.capability,
+        resource: uno.resource,
+        prompt: uno.prompt,
+        taint: 0,
+      },
+      new Date(),
+    );
+    await expect(
+      h.connector.approval(uno, {
+        surface: 'telegram',
+        turnId: record.id,
+        replyTo: { chatId: OWNER, messageId: 9 },
+        approvalId: id1,
+      }),
+    ).resolves.toBe('asked');
+    const id2 = h.approvals.ask(
+      {
+        turnId: record.id,
+        capability: due.capability,
+        resource: due.resource,
+        prompt: due.prompt,
+        taint: 0,
+      },
+      new Date(),
+    );
+    await expect(
+      h.connector.approval(due, {
+        surface: 'telegram',
+        turnId: record.id,
+        replyTo: { chatId: OWNER, messageId: 9 },
+        approvalId: id2,
+      }),
+    ).resolves.toBe('asked');
+
+    const sent = h.inviati.filter((c) => c.method === 'sendMessage' && c.keyboard !== undefined);
+    expect(sent).toHaveLength(2);
+    const [first, second] = sent;
+    expect(first!.text).toContain('echo uno');
+    expect(second!.text).toContain('echo due');
+    expect(first!.messageId).not.toBe(second!.messageId);
+    expect(h.approvals.get(id1)?.questionMessageIds).toEqual([first!.messageId]);
+    expect(h.approvals.get(id2)?.questionMessageIds).toEqual([second!.messageId]);
+
+    return { record, stream, id1, id2, first: first!, second: second! };
+  }
+
+  it.each([0, 1])(
+    'preserves the other keyboard if action %i wakes the lane during presence cleanup',
+    async (index) => {
+      const h = harness();
+      const typing = latch();
+      vi.spyOn(h.api, 'sendChatAction').mockImplementationOnce(async () => {
+        await typing.promise;
+        return true;
+      });
+      const { record, stream, id1, id2, first, second } = await askTogether(h);
+      const chosen = index === 0 ? { id: id1, message: first } : { id: id2, message: second };
+      const remaining = index === 0 ? { id: id2, message: second } : { id: id1, message: first };
+      h.turns.suspend(
+        record.id,
+        {
+          messages: [],
+          taint: 0,
+          counters: record.counters,
+          wakeAt: new Date(Date.now() + 3600000).toISOString(),
+          waitFor: 'approval:' + id2,
+        },
+        record.claimToken,
+      );
+      const stopping = stream?.stop?.();
+      try {
+        await deliver(h, [
+          premuto('no:' + chosen.id, OWNER, 1, {
+            message_id: chosen.message.messageId,
+            date: 0,
+            chat: { id: OWNER, type: 'private' },
+            text: chosen.message.text,
+          }),
+        ]);
+        expect(h.turns.get(record.id)).toMatchObject({
+          status: 'runnable',
+          waitFor: 'approval:' + id2,
+        });
+      } finally {
+        typing.resolve();
+        await stopping;
+      }
+      const last = h.inviati
+        .filter((c) => c.messageId === remaining.message.messageId && c.keyboard !== undefined)
+        .at(-1);
+      expect(h.approvals.get(chosen.id)?.decision).toBe('deny');
+      expect(h.approvals.get(remaining.id)?.decision).toBeNull();
+      expect(JSON.stringify(last?.keyboard)).toContain('ok:' + remaining.id);
+      expect(JSON.stringify(last?.keyboard)).toContain('no:' + remaining.id);
+    },
+  );
+
   it.each(['live', 'restart'])(
     'keeps both overlapping questions actionable after a %s callback',
     async (mode) => {
       const h = harness();
-      const { record, stream } = turnoVivo(h, 'c'.repeat(32));
-      const uno: ApprovalRequest = {
-        capability: 'sys.shell.write',
-        prompt: 'non si torna indietro: cambia questa macchina — sys.shell.write',
-        resource: 'command: echo uno',
-        taint: 0,
-      };
-      const due: ApprovalRequest = { ...uno, resource: 'command: echo due' };
-      const id1 = h.approvals.ask(
-        {
-          turnId: record.id,
-          capability: uno.capability,
-          resource: uno.resource,
-          prompt: uno.prompt,
-          taint: 0,
-        },
-        new Date(),
-      );
-      await expect(
-        h.connector.approval(uno, {
-          surface: 'telegram',
-          turnId: record.id,
-          replyTo: { chatId: OWNER, messageId: 9 },
-          approvalId: id1,
-        }),
-      ).resolves.toBe('asked');
-      const id2 = h.approvals.ask(
-        {
-          turnId: record.id,
-          capability: due.capability,
-          resource: due.resource,
-          prompt: due.prompt,
-          taint: 0,
-        },
-        new Date(),
-      );
-      await expect(
-        h.connector.approval(due, {
-          surface: 'telegram',
-          turnId: record.id,
-          replyTo: { chatId: OWNER, messageId: 9 },
-          approvalId: id2,
-        }),
-      ).resolves.toBe('asked');
-
-      const sent = h.inviati.filter((c) => c.method === 'sendMessage' && c.keyboard !== undefined);
-      expect(sent).toHaveLength(2);
-      const [first, second] = sent;
-      expect(first!.text).toContain('echo uno');
-      expect(second!.text).toContain('echo due');
-      expect(first!.messageId).not.toBe(second!.messageId);
-      expect(h.approvals.get(id1)?.questionMessageIds).toEqual([first!.messageId]);
-      expect(h.approvals.get(id2)?.questionMessageIds).toEqual([second!.messageId]);
-
+      const { stream, id1, id2, first, second } = await askTogether(h);
       const deps = (h.connector as unknown as { deps: ConnectorDeps }).deps;
       const target =
         mode === 'restart' ? { ...h, connector: new TelegramConnector({ ...deps }) } : h;
-      const click = (id: string, message: (typeof sent)[number], seq: number) =>
+      const click = (id: string, message: typeof first, seq: number) =>
         premuto(id, OWNER, seq, {
           message_id: message.messageId,
           date: 0,
@@ -1174,21 +1230,21 @@ describe('#745 review — stessa capability su risorse diverse', () => {
       const keyboard = (messageId: number) =>
         h.inviati.filter((c) => c.messageId === messageId && c.keyboard !== undefined).at(-1)
           ?.keyboard;
-      await deliver(target, [click('no:' + id2, second!, 1)]);
+      await deliver(target, [click('no:' + id2, second, 1)]);
       expect(h.approvals.get(id2)?.decision).toBe('deny');
       expect(h.approvals.get(id1)?.decision).toBeNull();
-      expect(keyboard(second!.messageId!)).toEqual([]);
-      expect(JSON.stringify(keyboard(first!.messageId!))).toContain('ok:' + id1);
-      expect(JSON.stringify(keyboard(first!.messageId!))).not.toContain(id2);
-      await deliver(target, [click('ok:' + id1, first!, 2)]);
+      expect(keyboard(second.messageId!)).toEqual([]);
+      expect(JSON.stringify(keyboard(first.messageId!))).toContain('ok:' + id1);
+      expect(JSON.stringify(keyboard(first.messageId!))).not.toContain(id2);
+      await deliver(target, [click('ok:' + id1, first, 2)]);
       expect(h.approvals.get(id1)?.decision).toBe('allow');
       expect(h.approvals.get(id2)?.decision).toBe('deny');
-      expect(keyboard(first!.messageId!)).toEqual([]);
+      expect(keyboard(first.messageId!)).toEqual([]);
       if (mode === 'live') await stream?.stop?.();
       const lastEdit = (messageId: number) =>
         h.modifiche.filter((m) => m.messageId === messageId).at(-1)?.html;
-      expect(lastEdit(first!.messageId!)).toMatch(/echo uno[\s\S]*consentito/);
-      expect(lastEdit(second!.messageId!)).toMatch(/echo due[\s\S]*rifiutato/);
+      expect(lastEdit(first.messageId!)).toMatch(/echo uno[\s\S]*consentito/);
+      expect(lastEdit(second.messageId!)).toMatch(/echo due[\s\S]*rifiutato/);
     },
   );
 

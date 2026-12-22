@@ -18,8 +18,14 @@ decisions in both cases. Changing the model cannot restore lost UI state.
 Use the existing overflow mechanism when the current message still holds
 another unanswered question. Preserve each action, its buttons, its approval
 ID and the message ID recorded in the ledger. Resolving one step edits only
-its message. Sequential questions still share the active message. A re-ask
-of the same ID stays on the original segment. Do not retry an uncertain post.
+its message. Sequential questions still share the active message. Within a live
+transcript, a re-ask of the same ID stays on the original segment. After a
+restart, #784 still permits a fresh explicit request for a previously
+acknowledged question. Do not retry an uncertain post.
+
+When a button wakes a suspended Work during typing cleanup, the approval
+barrier can still be present on a runnable Work. Keep the transcript alive
+if any approval is still open. Stopping it here removes the remaining keyboard.
 
 [Telegram edits the reply markup of an entire message](https://core.telegram.org/bots/api#editmessagereplymarkup).
 [Hermes](https://github.com/NousResearch/hermes-agent/blob/main/plugins/platforms/telegram/adapter.py)
