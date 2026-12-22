@@ -339,6 +339,9 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     history.push({
       role: m.role as 'user' | 'assistant',
       ...(privateHistoryScope === undefined ? {} : { privateHistoryScope }),
+      ...(m.voiceTranscriptDestination === undefined
+        ? {}
+        : { voiceTranscriptDestination: m.voiceTranscriptDestination }),
       ...(m.role === 'assistant' && m.providerMetadata?.reasoning !== undefined
         ? { providerMetadata: m.providerMetadata }
         : {}),

@@ -740,10 +740,14 @@ async function runClaimedTurn(
     const privateHistory = sessionHistoryForOwner(
       deps.sessions.read(input.session),
       currentHistoryScope,
+      deps.voiceTranscriptDestination,
     );
     // Another binding's previously admitted history can also enter through
     // tenant recall. Unattested turns never write those shared episodes.
     const mayRecallHistory =
+      // Automatic recall may use a separate embedding provider. The voice
+      // destination does not authorize sending a transcript to that service.
+      transcriptDestination === undefined &&
       !privateHistory.hasForeignBinding &&
       (sourceHistoryScope === undefined || sourceHistoryScope === currentHistoryScope);
     const spoken = reinjectedHistory(
@@ -973,10 +977,15 @@ async function runClaimedTurn(
     // (`agent/context/history-taint.ts`, ADR-0044 §"la history non lava la
     // provenienza").
     const voiceEvidence = persistedInput?.privateVoiceEvidence;
+    const recordingRoute = input.audios?.length === 1 ? input.audios[0]?.destination : undefined;
     const privateExcerpt =
-      typeof sourceHistoryScope === 'string' && voiceEvidence?.scope === sourceHistoryScope
+      recordingRoute !== undefined &&
+      recordingRoute === deps.voiceTranscriptDestination &&
+      typeof sourceHistoryScope === 'string' &&
+      voiceEvidence?.scope === sourceHistoryScope
         ? voiceEvidence
         : undefined;
+    const voiceRoute = transcriptDestination ?? recordingRoute;
     deps.sessions.appendTurnIngress(input.session, {
       role: 'user',
       content:
@@ -989,6 +998,7 @@ async function runClaimedTurn(
           ? privateExcerpt.tier
           : record.taint,
       ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
+      ...(voiceRoute === undefined ? {} : { voiceTranscriptDestination: voiceRoute }),
     });
     // Marked before the first model call, so a crash inside recall replays the
     // preamble (one duplicated episode, absorbed by consolidation) while a

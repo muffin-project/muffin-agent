@@ -182,9 +182,17 @@ through that adapter. Changing the secret behind an unchanged reference
 does not change the identifier.
 
 Local fallback transcription requires a verified single route. New transcript
-checkpoints carry its identity across restarts. Earlier plain text has no such
-marker and cannot be identified retrospectively. The shared SDK dispatch
-guard disables redirects for bound transcripts and recordings at the point
+checkpoints and session entries carry its identity across restarts. The same
+rule covers a private local excerpt of a directly heard recording. Replay
+requires the original binding and recipient, including for the reply on the
+same turn. Automatic recall skips a transcript query to avoid disclosing it
+to a separate embedding service. Voice inputs stay out of shared episodic
+memory. Earlier plain text has no such marker and cannot be identified
+retrospectively. This check covers the marked evidence and its original turn,
+not independent later messages or tool arguments derived from it.
+
+The shared SDK dispatch guard checks the adapter and model for each request
+and disables redirects for bound transcripts and recordings at the point
 of [fetch](https://developer.mozilla.org/en-US/docs/Web/API/Response/redirected#disallowing_redirects).
 The binding covers the configured route. A router may still choose among
 the upstreams allowed by that configuration.

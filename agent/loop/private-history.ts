@@ -103,7 +103,12 @@ export function allowsSharedConversationMemory(
   return (
     !bound(source) &&
     !bound(privateHistoryAdmission(deps, input)) &&
-    !messages.some((message) => bound(message.privateHistoryScope))
+    !messages.some(
+      (message) =>
+        bound(message.privateHistoryScope) ||
+        message.voiceTranscriptDestination !== undefined ||
+        message.content.some((block) => block.type === 'audio'),
+    )
   );
 }
 
@@ -117,11 +122,22 @@ export function visiblePrivateHistoryScope(
   return source === undefined || source === current ? current : undefined;
 }
 
-export function sessionHistoryForOwner(history: SessionMessage[], current?: string) {
+export function sessionHistoryForOwner(
+  history: SessionMessage[],
+  current?: string,
+  voiceDestination?: string,
+) {
   const scopes = new Map<string, string>();
+  const voiceRoutes = new Map<string, string>();
   const excluded = new Set<string>();
   let hasForeignBinding = false;
   for (const message of history) {
+    // A reply may quote the recording. Apply the ingress binding to the whole
+    // trace, including replies, before choosing the retained history window.
+    if (message.voiceTranscriptDestination !== undefined && message.traceId !== undefined) {
+      if (message.voiceTranscriptDestination !== voiceDestination) excluded.add(message.traceId);
+      else voiceRoutes.set(message.traceId, voiceDestination);
+    }
     if (
       message.role === 'user' &&
       message.traceId !== undefined &&
@@ -135,11 +151,17 @@ export function sessionHistoryForOwner(history: SessionMessage[], current?: stri
     }
   }
   const visible: SessionMessage[] = [];
-  for (const message of history) {
-    const traceId = message.traceId;
-    if (message.privateHistoryScope === null || (traceId !== undefined && excluded.has(traceId))) {
+  for (const row of history) {
+    const traceId = row.traceId;
+    if (
+      row.privateHistoryScope === null ||
+      (traceId !== undefined && excluded.has(traceId)) ||
+      (row.voiceTranscriptDestination !== undefined && traceId === undefined)
+    ) {
       continue;
     }
+    const route = traceId === undefined ? undefined : voiceRoutes.get(traceId);
+    const message = route === undefined ? row : { ...row, voiceTranscriptDestination: route };
     if (message.providerReceipt === undefined || (traceId !== undefined && scopes.has(traceId))) {
       visible.push(message);
     } else {
@@ -165,6 +187,14 @@ export function projectHistoryForModel(
     : undefined;
   const visible: Message[] = [];
   for (const message of messages) {
+    // A restored checkpoint can already contain projected history. The opening
+    // request has its own refusal in the engine and must never be dropped here.
+    if (
+      message.origin === undefined &&
+      message.voiceTranscriptDestination !== undefined &&
+      message.voiceTranscriptDestination !== deps.voiceTranscriptDestination
+    )
+      continue;
     const verified = current !== undefined && message.privateHistoryScope === current;
     const projected = projectContinuationDescription(message, verified);
     if (projected !== null && (!scopedHistory(projected) || verified)) visible.push(projected);

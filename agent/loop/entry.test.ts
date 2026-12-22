@@ -882,6 +882,50 @@ describe('a live model switch is atomic at the turn boundary', () => {
     expect(result).toMatchObject({ stopped: 'error' });
   });
 
+  it.each(['original-account', 'another-account', undefined])(
+    'projects checkpointed voice history only to its original recipient (%s)',
+    async (destination) => {
+      const w = world([answer('a normal follow-up')]);
+      const session = w.sessions.open('saved-voice-history');
+      const id = barrel.enqueueTurn(w.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: 'continue the current question',
+      });
+      const row = w.turns.get(id);
+      const claim = w.turns.claim(id, process.pid, NOW());
+      if (!row || !claim) throw new Error('Missing fixture claim');
+      const historical = 'saved voice evidence';
+      expect(
+        w.turns.suspend(
+          id,
+          {
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'text', text: historical }],
+                voiceTranscriptDestination: 'original-account',
+              },
+              ...providerMessages(row),
+            ],
+            taint: row.taint,
+            counters: { ...row.counters, contextBuilt: true },
+            wakeAt: NOW().toISOString(),
+            waitFor: null,
+          },
+          claim.claimToken,
+        ),
+      ).toBe(true);
+      w.deps.voiceTranscriptDestination = destination;
+      expect(await barrel.resumeTurn(w.deps, id)).toMatchObject({ stopped: 'answered' });
+      const prompt = JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages);
+      expect(prompt).toContain('continue the current question');
+      expect(prompt.includes(historical)).toBe(destination === 'original-account');
+    },
+  );
+
   it.each(['another-account', undefined])(
     'withholds a queued transcript on the same model if its destination becomes %s',
     async (destination) => {

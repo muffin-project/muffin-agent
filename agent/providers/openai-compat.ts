@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import OpenAI from 'openai';
 import type { ReasoningDialect } from '../../core/config/thinking.js';
 import { compileForOpenAI } from './compile.js';
-import { clientForDispatch } from './dispatch-guard.js';
+import { clientForDispatch, type DispatchOptions } from './dispatch-guard.js';
 import {
   type OpenRouterDiscoveryResult,
   OpenRouterReasoningDiscovery,
@@ -353,7 +353,7 @@ export function conversationCacheKey(conversation: string): string {
 export class OpenAICompatProvider implements Provider {
   readonly kind = 'openai-compat' as const;
   private readonly client: OpenAI;
-  private readonly transport: typeof globalThis.fetch | undefined;
+  private readonly dispatch: DispatchOptions;
   /** Public because the wiring is the part of this feature that must be provable. */
   readonly explicitCache: boolean;
   /** Se mandare `session_id` per tenere la conversazione sullo stesso provider a monte. */
@@ -381,7 +381,6 @@ export class OpenAICompatProvider implements Provider {
   readonly reasoningDialect: ReasoningDialect | undefined;
   /** `https://api.x.ai/v1` (and trailing-dot / case variants). */
   readonly xaiEndpoint: boolean;
-  private readonly audioDestination?: (model: string) => string;
 
   constructor(
     /**
@@ -392,22 +391,19 @@ export class OpenAICompatProvider implements Provider {
     apiKey: string | (() => Promise<string>) | null,
     baseURL?: string,
     headers: Record<string, string> = {},
-    opts: {
+    opts: DispatchOptions & {
       explicitCache?: boolean;
       reasoningEffort?: boolean;
       reasoningDialect?: ReasoningDialect;
       stickySession?: boolean;
       routing?: Routing;
-      fetch?: typeof globalThis.fetch;
       metadataFetch?: typeof globalThis.fetch;
       reasoningDiscovery?: OpenRouterReasoningDiscovery;
       discoverReasoning?: boolean;
       routerMetadata?: boolean;
-      audioDestination?: (model: string) => string;
     } = {},
   ) {
-    this.transport = opts.fetch;
-    if (opts.audioDestination !== undefined) this.audioDestination = opts.audioDestination;
+    this.dispatch = opts;
     this.baseURL = baseURL;
     this.xaiEndpoint = speaksXai(baseURL);
     // An explicit dialect wins over the inferred OpenRouter shape: no metadata
@@ -530,7 +526,7 @@ export class OpenAICompatProvider implements Provider {
       const response = await clientForDispatch(
         this.client,
         call,
-        this.transport,
+        this.dispatch,
       ).chat.completions.create(this.requestBody(call), this.requestOptions(call));
 
       const choice = response.choices[0];
@@ -598,7 +594,7 @@ export class OpenAICompatProvider implements Provider {
     await this.discoverReasoning(call.model);
     let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk>;
     try {
-      stream = await clientForDispatch(this.client, call, this.transport).chat.completions.create(
+      stream = await clientForDispatch(this.client, call, this.dispatch).chat.completions.create(
         { ...this.requestBody(call), stream: true, stream_options: { include_usage: true } },
         this.requestOptions(call),
       );
@@ -796,17 +792,6 @@ export class OpenAICompatProvider implements Provider {
   private requestBody(
     call: ChatCall,
   ): Omit<OpenAI.Chat.Completions.ChatCompletionCreateParamsNonStreaming, 'stream'> {
-    const destination = this.audioDestination?.(call.model);
-    if (
-      call.messages.some((message) =>
-        message.content.some(
-          // A configured recipient cannot inherit an unbound legacy recording.
-          (block) => block.type === 'audio' && block.destination !== destination,
-        ),
-      )
-    ) {
-      throw new ProviderError('voice destination changed: the original audio was not sent', false);
-    }
     const reasoning = this.resolveReasoningFromCache(call);
     if (reasoning.status === 'unsupported') throw new ReasoningConfigurationError(reasoning);
     const effective = reasoning.effective;

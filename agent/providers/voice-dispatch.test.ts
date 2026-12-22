@@ -62,6 +62,33 @@ it('refuses pre-upgrade audio with no verified recipient on a configured route',
   expect(requests).toHaveLength(0);
 });
 
+it.each([false, true])(
+  'rejects a transcript projected for a different model (stream %s)',
+  async (stream) => {
+    const { requests, provider } = fixture();
+    const changed: ChatCall = {
+      ...call,
+      stream,
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'transcribed on the original route' }],
+          voiceTranscriptDestination: audioDestination({ ...route, model: 'original' }),
+        },
+      ],
+    };
+    if (stream) {
+      if (!provider.chatStream) throw new Error('missing stream');
+      await expect(provider.chatStream(changed)[Symbol.asyncIterator]().next()).rejects.toThrow(
+        'voice destination changed',
+      );
+    } else {
+      await expect(provider.chat(changed)).rejects.toThrow('voice destination changed');
+    }
+    expect(requests).toHaveLength(0);
+  },
+);
+
 it('invalidates audio when only the upstream policy changes', async () => {
   const { requests, provider } = fixture();
   const destination = audioDestination({

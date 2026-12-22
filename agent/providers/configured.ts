@@ -36,11 +36,12 @@ export function connectionProvider(
   home: string,
   fetch?: typeof globalThis.fetch,
 ): Provider {
+  const dispatch = {
+    audioDestination: (model: string) => audioDestination({ provider: selected, model }),
+    ...(fetch ? { fetch } : {}),
+  };
   if (selected.kind === 'openai-chatgpt') {
-    return new OpenAIChatGPTProvider(
-      new ChatGPTConnection(home, fetch ? { fetch } : {}),
-      fetch ? { fetch } : {},
-    );
+    return new OpenAIChatGPTProvider(new ChatGPTConnection(home, fetch ? { fetch } : {}), dispatch);
   }
   const ref = keyRefOf(selected);
   // `auth: 'none'` (openai-compat only, enforced by the schema): no secret is
@@ -55,7 +56,7 @@ export function connectionProvider(
           : readSecret(ref, home);
   if (selected.kind === 'anthropic') {
     if (typeof key !== 'string') throw new Error('secret://xai_oauth is not an Anthropic key');
-    return new AnthropicProvider(key, selected.baseUrl, fetch ? { fetch } : {});
+    return new AnthropicProvider(key, selected.baseUrl, dispatch);
   }
   // xAI's developer API goes over the Responses API: it is the only wire that
   // hands the model its encrypted reasoning back (docs.x.ai, A10). A lookalike
@@ -63,22 +64,17 @@ export function connectionProvider(
   // owner declared by hand is a statement about a Chat Completions endpoint.
   // An explicit keyless connection also uses the generic Chat Completions wire.
   if (key !== null && usesXaiResponses(selected)) {
-    return new XaiResponsesProvider(
-      key,
-      selected.baseUrl,
-      { 'X-Title': 'muffin' },
-      fetch ? { fetch } : {},
-    );
+    return new XaiResponsesProvider(key, selected.baseUrl, { 'X-Title': 'muffin' }, dispatch);
   }
   return new OpenAICompatProvider(
     key,
     selected.baseUrl,
     { 'HTTP-Referer': 'https://github.com/muffin-ai/muffin', 'X-Title': 'muffin' },
     {
-      audioDestination: (model) => audioDestination({ provider: selected, model }),
+      ...dispatch,
       ...(selected.routing ? { routing: selected.routing } : {}),
       ...(selected.reasoningDialect ? { reasoningDialect: selected.reasoningDialect } : {}),
-      ...(fetch ? { fetch, metadataFetch: fetch } : {}),
+      ...(fetch ? { metadataFetch: fetch } : {}),
     },
   );
 }
