@@ -25,7 +25,7 @@ import {
  */
 
 export const JUDGMENTS_USAGE = `usage: muffin judgments report [--match-above 0.7] [--danger-below 0.2] [--recovery-above 0.5] [--db <path>]
-  cosa avrebbe fatto /auto sugli ask gia' avvenuti, con le soglie dette:
+  applica le soglie alle richieste passate senza autorizzare azioni. Mostra
   false-safe, escalation inutili, accordo — per domanda e per categoria.
   --match-above     soglia delle domande di corrispondenza (default 0.7)
   --danger-below    soglia delle domande di pericolo (default 0.2)

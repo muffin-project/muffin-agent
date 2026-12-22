@@ -156,11 +156,11 @@ decision. The model may interpret meaning and propose work; it does not grant
 itself authority.
 
 The Root of Trust and shipped policy configuration set constitutional floors.
-Familiarity with the owner does not raise authority. Any reduction in
-supervision is scoped, observable, revocable and evidence-backed rather than
-expressed as a global trust score: owner delegation modes (ADR-0095) consume
-`ask` verdicts per work — never `deny` — through the single approval queue,
-and die with the work they were given to.
+Muffin checks each action against current grants. Allowed actions proceed
+automatically. An `ask` waits for the owner's decision on that operation,
+and a `deny` stops it. A resumed Work follows the same rules. Historical
+delegation modes and shadow judgments confer no authority
+([ADR-0120](../decisions/0120-ordinary-work-approval.md)).
 
 ## 3. Semantic planes and runtime topology are orthogonal
 

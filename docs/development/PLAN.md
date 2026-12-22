@@ -146,7 +146,7 @@ per le righe senza testo verificabile.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 
-Per #740 la prova locale in `agent/delega.test.ts` riprende lo stesso Work
+Per #740 ([ADR-0120](../decisions/0120-ordinary-work-approval.md)) la prova locale in `agent/delega.test.ts` riprende lo stesso Work
 interattivo con una concessione di lettura, verifica la richiesta di conferma
 per un nuovo effetto e riprova la lettura dopo la revoca. La regola per le
 approvazioni dei job (#1231) vale anche in presenza di una modalità storica.
