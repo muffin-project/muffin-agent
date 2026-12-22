@@ -170,8 +170,12 @@ each one can have its own model. You do not have to configure anything.
 Each task setting is `auto`, `main`, `light`, `off`, or `{ "model", "provider"?, "fallbacks"?, "budgetMs"? }`
 (an explicit object uses only itself and its own fallbacks; with no `provider`
 it runs on the light lane's connection). `muffin doctor` prints one line per job
-showing where it resolves and what is missing. Today `rerank` is wired; `compaction`
-is accepted and validated, and takes effect when the compaction work lands.
+showing where it resolves and what is missing. Rerank uses its configured route.
+For `auxiliary.compaction`, the line previews the configured models. Muffin
+currently trims older messages from the conversation window without requesting
+an automatic summary or flushing them to long-term memory. The transcript stays
+on disk. Use `muffin resume <turn-id>` to continue a paused Work from its saved
+checkpoint.
 
 Rerank shares the 3-second recall budget for turns. Set `auxiliary.rerank.budgetMs`
 in an explicit route to change it (250–60,000 ms, integer). An explicit

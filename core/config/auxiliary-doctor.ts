@@ -30,7 +30,9 @@ export function diagnoseAuxiliary(config: Config, home: string): AuxiliaryCheck[
     const missing = r.candidates.filter((c) => !credentialPresent(c.link, home));
     const label = (c: (typeof r.candidates)[number]): string =>
       `${c.link.model} (${linkLabel(c.link)}${c.origin === 'fast' ? ', modello veloce del provider' : ''}${c.free ? ', gratuito' : ''})`;
-    const from = r.setting === 'explicit' ? 'configurato' : r.setting;
+    // Compaction has a resolver but no automatic conversation summary yet.
+    const setting = r.setting === 'explicit' ? 'configurato' : r.setting;
+    const from = task === 'compaction' ? `riassunto automatico non attivo · ${setting}` : setting;
     if (usable.length === 0) {
       const remedy =
         missing.length > 0
