@@ -20,7 +20,10 @@ card and pressing it. A long provider response must not block other updates.
 | A reusable provider verb | Simple wiring | A stale card can check a replacement account. Duplicate callbacks repeat a check. |
 | A single-use owner button on a confirmed message | Check only the current selection on a tap | After a restart or timeout the owner must reopen the card. |
 
-Use the last approach. Keep the opaque button reference in memory only.
+Use the last approach. Keep the mapping from a button to an authorized
+check in memory only. An incoming callback, including its opaque reference,
+may be stored in the durable update inbox. That reference cannot start a
+check after the in-memory mapping is consumed, expires or disappears.
 Tie a short-lived check to the owner DM, Telegram message receipt and local
 selection revision. Consume it before waiting for a provider. Return a
 separate private result with a fixed description of exactly what was checked.
