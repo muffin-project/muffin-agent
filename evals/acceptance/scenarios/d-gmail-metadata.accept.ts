@@ -211,6 +211,19 @@ async function checkGmailMetadata(debug: string) {
         expect(check.out).not.toContain(account);
         expect(routes(beforeCheck)).toEqual([profile]);
         expect(requests.at(-1)?.url.searchParams.get('fields')).toBe('emailAddress');
+        const tokenPath = join(inst.xdg, 'muffin', 'secrets', 'gmail_metadata_token');
+        respond = (url, reply) => {
+          writeFileSync(tokenPath, 'new-synthetic-gmail-credential');
+          normal(url, reply);
+        };
+        try {
+          const stale = await run(['gmail', 'status', '--verify']);
+          expect(stale.code).toBe(1);
+          expect(stale.err).toContain('credential');
+          expect(stale.out).not.toContain('matches');
+        } finally {
+          writeFileSync(tokenPath, token);
+        }
         respond = (url, reply) => {
           if (url.pathname === profile) reply({ emailAddress: other });
           else normal(url, reply);

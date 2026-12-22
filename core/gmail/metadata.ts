@@ -2,6 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { debuglog } from 'node:util';
 import { z } from 'zod';
 import { locateSecret, readSecret } from '../config/config.js';
+import { credentialIsCurrent } from '../connections/credential.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
 import {
   buildPinnedUrl,
@@ -65,12 +66,13 @@ function allowsApi(home: string): boolean {
   }
 }
 
-function currentGrantFailure(home: string, expected: GmailGrant): Failure | null {
+function currentGrantFailure(home: string, expected: GmailGrant, token: string): Failure | null {
   const current = grantForRead(home);
   if (typeof current === 'string') return current;
   if (current.revision !== expected.revision || current.account !== expected.account)
     return 'changed';
-  return allowsApi(home) ? null : 'egress';
+  if (!allowsApi(home)) return 'egress';
+  return credentialIsCurrent(home, SECRET, token) ? null : 'credential';
 }
 
 export function gmailMetadataStatus(home: string): {
@@ -164,7 +166,7 @@ async function gmailRequest(
   if (address === null) return failed('unavailable');
 
   const get = async (route: string, query: URLSearchParams): Promise<RequestResult> => {
-    const blocked = currentGrantFailure(home, grant);
+    const blocked = currentGrantFailure(home, grant, token);
     if (blocked || requestSignal.aborted) return { failure: blocked ?? 'unavailable' };
     const url = new URL(`${API}${route}`);
     url.search = query.toString();
@@ -206,7 +208,7 @@ async function gmailRequest(
   if (verified.data.emailAddress !== grant.account) return failed('identity');
 
   if (mode === 'verify') {
-    const revoked = currentGrantFailure(home, grant);
+    const revoked = currentGrantFailure(home, grant, token);
     if (revoked) return failed(revoked);
     if (requestSignal.aborted) return failed('unavailable');
     return {
@@ -254,7 +256,7 @@ async function gmailRequest(
     else unreadable++;
   }
 
-  const revoked = currentGrantFailure(home, grant);
+  const revoked = currentGrantFailure(home, grant, token);
   if (revoked) return failed(revoked);
   if (signal?.aborted) return failed('unavailable');
   if (rows.length === 0 && unreadable > 0) return failed('unavailable');

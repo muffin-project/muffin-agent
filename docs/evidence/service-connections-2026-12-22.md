@@ -46,3 +46,14 @@ a missing credential for success, disclosing a malformed registry or a raw
 provider error, starting a server on menu open, or sending private status to
 a group. A compiled gateway test must exercise the installed CLI entry point.
 Only synthetic peers and disposable Homes, no live authorization or L3 claim.
+
+## Credential changes during a check
+
+Independent review on `22bd610d` found a stale successful Gmail result if
+the Home's credential changed while waiting for the response. A selection
+revision alone does not capture replacement of a static credential. Compare
+the effective credential again in the existing adapter before each dispatch
+and before reporting success. Discard stale results after a change. Calendar
+also checks the selected OAuth session and a transition from a static
+credential to a browser grant. No local check can retract a request the
+provider has already received.

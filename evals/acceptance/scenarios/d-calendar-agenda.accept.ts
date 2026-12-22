@@ -253,6 +253,20 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
       respond = (reply) => reply(page([], { timeZone: 'UTC' }));
       await turn('different calendar time zone', 1);
 
+      const tokenPath = join(inst.xdg, 'muffin', 'secrets', 'google_calendar_read_token');
+      respond = (reply) => {
+        rmSync(tokenPath);
+        reply(page([]));
+      };
+      try {
+        const stale = await run(['calendar', 'status', '--verify']);
+        expect(stale.code).toBe(1);
+        expect(stale.err).toContain('credential');
+        expect(stale.out).not.toContain('verified');
+      } finally {
+        writeFileSync(tokenPath, token, { mode: 0o600 });
+      }
+
       let release: (() => void) | undefined;
       respond = (reply) => {
         release = () => reply(page([allDay('stale-view', '2026-03-29', '2026-03-30')]));

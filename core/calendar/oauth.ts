@@ -390,9 +390,11 @@ export async function calendarOAuthAccess(
     throw new CalendarAuthError('client');
   const current = () => {
     try {
+      const latest = readSession(home);
       return (
         sameSelection(home, selection) &&
-        readSession(home)?.sessionId === saved.sessionId &&
+        latest?.sessionId === saved.sessionId &&
+        !latest.rejected &&
         clientHash(loadClient(home)) === saved.clientHash
       );
     } catch {

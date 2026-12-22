@@ -2,6 +2,7 @@ import { lookup } from 'node:dns/promises';
 import { DateTime } from 'luxon';
 import { z } from 'zod';
 import { locateSecret, readSecret } from '../config/config.js';
+import { credentialIsCurrent } from '../connections/credential.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
 import {
   buildPinnedUrl,
@@ -246,6 +247,18 @@ async function calendarRequest(
   } catch {
     return failure('credential');
   }
+  const currentAccessFailure = (): Failure | null => {
+    const changed = currentSelectionFailure(home, selection);
+    if (changed) return changed;
+    if (oauth) return oauth.current() ? null : 'changed';
+    try {
+      // A new browser session takes precedence over the old static credential.
+      if (calendarOAuthStatus(home, selection)) return 'changed';
+      return credentialIsCurrent(home, SECRET, token) ? null : 'credential';
+    } catch {
+      return 'credential';
+    }
+  };
   const day = agendaDay(Date.now(), selection.timeZone);
   const url = new URL(
     `/calendar/v3/calendars/${encodeURIComponent(selection.calendarId)}/events`,
@@ -266,9 +279,8 @@ async function calendarRequest(
   const deadline = AbortSignal.timeout(12_000);
   const pinned = await resolvePinnedIp(HOST, (host) => lookup(host, { all: true }));
   if (pinned.error !== null) return failure('destination');
-  const blocked = currentSelectionFailure(home, selection);
+  const blocked = currentAccessFailure();
   if (blocked) return failure(blocked);
-  if (oauth && !oauth.current()) return failure('changed');
   let data: unknown;
   try {
     const response = await defaultPinnedFetch(buildPinnedUrl(url, pinned.address), {
@@ -314,9 +326,8 @@ async function calendarRequest(
     return failure('zone');
   }
   if (mode === 'verify') {
-    const revoked = currentSelectionFailure(home, selection);
+    const revoked = currentAccessFailure();
     if (revoked) return failure(revoked);
-    if (oauth && !oauth.current()) return failure('changed');
     if (signal?.aborted || deadline.aborted) return failure('unavailable');
     return {
       ok: true,
@@ -330,9 +341,8 @@ async function calendarRequest(
   if (page.nextPageToken || page.items.length > PAGE_SIZE)
     partialReasons.push('More events were available.');
   if (records.includes('invalid')) partialReasons.push('Some events had unusable data.');
-  const revoked = currentSelectionFailure(home, selection);
+  const revoked = currentAccessFailure();
   if (revoked) return failure(revoked);
-  if (oauth && !oauth.current()) return failure('changed');
   return {
     ok: true,
     content: JSON.stringify({

@@ -20,6 +20,11 @@ it('discovers and uses only the granted GitHub repository through the compiled o
   let repoId = 42;
   let holdMetadata = false;
   let releaseMetadata: (() => void) | undefined;
+  const resumeMetadata = () => {
+    holdMetadata = false;
+    releaseMetadata?.();
+    releaseMetadata = undefined;
+  };
   let releaseIssueRead: (() => void) | undefined;
   const server = createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
@@ -240,6 +245,21 @@ it('discovers and uses only the granted GitHub repository through the compiled o
       'Repository access verified',
     );
     expect((await run(['github', 'status', '--verify'])).out).toContain(repository);
+    const tokenPath = join(inst.xdg, 'muffin', 'secrets', 'github_read_token');
+    holdMetadata = true;
+    const pendingCheck = run(['github', 'status', '--verify']);
+    try {
+      await until(() => releaseMetadata !== undefined);
+      writeFileSync(tokenPath, 'replacement-synthetic-credential');
+      resumeMetadata();
+      const stale = await pendingCheck;
+      expect(stale.code).toBe(1);
+      expect(stale.err).toContain('credential');
+      expect(stale.out).not.toContain('verified');
+    } finally {
+      resumeMetadata();
+      writeFileSync(tokenPath, credential);
+    }
     const doctor = await run(['doctor']);
     expect(doctor.out).toContain('GitHub read configured');
     expect(doctor.out).not.toContain(repository);
@@ -337,8 +357,7 @@ it('discovers and uses only the granted GitHub repository through the compiled o
         await until(() => releaseMetadata !== undefined);
         expect((await run(['github', 'disconnect'])).code).toBe(0);
       } finally {
-        holdMetadata = false;
-        releaseMetadata?.();
+        resumeMetadata();
       }
       const superseded = await connecting;
       expect(superseded.code).toBe(1);
