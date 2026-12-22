@@ -115,9 +115,13 @@ export type RunJob = (
   signal: AbortSignal | undefined,
 ) => Promise<JobOutcome | FireDeferred | FireSettleOnly>;
 
+/** Finalize a journaled answer at the caller's write boundary. A competing
+ * writer or an active attempt leaves this caller with no receipt to announce. */
+export type RoutineReceipt = { commitReceipt: () => DeliveryOutcome | undefined };
+
 /** Only a job policy can choose a silent receipt. Surfaces report actual attempts. */
 export type ScheduledDelivery =
-  | DeliveryOutcome
+  | (DeliveryOutcome & Partial<RoutineReceipt>)
   // A pre-send refusal was recorded conditionally against pending Work.
   | { delivered: false; failureRecorded: true; why: string; status?: never }
   | { delivered: false; silent: true; why: string; status?: never };
@@ -640,7 +644,11 @@ export class Scheduler {
     // advanced rather than a delivery nobody recorded — the same ordering the
     // Telegram connector uses, and the same reason.
     const silent = 'silent' in delivery && delivery.silent;
-    if (!silent && !('failureRecorded' in delivery) && outcome.turnId !== null) {
+    if ('commitReceipt' in delivery && delivery.commitReceipt) {
+      const current = delivery.commitReceipt();
+      if (!current) return;
+      delivery = current;
+    } else if (!silent && !('failureRecorded' in delivery) && outcome.turnId !== null) {
       try {
         const state: DeliveryState = delivery.delivered
           ? 'sent'

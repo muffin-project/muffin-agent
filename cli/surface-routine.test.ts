@@ -153,10 +153,14 @@ function setup({
     write,
     delivery: () => runtime.deps.turns.get(id)?.delivery,
     deliver: (text = 'Lezione.') => surfaces.deliverToChannel(channel, text, { id }),
-    recover: () => {
+    recover: async () => {
       const current = runtime.deps.turns.get(id);
       if (!current) throw new Error('Missing scheduled Work');
-      return surfaces.deliver(current, 'Lezione.', true);
+      const result = await surfaces.deliver(current, 'Lezione.', true);
+      if (typeof result !== 'object') return result;
+      const receipt = result.commitReceipt();
+      if (!receipt) return 'deferred';
+      return receipt.delivered ? undefined : receipt.status;
     },
     silent: () => runtime.jobFires.get(job.id, slot)?.silent,
     journal: () =>
@@ -211,6 +215,46 @@ async function handOff(app: ReturnType<typeof gateway>) {
   return { id, resume };
 }
 
+async function consume(
+  { runtime, surfaces }: Pick<ReturnType<typeof gateway>, 'runtime' | 'surfaces'>,
+  path: 'scheduler' | 'lane',
+  id: string,
+  events: string[],
+  beforeReceipt?: () => Promise<void>,
+) {
+  if (path === 'lane') {
+    const pending = runtime.jobFires.pendingScheduledReply();
+    if (pending !== id) throw new Error('Missing daily answer');
+    await makeLaneRunner(runtime.deps, async (...args) => {
+      const outcome = await surfaces.deliver(...args);
+      await beforeReceipt?.();
+      return outcome;
+    })(pending);
+    return;
+  }
+  const lane = new ModelLane();
+  const scheduler = new Scheduler(
+    runtime.jobs,
+    makeJobRunner(runtime.deps, runtime.jobFires),
+    async (...args) => {
+      const outcome = await surfaces.deliverToChannel(...args);
+      await beforeReceipt?.();
+      return outcome;
+    },
+    undefined,
+    (event) => events.push(event.kind),
+    undefined,
+    undefined,
+    (turnId, state) => runtime.deps.turns.delivered(turnId, state),
+    lane,
+    undefined,
+    (job, opts) => runtime.jobFires.settle(job.id, job.nextFireAt.toISOString(), opts),
+  );
+  scheduler.tick();
+  for (let i = 0; i < 8 && lane.busy(); ++i) await new Promise<void>((done) => setImmediate(done));
+  if (lane.busy()) throw new Error('Scheduler did not finish');
+}
+
 for (const path of ['scheduler', 'lane'] as const) {
   it.each([
     ['late refusal', 200, 'sent'],
@@ -237,32 +281,6 @@ for (const path of ['scheduler', 'lane'] as const) {
       peer.runtime.db.function('note_failure', failures);
       peer.runtime.db.exec(`CREATE TEMP TRIGGER note_failure AFTER UPDATE OF delivery ON turns
         WHEN NEW.delivery LIKE 'failed:%' BEGIN SELECT note_failure(); END`);
-      const consume = async ({ runtime, surfaces }: typeof peer) => {
-        if (path === 'lane') {
-          const pending = runtime.jobFires.pendingScheduledReply();
-          if (pending !== id) throw new Error('Missing daily answer');
-          await makeLaneRunner(runtime.deps, surfaces.deliver)(pending);
-          return;
-        }
-        const lane = new ModelLane();
-        const scheduler = new Scheduler(
-          runtime.jobs,
-          makeJobRunner(runtime.deps, runtime.jobFires),
-          surfaces.deliverToChannel,
-          undefined,
-          (event) => events.push(event.kind),
-          undefined,
-          undefined,
-          (turnId, state) => runtime.deps.turns.delivered(turnId, state),
-          lane,
-          undefined,
-          (job, opts) => runtime.jobFires.settle(job.id, job.nextFireAt.toISOString(), opts),
-        );
-        scheduler.tick();
-        for (let i = 0; i < 8 && lane.busy(); ++i)
-          await new Promise<void>((done) => setImmediate(done));
-        if (lane.busy()) throw new Error('Scheduler did not finish');
-      };
       let lookups = 0;
       let sends = 0;
       const dm = () => Response.json({ id: '666666' });
@@ -271,7 +289,7 @@ for (const path of ['scheduler', 'lane'] as const) {
         if (String(url).endsWith('/users/@me/channels')) {
           if (++lookups === 1) {
             // A waits for its DM while B processes the very same Work.
-            await consume(peer);
+            await consume(peer, path, id, events);
             if (order === 'late expiry') vi.setSystemTime(midnight);
             return order === 'late refusal' || order === 'expiry first' ? deny() : dm();
           }
@@ -282,7 +300,7 @@ for (const path of ['scheduler', 'lane'] as const) {
         return Response.json({ id: '888888', channel_id: '666666' }, { status: code });
       });
       try {
-        await consume(app);
+        await consume(app, path, id, events);
         expect(lookups).toBe(2);
         expect(sends).toBe(expected === 'failed' || expected === 'pending' ? 0 : 1);
         expect(failures).toHaveBeenCalledTimes(expected === 'failed' ? 1 : 0);
@@ -296,6 +314,117 @@ for (const path of ['scheduler', 'lane'] as const) {
           expect(events.filter((event) => event === 'ran')).toHaveLength(1);
           expect(events.includes('delivery_failed')).toBe(expected === 'failed');
         }
+      } finally {
+        await peer.surfaces.stop();
+        peer.runtime.close();
+      }
+    },
+  );
+}
+
+for (const path of ['scheduler', 'lane'] as const) {
+  it.each([
+    'disabled',
+    'rejected',
+    'confirmed before Work',
+    'in flight',
+    'uncertain',
+    'no peer',
+  ] as const)(
+    `reconciles a Telegram prefix when the ${path} commits its receipt (%s)`,
+    async (mode) => {
+      const app = gateway('telegram', true);
+      const { id, job } = await answer(app, 'x'.repeat(4500));
+      const { home, outbound, runtime } = app;
+      const slot = job.nextFireAt.toISOString();
+      if (path === 'lane') {
+        runtime.jobFires.settle(job.id, slot);
+        runtime.jobs.markRan(job.id, job.nextFireAt);
+      }
+      const events: string[] = [];
+      const config = loadConfig(home);
+      const parts = () =>
+        runtime.db
+          .prepare(
+            'SELECT status FROM telegram_delivery_parts WHERE turn_id = ? ORDER BY part_index',
+          )
+          .pluck()
+          .all(id);
+      outbound.mockResolvedValueOnce(rejection(400)).mockImplementationOnce(async () => {
+        if (mode === 'disabled')
+          saveConfig({ ...config, surfaces: { ...config.surfaces, enabled: ['cli'] } }, home);
+        return Response.json({ ok: true, result: { message_id: 24 } });
+      });
+      if (mode === 'disabled') await consume(app, path, id, events);
+      else outbound.mockResolvedValueOnce(rejection(403));
+      if (mode === 'uncertain') outbound.mockResolvedValueOnce(rejection(502));
+      let complete: (() => void) | undefined;
+      let sending: ReturnType<typeof app.surfaces.deliverToChannel> | undefined;
+      if (mode === 'in flight')
+        outbound.mockImplementationOnce(
+          () =>
+            new Promise<Response>((resolve) => {
+              complete = () => resolve(Response.json({ ok: true, result: { message_id: 25 } }));
+            }),
+        );
+
+      const peer = app.open();
+      const writes: unknown[] = [];
+      for (const { db } of [runtime, peer.runtime]) {
+        db.function('receipt_write', (state) => writes.push(state));
+        db.exec(`CREATE TEMP TRIGGER receipt_write AFTER UPDATE OF delivery ON turns
+          BEGIN SELECT receipt_write(NEW.delivery); END`);
+      }
+      const reader = mode === 'disabled' ? peer : app;
+      const sender = mode === 'disabled' ? app : peer;
+      try {
+        await consume(reader, path, id, events, async () => {
+          // Pause after the first reader observed a prefix, before its Work write.
+          expect(runtime.deps.turns.get(id)?.delivery).toBe('pending');
+          expect(parts()).toEqual([
+            'rejected',
+            'sent',
+            mode === 'disabled' ? 'pending' : 'rejected',
+          ]);
+          if (mode === 'disabled') saveConfig(config, home);
+          if (mode === 'confirmed before Work' || mode === 'in flight') {
+            sending = sender.surfaces.deliverToChannel('telegram', 'x'.repeat(4500), {
+              id,
+              recovered: true,
+            });
+            if (mode === 'in flight') {
+              await new Promise<void>((done) => setImmediate(done));
+              expect(parts()).toEqual(['rejected', 'sent', 'attempting']);
+            } else expect(await sending).toMatchObject({ delivered: true });
+            expect(runtime.deps.turns.get(id)?.delivery).toBe('pending');
+          } else if (mode !== 'no peer') await consume(sender, path, id, events);
+        });
+        if (mode === 'in flight') {
+          expect(runtime.deps.turns.get(id)?.delivery).toBe('pending');
+          expect(events).toEqual([]);
+          if (!complete || !sending) throw new Error('Suffix never started');
+          complete();
+          expect(await sending).toMatchObject({ delivered: true });
+          await consume(sender, path, id, events);
+        }
+        const uncertain = mode === 'uncertain' || mode === 'no peer';
+        expect(runtime.deps.turns.get(id)?.delivery).toBe(uncertain ? 'possibly_sent' : 'sent');
+        expect(writes).toEqual([uncertain ? 'possibly_sent' : 'sent']);
+        expect(parts()).toEqual([
+          'rejected',
+          'sent',
+          mode === 'no peer' ? 'rejected' : mode === 'uncertain' ? 'possibly_sent' : 'sent',
+        ]);
+        const lengths = outbound.mock.calls
+          .slice(1)
+          .map(([, init]) => JSON.parse(String(init?.body)).text.length);
+        expect(lengths).toEqual(
+          mode === 'disabled' || mode === 'no peer' ? [4096, 404] : [4096, 404, 404],
+        );
+        expect(runtime.jobFires.pendingScheduledReply()).toBeUndefined();
+        expect(runtime.jobs.get(job.id)?.nextFireAt.toISOString()).toBe('2027-03-29T21:59:00.000Z');
+        if (path === 'scheduler')
+          expect(events).toEqual(uncertain ? ['delivery_uncertain', 'ran'] : ['ran']);
       } finally {
         await peer.surfaces.stop();
         peer.runtime.close();
@@ -476,7 +605,10 @@ it.each([true, false])(
       if (!daily) vi.setSystemTime(midnight);
       return rejection(429);
     });
-    expect(await deliver()).toEqual({ delivered: true });
+    expect(await deliver()).toEqual({
+      delivered: true,
+      ...(daily ? { commitReceipt: expect.any(Function) } : {}),
+    });
     expect(outbound).toHaveBeenCalledTimes(2);
     expect(outbound.mock.calls[0]?.[0]).toContain('/sendRichMessage');
     expect(outbound.mock.calls[1]?.[1]?.body).toEqual(outbound.mock.calls[0]?.[1]?.body);
@@ -537,7 +669,7 @@ it('keeps the result of a confirmed send that returned after midnight', async ()
     vi.setSystemTime(midnight);
     return Response.json({ ok: true, result: { message_id: 25 } });
   });
-  expect(await deliver()).toEqual({ delivered: true });
+  expect(await deliver()).toEqual({ delivered: true, commitReceipt: expect.any(Function) });
   expect(await recover()).toBeUndefined();
   expect(journal()).toEqual(['sent']);
   expect(silent()).toBe(false);
@@ -697,7 +829,10 @@ it.each(['cli', 'discord', 'discord:666666', 'telegram:7'])(
   async (channel) => {
     const advance = vi.fn(() => vi.setSystemTime(new Date(midnight.getTime() - 1)));
     const { outbound, write, deliver, silent } = onClaim(channel, advance);
-    expect(await deliver()).toEqual({ delivered: true });
+    expect(await deliver()).toEqual({
+      delivered: true,
+      ...(channel === 'telegram:7' ? { commitReceipt: expect.any(Function) } : {}),
+    });
     expect(advance).toHaveBeenCalledOnce();
     expect(write).toHaveBeenCalledTimes(channel === 'cli' ? 1 : 0);
     expect(outbound).toHaveBeenCalledTimes(channel === 'discord' ? 2 : channel === 'cli' ? 0 : 1);

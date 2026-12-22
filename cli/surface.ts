@@ -1165,16 +1165,56 @@ export function connectSurfaces(
       recovered && telegram
         ? telegramDelivery().recordedOutcome(record.id, record.leaseIndex)
         : undefined;
-    if (receipt !== undefined) return telegramDeliveryResult(receipt);
-    if (record.outcome !== 'answered') return;
-    const job = runtime.jobs.get(record.jobId);
-    if (!job?.oncePerLocalDay) return;
+    const job = record.outcome === 'answered' ? runtime.jobs.get(record.jobId) : null;
+    if (!job?.oncePerLocalDay)
+      return receipt === undefined ? undefined : telegramDeliveryResult(receipt);
     const deferred: ScheduledDelivery = {
       delivered: false,
       status: 'deferred',
       why: 'Routine receipt unavailable or already claimed',
     };
     if (record.delivery !== 'pending') return deferred;
+    // A competing reader can finish the suffix after we observe a prefix
+    // and before the caller writes the Work. Read the journal and commit
+    // the resulting receipt together, after that final await.
+    const withReceipt = (
+      result: DeliveryOutcome,
+      source: 'journal' | 'attempt',
+    ): ScheduledDelivery => {
+      if (!telegram || (!result.delivered && result.status !== 'possibly_sent')) return result;
+      return {
+        ...result,
+        commitReceipt: () => {
+          try {
+            const journal = telegramDelivery();
+            return runtime.db
+              .transaction(() => {
+                const latest =
+                  source === 'journal'
+                    ? interruptedTelegramRoutine(journal, record)
+                    : journal.recordedOutcome(record.id, record.leaseIndex);
+                if (latest === 'deferred') return;
+                // A direct attempt can lose its own acknowledgement or release.
+                // Only that attempt can report uncertainty without a part receipt.
+                const state =
+                  latest ??
+                  (source === 'attempt' && !result.delivered ? 'possibly_sent' : undefined);
+                if (
+                  !state ||
+                  !runtime.jobFires.recordPendingAnswer(job.id, record.id, record.leaseIndex, state)
+                )
+                  return;
+                return telegramDeliveryResult(state);
+              })
+              .immediate();
+          } catch {
+            // Leave an unreadable or contested receipt for the next tick.
+            return;
+          }
+        },
+      };
+    };
+    if (receipt !== undefined) return withReceipt(telegramDeliveryResult(receipt), 'journal');
     // An older executable could have exposed a pending answer. Reconcile
     // that uncertainty before deciding that yesterday's answer was silent.
     const workReceipt = usesRoutineWorkReceipt(channel);
@@ -1200,10 +1240,16 @@ export function connectSurfaces(
           .transaction((): ScheduledDelivery => {
             if (journal) {
               const outcome = interruptedTelegramRoutine(journal, record);
-              if (outcome !== undefined) return telegramDeliveryResult(outcome);
+              if (outcome !== undefined)
+                return withReceipt(telegramDeliveryResult(outcome), 'journal');
             }
             if (why !== undefined) {
-              return runtime.jobFires.failPendingAnswer(job.id, record.id, record.leaseIndex, why)
+              return runtime.jobFires.recordPendingAnswer(
+                job.id,
+                record.id,
+                record.leaseIndex,
+                `failed:${why}`,
+              )
                 ? { delivered: false, failureRecorded: true, why }
                 : deferred;
             }
@@ -1258,7 +1304,8 @@ export function connectSurfaces(
         return { ...result, status: 'possibly_sent' };
       }
       if (!result.delivered && result.status === undefined) return closeUnsent(result.why);
-      if (result.delivered || result.status !== 'deferred' || canAttemptRoutine()) return result;
+      if (result.delivered || result.status !== 'deferred' || canAttemptRoutine())
+        return withReceipt(result, 'attempt');
     }
     return closeUnsent();
   }
@@ -1308,6 +1355,8 @@ export function connectSurfaces(
             })
           : await scheduledDelivery(turn, channel, text, recovered);
         if (result) {
+          if ('commitReceipt' in result && result.commitReceipt)
+            return { commitReceipt: result.commitReceipt };
           if (result.delivered) return;
           if ('silent' in result) return 'silent';
           if ('failureRecorded' in result) return 'failure_recorded';

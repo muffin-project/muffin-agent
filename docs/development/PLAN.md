@@ -159,6 +159,9 @@ Il vincolo sull'account vale per la singola risposta. Ogni nuova occorrenza
 risolve di nuovo l'alias del canale.
 La prova con due istanze sulla stessa Home copre anche il rifiuto tardivo
 di Discord e due tentativi che scadono insieme a mezzanotte.
+Per Telegram la registrazione finale rilegge le parti del messaggio.
+La conferma dell'intero testo prevale sul risultato parziale già letto
+dall'altra istanza.
 L'anteprima e la prova su una routine reale di C3 restano da fare.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)

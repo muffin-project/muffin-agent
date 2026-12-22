@@ -372,6 +372,37 @@ recorded a refusal with Telegram disabled. Even after re-enabling the
 account, the stale reader sent zero requests. Controls with both processes
 authorized still produced one rich rejection and one successful fallback.
 
+### A Telegram suffix completed while another reader closes a prefix
+
+On `b4f9e8b3`, a fake Bot API refused a rich answer with HTTP 400, accepted
+the first 4,096 characters and refused the last 404 with HTTP 403. The
+first reader paused after delivery returned, before recording the Work.
+A second reader sent only the remaining 404 characters and recorded
+`sent`. The first reader then overwrote that confirmation with
+`possibly_sent`. The scheduler also announced the same run twice.
+A reader started with Telegram disabled could overwrite a confirmation
+the same way after the original account was re-enabled.
+
+Closing the Work immediately on seeing a prefix would prevent the
+authorized sender from completing the suffix. A conditional update of
+pending Work alone would miss a confirmation already in the parts table
+while the Work was still pending. Under ADR-0042 the daily Telegram
+answer now checks the parts and writes the Work receipt under the same
+SQLite writer lock, after the caller's final await. The lock covers no
+HTTP calls. A reader that sees an active suffix defers. A reader that
+lost the conditional write skips the announcement and cursor update.
+
+`cli/surface-routine.test.ts` checks both the scheduler and the resumed
+Work lane with two runtime connections. The cases include a confirmed
+suffix with or without a Work receipt, a request in flight, a disabled
+reader, HTTP 502 and a prefix left alone. All preserve the accepted
+prefix. A complete journal yields one `sent` write. An unresolved
+partial delivery yields one `possibly_sent` write and the scheduler
+reports uncertainty once. A compiled check in separate Node processes
+repeated both refusal and re-enablement, a lost acknowledgement and a
+confirmed suffix before the Work write. Each competing sender attempted
+only the last 404 characters.
+
 ### Mutation checks and limits
 
 Four one-at-a-time changes to the compiled fixture each turned its check

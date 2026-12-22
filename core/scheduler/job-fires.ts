@@ -297,12 +297,17 @@ export class JobFireStore {
       .immediate();
   }
 
-  /** A lookup or authorization failure owns no send claim. It can only
-   * close the still-pending answer of this non-silent occurrence. */
-  failPendingAnswer(jobId: string, turnId: string, lease: number, why: string): boolean {
+  /** A journal receipt or pre-send refusal can only close the still-pending
+   * answer of this lease on a non-silent daily occurrence. */
+  recordPendingAnswer(
+    jobId: string,
+    turnId: string,
+    lease: number,
+    delivery: 'sent' | 'possibly_sent' | `failed:${string}`,
+  ): boolean {
     const result = this.db
       .prepare(`
-      UPDATE turns SET delivery = 'failed:' || @why, updated_at = @now
+      UPDATE turns SET delivery = @delivery, updated_at = @now
       WHERE id = @turnId AND job_id = @jobId AND COALESCE(lease_index, 0) = @lease
         AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
         AND EXISTS (
@@ -310,7 +315,7 @@ export class JobFireStore {
           WHERE f.job_id = @jobId AND f.turn_id = @turnId AND f.silent = 0
             AND j.once_per_local_day = 1 AND j.kind = 'goal' AND j.delivery = 'deliver'
         )`)
-      .run({ jobId, turnId, lease, why, now: this.clock().toISOString() });
+      .run({ jobId, turnId, lease, delivery, now: this.clock().toISOString() });
     return result.changes === 1;
   }
 
