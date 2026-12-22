@@ -338,6 +338,11 @@ la slice F9 ([#1104](https://github.com/muffin-project/muffin-agent/issues/1104)
 
 ## Il resto del lavoro
 
+Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.
+La prova sul connettore copre il cambio di pairing durante la verifica della
+presenza e prima del ripiego di invio. Per un membro con restrizioni conta
+la presenza effettiva indicata da Telegram.
+
 [#872](https://github.com/muffin-project/muffin-agent/issues/872) parte dalla
 lettura dell’agenda di oggi su un calendario scelto dall’owner. Il percorso
 Desktop aggiunge consenso Google con il client dell’owner e rinnovo della
