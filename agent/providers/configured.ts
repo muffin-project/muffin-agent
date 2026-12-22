@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { paramsDigest } from '../../core/config/actions-digest.js';
 import { ChatGPTConnection } from '../../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -26,7 +26,7 @@ import { AnthropicProvider } from './anthropic.js';
 import { type ChainEvent, type ChainLink, nextChainLink, providerChain } from './chain.js';
 import { audioAccettato } from './modalita.js';
 import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
-import { OpenAICompatProvider, speaksXai } from './openai-compat.js';
+import { OpenAICompatProvider, routingBody, speaksXai } from './openai-compat.js';
 import { type Provider, ProviderError } from './types.js';
 import { XaiResponsesProvider } from './xai-responses.js';
 
@@ -117,8 +117,17 @@ export async function configuredAudio(target: FallbackLink | undefined): Promise
 }
 
 export function audioDestination(link: FallbackLink): string {
-  // Keep endpoint and account references out of the durable audio block.
-  return createHash('sha256').update(linkId(link)).digest('hex');
+  // Bind the configured recipient, including upstream restrictions. The chain's
+  // health key omits routing. Only the account reference is used here.
+  const { provider, model } = link;
+  return paramsDigest('voice-destination', {
+    kind: provider.kind,
+    endpoint: provider.baseUrl,
+    account: keyRefOf(provider) ?? 'auth:none',
+    model,
+    routing: routingBody(provider.routing),
+    reasoningDialect: provider.reasoningDialect,
+  });
 }
 
 function failMissingRef(): never {

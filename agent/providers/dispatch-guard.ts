@@ -7,7 +7,17 @@ export function clientForDispatch<
   },
 >(client: Client, call: ChatCall, transport: typeof globalThis.fetch = globalThis.fetch): Client {
   const { beforeDispatch, admitDispatch } = call;
-  if (beforeDispatch === undefined && admitDispatch === undefined) return client;
+  // A local transcript is still private voice content, even outside a project.
+  if (
+    beforeDispatch === undefined &&
+    admitDispatch === undefined &&
+    !call.messages.some(
+      (message) =>
+        message.voiceTranscriptDestination !== undefined ||
+        message.content.some((block) => block.type === 'audio'),
+    )
+  )
+    return client;
   return client.withOptions({
     fetch: (input, init) => {
       beforeDispatch?.();

@@ -166,12 +166,28 @@ Two more doors carry bytes off the disk that **cannot** be fenced at all:
 `loadImage` (`agent/images.ts`) and the voice path
 (`connectors/telegram/connector.ts`) hand the model an image or audio block, and
 a block of media has no text frame to put a marker in. Their tier is right
-(`maxTier(tierOf(principal), contentTaint)`), and that is the whole defence.
+(`maxTier(tierOf(principal), contentTaint)`).
 
 So **the absence of a fence is not a statement that content is trusted**, and
 the operating block of the system prompt says so to the model in those words —
 which is the load-bearing half of that sentence, precisely because these four
 doors exist.
+
+For incoming voice notes, `voceFor` checks the current route again after
+model discovery. An unknown capability leaves the recording in the vault.
+A configured audio adapter checks the recording's destination at dispatch,
+including the model, endpoint, credential reference and upstream routing
+preferences. A recording queued before this binding existed cannot be sent
+through that adapter. Changing the secret behind an unchanged reference
+does not change the identifier.
+
+Local fallback transcription requires a verified single route. New transcript
+checkpoints carry its identity across restarts. Earlier plain text has no such
+marker and cannot be identified retrospectively. The shared SDK dispatch
+guard disables redirects for bound transcripts and recordings at the point
+of [fetch](https://developer.mozilla.org/en-US/docs/Web/API/Response/redirected#disallowing_redirects).
+The binding covers the configured route. A router may still choose among
+the upstreams allowed by that configuration.
 
 History must preserve the taint of content that is reinjected later. A session
 transcript is not a trust laundromat. Speaker/actor metadata must also survive

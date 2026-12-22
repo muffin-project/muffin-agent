@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { audioDestination } from '../../../agent/providers/configured.js';
 import { inferenceChain, loadConfig, paths } from '../../../core/config/config.js';
 import {
   clearChainPauses,
@@ -258,7 +258,7 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           const turn = readTurn(inst, `ORDER BY created_at DESC LIMIT 1`);
           if (!turn) throw new Error('nessun turno dopo la nota vocale');
           const [route] = inferenceChain(loadConfig(inst.home));
-          const expected = createHash('sha256').update(linkId(route)).digest('hex');
+          const expected = audioDestination(route);
           expect(JSON.parse(turn.messages)).toContainEqual(
             expect.objectContaining({ origin: 'owner', voiceTranscriptDestination: expected }),
           );

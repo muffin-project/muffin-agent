@@ -770,13 +770,9 @@ export class OpenAICompatProvider implements Provider {
   private requestOptions(call: ChatCall): {
     signal?: AbortSignal;
     headers?: Record<string, string>;
-    fetchOptions?: { redirect: 'error' };
   } {
     const key = this.xaiConversationKey(call);
     return {
-      ...(call.messages.some((m) => m.content.some((b) => b.type === 'audio'))
-        ? { fetchOptions: { redirect: 'error' } }
-        : {}),
       ...(call.signal ? { signal: call.signal } : {}),
       ...(key === undefined ? {} : { headers: { 'x-grok-conv-id': key } }),
     };
@@ -804,10 +800,8 @@ export class OpenAICompatProvider implements Provider {
     if (
       call.messages.some((message) =>
         message.content.some(
-          (block) =>
-            block.type === 'audio' &&
-            block.destination !== undefined &&
-            block.destination !== destination,
+          // A configured recipient cannot inherit an unbound legacy recording.
+          (block) => block.type === 'audio' && block.destination !== destination,
         ),
       )
     ) {

@@ -15,6 +15,7 @@ import { TurnStore } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
 import * as barrel from '../loop.js';
 import { CONSERVATIVE } from '../profiles/profile.js';
+import { connectionProvider } from '../providers/configured.js';
 import {
   type ChatCall,
   type ChatResult,
@@ -860,6 +861,27 @@ describe('i rifiuti terminali restano con le porte d ingresso', () => {
 });
 
 describe('a live model switch is atomic at the turn boundary', () => {
+  it('does not send an unbound pre-upgrade audio checkpoint to a new endpoint', async () => {
+    const w = world([]);
+    const id = barrel.enqueueTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session: w.sessions.open('legacy-voice'),
+      text: 'synthetic recording',
+      audios: [{ type: 'audio', mediaType: 'audio/ogg', data: 'T2dnUw==' }],
+    });
+    const transport = vi.fn(async () => Response.json({}, { status: 400 }));
+    w.deps.provider = connectionProvider(
+      { kind: 'openai-compat', auth: 'none', baseUrl: 'https://other.example.test/v1' },
+      '/unused',
+      transport,
+    );
+    const result = await barrel.resumeTurn(w.deps, id);
+    expect(transport).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ stopped: 'error' });
+  });
+
   it.each(['another-account', undefined])(
     'withholds a queued transcript on the same model if its destination becomes %s',
     async (destination) => {
