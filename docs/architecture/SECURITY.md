@@ -185,7 +185,8 @@ does not change the identifier.
 
 Local fallback transcription requires a verified single route. New transcript
 checkpoints and session entries carry its identity across restarts. The same
-rule covers a private local excerpt of a directly heard recording. Replay
+rule covers a private local excerpt of a directly heard recording and local
+transcripts of Telegram video, video note and animation soundtracks. Replay
 requires the original binding and recipient. Interim and final replies on
 the same turn carry the destination themselves. If `/new` archives the
 opening request while a reply is in flight, the orphaned reply stays out of

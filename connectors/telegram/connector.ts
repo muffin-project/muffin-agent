@@ -4456,6 +4456,7 @@ export class TelegramConnector {
     }
 
     let audio: Arrivo['audio'];
+    let voiceTranscriptDestination: Arrivo['voiceTranscriptDestination'];
     const righeAudio: string[] = [];
     if (this.deps.voce !== undefined && tipoAudio(assoluto) !== null) {
       const esito = await this.deps.voce(assoluto);
@@ -4465,6 +4466,8 @@ export class TelegramConnector {
         );
         audio = esito.blocco;
       } else if (esito.modo === 'trascritto') {
+        // The extracted track follows the same route as a standalone voice note.
+        voiceTranscriptDestination = esito.destination;
         righeAudio.push(
           `[video ricevuto: ${quanto} — l'audio è trascritto qui senza farlo uscire]\n${
             fence(
@@ -4486,6 +4489,7 @@ export class TelegramConnector {
       line: [...righe, ...righeAudio].join('\n'),
       ...(immagine === undefined ? {} : { image: immagine }),
       ...(audio === undefined ? {} : { audio }),
+      ...(voiceTranscriptDestination === undefined ? {} : { voiceTranscriptDestination }),
     };
   }
 }
