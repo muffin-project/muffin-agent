@@ -117,14 +117,22 @@ export function usesRoutineWorkReceipt(channel: string): boolean {
   return channel === 'cli' || channel === 'discord' || channel.startsWith('discord:');
 }
 
-function jobReplyTo(job: Job) {
+function jobReplyTo(job: Job, deps: LoopDeps) {
   const { channel } = job;
   if (
     channel === 'telegram' ||
     channel.startsWith('telegram:') ||
     (job.oncePerLocalDay && usesRoutineWorkReceipt(channel))
   ) {
-    return { channel, scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION };
+    return {
+      channel,
+      scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION,
+      // Resolve aliases afresh for each occurrence. A later pairing cannot
+      // inherit this Work's answer, including after a wait or a restart.
+      ...(job.oncePerLocalDay && channel !== 'cli'
+        ? { routineOwner: deps.routineOwner?.(channel) ?? null }
+        : {}),
+    };
   }
   return { channel };
 }
@@ -247,8 +255,11 @@ async function runFresh(
   // Check before doing any preparation and again just before the INSERT.
   let admit: (() => boolean) | undefined;
   if (job.oncePerLocalDay) {
-    const end = civilDay(job.nextFireAt.getTime(), job.timezone).end.toMillis();
-    const inTime = () => (deps.now?.().getTime() ?? Date.now()) < end;
+    const { start, end } = civilDay(job.nextFireAt.getTime(), job.timezone);
+    const inTime = () => {
+      const now = deps.now?.().getTime() ?? Date.now();
+      return now >= start.toMillis() && now < end.toMillis();
+    };
     if (!inTime()) return { deferred: true };
     admit = () => {
       // The writer ahead of us may itself have retired the job or
@@ -383,7 +394,7 @@ async function runGoal(
      * doctor` can see it — which is a different and more useful fact than
      * "no record either way".
      */
-    replyTo: jobReplyTo(job),
+    replyTo: jobReplyTo(job, deps),
     // `job.channel` is already a `SurfaceRegistry` address — the exact same
     // string `Deliver` uses — so a tool call mid-job (`send_file`) reaches
     // the same destination the job's own text answer will.
@@ -671,7 +682,7 @@ function skipForBudget(
     // resta attribuito alla provenance che l'ha chiesto.
     taint: fireTaint(job),
     counters,
-    replyTo: jobReplyTo(job),
+    replyTo: jobReplyTo(job, deps),
   };
   const aperta = admit ? deps.turns.createIf(opening, admit) : deps.turns.create(opening);
   if (!aperta) return { deferred: true };
@@ -768,7 +779,7 @@ async function runScript(
     jobId: job.id,
     taint: fireTaint(job),
     counters,
-    replyTo: jobReplyTo(job),
+    replyTo: jobReplyTo(job, deps),
   });
 
   const chiudi = (outcome: TurnOutcome, text: string): JobOutcome => {

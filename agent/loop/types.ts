@@ -619,6 +619,8 @@ export type LoopDeps = {
     | undefined;
   /** Read the effective owner binding on demand, including a newly paired owner. */
   workMessageOwner?: (() => { userId?: number; chatId?: number }) | undefined;
+  /** Public ID of the paired account at the opening of a daily Work. */
+  routineOwner?: ((channel: string) => string | null) | undefined;
   /** Read the schedule that owns a fire when building its context. */
   jobs?: Pick<JobStore, 'get'> | undefined;
   /** Refresh persisted main-model settings immediately before a turn enters execution. */

@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
-import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
+import { makeJobRunner, SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
+import { makeLaneRunner } from '../agent/turn-lane.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { loadConfig, saveConfig, writeSecret } from '../core/config/config.js';
 import { ModelLane } from '../core/turns/model-lane.js';
@@ -19,15 +20,7 @@ afterEach(() => {
 
 // Real Work, fire, connector, HTTP client and journal. Step Rome's clock only
 // at an identified boundary, keeping the process time zone out of the decision.
-function setup({
-  channel = 'telegram:7',
-  oncePerLocalDay = true,
-  outcome = 'answered',
-}: {
-  channel?: string;
-  oncePerLocalDay?: boolean;
-  outcome?: TurnOutcome;
-} = {}) {
+function gateway(channel: string, oncePerLocalDay: boolean) {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(new Date('2027-03-28T21:30:00Z'));
   const home = mkdtempSync(join(tmpdir(), 'muffin-routine-'));
@@ -47,17 +40,21 @@ function setup({
     },
     home,
   );
-  const runtime = buildRuntime(home, home);
   const write = vi.fn(() => 'written');
-  const surfaces = connectSurfaces(
-    runtime,
-    home,
-    new ModelLane(),
-    write,
-    undefined,
-    () => {},
-    () => ({ pid: 4242 }),
-  );
+  const open = () => {
+    const runtime = buildRuntime(home, home);
+    const surfaces = connectSurfaces(
+      runtime,
+      home,
+      new ModelLane(),
+      write,
+      undefined,
+      () => {},
+      () => ({ pid: 4242 }),
+    );
+    return { runtime, surfaces };
+  };
+  let { runtime, surfaces } = open();
   onTestFinished(async () => {
     await surfaces.stop();
     runtime.close();
@@ -71,6 +68,42 @@ function setup({
     goal: 'Lezione.',
   });
   vi.setSystemTime(new Date('2027-03-28T21:59:15Z'));
+  const outbound = vi.fn<typeof fetch>(async (url) => {
+    if (String(url).endsWith('/users/@me/channels')) return Response.json({ id: '666666' });
+    if (String(url).endsWith('/messages'))
+      return Response.json({ id: '888888', channel_id: '666666' });
+    return Response.json({ ok: true, result: { message_id: 23 } });
+  });
+  vi.stubGlobal('fetch', outbound);
+  return {
+    home,
+    job,
+    outbound,
+    write,
+    get runtime() {
+      return runtime;
+    },
+    get surfaces() {
+      return surfaces;
+    },
+    async restart() {
+      await surfaces.stop();
+      runtime.close();
+      ({ runtime, surfaces } = open());
+    },
+  };
+}
+
+function setup({
+  channel = 'telegram:7',
+  oncePerLocalDay = true,
+  outcome = 'answered',
+}: {
+  channel?: string;
+  oncePerLocalDay?: boolean;
+  outcome?: TurnOutcome;
+} = {}) {
+  const { home, runtime, job, surfaces, outbound, write } = gateway(channel, oncePerLocalDay);
   const slot = job.nextFireAt.toISOString();
   runtime.jobFires.claim(job.id, slot);
   const id = runtime.jobFires.bind(job.id, slot, 'scheduled');
@@ -95,7 +128,13 @@ function setup({
       contextBuilt: true,
       usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
     },
-    replyTo: { channel, scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION },
+    replyTo: {
+      channel,
+      scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION,
+      ...(oncePerLocalDay && channel !== 'cli'
+        ? { routineOwner: runtime.deps.routineOwner?.(channel) ?? null }
+        : {}),
+    },
   });
   expect(
     runtime.deps.turns.finish(
@@ -104,13 +143,6 @@ function setup({
       turn.claimToken,
     ),
   ).toBe(true);
-  const outbound = vi.fn<typeof fetch>(async (url) => {
-    if (String(url).endsWith('/users/@me/channels')) return Response.json({ id: '666666' });
-    if (String(url).endsWith('/messages'))
-      return Response.json({ id: '888888', channel_id: '666666' });
-    return Response.json({ ok: true, result: { message_id: 23 } });
-  });
-  vi.stubGlobal('fetch', outbound);
   return {
     home,
     runtime,
@@ -131,6 +163,178 @@ function setup({
         .all(id),
   };
 }
+
+async function handOff(app: ReturnType<typeof gateway>) {
+  const { runtime } = app;
+  const job = runtime.jobs.get(app.job.id);
+  if (!job) throw new Error('Missing daily job');
+  const run = makeJobRunner(
+    {
+      ...runtime.deps,
+      provider: {
+        kind: 'openai-compat',
+        chat: async () => ({
+          text: 'x'.repeat(4500),
+          toolCalls: [],
+          stopReason: 'end',
+          model: 'fixture',
+          usage: { inputTokens: 1, outputTokens: 1, cacheReadTokens: 0, cacheWriteTokens: 0 },
+        }),
+      },
+    },
+    runtime.jobFires,
+  );
+  const result = await run(job, undefined);
+  if (!('turnId' in result) || !result.turnId) throw new Error('Missing daily Work');
+  const id = result.turnId;
+  expect(app.outbound.mock.calls.some(([url]) => String(url).includes('/send'))).toBe(false);
+  app.outbound.mockClear();
+  expect(result).toMatchObject({ stopped: 'answered' });
+  runtime.jobFires.settle(job.id, job.nextFireAt.toISOString());
+  runtime.jobs.markRan(job.id, job.nextFireAt);
+  const resume = async () => {
+    const { runtime, surfaces } = app;
+    const pending = runtime.jobFires.pendingScheduledReply();
+    if (pending !== id) throw new Error('Missing pending daily answer');
+    await makeLaneRunner(runtime.deps, surfaces.deliver)(pending);
+    return runtime.deps.turns.get(id)?.delivery;
+  };
+  return { id, resume };
+}
+
+function removeBinding(app: ReturnType<typeof gateway>, id: string) {
+  app.runtime.db
+    .prepare("UPDATE turns SET reply_to = json_remove(reply_to, '$.routineOwner') WHERE id = ?")
+    .run(id);
+}
+
+it.each([
+  ['disabled', false],
+  ['rebound', false],
+  ['restored', false],
+  ['disabled', true],
+  ['rebound', true],
+  ['restored', true],
+] as const)(
+  'reconciles an accepted Telegram prefix after restart (%s, legacy %s)',
+  async (change, legacy) => {
+    const app = gateway('telegram', true);
+    const { id, resume } = await handOff(app);
+    const { home, outbound } = app;
+    const config = loadConfig(home);
+    outbound.mockResolvedValueOnce(rejection(400)).mockImplementationOnce(async () => {
+      saveConfig({ ...config, surfaces: { ...config.surfaces, enabled: ['cli'] } }, home);
+      return Response.json({ ok: true, result: { message_id: 24 } });
+    });
+    expect(await resume()).toBe('pending');
+    expect(outbound).toHaveBeenCalledTimes(2);
+    if (legacy) removeBinding(app, id);
+    if (change !== 'disabled') {
+      if (change === 'rebound')
+        config.surfaces.telegram = { ...config.surfaces.telegram, ownerUserId: 9, ownerChatId: 9 };
+      saveConfig(config, home);
+    }
+    await app.restart();
+    const restored = change === 'restored';
+    expect(await resume()).toBe(restored ? 'sent' : 'possibly_sent');
+    expect(app.runtime.jobFires.pendingScheduledReply()).toBeUndefined();
+    expect(outbound).toHaveBeenCalledTimes(restored ? 3 : 2);
+    if (restored)
+      expect(JSON.parse(String(outbound.mock.calls[2]?.[1]?.body))).toMatchObject({
+        chat_id: 7,
+        text: 'x'.repeat(404),
+      });
+    expect(
+      app.runtime.db
+        .prepare('SELECT status FROM telegram_delivery_parts WHERE turn_id = ? ORDER BY part_index')
+        .pluck()
+        .all(id),
+    ).toEqual(['rejected', 'sent', restored ? 'sent' : 'pending']);
+  },
+);
+
+it.each(['telegram', 'telegram:7', 'telegram:8', 'telegram:-100#12', 'discord', 'discord:666666'])(
+  'refuses a daily answer generated before the %s connector was rebound',
+  async (channel) => {
+    const app = gateway(channel, true);
+    const { id, resume } = await handOff(app);
+    const config = loadConfig(app.home);
+    config.surfaces.telegram = { ...config.surfaces.telegram, ownerUserId: 9, ownerChatId: 9 };
+    config.surfaces.discord = { ownerUserId: '777779' };
+    saveConfig(config, app.home);
+    await app.restart();
+    expect(await resume()).toMatch(/^failed:/);
+    expect(app.outbound).not.toHaveBeenCalled();
+    expect(app.runtime.jobFires.pendingScheduledReply()).toBeUndefined();
+    expect(app.runtime.deps.turns.get(id)?.replyTo?.routineOwner).toBe(
+      channel.startsWith('discord') ? 'discord:777777' : 'telegram:7',
+    );
+    if (channel !== 'telegram' && channel !== 'discord') return;
+    // The job still resolves its alias for the next day's fresh Work.
+    vi.setSystemTime(new Date('2027-03-29T21:59:15Z'));
+    const fresh = await handOff(app);
+    expect(await fresh.resume()).toBe('sent');
+    expect(JSON.parse(String(app.outbound.mock.calls[0]?.[1]?.body))).toMatchObject(
+      channel === 'telegram' ? { chat_id: 9 } : { recipient_id: '777779' },
+    );
+  },
+);
+
+it.each(['telegram', 'discord'])(
+  'does not infer an old %s recipient from a new pairing',
+  async (channel) => {
+    const app = gateway(channel, true);
+    const { id, resume } = await handOff(app);
+    removeBinding(app, id);
+    await app.restart();
+    expect(await resume()).toMatch(/^failed:/);
+    expect(app.outbound).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['telegram', 'discord'])(
+  'refuses a daily answer opened while %s was disconnected even after restoration',
+  async (channel) => {
+    const app = gateway(channel, true);
+    const config = loadConfig(app.home);
+    saveConfig({ ...config, surfaces: { ...config.surfaces, enabled: ['cli'] } }, app.home);
+    await app.restart();
+    const { id, resume } = await handOff(app);
+    expect(app.runtime.deps.turns.get(id)?.replyTo?.routineOwner).toBeNull();
+    saveConfig(config, app.home);
+    await app.restart();
+    expect(await resume()).toMatch(/^failed:/);
+    expect(app.outbound).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['telegram', 'discord'])(
+  'keeps a legacy attempt uncertain when %s is offline and no receipt version exists',
+  async (channel) => {
+    const app = gateway(channel, true);
+    const { id, resume } = await handOff(app);
+    app.runtime.db
+      .prepare('UPDATE turns SET reply_to = ? WHERE id = ?')
+      .run(JSON.stringify({ channel }), id);
+    const config = loadConfig(app.home);
+    saveConfig({ ...config, surfaces: { ...config.surfaces, enabled: ['cli'] } }, app.home);
+    await app.restart();
+    expect(await resume()).toBe('possibly_sent');
+    expect(app.outbound).not.toHaveBeenCalled();
+  },
+);
+
+it('leaves ordinary Telegram reminders on their existing delivery path', async () => {
+  const app = gateway('telegram', false);
+  const { id, resume } = await handOff(app);
+  expect(app.runtime.deps.turns.get(id)?.replyTo).toEqual({
+    channel: 'telegram',
+    scheduledDeliveryVersion: SCHEDULED_DELIVERY_VERSION,
+  });
+  await app.restart();
+  expect(await resume()).toBe('sent');
+  expect(app.outbound).toHaveBeenCalledOnce();
+});
 
 function rejection(status: number) {
   return Response.json(

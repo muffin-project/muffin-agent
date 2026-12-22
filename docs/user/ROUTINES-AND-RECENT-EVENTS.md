@@ -49,10 +49,15 @@ only. Existing jobs and ordinary reminders keep their usual catch-up.
 - If the schedule has several slots in a day, the first eligible slot uses
   that day. A job that already started can finish after a wait. A late
   successful answer gets a silent receipt when its date has passed.
-  Questions and errors remain visible.
+  This policy does not suppress questions or faults.
+- A daily answer on Telegram or Discord requires the same paired account
+  that was active when the run started. If you change accounts, Muffin
+  withholds the old answer. The next run uses the job's channel as usual.
 - A message whose receipt was lost may already have arrived. Muffin keeps
   that uncertainty in its delivery record and avoids replaying the message.
-  A remote service can still delay delivery.
+  If only part of a Telegram message arrived, a same-day retry can send
+  the remaining text to the same authorized chat. A remote service can
+  still delay delivery.
 
 ## Size: `recentEvents`
 

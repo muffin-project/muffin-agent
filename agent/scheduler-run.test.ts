@@ -323,7 +323,9 @@ describe('makeJobRunner — B7 identity resolution', () => {
   it('honors a cap committed while a bound routine still has no Work', async () => {
     const { deps, jobs, fires, provider } = fixture([answer('stale budget')]);
     const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
-    const run = makeJobRunner({ ...deps, jobs }, fires, null, null, { jobMonthUsd: () => 0 });
+    const run = makeJobRunner({ ...deps, jobs, now: () => job.nextFireAt }, fires, null, null, {
+      jobMonthUsd: () => 0,
+    });
     const pending = run(job, undefined);
     const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
     if (!id) throw new Error('Missing routine binding');
@@ -331,6 +333,31 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(jobs.setPerJobUsd(job.id, 0)).toBe(true);
     expect(await pending).toMatchObject({ stopped: 'budget', turnId: id });
     expect(provider.calls).toBe(0);
+  });
+
+  it('keeps the midnight occurrence bound if the wall clock steps back into yesterday', async () => {
+    const { deps, db, provider } = fixture([answer('Monday')]);
+    let now = new Date('2027-03-28T21:59:55Z');
+    const clock = () => now;
+    const jobs = new JobStore(db, clock);
+    const job = jobs.add({ ...SPEC, cron: '0 0 * * *', oncePerLocalDay: true });
+    const slot = job.nextFireAt.toISOString();
+    expect(slot).toBe('2027-03-28T22:00:00.000Z');
+    now = job.nextFireAt;
+    const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires);
+    const pending = run(job, undefined);
+    const id = jobs.fires.get(job.id, slot)?.turnId;
+    if (!id) throw new Error('Missing Monday binding');
+    now = new Date(now.getTime() - 1000);
+    expect(await pending).toEqual({ deferred: true });
+    expect(provider.calls).toBe(0);
+    expect(deps.turns.get(id)).toBeNull();
+    expect(jobs.due(now)).toEqual([]);
+    expect(jobs.fires.get(job.id, slot)).toMatchObject({ turnId: id, settledAt: null });
+    now = job.nextFireAt;
+    expect(await run(job, undefined)).toMatchObject({ stopped: 'answered', turnId: id });
+    expect(provider.calls).toBe(1);
+    expect(jobs.fires.expiredAnswer(job, id)).toBe(false);
   });
 
   it.each([false, true])(

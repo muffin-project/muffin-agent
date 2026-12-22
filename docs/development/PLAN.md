@@ -153,7 +153,10 @@ dopo un errore di scrittura subito dopo `wait` e la scadenza a mezzanotte
 fra due tentativi Telegram o durante l'attesa del lock SQLite, prima di
 aprire il Work o di inviare la risposta su terminale, Telegram e Discord.
 La verifica include la revoca del canale mentre SQLite attende e due
-processi che riprendono lo stesso invio Telegram.
+processi che riprendono lo stesso invio Telegram. Dopo il riavvio controlla
+anche il cambio del destinatario e la ricevuta di un messaggio parziale.
+Il vincolo sull'account vale per la singola risposta. Ogni nuova occorrenza
+risolve di nuovo l'alias del canale.
 L'anteprima e la prova su una routine reale di C3 restano da fare.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)

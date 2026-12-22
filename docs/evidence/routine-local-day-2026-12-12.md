@@ -180,6 +180,13 @@ made one model call. The same opening guard now checks that the
 occurrence and cap still match. A change defers the decision to the next
 tick, which applies the new cap or skips a disabled job.
 
+A separate test steps the clock back one second between Monday's midnight
+binding and opening the Work. On `f9ee0d62`, checking only the end of the
+day let the model run on Sunday. The opening guard now checks both bounds
+of the same local date. The fire keeps its original binding until Monday,
+then opens once. This test simulates a clock adjustment independently of
+the timezone transitions above.
+
 ### Midnight between message attempts
 
 The [scheduled Telegram delivery evidence](scheduled-telegram-delivery-2026-11-09.md)
@@ -267,6 +274,48 @@ on same-day revocation. Telegram can release an unstarted part by attempt
 ID. The tests also cover token rotation, a changed endpoint before
 fallback, an in-flight send and a confirmed prefix. Reconciliation keeps
 these receipts even if the connector may no longer send.
+
+### A new pairing before an existing answer is delivered
+
+On `f9ee0d62`, a compiled gateway fixture created a daily Work with
+`makeJobRunner`, settled the fire and restarted the runtime and surfaces
+on the same temporary Home. With no Telegram plan yet, the resumed lane
+sent the answer to the new account behind the alias. Discord opened the
+new owner's DM. An explicit Telegram address for the former owner could
+also be treated as a registered third party. An owner answer can contain
+private events from `agent/loop/routine-context.ts`.
+
+[ADR-0021](../decisions/0021-surface-model.md) addresses jobs by channel.
+[ADR-0035](../decisions/0035-il-gateway-vive.md) binds a fire to one Work.
+The [Telegram recovery study](scheduled-telegram-delivery-2026-11-09.md)
+and [owner DM study](telegram-dm-owner-boundary-2026-09-14.md) describe
+prior art for recording an effect and checking its audience.
+
+| Decision point | Consequence |
+| --- | --- |
+| Rely solely on Telegram's frozen parts | No evidence before the first plan or for Discord. |
+| Fix the owner on the job at registration | Would change which account future occurrences can reach. |
+| Resolve the account per Work and check it before delivery | Keeps each generated answer bound to its original pairing. New occurrences still resolve their own channel. |
+| Drop every interrupted answer after restart | Loses legitimate same-account recovery of a remaining suffix. |
+
+Use the per-Work check. Both job creation paths retain the existing
+channel. At opening, the connected surface supplies the public account ID
+in the Work's existing `reply_to`. This field contains no credentials or
+token fingerprints. A missing or changed authority blocks new effects for
+a daily answer. A legacy row without the field can resume only a Telegram
+plan already addressed to the still-paired private chat. A Work opened
+without a connected account cannot acquire one retroactively.
+
+`cli/surface-routine.test.ts` exercises the producer and the recovered
+`pendingScheduledReply` lane. Rebinding before the first send produces
+zero HTTP calls on both connectors. The next fresh occurrence uses the
+new pairing. A fake HTTP 400 followed by one accepted Telegram chunk of
+4096 characters and a disabled connector left a 404-character suffix.
+On restart the original build recorded a failure and lost the warning
+about partial delivery. Reconciliation now retains `possibly_sent` with
+no further call when the account changed or the connector stayed offline.
+Restoring the same account delivers only the remaining 404 characters.
+Complete receipts and uncertain legacy attempts still take precedence.
 
 ### Two readers of one Telegram plan
 
