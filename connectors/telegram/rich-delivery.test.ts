@@ -202,6 +202,31 @@ describe('rich delivery · deterministic rejection falls back without loss', () 
     ]);
   });
 
+  it('a stale pending reader cannot expand a rejected rich message a second time', async () => {
+    const db = new DatabaseCtor(':memory:');
+    try {
+      const winner = new TelegramDeliveryStore(db);
+      const reader = new TelegramDeliveryStore(db);
+      const { api, calls } = rejectedOnce();
+      const request = richRequest(TABLE);
+      const stale = reader.plan('race', request, at(), 0);
+      expect(await deliverTelegram(winner, api, 'race', request, at, 0)).toBe('sent');
+      // The reader resumes between reading the pending plan and claiming it.
+      vi.spyOn(reader, 'plan').mockReturnValueOnce(stale);
+      const result = await deliverTelegram(reader, api, 'race', request, at, 0);
+      expect(calls.map((call) => call.method)).toEqual(['sendRichMessage', 'sendMessage']);
+      expect(result).toBe('deferred');
+      expect(reader.parts('race')).toMatchObject([
+        { kind: 'rich', status: 'rejected' },
+        { kind: 'legacy', status: 'sent' },
+      ]);
+      expect(await deliverTelegram(reader, api, 'race', request, at, 0)).toBe('sent');
+      expect(calls).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
   it('the fallback expansion keeps the rejected rich row on its own lease', async () => {
     // Una risposta ripresa è la lease 1 della stessa riga: il rich rifiutato
     // e i suoi pezzi di ripiego devono restare su quella lease, o il piano

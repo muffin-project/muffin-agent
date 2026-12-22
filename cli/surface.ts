@@ -7,7 +7,7 @@ import type { Approver } from '../agent/loop.js';
 import { audioDestination, configuredAudio, voiceTarget } from '../agent/providers/configured.js';
 import { immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
-import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
+import { SCHEDULED_DELIVERY_VERSION, usesRoutineWorkReceipt } from '../agent/scheduler-run.js';
 import { makeSendFileTool, sendFileCapability } from '../agent/tools/deliver.js';
 import type { FsScope } from '../agent/tools/fs.js';
 import { makeOpenViewTool } from '../agent/tools/open-view.js';
@@ -22,7 +22,11 @@ import { DISCORD_ID, discordSurface } from '../connectors/discord/surface.js';
 import type { IngressPort } from '../connectors/shared/ingress/types.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { type ConnectorDeps, TelegramConnector } from '../connectors/telegram/connector.js';
-import { deliverTelegram, TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
+import {
+  deliverTelegram,
+  type TelegramDeliveryOutcome,
+  TelegramDeliveryStore,
+} from '../connectors/telegram/delivery.js';
 import { splitHtml, toTelegramHtml } from '../connectors/telegram/render.js';
 import {
   TELEGRAM_ID,
@@ -63,9 +67,9 @@ import {
   telegramOwner,
 } from '../core/rot/owner.js';
 import { Pausa } from '../core/runtime/pausa.js';
-import type { Deliver } from '../core/scheduler/scheduler.js';
+import type { Deliver, ScheduledDelivery } from '../core/scheduler/scheduler.js';
 import { adoptOwnerState } from '../core/surface/adopt-owner.js';
-import { type CliWriter, cliSurface } from '../core/surface/cli.js';
+import { type CliWriter, cliSurface, writeCliLine } from '../core/surface/cli.js';
 import { SurfaceRegistry } from '../core/surface/registry.js';
 import { SaluteSuperfici } from '../core/surface/salute.js';
 import {
@@ -75,6 +79,7 @@ import {
   type Surface,
 } from '../core/surface/types.js';
 import type { ModelLane } from '../core/turns/model-lane.js';
+import type { TurnRecord } from '../core/turns/store.js';
 import { decidiVista, type Vista } from '../core/vista/vista.js';
 import { cmdModel } from './model.js';
 import { secretStoreHint } from './prompt.js';
@@ -120,7 +125,7 @@ import { secretStoreHint } from './prompt.js';
  * per conto suo.
  *
  * Adesso c'è un solo posto: `connect()` restituisce l'`IngressPort` che il
- * connettore userà davvero, e il ciclo qui sotto registra le tre mappe sotto
+ * connettore userà davvero, e il ciclo qui sotto registra le mappe sotto
  * `port.surface.id`, cioè esattamente la stringa che lo stadio `work`
  * (`connectors/shared/ingress/work.ts`) scrive nella colonna.
  *
@@ -159,9 +164,10 @@ type PortConnectContext = {
 };
 
 type PortConnection = {
-  /** La porta vera, costruita col client vero: da qui vengono le chiavi delle tre mappe. */
+  /** La porta vera, costruita col client vero: da qui vengono le chiavi delle mappe. */
   readonly port: IngressPort;
   readonly surface: Surface;
+  readonly routineOwner: () => string | null;
   readonly start: () => void;
   readonly stopPoller: () => void;
   readonly stop: (budgetMs: number) => Promise<void>;
@@ -785,6 +791,23 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
   };
 }
 
+/** Expiry or revocation blocks a new send. It cannot revoke an earlier effect. */
+function interruptedTelegramRoutine(
+  journal: TelegramDeliveryStore,
+  record: TurnRecord,
+): TelegramDeliveryOutcome | undefined {
+  const outcome = journal.recordedOutcome(record.id, record.leaseIndex);
+  if (outcome !== undefined) return outcome;
+  const parts = journal.parts(record.id, record.leaseIndex);
+  if (parts.some((part) => part.status === 'attempting')) return 'deferred';
+  if (
+    parts.some((part) => part.status === 'sent' || part.status === 'possibly_sent') ||
+    record.replyTo?.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
+  )
+    return 'possibly_sent';
+  return undefined;
+}
+
 /**
  * Connects every enabled surface, inside this process.
  *
@@ -822,7 +845,7 @@ export function connectSurfaces(
    * only the decision to *have* a CLI surface is made here (L0-1: it is the
    * surface of last resort and is never absent).
    */
-  cliWrite: CliWriter = (text) => process.stdout.write(`${text}\n`),
+  cliWrite: CliWriter = (text, confirm) => writeCliLine(`${text}\n`, confirm),
   /**
    * «C'è un turno pronto adesso»: una spinta alla corsia, non un secondo
    * esecutore.
@@ -961,6 +984,7 @@ export function connectSurfaces(
   const adesso = (): Date => new Date();
   const stops: ((budgetMs: number) => Promise<void>)[] = [];
   const surfaces: Surface[] = [cliSurface(cliWrite)];
+  const routineOwners = new Map<string, () => string | null>();
   let telegramJournal: TelegramDeliveryStore | undefined;
   const telegramDelivery = (): TelegramDeliveryStore =>
     (telegramJournal ??= new TelegramDeliveryStore(runtime.db));
@@ -996,7 +1020,7 @@ export function connectSurfaces(
   /**
    * Una porta per giro, dalla tabella `INGRESS_PORTS`.
    *
-   * Le tre mappe si riempiono qui, tutte con la **stessa** chiave —
+   * Le mappe si riempiono qui, tutte con la **stessa** chiave —
    * `conn.port.surface.id`, cioè il valore che lo stadio `work` scrive in
    * `turns.surface` — e non con tre letterali che si somigliavano. È
    * l'invariante 1 reso meccanico: un turno sospeso ritrovato dopo un riavvio
@@ -1035,6 +1059,7 @@ export function connectSurfaces(
       if (conn.approver !== undefined) runtime.approvers.set(id, conn.approver);
       if (conn.door !== undefined) doors.set(id, conn.door);
       if (conn.stream !== undefined) streams.set(id, conn.stream);
+      routineOwners.set(id, conn.routineOwner);
       surfaces.push(conn.surface);
       pollers.push({ start: conn.start, stop: conn.stopPoller });
       // ADR-0103: i poller partono solo se un gateway c'è già (poi cede a
@@ -1105,21 +1130,197 @@ export function connectSurfaces(
     }
   });
 
+  const routineOwner = (channel: string): string | null => {
+    const surface = registry.find(channel);
+    return surface ? (routineOwners.get(surface.id)?.() ?? null) : null;
+  };
+  runtime.deps.routineOwner = routineOwner;
+  function authorizedRoutine(record: TurnRecord, channel: string, telegram: boolean): boolean {
+    if (channel === 'cli') return true;
+    const owner = routineOwner(channel);
+    if (!owner) return false;
+    const original = record.replyTo?.routineOwner;
+    if (original !== undefined || !telegram) return original === owner;
+    // A pre-binding Work can only resume a plan already frozen to the
+    // still-paired DM. The current value of an alias alone proves nothing.
+    const parts = telegramDelivery().parts(record.id, record.leaseIndex);
+    return (
+      parts.length > 0 &&
+      parts.every((part) => part.threadId === null && `telegram:${part.chatId}` === owner)
+    );
+  }
+
   const isTelegramChannel = (channel: string): boolean =>
     channel === TELEGRAM_ID || telegramAddress(channel, undefined) !== null;
+  // Shared by the scheduler and Work resumed after a wait. Reconcile an
+  // existing effect first, even if the occurrence is now out of date.
+  async function scheduledDelivery(
+    record: TurnRecord,
+    channel: string,
+    text: string,
+    recovered?: true,
+  ): Promise<ScheduledDelivery | undefined> {
+    if (record.jobId === null || record.replyTo?.channel !== channel) return;
+    const telegram = isTelegramChannel(channel);
+    const receipt =
+      recovered && telegram
+        ? telegramDelivery().recordedOutcome(record.id, record.leaseIndex)
+        : undefined;
+    const job = record.outcome === 'answered' ? runtime.jobs.get(record.jobId) : null;
+    if (!job?.oncePerLocalDay)
+      return receipt === undefined ? undefined : telegramDeliveryResult(receipt);
+    const deferred: ScheduledDelivery = {
+      delivered: false,
+      status: 'deferred',
+      why: 'Routine receipt unavailable or already claimed',
+    };
+    if (record.delivery !== 'pending') return deferred;
+    // A competing reader can finish the suffix after we observe a prefix
+    // and before the caller writes the Work. Read the journal and commit
+    // the resulting receipt together, after that final await.
+    const withReceipt = (
+      result: DeliveryOutcome,
+      source: 'journal' | 'attempt',
+    ): ScheduledDelivery => {
+      if (!telegram || (!result.delivered && result.status !== 'possibly_sent')) return result;
+      return {
+        ...result,
+        commitReceipt: () => {
+          try {
+            const journal = telegramDelivery();
+            return runtime.db
+              .transaction(() => {
+                const latest =
+                  source === 'journal'
+                    ? interruptedTelegramRoutine(journal, record)
+                    : journal.recordedOutcome(record.id, record.leaseIndex);
+                if (latest === 'deferred') return;
+                // A direct attempt can lose its own acknowledgement or release.
+                // Only that attempt can report uncertainty without a part receipt.
+                const state =
+                  latest ??
+                  (source === 'attempt' && !result.delivered ? 'possibly_sent' : undefined);
+                if (
+                  !state ||
+                  !runtime.jobFires.recordPendingAnswer(job.id, record.id, record.leaseIndex, state)
+                )
+                  return;
+                return telegramDeliveryResult(state);
+              })
+              .immediate();
+          } catch {
+            // Leave an unreadable or contested receipt for the next tick.
+            return;
+          }
+        },
+      };
+    };
+    if (receipt !== undefined) return withReceipt(telegramDeliveryResult(receipt), 'journal');
+    // An older executable could have exposed a pending answer. Reconcile
+    // that uncertainty before deciding that yesterday's answer was silent.
+    const workReceipt = usesRoutineWorkReceipt(channel);
+    if (
+      workReceipt &&
+      recovered &&
+      record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
+    )
+      return { delivered: false, status: 'possibly_sent', why: 'No routine attempt receipt' };
+    const expired: ScheduledDelivery = {
+      delivered: false,
+      silent: true,
+      why: 'Routine answer expired on its local date',
+    };
+    const initialWindow = runtime.jobFires.answerWindow(job, record.id);
+    // A competing sender may have claimed the Work while this process
+    // resolved a DM. Reconcile Telegram parts and close an unclaimed
+    // answer under the same writer lock. No transport call runs here.
+    const closeUnsent = (why?: string): ScheduledDelivery => {
+      try {
+        const journal = telegram ? telegramDelivery() : undefined;
+        return runtime.db
+          .transaction((): ScheduledDelivery => {
+            if (journal) {
+              const outcome = interruptedTelegramRoutine(journal, record);
+              if (outcome !== undefined)
+                return withReceipt(telegramDeliveryResult(outcome), 'journal');
+            }
+            if (why !== undefined) {
+              return runtime.jobFires.recordPendingAnswer(
+                job.id,
+                record.id,
+                record.leaseIndex,
+                `failed:${why}`,
+              )
+                ? { delivered: false, failureRecorded: true, why }
+                : deferred;
+            }
+            // Replay an existing receipt. A competing writer that closed
+            // this occurrence during dispatch wins the conditional write.
+            if (initialWindow !== 'silent') runtime.jobFires.silenceAnswer(job.id, record.id);
+            return expired;
+          })
+          .immediate();
+      } catch {
+        // Leave an unreadable or contested receipt for the next tick.
+        return deferred;
+      }
+    };
+    const canAttemptRoutine = () => !runtime.jobFires.expiredAnswer(job, record.id);
+    if (initialWindow === 'current') {
+      if (!workReceipt && !telegram) return;
+      let claimedAt: string | null = null;
+      const claimRoutine = () => {
+        // Discord may have crossed midnight opening the owner's DM.
+        if (!canAttemptRoutine()) return false;
+        claimedAt = runtime.deps.turns.claimRoutineDelivery(record.id, job.id, channel);
+        return claimedAt !== null;
+      };
+      const result = authorizedRoutine(record, channel, telegram)
+        ? await registry.deliver(channel, text, {
+            id: record.id,
+            ...(recovered ? { recovered } : {}),
+            // Telegram owns individual parts. A reader with a stale plan
+            // must still find a pending Work after claiming the next part.
+            canAttemptRoutine: telegram
+              ? () =>
+                  runtime.deps.turns.get(record.id)?.delivery === 'pending' && canAttemptRoutine()
+              : canAttemptRoutine,
+            ...(workReceipt ? { singleAttempt: true, claimRoutine } : {}),
+          })
+        : notDelivered('Daily routine owner binding changed or unavailable');
+      if (claimedAt !== null && !result.delivered) {
+        // Only a deferral before the first write can release a Work claim.
+        // Partial delivery and an interrupted release both stay uncertain.
+        if (result.status === 'deferred') {
+          try {
+            if (
+              !canAttemptRoutine() &&
+              runtime.jobFires.silenceUnsentClaim(job.id, record.id, claimedAt)
+            )
+              return expired;
+          } catch {
+            // The original possibly_sent receipt survives a rollback.
+          }
+        }
+        return { ...result, status: 'possibly_sent' };
+      }
+      if (!result.delivered && result.status === undefined) return closeUnsent(result.why);
+      if (result.delivered || result.status !== 'deferred' || canAttemptRoutine())
+        return withReceipt(result, 'attempt');
+    }
+    return closeUnsent();
+  }
   const deliverToChannel: Deliver = async (channel, text, turn) => {
-    if (turn?.recovered && isTelegramChannel(channel)) {
+    if (turn && !turn.singleAttempt) {
       try {
         const record = runtime.deps.turns.get(turn.id);
-        if (record !== null && record.jobId !== null && record.replyTo?.channel === channel) {
-          // A prior receipt can be reconciled even if Telegram lost its binding
-          // or credentials before startup. Reading it authorizes no new send.
-          const receipt = telegramDelivery().recordedOutcome(record.id, record.leaseIndex);
-          if (receipt !== undefined) return telegramDeliveryResult(receipt);
+        if (record) {
+          const receipt = await scheduledDelivery(record, channel, text, turn.recovered);
+          if (receipt) return receipt;
         }
       } catch {
         // An unreadable receipt does not tell us that it is safe to send again.
-        return notDelivered('Telegram delivery receipt is unreadable');
+        return notDelivered('Scheduled delivery receipt is unreadable');
       }
     }
     return registry.deliver(channel, text, turn);
@@ -1147,18 +1348,22 @@ export function connectSurfaces(
      */
     deliver: async (turn, text, recovered) => {
       const channel = turn.replyTo?.channel;
-      if (
-        typeof turn.jobId === 'string' &&
-        typeof channel === 'string' &&
-        isTelegramChannel(channel)
-      ) {
-        const result = await deliverToChannel(channel, text, {
-          id: turn.id,
-          ...(recovered ? { recovered } : {}),
-        });
-        if (result.delivered) return;
-        if (result.status !== undefined) return result.status;
-        throw new Error(result.why);
+      if (typeof turn.jobId === 'string' && typeof channel === 'string') {
+        const result = isTelegramChannel(channel)
+          ? await deliverToChannel(channel, text, {
+              id: turn.id,
+              ...(recovered ? { recovered } : {}),
+            })
+          : await scheduledDelivery(turn, channel, text, recovered);
+        if (result) {
+          if ('commitReceipt' in result && result.commitReceipt)
+            return { commitReceipt: result.commitReceipt };
+          if (result.delivered) return;
+          if ('silent' in result) return 'silent';
+          if ('failureRecorded' in result) return 'failure_recorded';
+          if (result.status !== undefined) return result.status;
+          throw new Error(result.why);
+        }
       }
       if (turn.surface === 'cli') {
         process.stdout.write(`↩︎ ${text}\n`);
@@ -1337,7 +1542,8 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     const userId = owner?.userId;
     return userId !== undefined && (owner?.chatId ?? userId) === userId ? userId : undefined;
   };
-  const api = new TelegramApi(token, base, (chatId) => pairedPrivateChat() === chatId);
+  const pairedChat = (chatId: number) => pairedPrivateChat() === chatId;
+  const api = new TelegramApi(token, base, pairedChat);
   // Question answers and their inbox consumption commit together.
   const inbox = new UpdateInbox(runtime.db);
   const delivery = ctx.telegramDelivery();
@@ -1354,9 +1560,33 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     );
     return null;
   }
-  // The runtime's own vault, not a second one: `document_read` reads through
-  // that instance, and a connector indexing into a different root would
-  // produce documents the model cannot open.
+  // Pairing can complete while the gateway runs. Compare live authority
+  // against the same binding the connector uses, including a new pairing.
+  const connected: ConnectorDeps['config'] = {
+    token,
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(ownerChatId === undefined ? {} : { ownerChatId }),
+    ...(tg?.pairing === undefined ? {} : { pairing: tg.pairing }),
+  };
+  const currentRoutineBinding = (): boolean => {
+    try {
+      const current = loadConfig(home).surfaces;
+      const owner = telegramOwner(loadSealedOwner(home), current.telegram);
+      return (
+        current.enabled.includes(TELEGRAM_ID) &&
+        current.telegram?.apiBase === base &&
+        connected.ownerUserId !== undefined &&
+        Number.isSafeInteger(connected.ownerUserId) &&
+        connected.ownerUserId > 0 &&
+        (connected.ownerChatId ?? connected.ownerUserId) === connected.ownerUserId &&
+        owner.userId === connected.ownerUserId &&
+        (owner.chatId ?? owner.userId) === connected.ownerUserId &&
+        readSecret('secret://telegram_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   const connector = new TelegramConnector({
     loop: runtime.deps,
     sessions: runtime.deps.sessions,
@@ -1364,6 +1594,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     inbox,
     delivery,
     api,
+    // Keep connector indexing and document_read on the same vault root.
     vault: telegramVault(runtime, vaultRoot),
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
@@ -1390,12 +1621,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     ...(runtime.deps.approvals === undefined ? {} : { approvals: runtime.deps.approvals }),
     ...(onWork === undefined ? {} : { onWork }),
     salute,
-    config: {
-      token,
-      ...(ownerUserId === undefined ? {} : { ownerUserId }),
-      ...(ownerChatId === undefined ? {} : { ownerChatId }),
-      ...(tg?.pairing === undefined ? {} : { pairing: tg.pairing }),
-    },
+    config: connected,
     // The pairing outcome has to reach disk, or the bind lasts until the
     // process exits and the owner has to do it again every restart.
     savePairing: (next) => {
@@ -1474,6 +1700,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // La porta del connettore stesso, non una seconda costruita qui: è quella
     // il cui `surface.id` finisce in `turns.surface`.
     port: connector.ingressPort,
+    routineOwner: () => (currentRoutineBinding() ? `telegram:${connected.ownerUserId}` : null),
     // Delivery for `SurfaceRegistry`, from the same token the listener uses.
     // `ownerChatId` is what makes `handles('telegram')` true, so an unpaired
     // surface listens but does not claim to be a destination — which is the
@@ -1526,6 +1753,11 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       )
         return 'possibly_sent';
       const target = address.chatId;
+      // Include groups, topics and explicitly registered destinations. A
+      // stale bot cannot initiate a new effect or retry a rejected part.
+      const inWindow = turn.canAttemptRoutine;
+      if (inWindow && !currentRoutineBinding()) throw new Error('Telegram routine binding changed');
+      const canAttemptRoutine = inWindow ? () => currentRoutineBinding() && inWindow() : undefined;
       const jobId = record.jobId;
       const channel = record.replyTo?.channel;
       const declaredAddress =
@@ -1570,11 +1802,15 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
             base,
             (chatId) =>
               chatId === target && pairedPrivateChat() === ownerAtStart && hasExplicitRoute(),
+            canAttemptRoutine,
           );
           return connector.deliverTo(turn.id, address, text, scheduledApi);
         }
       }
-      return connector.deliverTo(turn.id, address, text);
+      const destination = canAttemptRoutine
+        ? new TelegramApi(token, base, pairedChat, canAttemptRoutine)
+        : api;
+      return connector.deliverTo(turn.id, address, text, destination);
     }),
     start: avvia,
     // Fire-and-forget on purpose here: the mouth handoff is not a shutdown,
@@ -1632,6 +1868,11 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     );
     return null;
   }
+  const connected: DiscordConnectorDeps['config'] = {
+    token,
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(dc?.pairing === undefined ? {} : { pairing: dc.pairing }),
+  };
   const connector = new DiscordConnector({
     loop: runtime.deps,
     sessions: runtime.deps.sessions,
@@ -1640,11 +1881,7 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     api,
     vault: discordVault(runtime, vaultRoot),
     salute,
-    config: {
-      token,
-      ...(ownerUserId === undefined ? {} : { ownerUserId }),
-      ...(dc?.pairing === undefined ? {} : { pairing: dc.pairing }),
-    },
+    config: connected,
     // ADR-0054 §4: la stessa leva durevole che riceve Telegram. Prima della
     // fetta 15 Discord non la guardava, quindi `/pause` fermava i job e
     // Telegram e lasciava questa porta a rispondere.
@@ -1691,6 +1928,20 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     });
   };
 
+  const currentRoutineBinding = (): boolean => {
+    try {
+      const current = loadConfig(home);
+      return (
+        connected.ownerUserId !== undefined &&
+        current.surfaces.enabled.includes(DISCORD_ID) &&
+        discordOwner(loadSealedOwner(home), current.surfaces.discord).userId ===
+          connected.ownerUserId &&
+        readSecret('secret://discord_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   return {
     // La porta del connettore stesso, non una seconda costruita qui: è quella
     // il cui `surface.id` finisce in `turns.surface` (§4 invariante 1). Fino
@@ -1698,19 +1949,8 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     // nessun codice di Discord leggeva ancora una `IngressPort`; dalla fetta
     // 15 il connettore la costruisce e la percorre.
     port: connector.ingressPort,
-    surface: discordSurface(api, ownerUserId, () => {
-      try {
-        const current = loadConfig(home);
-        return (
-          ownerUserId !== undefined &&
-          current.surfaces.enabled.includes(DISCORD_ID) &&
-          discordOwner(loadSealedOwner(home), current.surfaces.discord).userId === ownerUserId &&
-          readSecret('secret://discord_token', home) === token
-        );
-      } catch {
-        return false;
-      }
-    }),
+    routineOwner: () => (currentRoutineBinding() ? `discord:${connected.ownerUserId}` : null),
+    surface: discordSurface(api, ownerUserId, currentRoutineBinding),
     start: avvia,
     // Fire-and-forget for the same reason Telegram's poller stop is. Stessa
     // ragione di Telegram: una sola gateway websocket per token, altrimenti

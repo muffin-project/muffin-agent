@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { CronExpressionParser } from 'cron-parser';
+import { CronExpression, CronExpressionParser } from 'cron-parser';
+import { DateTime } from 'luxon';
+import { civilDay } from '../calendar/civil-day.js';
 import { ensureColumn } from '../lock/durable.js';
 import type { TrustTier } from '../policy/types.js';
 import type { DelegationMode } from '../runtime/delega.js';
+import { JobFireStore } from './job-fires.js';
 
 /**
  * What a fire may do with a routine success (#598 S4, property 9).
@@ -84,7 +87,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   -- legacy e ogni add che non la nomina parlano come oggi — il silenzio è
   -- opt-in riga per riga, mai un default che zittisce lavoro esistente
   -- (stessa disciplina di run_once/delegation: additiva via ensureColumn).
-  delivery         TEXT NOT NULL DEFAULT 'deliver' CHECK (delivery IN ('deliver','silent'))
+  delivery         TEXT NOT NULL DEFAULT 'deliver' CHECK (delivery IN ('deliver','silent')),
+  once_per_local_day INTEGER NOT NULL DEFAULT 0 CHECK (once_per_local_day IN (0,1))
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(active, next_fire_at);
 `;
@@ -138,6 +142,8 @@ type JobCommon = {
    * senza `once`: ricorrente come oggi.
    */
   once: boolean;
+  /** A routine valid only on its scheduled local date. Ordinary jobs catch up. */
+  oncePerLocalDay: boolean;
   /** Stored legacy mode, retained as history. A fire cannot inherit approval from it. */
   delegation: DelegationMode;
   /**
@@ -191,6 +197,8 @@ export type NewJob = {
    * Armato una volta (#598 S3). Omesso = ricorrente come oggi.
    */
   once?: boolean | undefined;
+  /** Explicit opt-in for recurring goals only. Never inferred from cron or text. */
+  oncePerLocalDay?: boolean | undefined;
   /**
    * Postura pre-delegata per il futuro fire (#598 S3, #740). Omessa = manual.
    */
@@ -242,8 +250,15 @@ function assertTimezone(tz: string): void {
 
 /** Next fire strictly after `after`, in `tz`. Throws JobError on bad input. */
 export function nextFire(cron: string, tz: string, after: Date): Date {
+  return nextJobFire({ cron, timezone: tz }, after);
+}
+
+function nextJobFire(
+  { cron, timezone: tz, oncePerLocalDay }: Pick<NewJob, 'cron' | 'timezone' | 'oncePerLocalDay'>,
+  after: Date,
+): Date {
   assertTimezone(tz);
-  let interval: ReturnType<typeof CronExpressionParser.parse>;
+  let interval: CronExpression;
   try {
     interval = CronExpressionParser.parse(cron, { tz, currentDate: after });
   } catch (error) {
@@ -251,7 +266,47 @@ export function nextFire(cron: string, tz: string, after: Date): Date {
       `espressione cron non valida: "${cron}" — ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return interval.next().toDate();
+  if (oncePerLocalDay) {
+    // At a jump from 22:59 to midnight, starting one millisecond earlier
+    // lets the parser carry yesterday's missing 23:xx into today's 00:xx.
+    // Include a real midnight match, then search from the new date itself.
+    const boundary = DateTime.fromMillis(after.getTime() + 1, { zone: tz });
+    if (boundary.hour === 0 && boundary.offset > boundary.minus(1).offset) {
+      if (interval.includesDate(boundary.toJSDate())) return boundary.toJSDate();
+      interval.reset(boundary.toJSDate());
+    }
+  }
+  try {
+    return interval.next().toDate();
+  } catch (error) {
+    if (
+      !oncePerLocalDay ||
+      !(error instanceof Error) ||
+      !error.message.includes('loop limit exceeded')
+    )
+      throw error;
+    // cron-parser 5.10 can stall on a fractional rollback. The affected
+    // date may be a week away. Let the same cron fields find the first
+    // matching wall time on a clock without DST, then verify it in the job zone.
+    const wall = DateTime.fromJSDate(after, { zone: tz }).setZone('UTC', { keepLocalTime: true });
+    const next = CronExpression.fieldsToExpression(interval.fields, {
+      tz: 'UTC',
+      currentDate: wall.toJSDate(),
+    }).next();
+    const local = DateTime.fromJSDate(next.toDate(), { zone: 'UTC' }).setZone(tz, {
+      keepLocalTime: true,
+    });
+    const { start, end } = civilDay(local.toMillis(), tz);
+    const rollbackMinutes = start.offset - end.offset;
+    if (rollbackMinutes <= 0 || rollbackMinutes % 60 === 0) throw error;
+    const first = local
+      .getPossibleOffsets()
+      .map((time) => time.toJSDate())
+      .filter((time) => time > after)
+      .sort((a, b) => a.getTime() - b.getTime())[0];
+    if (!first || !interval.includesDate(first)) throw error;
+    return first;
+  }
 }
 
 type Row = {
@@ -272,6 +327,7 @@ type Row = {
   origin_turn?: string | null;
   tier?: number | null;
   run_once?: number | null;
+  once_per_local_day?: number | null;
   delegation?: string | null;
   delivery?: string | null;
 };
@@ -329,6 +385,7 @@ function toJob(row: Row): Job {
     // niente che l'owner non abbia toccato. `=== 1` e non truthy: una riga
     // corrotta a mano non deve diventare una-tantum per caso.
     once: row.run_once === 1,
+    oncePerLocalDay: row.once_per_local_day === 1 && row.run_once !== 1 && row.kind === 'goal',
     delegation: asDelegation(row.delegation),
     // Legacy senza colonna S4: parla come oggi. Il silenzio si sceglie riga
     // per riga, mai per default di migrazione.
@@ -343,17 +400,18 @@ function toJob(row: Row): Job {
 }
 
 export class JobStore {
+  private fireStore?: JobFireStore;
   private readonly insertStmt: Database.Statement;
   private readonly listStmt: Database.Statement;
   private readonly dueStmt: Database.Statement;
   private readonly getStmt: Database.Statement;
-  private readonly ranStmt: Database.Statement;
+  private readonly advanceStmt: Database.Statement;
   private readonly ranOnceStmt: Database.Statement;
   private readonly disableStmt: Database.Statement;
   private readonly capStmt: Database.Statement;
 
   constructor(
-    db: Database.Database,
+    private readonly db: Database.Database,
     private readonly clock: () => Date = () => new Date(),
   ) {
     db.exec(SCHEMA);
@@ -396,19 +454,26 @@ export class JobStore {
     // jobs has no column named delivery» su un'installazione che funzionava un
     // minuto prima — il guasto già visto per `kind` e `per_job_usd`.
     ensureColumn(db, 'jobs', 'delivery', `delivery TEXT NOT NULL DEFAULT 'deliver'`);
+    ensureColumn(
+      db,
+      'jobs',
+      'once_per_local_day',
+      'once_per_local_day INTEGER NOT NULL DEFAULT 0 CHECK (once_per_local_day IN (0,1))',
+    );
     this.insertStmt = db.prepare(
       `INSERT INTO jobs (id, cron, timezone, goal, channel, kind, per_job_usd, created_at, next_fire_at, last_run_at, active,
-                         origin_tenant, origin_surface, origin_principal, origin_turn, tier, run_once, delegation, delivery)
+                         origin_tenant, origin_surface, origin_principal, origin_turn, tier, run_once, delegation, delivery, once_per_local_day)
        VALUES (@id, @cron, @timezone, @goal, @channel, @kind, @perJobUsd, @createdAt, @nextFireAt, NULL, 1,
-               @originTenant, @originSurface, @originPrincipal, @originTurn, @tier, @runOnce, @delegation, @delivery)`,
+               @originTenant, @originSurface, @originPrincipal, @originTurn, @tier, @runOnce, @delegation, @delivery, @oncePerLocalDay)`,
     );
     this.listStmt = db.prepare(`SELECT * FROM jobs WHERE active = 1 ORDER BY next_fire_at`);
     this.dueStmt = db.prepare(
       `SELECT * FROM jobs WHERE active = 1 AND next_fire_at <= ? ORDER BY next_fire_at`,
     );
     this.getStmt = db.prepare(`SELECT * FROM jobs WHERE id = ?`);
-    this.ranStmt = db.prepare(
-      `UPDATE jobs SET last_run_at = @now, next_fire_at = @next WHERE id = @id AND active = 1`,
+    this.advanceStmt = db.prepare(
+      `UPDATE jobs SET last_run_at = COALESCE(@now, last_run_at), next_fire_at = @next
+       WHERE id = @id AND active = 1 AND (@scheduledFor IS NULL OR next_fire_at = @scheduledFor)`,
     );
     this.disableStmt = db.prepare(`UPDATE jobs SET active = 0 WHERE id = ? AND active = 1`);
     this.capStmt = db.prepare(`UPDATE jobs SET per_job_usd = @cap WHERE id = @id AND active = 1`);
@@ -451,6 +516,13 @@ export class JobStore {
     // adesso, cioè dovuta al prossimo tick. `markRan` non lo interpreta mai
     // perché un `once` disattiva invece di avanzare.
     const once = spec.once === true;
+    const oncePerLocalDay = spec.oncePerLocalDay === true;
+    if (spec.oncePerLocalDay !== undefined && typeof spec.oncePerLocalDay !== 'boolean') {
+      throw new JobError('once_per_local_day must be a boolean');
+    }
+    if (oncePerLocalDay && (once || spec.kind === 'script')) {
+      throw new JobError('--once-per-local-day requires a recurring goal');
+    }
     const immediate = spec.cron === 'once';
     if (immediate) {
       if (!once) {
@@ -458,7 +530,7 @@ export class JobStore {
       }
       assertTimezone(spec.timezone);
     }
-    const next = immediate ? now : nextFire(spec.cron, spec.timezone, now);
+    const next = immediate ? now : nextJobFire(spec, now);
     const origin = spec.origin;
     const common = {
       id: randomUUID(),
@@ -480,6 +552,7 @@ export class JobStore {
       },
       tier: origin?.tier ?? 0,
       once,
+      oncePerLocalDay,
       delegation: spec.delegation ?? 'manual',
       delivery: spec.delivery ?? 'deliver',
     };
@@ -503,6 +576,7 @@ export class JobStore {
       originTurn: job.origin.turnId,
       tier: job.tier,
       runOnce: job.once ? 1 : 0,
+      oncePerLocalDay: job.oncePerLocalDay ? 1 : 0,
       delegation: job.delegation,
       delivery: job.delivery,
     });
@@ -557,11 +631,65 @@ export class JobStore {
     return row ? toJob(row) : null;
   }
 
+  /** CLI reads need only the jobs table. Scheduling shares one fire journal. */
+  get fires(): JobFireStore {
+    this.fireStore ??= new JobFireStore(this.db, this.clock);
+    return this.fireStore;
+  }
+
   /**
-   * Record a run and schedule the next fire. Computed from `now`, not from the
-   * old next_fire_at: if the process was down over a fire, the job runs once on
-   * catch-up and then resumes its cadence, rather than replaying every missed
-   * slot.
+   * Repair a committed lane handoff or expire an unstarted daily slot under
+   * the same lock as the cursor move. All other bound Work still needs its
+   * normal recovery, including any send receipt.
+   * Starting the search just before local midnight includes a due slot today,
+   * even after days offline. Skipping never invents a last run.
+   */
+  prepareDue(job: Job, now: Date): Job | null {
+    if (job.kind !== 'goal') return job;
+    const slot = job.nextFireAt.toISOString();
+    const start = job.oncePerLocalDay
+      ? civilDay(now.getTime(), job.timezone).start.toMillis()
+      : null;
+    const expired = start !== null && job.nextFireAt.getTime() < start;
+    if (!expired && !this.fires.mayHaveHandoff(job.id, slot)) return job;
+    return this.db
+      .transaction(() => {
+        const cursor = this.get(job.id);
+        if (!cursor?.active || cursor.nextFireAt.getTime() !== job.nextFireAt.getTime())
+          return null;
+        // A crash can miss settlement or markRan after a durable wait. Finish
+        // both from the original handoff time under this lock. Let the next tick
+        // select the oldest due job and revalidate it before any new Work.
+        const handedOff = this.fires.recoverHandoff(cursor);
+        if (handedOff) {
+          this.recordRun(cursor, handedOff);
+          return null;
+        }
+        if (!expired || !this.fires.settleUnstarted(cursor.id, slot)) return cursor;
+        const next = this.advance(cursor, new Date(start - 1), null);
+        return next && next.nextFireAt <= now ? next : null;
+      })
+      .immediate();
+  }
+
+  private advance(job: Job, after: Date, ranAt: Date | null): Job | null {
+    const next = nextJobFire(job, after);
+    const result = this.advanceStmt.run({
+      id: job.id,
+      // Only date-bound jobs move a cursor without running. Older rows can
+      // store the same instant without milliseconds and keep their old path.
+      scheduledFor: job.oncePerLocalDay ? job.nextFireAt.toISOString() : null,
+      now: ranAt?.toISOString() ?? null,
+      next: next.toISOString(),
+    });
+    if (result.changes === 0) return null;
+    return { ...job, lastRunAt: ranAt ?? job.lastRunAt, nextFireAt: next };
+  }
+
+  /**
+   * Record a run and schedule the next fire. By default a missed job runs
+   * once on catch-up and resumes its cadence from now. A date-bound routine
+   * consumes the scheduled day. A late writer cannot advance a newer cursor.
    *
    * Un `once` non avanza: la riga si disattiva (stessa forma del soft-delete
    * §I-8 — la riga resta, `get` la raggiunge, `due`/`list` non la vedono più)
@@ -569,17 +697,24 @@ export class JobStore {
    * richiamato. `job_fires` + `resolveBound` restano a garantire che una
    * seconda lettura della STESSA occorrenza (prima di `markRan`) non riesegua.
    */
-  markRan(id: string): Job | null {
+  markRan(id: string, scheduledFor?: Date): Job | null {
     const job = this.get(id);
-    if (!job || !job.active) return null;
-    const now = this.clock();
+    if (!job?.active) return null;
+    if (scheduledFor && scheduledFor.getTime() !== job.nextFireAt.getTime()) return null;
+    return this.recordRun(job, this.clock());
+  }
+
+  private recordRun(job: Job, now: Date): Job | null {
     if (job.once) {
-      this.ranOnceStmt.run({ id, now: now.toISOString() });
+      this.ranOnceStmt.run({ id: job.id, now: now.toISOString() });
       return { ...job, lastRunAt: now, active: false };
     }
-    const next = nextFire(job.cron, job.timezone, now);
-    this.ranStmt.run({ id, now: now.toISOString(), next: next.toISOString() });
-    return { ...job, lastRunAt: now, nextFireAt: next };
+    if (!job.oncePerLocalDay) return this.advance(job, now, now);
+    // Consume the scheduled date once, even on a multi-slot cron. Settling
+    // yesterday's Work today must leave today's own slot eligible.
+    const tomorrow = civilDay(job.nextFireAt.getTime(), job.timezone).end.toMillis();
+    const today = civilDay(now.getTime(), job.timezone).start.toMillis();
+    return this.advance(job, new Date(Math.max(tomorrow, today) - 1), now);
   }
 
   /**

@@ -2381,14 +2381,17 @@ export class TelegramConnector {
     });
 
     const canAttempt =
-      checkAuthority !== undefined || questionScope !== undefined
+      checkAuthority !== undefined ||
+      questionScope !== undefined ||
+      api.canAttemptRoutine !== undefined
         ? (part: { chatId: number }) =>
             (checkAuthority?.(part.chatId) ?? true) &&
             (questionScope === undefined ||
               (part.chatId === chatId &&
                 questionScope === `telegram:${chatId}` &&
                 record !== null &&
-                this.canSendWork(record, chatId)))
+                this.canSendWork(record, chatId))) &&
+            (api.canAttemptRoutine?.() ?? true)
         : undefined;
     const send = async (plan: TelegramDeliveryPlanPart[]) => {
       if (questionScope !== undefined && canAttempt?.({ chatId }) === false) return 'deferred';
@@ -2451,7 +2454,7 @@ export class TelegramConnector {
       if (canAttempt === undefined || !(error instanceof TelegramError) || error.status !== 429)
         throw error;
       // Only a definitive rejection is retryable. Re-enter the frozen plan to
-      // skip any delivered parts and check live authority before another write.
+      // skip delivered parts and check live authority and date before another write.
       await this.sleep(((error.retryAfter ?? 1) + 1) * 1000, this.abortController?.signal);
       if (this.stopping) return 'deferred';
       return send(plan);

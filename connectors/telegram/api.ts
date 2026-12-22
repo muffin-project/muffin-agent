@@ -34,6 +34,9 @@ export class TelegramError extends Error {
   }
 }
 
+/** Local refusal before fetch. No request reached the transport. */
+export class TelegramAttemptExpired extends Error {}
+
 type BotResponse<T> =
   | { ok: true; result: T }
   | { ok: false; description: string; error_code?: number; parameters?: { retry_after?: number } };
@@ -201,6 +204,7 @@ export type DraftOptions = {
  * never satisfy `TelegramApi` itself, only an interface like this one.
  */
 export interface TelegramApiLike {
+  readonly canAttemptRoutine?: (() => boolean) | undefined;
   call<T>(
     method: string,
     payload?: Record<string, unknown>,
@@ -283,6 +287,7 @@ export class TelegramApi implements TelegramApiLike {
     private readonly token: string,
     private readonly baseUrl = 'https://api.telegram.org',
     private readonly authorizePrivateChat?: (chatId: number) => boolean,
+    readonly canAttemptRoutine?: () => boolean,
   ) {}
 
   private checkPrivateDestination(value: unknown): boolean {
@@ -358,6 +363,8 @@ export class TelegramApi implements TelegramApiLike {
   ): Promise<T> {
     // Re-read the binding for every request, including retries after an await.
     const verifiedPrivateChat = this.checkPrivateDestination(payload['chat_id']);
+    // Checking a live binding can block on disk even after the journal claim.
+    if (!retryAmbiguous && this.canAttemptRoutine?.() === false) throw new TelegramAttemptExpired();
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/bot${this.token}/${method}`, {

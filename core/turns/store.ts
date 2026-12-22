@@ -1367,6 +1367,12 @@ export class TurnStore {
     return this.insert(spec, 'running', pid);
   }
 
+  /** Recheck a fresh start after waiting for the writer. Refusal creates
+   * neither a Work nor a lease. An existing Work belongs to recovery. */
+  createIf(spec: NewTurn, admit: () => boolean): TurnRecord | null {
+    return this.insert(spec, 'running', process.pid, admit);
+  }
+
   /**
    * The same row, written by a caller that is **not** going to run it.
    *
@@ -1386,7 +1392,19 @@ export class TurnStore {
     return this.insert(spec, 'runnable', null);
   }
 
-  private insert(spec: NewTurn, status: TurnStatus, pid: number | null): TurnRecord {
+  private insert(spec: NewTurn, status: TurnStatus, pid: number | null): TurnRecord;
+  private insert(
+    spec: NewTurn,
+    status: TurnStatus,
+    pid: number,
+    admit: () => boolean,
+  ): TurnRecord | null;
+  private insert(
+    spec: NewTurn,
+    status: TurnStatus,
+    pid: number | null,
+    admit?: () => boolean,
+  ): TurnRecord | null {
     const now = this.clock().toISOString();
     const providerLease =
       spec.providerLease ??
@@ -1403,7 +1421,7 @@ export class TurnStore {
     const insertStmt = this.insertStmt;
     if (insertStmt === null) throw new Error('turn store is read-only');
     const tx = this.db.transaction(() => {
-      insertStmt.run({
+      const row = {
         id: spec.id,
         principal: JSON.stringify(spec.principal),
         tenant: spec.tenant,
@@ -1438,7 +1456,9 @@ export class TurnStore {
         claimedAt: pid === null ? null : now,
         claimToken: token,
         now,
-      });
+      };
+      if (admit && (this.getStmt.get(spec.id) !== undefined || !admit())) return false;
+      insertStmt.run(row);
       // Lease 0 opens with the row: the close needs the start allowance, and
       // only the remainder is observable at close time — so the allowance is
       // recorded here, from these exact counters, never re-derived later.
@@ -1448,8 +1468,19 @@ export class TurnStore {
         now,
         allowance: spec.counters.transportRetriesLeft,
       });
+      return true;
     });
-    tx();
+    if (admit === undefined) tx();
+    else {
+      try {
+        if (!tx.immediate()) return null;
+      } catch (error) {
+        // A writer timeout leaves no new Work. The same binding can retry
+        // admission or expire on the next beat without reporting a job error.
+        if (error instanceof Error && 'code' in error && error.code === 'SQLITE_BUSY') return null;
+        throw error;
+      }
+    }
     const created = this.get(spec.id);
     if (created === null) throw new Error(`turn ${spec.id} non scritto`);
     return created;
@@ -1937,6 +1968,26 @@ export class TurnStore {
       | Row
       | undefined;
     return row === undefined ? null : toRecord(row);
+  }
+
+  /** Until the terminal or Discord acknowledges the entire answer, a crash
+   * leaves this Work uncertain and ineligible for automatic replay. The
+   * winner gets the update time for a conditional release before output. */
+  claimRoutineDelivery(id: string, jobId: string, channel: string): string | null {
+    const claim = this.db.prepare(`
+      UPDATE turns SET delivery = 'possibly_sent', updated_at = @now
+      WHERE id = @id AND job_id = @jobId AND status = 'done'
+        AND turn_outcome = 'answered' AND delivery = 'pending'
+        AND surface = @channel AND json_extract(reply_to, '$.channel') = @channel
+        AND (@channel IN ('cli', 'discord') OR @channel GLOB 'discord:*')
+        AND EXISTS (
+          SELECT 1 FROM job_fires f JOIN jobs j ON j.id = f.job_id
+          WHERE f.turn_id = @id AND f.job_id = @jobId AND f.silent = 0
+            AND j.channel = @channel AND j.kind = 'goal' AND j.once_per_local_day = 1
+            AND j.run_once = 0 AND j.delivery = 'deliver'
+        )`);
+    const now = this.clock().toISOString();
+    return claim.run({ id, jobId, channel, now }).changes === 1 ? now : null;
   }
 
   /** After this before-send fence, a crash cannot authorize replay of a possible delivery. */

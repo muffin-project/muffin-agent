@@ -8,7 +8,7 @@ import {
   isOwnerActivityAutonomous,
   newActivityAllowance,
 } from '../../core/turns/activity-allowance.js';
-import type { TurnCounters, TurnRecord } from '../../core/turns/store.js';
+import type { NewTurn, TurnCounters, TurnRecord } from '../../core/turns/store.js';
 import { CAPPED_MODEL, SCRIPT_MODEL } from '../../core/turns/store.js';
 import { decodeWaitFor, encodeWaitFor, type WaitSpec } from '../../core/turns/wait.js';
 import type { Message } from '../providers/types.js';
@@ -208,7 +208,18 @@ function snapshotTurnDeps(deps: LoopDeps): LoopDeps {
   };
 }
 
-export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult> {
+/** Only a caller supplying an admission check can receive a refused start. */
+export function runTurn(
+  deps: LoopDeps,
+  input: TurnInput,
+  admit: (() => boolean) | undefined,
+): Promise<TurnResult | null>;
+export function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnResult>;
+export async function runTurn(
+  deps: LoopDeps,
+  input: TurnInput,
+  admit?: () => boolean,
+): Promise<TurnResult | null> {
   requireCurrentOwnerProject(deps, input);
   input = safeProjectInput(input);
   deps.prepareTurn?.();
@@ -254,7 +265,7 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
    * leaves a row a resume can still assemble a context for. It used to be `[]`,
    * which lost the question along with the answer.
    */
-  const record = deps.turns.create({
+  const opening: NewTurn = {
     id: turn.traceId,
     principal: input.principal,
     tenant: input.tenant,
@@ -274,7 +285,12 @@ export async function runTurn(deps: LoopDeps, input: TurnInput): Promise<TurnRes
     // Sulla riga, non solo nell'input: vedi `TurnRecord.jobId`.
     ...(input.jobId === undefined ? {} : { jobId: input.jobId }),
     ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
-  });
+  };
+  const record = admit ? deps.turns.createIf(opening, admit) : deps.turns.create(opening);
+  if (!record) {
+    turn.end({ status: 'ok' });
+    return null;
+  }
 
   return drive(deps, record, turn, {
     session: input.session,
