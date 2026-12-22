@@ -475,6 +475,28 @@ describe('stable EI 1.1.0 startup against a populated 0.11 home', () => {
       } finally {
         modern.close();
       }
+      // Even if verifying a connected peer throws, a populated legacy
+      // store must still refuse startup instead of becoming a warning.
+      const failedPeerRuntime = buildRuntime(cold, workspace);
+      const closeFailedPeer = vi.fn(async () => {});
+      try {
+        const failedPeerStartup = await readMcpStartup(failedPeerRuntime, cold, {
+          connectFn: async () => ({
+            get tools(): never {
+              throw new Error('synthetic tool verification failure');
+            },
+            call: async () => ({ content: [], isError: false }),
+            close: closeFailedPeer,
+          }),
+        });
+        expect(failedPeerStartup).toMatchObject({
+          ok: false,
+          refusal: { action: 'ABORT_AND_KEEP_OLD_RUNTIME', safeToResumeOrDeploy: false },
+        });
+        expect(closeFailedPeer).toHaveBeenCalledOnce();
+      } finally {
+        failedPeerRuntime.close();
+      }
       // Exercise the real gateway entry point with the same populated Home.
       // Stub only the MCP transport; the compatibility check and store open
       // still run. Either ingress function being reached falsifies the gate.

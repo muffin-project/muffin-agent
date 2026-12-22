@@ -1424,7 +1424,10 @@ async function cmdMcp(argv: string[]): Promise<number> {
   const [sub, ...rest] = argv;
   const home = paths().home;
   if (sub === 'list' || sub === undefined) {
-    return cmdMcpList(home, rest.includes('--verify'));
+    if (rest.length === 0) return cmdMcpList(home, false);
+    if (rest[0] === '--verify' && rest.length <= 2) return cmdMcpList(home, true, rest[1]);
+    process.stderr.write(MCP_USAGE);
+    return 78;
   }
   if (sub === 'remove' && rest[0]) return cmdMcpRemove(home, rest[0]);
   if (sub === 'add' && rest[0]) {

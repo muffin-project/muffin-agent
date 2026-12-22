@@ -314,6 +314,14 @@ trasporto MCP remoto segue [#673](https://github.com/muffin-project/muffin-agent
 
 ## Risultati MCP
 
+Per #968, la [verifica dei server locali](../evidence/mcp-discovery-2026-12-22.md)
+copre anche l'avvio e la lettura delle definizioni. Un server indisponibile
+rilascia il trasporto senza registrare strumenti parziali. Se un cursore si
+ripete, la verifica si ferma anche quando la prima pagina coincide con le
+definizioni già approvate. Dalla CLI
+`muffin mcp list --verify NAME` controlla il solo programma scelto. L'audit
+di tutti i programmi resta disponibile omettendo il nome.
+
 La prima slice di [#725](https://github.com/muffin-project/muffin-agent/issues/725)
 conserva i tipi restituiti dal server stdio e mostra al modello testo limitato
 e indicatori per i contenuti ricchi, nello stesso recinto di provenienza. La

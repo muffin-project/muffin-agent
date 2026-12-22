@@ -1,10 +1,10 @@
-import { type CallToolResult, Client } from '@modelcontextprotocol/client';
+import { type CallToolResult, Client, type Tool } from '@modelcontextprotocol/client';
 // Node-only transport lives behind a subpath in 2.0.0 stable (the root entry
 // is runtime-agnostic) — probed on the installed package, the alpha-era docs
 // still show it on the root export.
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { z } from 'zod';
-import { readSecret } from '../config/config.js';
+import { readSecret, requireOrdinarySecretName, requireSecretRef } from '../config/config.js';
 import type { McpServerEntry, McpToolAnnotations, McpToolDef } from './registry.js';
 
 /**
@@ -35,50 +35,126 @@ export type McpConnection = {
   close(): Promise<void>;
 };
 
-export async function connectServer(entry: McpServerEntry): Promise<McpConnection> {
+type StartupFailure = 'credential' | 'timeout' | 'startup' | 'discovery';
+
+class McpStartupError extends Error {
+  constructor(
+    readonly reason: StartupFailure,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Protocol diagnostics can include anything the local program received. */
+export function mcpStartupMessage(error: unknown): string {
+  return error instanceof McpStartupError ? error.message : 'MCP connection unavailable.';
+}
+
+// Keep the SDK's default page bound. Its aggregate listTools() can silently
+// truncate a repeated nonterminal page, which is not an approvable inventory.
+// request() still decodes each tools/list result against the negotiated schema.
+const MAX_TOOL_PAGES = 64;
+
+async function discoverTools(
+  client: Client,
+  options: { signal: AbortSignal; timeout: number },
+): Promise<Map<string, Tool>> {
+  const definitions = new Map<string, Tool>();
+  if (!client.getServerCapabilities()?.tools) return definitions;
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let i = 0; i < MAX_TOOL_PAGES; i++) {
+    options.signal.throwIfAborted();
+    const page = await client.request(
+      { method: 'tools/list', ...(cursor === undefined ? {} : { params: { cursor } }) },
+      options,
+    );
+    for (const tool of page.tools) {
+      // A Zod record discards __proto__ on parse. Reject a list that could
+      // not round-trip through the registry before any of it is approved.
+      if (tool.name === '__proto__' || definitions.has(tool.name)) {
+        throw new Error('Unrepresentable MCP tool inventory');
+      }
+      definitions.set(tool.name, tool);
+    }
+    cursor = page.nextCursor;
+    if (cursor === undefined) return definitions;
+    if (seen.has(cursor)) throw new Error('Repeated MCP cursor');
+    seen.add(cursor);
+  }
+  throw new Error('Incomplete MCP inventory');
+}
+
+export async function connectServer(
+  entry: McpServerEntry,
+  options: { home?: string; startupTimeoutMs?: number } = {},
+): Promise<McpConnection> {
   const client = new Client({ name: 'muffin', version: '0.2.0' });
   const transport = new StdioClientTransport({
     command: entry.command,
     args: [...entry.args],
-    // I valori `secret://nome` si risolvono **qui**, nel sink privilegiato che
-    // avvia il server, e non prima: il registro su disco tiene il riferimento,
-    // il figlio riceve il valore nel proprio env (non in argv), e nessuna
-    // struttura intermedia lo porta in giro (ADR-0048 §Revisione 18/08).
-    env: resolveEnv(entry.env),
-    // The server's stderr is diagnostics, not conversation: keep it out of the
-    // parent's inherited stderr so a chatty server cannot scribble on the REPL.
-    stderr: 'pipe',
+    // Resolve only in this sink. The registry and credential must belong to the same Home.
+    env: resolveEnv(entry.env, options.home),
+    // A pipe with no consumer stalls a verbose program before it can reply.
+    stderr: 'ignore',
   });
-  await client.connect(transport);
 
+  // The SDK starts close() without awaiting it when initialization fails.
+  // Share the first close promise, including when a caller awaits cleanup.
+  const closeTransport = transport.close.bind(transport);
+  let closing: Promise<void> | undefined;
+  transport.close = () => (closing ??= closeTransport());
+
+  // One deadline for negotiation and all tools/list pages, independent of later calls.
+  const timeout = options.startupTimeoutMs ?? 30_000;
+  const signal = AbortSignal.timeout(timeout);
   const tools: McpToolDef[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await client.listTools(cursor ? { cursor } : {});
-    for (const t of page.tools) {
+  let definitions: Map<string, Tool>;
+  let connected = false;
+  try {
+    await client.connect(transport, { signal, timeout });
+    connected = true;
+    definitions = await discoverTools(client, { signal, timeout });
+    signal.throwIfAborted();
+    for (const t of definitions.values()) {
       const annotations = normalizzaAnnotazioni(t.annotations);
       tools.push({
         name: t.name,
         description: t.description ?? '',
         inputSchema: (t.inputSchema ?? { type: 'object' }) as Record<string, unknown>,
-        // The authority for the reversible flag (ADR-0074 punto 5,
-        // `reversibleFromAnnotations` in `registry.ts`). Dropped before this
-        // slice, which is why every MCP call asked: nothing downstream could
-        // read what the listing never kept. Normalized to the five known
-        // fields so only reviewed vocabulary reaches the hash.
+        // Only reviewed fields reach the pin and the reversible flag (ADR-0074).
         ...(annotations !== undefined ? { annotations } : {}),
       });
     }
-    cursor = page.nextCursor;
-  } while (cursor);
+  } catch {
+    const timedOut = signal.aborted;
+    // No attachment will be returned to own this transport.
+    await transport.close().catch(() => {});
+    if (timedOut)
+      throw new McpStartupError('timeout', 'MCP startup timed out. Check the program and retry.');
+    if (connected)
+      throw new McpStartupError(
+        'discovery',
+        'MCP tool discovery failed. Check the server and its tool list.',
+      );
+    throw new McpStartupError(
+      'startup',
+      'MCP startup failed. Check the command and its configuration.',
+    );
+  }
 
   return {
     tools,
     async call(name, args) {
-      const { content, structuredContent, isError } = await client.callTool({
-        name,
-        arguments: args,
-      });
+      // Page-level requests bypass the SDK's list cache. Supply the original
+      // descriptor to keep its tool result / outputSchema validation intact.
+      const toolDefinition = definitions.get(name);
+      if (!toolDefinition) throw new Error('Unknown MCP tool');
+      const { content, structuredContent, isError } = await client.callTool(
+        { name, arguments: args },
+        { toolDefinition },
+      );
       return {
         content,
         ...(structuredContent === undefined ? {} : { structuredContent }),
@@ -110,11 +186,25 @@ export async function connectServer(entry: McpServerEntry): Promise<McpConnectio
 function resolveEnv(env: Record<string, string>, home?: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
-    out[key] = value.startsWith('secret://')
-      ? home === undefined
-        ? readSecret(value)
-        : readSecret(value, home)
-      : value;
+    if (!value.startsWith('secret://')) {
+      out[key] = value;
+      continue;
+    }
+    let name: string;
+    try {
+      name = requireSecretRef(value);
+      requireOrdinarySecretName(name);
+    } catch {
+      throw new McpStartupError('credential', 'Invalid MCP credential reference.');
+    }
+    try {
+      out[key] = readSecret(value, home);
+    } catch {
+      throw new McpStartupError(
+        'credential',
+        `missing secret "${name}" or unreadable credential. Check muffin secret set.`,
+      );
+    }
   }
   return out;
 }
