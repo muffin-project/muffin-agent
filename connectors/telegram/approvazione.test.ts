@@ -1103,8 +1103,7 @@ describe('#745 review — stessa capability su risorse diverse', () => {
     return { record, stream };
   }
 
-  it('due domande `sys.shell.write` su comandi diversi: ognuna risolve la sua, nessuna resta muta', async () => {
-    const h = harness();
+  async function askTogether(h: ReturnType<typeof harness>) {
     const { record, stream } = turnoVivo(h, 'c'.repeat(32));
     const uno: ApprovalRequest = {
       capability: 'sys.shell.write',
@@ -1150,30 +1149,159 @@ describe('#745 review — stessa capability su risorse diverse', () => {
       }),
     ).resolves.toBe('asked');
 
-    const messaggio = h.inviati
-      .filter((c) => c.method === 'sendMessage' && c.keyboard !== undefined)
-      .at(-1)!.messageId!;
-    const testo = h.inviati.map((c) => c.text ?? '').join('\n');
-    expect(testo).toContain('echo uno');
-    expect(testo).toContain('echo due');
+    const sent = h.inviati.filter((c) => c.method === 'sendMessage' && c.keyboard !== undefined);
+    expect(sent).toHaveLength(2);
+    const [first, second] = sent;
+    expect(first!.text).toContain('echo uno');
+    expect(second!.text).toContain('echo due');
+    expect(first!.messageId).not.toBe(second!.messageId);
+    expect(h.approvals.get(id1)?.questionMessageIds).toEqual([first!.messageId]);
+    expect(h.approvals.get(id2)?.questionMessageIds).toEqual([second!.messageId]);
 
-    // Il click sulla seconda: la tastiera passa alla prima, che resta aperta
-    // e azionabile — mai una riga aperta senza pulsanti.
-    await deliver(h, [premuto(`ok:${id2}`)]);
-    const tastieraDopo = h.inviati.filter((c) => c.method === 'editMessageReplyMarkup').at(-1)!;
-    expect(JSON.stringify(tastieraDopo.keyboard)).toContain(id1);
-    expect(h.approvals.get(id1)?.decision).toBeNull();
+    return { record, stream, id1, id2, first: first!, second: second!, request: uno };
+  }
 
-    await new Promise((r) => setTimeout(r, 1_800));
-    const edit = h.modifiche.filter((m) => m.messageId === messaggio).at(-1)!;
-    expect(edit.html).toMatch(/⏸[\s\S]*echo uno/);
-    expect(edit.html).toMatch(/✓[\s\S]*echo due[\s\S]*consentito/);
-
-    // Il click sulla prima chiude anche lei.
-    await deliver(h, [premuto(`ok:${id1}`, OWNER, 2)]);
-    expect(h.approvals.get(id1)?.decision).toBe('allow');
+  it('does not duplicate a live question after an overlapping ask and a refused keyboard update', async () => {
+    const h = harness();
+    const { record, stream, id1, id2, first, second, request } = await askTogether(h);
+    const markup = vi
+      .spyOn(h.api, 'editMessageReplyMarkup')
+      .mockRejectedValue(new TelegramError(429, 'Too many requests', 0));
+    try {
+      await expect(
+        h.connector.approval(request, {
+          surface: 'telegram',
+          turnId: record.id,
+          replyTo: { chatId: OWNER, messageId: 9 },
+          approvalId: id1,
+        }),
+      ).resolves.toBe('asked');
+      expect(h.inviati.filter((c) => c.method === 'sendMessage')).toHaveLength(2);
+      expect(h.approvals.get(id1)?.questionMessageIds).toEqual([first.messageId]);
+      expect(h.approvals.get(id2)?.questionMessageIds).toEqual([second.messageId]);
+      expect(h.approvals.get(id1)?.telegramQuestionPending).toBe(false);
+      expect(markup).not.toHaveBeenCalled();
+    } finally {
+      markup.mockRestore();
+    }
+    await deliver(h, [premuto('no:' + id1, OWNER, 1), premuto('ok:' + id2, OWNER, 2)]);
+    expect(h.approvals.get(id1)?.decision).toBe('deny');
+    expect(h.approvals.get(id2)?.decision).toBe('allow');
     await stream?.stop?.();
   });
+
+  it.each([0, 1])(
+    'preserves the other keyboard if action %i wakes the lane during presence cleanup',
+    async (index) => {
+      const h = harness();
+      const typing = latch();
+      vi.spyOn(h.api, 'sendChatAction').mockImplementationOnce(async () => {
+        await typing.promise;
+        return true;
+      });
+      const { record, stream, id1, id2, first, second } = await askTogether(h);
+      const chosen = index === 0 ? { id: id1, message: first } : { id: id2, message: second };
+      const remaining = index === 0 ? { id: id2, message: second } : { id: id1, message: first };
+      h.turns.suspend(
+        record.id,
+        {
+          messages: [],
+          taint: 0,
+          counters: record.counters,
+          wakeAt: new Date(Date.now() + 3600000).toISOString(),
+          waitFor: 'approval:' + id2,
+        },
+        record.claimToken,
+      );
+      const stopping = stream?.stop?.();
+      try {
+        await deliver(h, [
+          premuto('no:' + chosen.id, OWNER, 1, {
+            message_id: chosen.message.messageId,
+            date: 0,
+            chat: { id: OWNER, type: 'private' },
+            text: chosen.message.text,
+          }),
+        ]);
+        expect(h.turns.get(record.id)).toMatchObject({
+          status: 'runnable',
+          waitFor: 'approval:' + id2,
+        });
+      } finally {
+        typing.resolve();
+        await stopping;
+      }
+      const last = h.inviati
+        .filter((c) => c.messageId === remaining.message.messageId && c.keyboard !== undefined)
+        .at(-1);
+      expect(h.approvals.get(chosen.id)?.decision).toBe('deny');
+      expect(h.approvals.get(remaining.id)?.decision).toBeNull();
+      expect(JSON.stringify(last?.keyboard)).toContain('ok:' + remaining.id);
+      expect(JSON.stringify(last?.keyboard)).toContain('no:' + remaining.id);
+      const next = h.turns.claim(record.id)!;
+      const resumed = h.connector.resumeStream(next);
+      h.turns.suspend(
+        next.id,
+        {
+          messages: [],
+          taint: 0,
+          counters: next.counters,
+          wakeAt: new Date(Date.now() + 3600000).toISOString(),
+          waitFor: 'approval:' + remaining.id,
+        },
+        next.claimToken,
+      );
+      await deliver(h, [
+        premuto('ok:' + remaining.id, OWNER, 2, {
+          message_id: remaining.message.messageId,
+          date: 0,
+          chat: { id: OWNER, type: 'private' },
+          text: remaining.message.text,
+        }),
+      ]);
+      await resumed?.stop?.();
+      expect(h.approvals.get(remaining.id)?.decision).toBe('allow');
+      expect(
+        h.modifiche.filter((msg) => msg.messageId === remaining.message.messageId).at(-1)?.html,
+      ).toContain('consentito');
+    },
+  );
+
+  it.each(['live', 'restart'])(
+    'keeps both overlapping questions actionable after a %s callback',
+    async (mode) => {
+      const h = harness();
+      const { stream, id1, id2, first, second } = await askTogether(h);
+      const deps = (h.connector as unknown as { deps: ConnectorDeps }).deps;
+      const target =
+        mode === 'restart' ? { ...h, connector: new TelegramConnector({ ...deps }) } : h;
+      const click = (id: string, message: typeof first, seq: number) =>
+        premuto(id, OWNER, seq, {
+          message_id: message.messageId,
+          date: 0,
+          chat: { id: OWNER, type: 'private' },
+          text: message.text,
+        });
+      const keyboard = (messageId: number) =>
+        h.inviati.filter((c) => c.messageId === messageId && c.keyboard !== undefined).at(-1)
+          ?.keyboard;
+      await deliver(target, [click('no:' + id2, second, 1)]);
+      expect(h.approvals.get(id2)?.decision).toBe('deny');
+      expect(h.approvals.get(id1)?.decision).toBeNull();
+      expect(keyboard(second.messageId!)).toEqual([]);
+      expect(JSON.stringify(keyboard(first.messageId!))).toContain('ok:' + id1);
+      expect(JSON.stringify(keyboard(first.messageId!))).not.toContain(id2);
+      await deliver(target, [click('ok:' + id1, first, 2)]);
+      expect(h.approvals.get(id1)?.decision).toBe('allow');
+      expect(h.approvals.get(id2)?.decision).toBe('deny');
+      expect(keyboard(first.messageId!)).toEqual([]);
+      if (mode === 'live') await stream?.stop?.();
+      const lastEdit = (messageId: number) =>
+        h.modifiche.filter((m) => m.messageId === messageId).at(-1)?.html;
+      expect(lastEdit(first.messageId!)).toMatch(/echo uno[\s\S]*consentito/);
+      expect(lastEdit(second.messageId!)).toMatch(/echo due[\s\S]*rifiutato/);
+    },
+  );
 
   it.each(['early ack', 'late ack', 'late keyboard removal'])(
     'leaves the next question actionable on the same message after %s',

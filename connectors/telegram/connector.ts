@@ -2570,7 +2570,8 @@ export class TelegramConnector {
         // mostra, come nel percorso fresco qui sotto.
         onAsked: (mostrata) => this.notaDomanda(mostrata.approvalId, mostrata.messageId),
       });
-    this.transcriptInSospeso.delete(record.id);
+    // A second answer may arrive while the lane checks the next barrier.
+    // Keep an existing per-Work binding until finalization removes it.
     this.transcriptVivi.set(chatId, transcript);
     const presencePromise = startPresence(this.deps.api, chatId, threadId);
 
@@ -2625,21 +2626,18 @@ export class TelegramConnector {
         release();
         const presence = await presencePromise;
         await presence.stop();
-        // Un turno ripreso che sospende **di nuovo su un'approvazione** non ha
-        // finito: la trascrizione resta viva e azionabile, come nel percorso
-        // fresco (`apriIlVivo.ran`), o `transcript.stop()` toglie la tastiera
-        // alla domanda appena mostrata e il passo si congela mentre il turno
-        // aspetta (issue #746). La riga durevole è la prova: `waiting` con
-        // barriera `approval:<id>`. `makeLaneRunner` chiama `stop()` sempre,
-        // anche sull'esito sospeso, quindi è qui che si decide di non chiudere.
+        // A callback can wake this Work while we wait for presence cleanup.
+        // `wake` keeps the approval barrier until the next claim. Other asks
+        // in that batch still own their keyboards in both states (#745, #746).
         const dopo = this.deps.loop.turns.get(record.id);
         if (dopo?.outcome === 'answered' && activityIds.length > 0) {
           this.activityButtons.set(record.id, activityIds);
         }
         if (
           dopo !== null &&
-          dopo.status === 'waiting' &&
-          decodeWaitFor(dopo.waitFor)?.kind === 'approval'
+          decodeWaitFor(dopo.waitFor)?.kind === 'approval' &&
+          (dopo.status === 'waiting' ||
+            (dopo.status === 'runnable' && this.deps.approvals?.openRows(record.id).length))
         ) {
           this.transcriptInSospeso.set(record.id, transcript);
           return;
@@ -2735,7 +2733,7 @@ export class TelegramConnector {
       // Telegram may already have posted the question. Wait for its callback
       // on the existing approval row; do not post a second keyboard.
       if (presa === 'uncertain') return 'asked';
-      const answer = began ? approvals.get(approvalId) : null;
+      const answer = began || presa ? approvals.get(approvalId) : null;
       const answered = answer?.decidedBy === 'owner' && answer.withdrawnAt === null;
       if (presa) {
         this.transcriptInSospeso.set(turnId, transcript);

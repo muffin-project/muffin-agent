@@ -107,25 +107,9 @@ export type Transcript = {
    */
   report(event: TranscriptProgress): void | Promise<void>;
   /**
-   * The wait `report`'s `'ask'` case opened is over — the owner answered.
-   *
-   * Dal 2026-09-29 il pulsante vive **su questo stesso messaggio** (`ask()`
-   * gliel'ha attaccato): qui si toglie la tastiera per costruzione e si
-   * risolve il passo, così il verdetto e il contenuto della domanda restano
-   * nel Processo e nessuna bolla separata resta nella chat. Prima di allora
-   * la decisione arrivava da un messaggio che questa trascrizione non aveva
-   * mai mandato (`cli/surface.ts`'s `approvatoreTelegram`, una bolla a
-   * parte), e la riga `⏸ … aspetto la tua approvazione` si congelava per
-   * sempre — la «bolla che resta» di
-   * `docs/evidence/forma-delle-superfici-2026-09-03.md` §4.2-§4.3.
-   *
-   * Same vocabulary as `tool_end`, on purpose — an approval that resolves is
-   * not a new kind of fact, it is the same `⏸`→done transition a running
-   * tool already gets. Finds the `'waiting'` step **by approval id** across
-   * every still-open segment (never a closed one — `stop()` already finalised
-   * those) and rewrites it in place; a segment with no such step does
-   * nothing, which is the ordinary case for every step in every OTHER turn
-   * that never asked.
+   * Resolve the exact question, including on an earlier segment. A
+   * segment closed to new steps may still hold a live keyboard. Only
+   * stop() ends ownership of all messages in the transcript.
    */
   resolveAsk(ask: { approvalId: string; capability: string }, allowed: boolean): void;
   /**
@@ -426,22 +410,16 @@ export function startTranscript(
     return render(seg, tail).length <= TELEGRAM_MAX;
   }
 
-  /**
-   * Il processo del turno, separato in due parti — la forma che l'owner ha
-   * chiesto il 2026-09-27: **quello che sta succedendo adesso** sta sotto
-   * «Processo» (visibile), **quello già successo** entra dentro il `details`
-   * (chiuso). Il consuntivo per il finale (`settled`) non ha un passo in
-   * corso: un passo lasciato a metà diventa «interrotto», come nella
-   * trascrizione persistente.
-   */
+  /** Telegram replaces the entire keyboard on edit. Only one unanswered
+   * question may own a message, even when two short actions fit together.
+   * Otherwise the older action depends on an in-memory keyboard handover
+   * which a restart or missed edit can lose. Serial asks reuse the segment. */
   function addStep(step: Step): void {
-    // Il processo non apre più un messaggio vero quando la stanza ha la
-    // bozza: i passi restano nella bozza effimera (sotto il preambolo, sopra
-    // la risposta che si forma) e nessun `sendMessage` li persiste. È la
-    // scelta B: un turno che muore non lascia una bolla a metà, e la sola
-    // cosa durevole del turno è la risposta finale.
     let seg = current();
-    if (hasContent(seg) && !fits(seg, step)) {
+    if (
+      seg.steps.some((entry) => entry.state === 'waiting') ||
+      (hasContent(seg) && !fits(seg, step))
+    ) {
       seg.closed = true;
       seg = current();
     }
@@ -457,7 +435,7 @@ export function startTranscript(
     // segmento che la ospita: omesso, `reply_markup` non ha una semantica
     // promessa dalla pagina ufficiale, e un edit del processo non deve poter
     // far sparire i pulsanti.
-    const inAttesa = [...pendingAsks].reverse().find((p) => p.seg === seg);
+    const inAttesa = pendingAsks.find((p) => p.seg === seg);
     const keyboard =
       inAttesa === undefined ? undefined : askKeyboard(inAttesa.capability, inAttesa.approvalId);
     lastCallAt = now();
@@ -908,28 +886,18 @@ export function startTranscript(
 
     resolveAsk(ask, allowed) {
       if (stopped || disabled) return;
-      // La tastiera appartiene alla trascrizione finché **quella** domanda è
-      // in attesa: si toglie per costruzione, e il messaggio resta con il
-      // passo risolto. Con più domande sullo stesso segmento la tastiera
-      // passa a quella ancora aperta. La chiave è l'id dell'approvazione, non
-      // la capability: due `sys.shell` su comandi diversi sono due domande, e
-      // risolverne una non deve toccare la tastiera o il passo dell'altra
-      // (#745).
+      // Different resources can share a capability. Resolve only the
+      // matching question, including on an earlier segment (#745).
       const voce = pendingAsks.findIndex((p) => p.approvalId === ask.approvalId);
       if (voce !== -1) {
         const { seg } = pendingAsks[voce]!;
         pendingAsks.splice(voce, 1);
         if (seg.messageId !== null) {
-          const ultima = [...pendingAsks].reverse().find((p) => p.seg === seg);
           const messageId = seg.messageId;
           // A 429 retry must finish before the next question reuses this message.
           void enqueue(async () => {
             try {
-              await api.editMessageReplyMarkup(
-                chatId,
-                messageId,
-                ultima === undefined ? [] : askKeyboard(ultima.capability, ultima.approvalId),
-              );
+              await api.editMessageReplyMarkup(chatId, messageId, []);
             } catch (error) {
               log(
                 `telegram: tastiera non rimossa — ${error instanceof Error ? error.message : String(error)}`,
@@ -958,53 +926,34 @@ export function startTranscript(
     },
 
     async ask({ request, approvalId, begin }) {
-      if (stopped || disabled) return false;
-      let seg = current();
-      let esistente: { seg: Segment; step: Step } | undefined;
-      for (let i = segments.length - 1; i >= 0 && esistente === undefined; i--) {
-        const s = segments[i]!;
-        const step = [...s.steps]
-          .reverse()
-          .find((x) => x.state === 'waiting' && x.approvalId === approvalId);
-        if (step !== undefined) esistente = { seg: s, step };
-      }
-      if (esistente === undefined) {
-        const step = {
-          line: askHtml(request),
-          plain: askPlain(request),
-          state: 'waiting' as const,
-          approvalId,
-        };
-        // A long question belongs to the standalone approver, which splits
-        // it and adds buttons only to the last part. Never truncate an ASK.
-        if (!fits({ ...seg, steps: [] }, step)) return false;
-        if (begin?.() === false) return 'uncertain';
-        addStep(step);
-        // `addStep` può aver ruotato il segmento (overflow): la domanda vive
-        // dove è stata scritta davvero.
-        seg = current();
-      } else {
-        if (begin?.() === false) return 'uncertain';
-        seg = esistente.seg;
-      }
+      if (stopped) return false;
+      // A repeated call for the same open ID already owns its buttons. A
+      // rejected attempt to reattach them must never create a second post.
+      const prior = pendingAsks.find((entry) => entry.approvalId === approvalId);
+      if (prior) return prior.seg.messageId === null ? 'uncertain' : true;
+      if (disabled) return false;
+      const step = {
+        line: askHtml(request),
+        plain: askPlain(request),
+        state: 'waiting' as const,
+        approvalId,
+      };
+      // Only a standalone question can split. Never truncate an ASK.
+      if (!fits({ ...current(), steps: [] }, step)) return false;
+      if (begin?.() === false) return 'uncertain';
+      addStep(step);
+      const seg = current();
       // La tastiera non vive su un'anteprima effimera: da qui in poi il turno
       // ha il suo messaggio vero, e la risposta che si forma lo edita.
       messaggioDelTurno = true;
       abbandonaDraft();
-      // Una voce per **approvazione**: un re-ask della stessa domanda (stesso
-      // id, riusato dallo store) riusa la voce e la sposta in coda; una
-      // seconda domanda della stessa capability su un'altra risorsa è
-      // un'altra voce, con la sua riga e la sua tastiera (#745).
-      const voce = pendingAsks.findIndex((p) => p.approvalId === approvalId);
       const pending = { capability: request.capability, approvalId, seg };
-      if (voce !== -1) pendingAsks.splice(voce, 1);
       pendingAsks.push(pending);
       // Serializzata col writer, e **dopo** una prima pittura in volo: in un
       // gruppo/topic il primo tool può aver già avviato la sua `sendMessage`
       // (`trySyncFirstPaint`), e senza aspettarla questa domanda ne manderebbe
       // una seconda invece di editarla — e scriverebbe l'id sbagliato nel
       // segmento (review 2026-09-29).
-      const shownPrima = seg.shown;
       await enqueue(async () => {
         await sendSegment(seg, '');
       });
@@ -1013,30 +962,6 @@ export function startTranscript(
         const i = pendingAsks.indexOf(pending);
         if (i !== -1) pendingAsks.splice(i, 1);
         return uncertainApprovalId === approvalId ? 'uncertain' : false;
-      }
-      // La tastiera si (ri)attacca quando nessun edit è partito — testo
-      // identico, cioè il re-ask della stessa capability dopo una decisione:
-      // `sendSegment` esce senza toccare il filo e la domanda resterebbe
-      // visibile ma muta.
-      if (seg.shown === shownPrima) {
-        try {
-          await api.editMessageReplyMarkup(
-            chatId,
-            seg.messageId,
-            askKeyboard(request.capability, approvalId),
-          );
-        } catch (error) {
-          if (!nonModificato(error)) {
-            log(
-              `telegram: tastiera della domanda non attaccata — ${error instanceof Error ? error.message : String(error)}`,
-            );
-            const i = pendingAsks.indexOf(pending);
-            if (i !== -1) pendingAsks.splice(i, 1);
-            if (error instanceof TelegramError && error.status > 0) return false;
-            disabled = true;
-            return 'uncertain';
-          }
-        }
       }
       // La domanda è sul messaggio del turno: chi registra la scrive nel
       // registro durevole (#784). Protetta: la domanda è già mostrata, e un

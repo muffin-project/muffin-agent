@@ -188,6 +188,10 @@ secondo tocco. La scansione prosegue oltre le prime 50 attese. Un tocco
 anticipato, una conferma Telegram in ritardo o un nuovo tentativo dopo un
 429 lasciano visibili i pulsanti della domanda successiva sullo stesso
 messaggio.
+Per due domande contemporanee (#745, #741), ogni azione conserva i propri
+pulsanti anche se il gateway riparte prima della decisione o perde un edit.
+Le domande in sequenza continuano a usare lo stesso messaggio
+([ADR-0121](../decisions/0121-concurrent-telegram-approvals.md)).
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
 coding su un progetto, poi pubblicazione. L'ADR-0117 supera ADR-0027 e aggiorna
