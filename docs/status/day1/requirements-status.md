@@ -84,13 +84,17 @@ gateway non era mai partito: exit 127 ogni dieci secondi) e `doctor` su una
 home non ancora avviata dà un rimedio sbagliato su un database che esiste
 (follow-up). Resta il pairing Telegram, che richiede il token dell'owner.
 
-**Regola di stop**: soddisfatti S1–S4, **stop pre-dogfood development** →
+**Regola RETURN storica (agosto 2026)**: soddisfatti S1–S4, **stop pre-dogfood development** →
 install reale → Muffin torna in uso. Voice, immagini, undo, busy semantics e il
 resto vengono ordinati dal dogfood (ROADMAP.md#14-day-owner-dogfood), salvo nuove evidenze di
 rischio RETURN. Dopo RETURN nessuna nuova astrazione importante senza almeno
 uno di: failure osservato nel dogfood · requirement owner già decisa ·
 migrazione che diventa costosa rimandandola · rischio concreto di
 authority/data/effect correctness.
+La direzione del 22/12 esplicita che audit proattivo, implementazione dei gap
+concreti e uso sicuro fanno parte dello stesso ciclo; questa nota RETURN non
+è un divieto attuale di correggere un problema di prodotto prima che l'owner
+lo incontri.
 
 ## La finestra si chiude, ed è questo che ordina il lavoro
 
@@ -98,8 +102,10 @@ authority/data/effect correctness.
 > sezione sono del 15/08, quando source-public e open source erano un'unica
 > scadenza futura. Modello canonico ora: `docs/project/OPEN-SOURCE-STRATEGY.md` §10 —
 > **source-public/pre-alpha (25/09) e product Public Alpha sono milestone
-> separate**, e nessuna delle due sta dopo i 14 giorni. La sequenza sotto resta
-> vera con «open source» letto come «installazioni di altri».
+> separate**: la pubblicazione del sorgente è indipendente dai quattordici
+> giorni; il prodotto Public Alpha segue l'evidenza qualificata dei
+> quattordici giorni e la trusted alpha secondo i suoi criteri. La sequenza
+> storica sotto va letta con «open source» come «installazioni di altri».
 
 Direttiva owner, 2026-08-15: *«le "cose che non devono cambiare" possono ancora
 cambiare fino a quando non andiamo opensource, per questo importante partire

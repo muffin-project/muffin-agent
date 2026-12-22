@@ -294,7 +294,7 @@ Do not chase every private DAY-1 edit across public sites in real time.
 
 Preferred sequence:
 
-1. private repo establishes stable current authority and the README structure;
+1. repository establishes stable current authority and the README structure;
 2. safe real use and comparative product audits feed the same feedback cycle;
    formal DAY-1 and counted use are measured by the MVP gate;
 3. README micro-scenarios and cognitive claims are tested against actual use;
