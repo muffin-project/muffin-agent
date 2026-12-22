@@ -61,7 +61,9 @@ for ref in origin/dev origin/main; do
   fi
 done
 
-passo "typecheck (tsc --noEmit)" npx tsc --noEmit
+# Reuse TypeScript's project graph between pushes. npm ci clears this local cache.
+passo "typecheck (tsc --noEmit)" npx tsc --noEmit --incremental \
+  --tsBuildInfoFile node_modules/.cache/muffin-pre-push.tsbuildinfo
 
 if [ -z "$base_ref" ]; then
   echo "pre-push: nessun origin/dev o origin/main da confrontare; salto lint e test"
