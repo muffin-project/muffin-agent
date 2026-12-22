@@ -35,6 +35,7 @@ import {
   type ActivityAudience,
   isActivityId,
 } from '../../core/activity/snapshot.js';
+import type { ApprovalRow } from '../../core/approvals/store.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
 import type { ConnectionController } from '../../core/connections/controller.js';
@@ -130,13 +131,19 @@ type ApprovalDecide = (
   now: Date,
   by?: 'owner' | 'delegation',
 ) => 'ok' | 'already' | 'unknown' | 'withdrawn';
-type ApprovalGet = (id: string) => {
-  id: string;
-  turnId: string;
-  capability: string;
-  resource: string | null;
-  telegramQuestionPending: boolean;
-} | null;
+type ApprovalGet = (
+  id: string,
+) => Pick<
+  ApprovalRow,
+  | 'id'
+  | 'turnId'
+  | 'capability'
+  | 'resource'
+  | 'telegramQuestionPending'
+  | 'decision'
+  | 'decidedBy'
+  | 'withdrawnAt'
+> | null;
 type ApprovalOpenRows = (turnId: string) => { id: string }[];
 /**
  * Solo i due metodi che la chiusura orfana usa (#784): registrare dove una
@@ -1307,7 +1314,7 @@ export class TelegramConnector {
    * alla strada autonoma — che è anche quella giusta, perché dopo un riavvio
    * la trascrizione viva non esiste più.
    */
-  private readonly approvalSulTurno = new Set<string>();
+  private readonly approvalSulTurno = new Map<string, 'posting' | 'shown'>();
 
   /**
    * The approval message a just-finished turn can reuse. An ordinary turn
@@ -2707,19 +2714,40 @@ export class TelegramConnector {
     const transcript = canAttempt === undefined ? this.transcriptVivi.get(chatId) : undefined;
     if (transcript !== undefined) {
       let began = false;
-      const presa = await transcript.ask({
-        request,
-        approvalId,
-        begin: () => (began = attempt.begin()),
-      });
+      let presa: boolean | 'uncertain';
+      try {
+        presa = await transcript.ask({
+          request,
+          approvalId,
+          begin: () => {
+            began = attempt.begin();
+            // A button can be clicked before Telegram returns its message id.
+            if (began) this.approvalSulTurno.set(approvalId, 'posting');
+            return began;
+          },
+        });
+      } finally {
+        if (began) this.approvalSulTurno.delete(approvalId);
+      }
       // Telegram may already have posted the question. Wait for its callback
       // on the existing approval row; do not post a second keyboard.
       if (presa === 'uncertain') return 'asked';
+      const answer = began ? approvals.get(approvalId) : null;
+      const answered = answer?.decidedBy === 'owner' && answer.withdrawnAt === null;
       if (presa) {
-        this.approvalSulTurno.add(approvalId);
         this.transcriptInSospeso.set(turnId, transcript);
+        if (answered) {
+          // The early callback left this step to the writer that owns it.
+          transcript.resolveAsk(
+            { approvalId, capability: answer.capability },
+            answer.decision === 'allow',
+          );
+        } else {
+          this.approvalSulTurno.set(approvalId, 'shown');
+        }
         return 'asked';
       }
+      if (answered) return 'asked';
       if (began) attempt.reject();
     }
     // La domanda esce come messaggio autonomo: la registrazione di dove si è
@@ -4094,7 +4122,8 @@ export class TelegramConnector {
     // risolve la riga dentro il Processo. Un edit autonomo qui scriverebbe
     // dentro il messaggio del turno, e il primo render della ripresa lo
     // sovrascriverebbe comunque.
-    const presaDallaTrascrizione = this.approvalSulTurno.delete(id);
+    const presaDallaTrascrizione = this.approvalSulTurno.get(id);
+    this.approvalSulTurno.delete(id);
 
     // Il verdetto rientra nel passo che lo aveva chiesto. La ricerca è **per
     // turno** e la chiave del passo è l'**id dell'approvazione**: un ripiego
@@ -4102,7 +4131,7 @@ export class TelegramConnector {
     // capability, e una chiave per capability risolverebbe la domanda
     // sbagliata quando due `sys.shell` su comandi diversi sono in attesa
     // (#745).
-    if (riga !== null) {
+    if (riga !== null && presaDallaTrascrizione !== 'posting') {
       this.transcriptInSospeso
         .get(riga.turnId)
         ?.resolveAsk({ approvalId: riga.id, capability: riga.capability }, decisione === 'allow');
@@ -4132,7 +4161,7 @@ export class TelegramConnector {
     // che `parseMessage` già legge. Guardare solo `text` salterebbe l'edit
     // proprio per le domande che manda Muffin, e la tastiera resterebbe viva.
     const testo = query.message;
-    if (!presaDallaTrascrizione && testo !== undefined) {
+    if (presaDallaTrascrizione === undefined && testo !== undefined) {
       const base =
         'text' in testo && typeof testo.text === 'string'
           ? testo.text

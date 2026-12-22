@@ -156,8 +156,10 @@ lascino aperta la domanda successiva. La rimozione di `/new` resta in A6.
 Per #1013 il gateway ricontrolla la risposta registrata anche se il
 segnale di ripresa si perde. La stessa prova interrompe il gateway fra le
 due scritture e verifica una sola esecuzione dopo il riavvio, senza un
-secondo tocco. La conferma Telegram in ritardo lascia intatta la domanda
-successiva.
+secondo tocco. La scansione prosegue oltre le prime 50 attese. Un tocco
+anticipato, una conferma Telegram in ritardo o un nuovo tentativo dopo un
+429 lasciano visibili i pulsanti della domanda successiva sullo stesso
+messaggio.
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
 coding su un progetto, poi pubblicazione. L'ADR-0117 supera ADR-0027 e aggiorna

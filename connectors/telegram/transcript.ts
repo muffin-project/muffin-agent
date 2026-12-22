@@ -921,17 +921,21 @@ export function startTranscript(
         pendingAsks.splice(voce, 1);
         if (seg.messageId !== null) {
           const ultima = [...pendingAsks].reverse().find((p) => p.seg === seg);
-          void api
-            .editMessageReplyMarkup(
-              chatId,
-              seg.messageId,
-              ultima === undefined ? [] : askKeyboard(ultima.capability, ultima.approvalId),
-            )
-            .catch((error: unknown) => {
+          const messageId = seg.messageId;
+          // A 429 retry must finish before the next question reuses this message.
+          void enqueue(async () => {
+            try {
+              await api.editMessageReplyMarkup(
+                chatId,
+                messageId,
+                ultima === undefined ? [] : askKeyboard(ultima.capability, ultima.approvalId),
+              );
+            } catch (error) {
               log(
                 `telegram: tastiera non rimossa — ${error instanceof Error ? error.message : String(error)}`,
               );
-            });
+            }
+          });
         }
       }
       for (let i = segments.length - 1; i >= 0; i--) {
