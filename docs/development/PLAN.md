@@ -69,6 +69,13 @@ catena di modelli configurabile, embedder governabile, topic come agenti,
 reazioni, livelli di test. Il dettaglio di ogni slice (contenuto, profilo di
 verifica, scenario) è nell'ADR.
 
+Per [#469](https://github.com/muffin-project/muffin-agent/issues/469) il caso
+L1 di B14 in `b-telegram-journey.accept.ts` controlla il menu a ogni chiamata.
+Dopo altre selezioni e una ricerca senza risultati, `send_file` resta
+disponibile. La prova verifica scrittura, rilettura e un solo allegato con
+gli stessi byte nella chat iniziale. La scelta spontanea del modello e la
+consegna sul bot installato richiedono ancora una prova separata.
+
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
 | A13 | Cambio di menu rispetto all'ultima richiesta della sessione (#1058), impronte di strumenti, sistema e cronologia e stima dei token del prefisso comune | — | `agent/session-tool-menu.test.ts`: quattro turni distinguono menu stabile e ampliato; `agent/context/prefix-trace.test.ts`: la stima si ferma alla prima differenza | su dev | #1084 |

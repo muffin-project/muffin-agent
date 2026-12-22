@@ -439,6 +439,90 @@ describe('acceptance · B14 · un allegato reale su Telegram', () => {
     },
     60_000,
   );
+
+  it('keeps send_file through later tool discovery and delivers the verified bytes once (#469)', async () => {
+    const tg = await startFakeTelegram();
+    const name = 'report.txt';
+    const content = 'Muffin synthetic receipt 469 — 21\n';
+    const inst = await install({
+      compiled: true,
+      env: { MUFFIN_EXEC_LOCAL: '' },
+      main: [
+        // Another selection once evicted send_file. Include a search miss too.
+        ...['send_file', 'http_get', 'zyxwxy'].map((query) => ({
+          tool: { name: 'capability_search', args: { query, max_results: 1 } },
+        })),
+        { tool: { name: 'fs_write', args: { path: name, content } } },
+        { tool: { name: 'fs_read', args: { path: name } } },
+        { tool: { name: 'send_file', args: { path: name } } },
+        { text: 'Synthetic transfer complete' },
+      ],
+    });
+    try {
+      const gw = await pairOwner(inst, tg, OWNER_ID);
+      try {
+        tg.deliver(
+          privateMessage(
+            { id: OWNER_ID },
+            'Crea report.txt con il totale 21, controllalo e mandami il file.',
+          ),
+        );
+        const delivered = () =>
+          inst.db(
+            (db) =>
+              db
+                .prepare(
+                  "SELECT id FROM turns WHERE surface='telegram' AND status='done' AND delivery='sent'",
+                )
+                .get() as { id: string } | undefined,
+          );
+        await until(() => delivered() !== undefined, 45_000);
+        const turn = delivered();
+        if (!turn) throw new Error('Missing delivered Work');
+        const calls = inst.provider.main();
+        expect(calls).toHaveLength(7);
+        // A scripted provider can request a hidden tool. Inspect the schemas
+        // offered on each request separately from its simulated choices.
+        expect(calls[0]?.tools).toEqual(
+          expect.arrayContaining(['capability_search', 'fs_read', 'fs_write']),
+        );
+        for (const request of calls.slice(1)) expect(request.tools).toContain('send_file');
+        for (const request of calls.slice(2)) expect(request.tools).toContain('http_get');
+        expect(calls[3]?.tools).toContain('fs_write');
+        expect(calls[4]?.tools).toContain('fs_read');
+        const ledger = inst.db((db) =>
+          db
+            .prepare(
+              'SELECT tool, is_error, content FROM turn_tool_calls WHERE turn_id=? ORDER BY rowid',
+            )
+            .all(turn.id),
+        );
+        expect(ledger).toMatchObject([
+          ...['send_file', 'http_get', 'No authorized hidden capability'].map((result) => ({
+            tool: 'capability_search',
+            is_error: 0,
+            content: expect.stringContaining(result),
+          })),
+          { tool: 'fs_write', is_error: 0 },
+          { tool: 'fs_read', is_error: 0, content: expect.stringContaining(content.trim()) },
+          { tool: 'send_file', is_error: 0 },
+        ]);
+        expect(readFileSync(join(inst.workspace, name))).toEqual(Buffer.from(content));
+        expect(tg.documents()).toMatchObject([
+          { filename: name, chatId: OWNER_ID, bytes: Buffer.byteLength(content) },
+        ]);
+        const uploads = tg.sent().filter((m) => m.method === 'sendDocument');
+        expect(uploads.map((upload) => upload.files?.document?.body)).toEqual([
+          Buffer.from(content),
+        ]);
+      } finally {
+        await gw.stop();
+      }
+    } finally {
+      await inst.cleanup();
+      await tg.close();
+    }
+  }, 90_000);
 });
 
 describe('acceptance · D12 · ASK su Telegram, dai pulsanti alla riga consumata', () => {
