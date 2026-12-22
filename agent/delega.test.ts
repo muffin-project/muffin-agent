@@ -21,14 +21,16 @@ import {
   resumeTurn,
 } from './loop.js';
 import { CONSERVATIVE } from './profiles/profile.js';
-import type { ChatResult, Provider } from './providers/types.js';
+import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { fsCapabilities, makeFsTools } from './tools/fs.js';
 
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
+  readonly prompts: string[] = [];
   private i = 0;
   constructor(private readonly script: ChatResult[]) {}
-  async chat(): Promise<ChatResult> {
+  async chat(call: ChatCall): Promise<ChatResult> {
+    this.prompts.push(JSON.stringify(call.messages));
     return this.script[this.i++] ?? risposta('fine');
   }
 }
@@ -174,6 +176,7 @@ function harness(script: ChatResult[]) {
   return {
     db,
     deps: legacyDeps,
+    provider,
     approvals,
     delega,
     turns,
@@ -251,6 +254,9 @@ describe('#740 — ordinary policy on an interactive Work', () => {
         expect(h.turns.wake(h.id, now)).toBe(true);
         expect(await resumeTurn(h.deps, h.id)).toMatchObject({ stopped: 'suspended' });
         expect(h.eseguito.volte).toBe(by === 'owner' ? 1 : 0);
+        const prompt = h.provider.prompts[1];
+        if (prompt === undefined) throw new Error('Missing resumed provider call');
+        expect(prompt.includes("L'owner ha risposto")).toBe(by === 'owner');
         expect(h.approvals.get(ask.id)?.consumedAt !== null).toBe(by === 'owner');
         expect(h.chieste).toHaveLength(2);
         expect(h.approvals.open(h.id)?.id).toBe(h.chieste[1]!.approvalId);

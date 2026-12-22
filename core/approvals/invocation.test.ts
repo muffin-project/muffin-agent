@@ -84,6 +84,8 @@ describe('deferred exact approvals', () => {
   it('rejects historical delegation before recording an interactive intent', () => {
     const { approvals, turns, proof, markIntent } = fixture();
     expect(approvals.decide(proof.id, 'allow', now, 'delegation')).toBe('ok');
+    expect(approvals.answered(proof.id)).toBe(false);
+    expect(approvals.decidedUnconsumed(proof.turnId)).toBe(false);
     const start = vi.fn(markIntent);
     expect(approvals.startInvocation(proof, now, start)).toBeNull();
     expect(start).not.toHaveBeenCalled();

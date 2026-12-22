@@ -19,7 +19,8 @@ and help. Let the existing policy kernel evaluate each requested operation.
 
 An old mode could answer a new question on the owner's behalf after a
 restart. Keep the historical rows for audit. Delegated and unattributed
-answers cannot authorize work. Shadow judgments remain observational.
+answers cannot authorize work. On resume, only recorded owner answers
+count as replies from the owner. Shadow judgments remain observational.
 The owner can still inspect, steer, pause, resume or stop ongoing work.
 
 ## Evidence

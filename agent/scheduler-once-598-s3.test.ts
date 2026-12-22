@@ -17,15 +17,17 @@ import { TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
 import { type LoopDeps, type RegisteredTool, resumeTurn } from './loop.js';
 import { CONSERVATIVE } from './profiles/profile.js';
-import type { ChatResult, Provider } from './providers/types.js';
+import type { ChatCall, ChatResult, Provider } from './providers/types.js';
 import { makeJobRunner } from './scheduler-run.js';
 
 /** A one-shot job fires once and uses the ordinary policy even with a stored legacy mode. */
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
+  readonly prompts: string[] = [];
   calls = 0;
   constructor(private readonly script: ChatResult[]) {}
-  async chat(): Promise<ChatResult> {
+  async chat(call: ChatCall): Promise<ChatResult> {
+    this.prompts.push(JSON.stringify(call.messages));
     const next = this.script[this.calls++];
     if (!next)
       throw new Error('lo script è finito — il modello non doveva essere richiamato di nuovo');
@@ -243,6 +245,7 @@ describe.each([false, true])('scheduled approval resume (bound=%s)', (bound) => 
     'owner',
     'late',
     'denied',
+    'legacy-denial',
     'hard-denied',
     'stored-mode',
   ] as const)('checks %s before running the synthetic handler', async (source) => {
@@ -266,17 +269,22 @@ describe.each([false, true])('scheduled approval resume (bound=%s)', (bound) => 
         Date.parse(row.askedAt) + (source === 'late' ? APPROVAL_WINDOW_MS + 1 : 0),
       );
       w.deps.now = () => new Date(at.getTime() + 1);
-      expect(
-        w.approvals.decide(
-          row.id,
-          source === 'denied' ? 'deny' : 'allow',
-          at,
-          source === 'delegation' || source === 'stored-mode' ? 'delegation' : 'owner',
-        ),
-      ).toBe('ok');
+      const historicalDenial = source === 'legacy-denial';
+      const delegated = source === 'delegation' || source === 'stored-mode' || historicalDenial;
+      const decision = source === 'denied' || historicalDenial ? 'deny' : 'allow';
+      expect(w.approvals.decide(row.id, decision, at, delegated ? 'delegation' : 'owner')).toBe(
+        'ok',
+      );
+      if (historicalDenial) {
+        w.db
+          .prepare('UPDATE approvals SET consumed_at = ? WHERE id = ?')
+          .run(at.toISOString(), row.id);
+      }
       if (source === 'unrecorded') {
         w.db.prepare('UPDATE approvals SET decided_by = NULL WHERE id = ?').run(row.id);
       }
+      const fire = must(w.fires.get(job.id, job.nextFireAt.toISOString()));
+      expect(runStatus(w.db, fire).decidedUnconsumed).toBe(!delegated && source !== 'unrecorded');
       if (source === 'stored-mode') {
         w.delega.metti(id, 'yolo', 'owner', at);
       }
@@ -292,8 +300,12 @@ describe.each([false, true])('scheduled approval resume (bound=%s)', (bound) => 
       expect('why' in resumed, source).toBe(false);
       expect(w.eseguiti.probe, source).toBe(source === 'owner' ? 1 : 0);
       const prior = must(w.approvals.get(row.id));
-      expect(prior.decision).toBe(source === 'denied' ? 'deny' : 'allow');
-      expect(prior.consumedAt !== null, source).toBe(source === 'owner' || source === 'denied');
+      expect(prior.decision).toBe(decision);
+      expect(prior.consumedAt !== null, source).toBe(source === 'owner' || decision === 'deny');
+      if (bound && (historicalDenial || source === 'denied')) {
+        const prompt = must(w.provider.prompts[1]);
+        expect(prompt.includes("L'owner ha rifiutato")).toBe(source === 'denied');
+      }
     } finally {
       w.db.close();
     }

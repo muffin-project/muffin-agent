@@ -49,6 +49,38 @@ describe('una domanda, una risposta', () => {
     expect(s.open('t1')).toBeNull();
   });
 
+  it.each(['delegation', 'unattributed', 'withdrawn'] as const)(
+    'does not report a %s decision as an owner response on wake',
+    (source) => {
+      const db = new DatabaseCtor(':memory:');
+      try {
+        const s = new ApprovalStore(db);
+        const id = chiedi(s);
+        s.decide(id, 'allow', T0, source === 'delegation' ? source : 'owner');
+        if (source === 'unattributed') {
+          db.prepare('UPDATE approvals SET decided_by = NULL WHERE id = ?').run(id);
+          expect(s.get(id)?.decidedBy).toBeNull();
+        }
+        if (source === 'withdrawn') {
+          db.prepare('UPDATE approvals SET withdrawn_at = ? WHERE id = ?').run(
+            T0.toISOString(),
+            id,
+          );
+        }
+        expect(s.get(id)?.decision).toBe('allow');
+        expect(s.answered(id)).toBe(false);
+        expect(s.decidedUnconsumed('t1')).toBe(false);
+        expect(s.decidedUnconsumed('t1', true)).toBe(false);
+        const other = chiedi(s, { resource: 'other' });
+        s.decide(other, 'deny', T0);
+        expect(s.answered(other)).toBe(true);
+        expect(s.decidedUnconsumed('t1', true)).toBe(true);
+      } finally {
+        db.close();
+      }
+    },
+  );
+
   /**
    * Due tocchi sullo stesso pulsante sono la cosa più normale che succeda:
    * Telegram non toglie la tastiera da solo e un tap che sembra non aver fatto

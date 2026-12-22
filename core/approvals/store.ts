@@ -101,7 +101,7 @@ export type ApprovalRow = {
   decision: 'allow' | 'deny' | null;
   decidedAt: string | null;
   consumedAt: string | null;
-  /** Solo quando `decision` non è null: chi ha risposto. */
+  /** Recorded attribution. Older decisions can have no known author. */
   decidedBy: 'owner' | 'delegation' | null;
   /** Il turno è finito mentre la domanda era aperta: vedi `withdrawForTurn`. */
   withdrawnAt: string | null;
@@ -166,9 +166,10 @@ const read = (r: Raw): ApprovalRow => ({
   decision: r.decision === 'allow' || r.decision === 'deny' ? r.decision : null,
   decidedAt: r.decided_at,
   consumedAt: r.consumed_at,
-  // Decisa ma senza autore: righe di prima della colonna, quando solo
-  // l'owner poteva decidere — vedi lo schema.
-  decidedBy: r.decision === null ? null : r.decided_by === 'delegation' ? 'delegation' : 'owner',
+  decidedBy:
+    r.decision !== null && (r.decided_by === 'owner' || r.decided_by === 'delegation')
+      ? r.decided_by
+      : null,
   withdrawnAt: r.withdrawn_at,
   questionMessageIds: leggiDomande(r.question_message_ids),
   invocation:
@@ -296,6 +297,7 @@ export class ApprovalStore {
     );
     this.decidedUnconsumedStmt = db.prepare(
       `SELECT 1 AS uno FROM approvals WHERE turn_id = ? AND decision IS NOT NULL AND consumed_at IS NULL
+         AND decided_by = 'owner' AND withdrawn_at IS NULL
          AND (? = 0 OR tool_call_id IS NULL) LIMIT 1`,
     );
   }
@@ -443,10 +445,10 @@ export class ApprovalStore {
     return out;
   }
 
-  /** La barriera del turno: c'è una risposta per questa domanda? */
+  /** Wake reports attribute only recorded owner responses to the owner. */
   answered(id: string): boolean {
     const row = this.get(id);
-    return row !== null && row.decision !== null;
+    return row?.decidedBy === 'owner' && row.withdrawnAt === null;
   }
 
   /** La domanda aperta di un turno, se ce n'è una — quella che i pulsanti stanno mostrando. */
@@ -519,7 +521,7 @@ export class ApprovalStore {
         const askedAt = Date.parse(row.askedAt);
         const validUntil = askedAt + APPROVAL_WINDOW_MS;
         const decidedAt = Date.parse(row.decidedAt);
-        // The legacy display fallback is never proof of consent, even on interactive Work.
+        // Historical decisions without recorded provenance cannot authorize a call.
         if (raw.decided_by !== 'owner' || decidedAt < askedAt) {
           return null;
         }

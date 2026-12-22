@@ -119,13 +119,13 @@ describe('approvals: chi ha deciso resta scritto', () => {
     expect(approvals.openRows('altro')).toEqual([]);
   });
 
-  it('righe decise prima della colonna leggono owner', () => {
+  it('keeps decisions from before the provenance column unattributed', () => {
     const { db, approvals } = banchi();
     const a = approvals.ask({ turnId: 't', capability: 'c', prompt: 'p', taint: 0 }, new Date());
     db.prepare(
       `UPDATE approvals SET decided_by = NULL, decision = 'allow', decided_at = ? WHERE id = ?`,
     ).run(new Date().toISOString(), a);
-    expect(approvals.get(a)?.decidedBy).toBe('owner');
+    expect(approvals.get(a)?.decidedBy).toBeNull();
   });
 });
 
