@@ -4088,8 +4088,6 @@ export class TelegramConnector {
       return;
     }
 
-    await rispondi(decisione === 'allow' ? 'Consentito.' : 'Rifiutato.');
-
     const riga = this.deps.approvals.get(id);
     // Se la domanda è stata presa in carico dalla trascrizione del turno, la
     // tastiera e il passo sono suoi: `resolveAsk` la toglie per costruzione e
@@ -4097,6 +4095,33 @@ export class TelegramConnector {
     // dentro il messaggio del turno, e il primo render della ripresa lo
     // sovrascriverebbe comunque.
     const presaDallaTrascrizione = this.approvalSulTurno.delete(id);
+
+    // Il verdetto rientra nel passo che lo aveva chiesto. La ricerca è **per
+    // turno** e la chiave del passo è l'**id dell'approvazione**: un ripiego
+    // per chat risolverebbe il passo di un altro turno con la stessa
+    // capability, e una chiave per capability risolverebbe la domanda
+    // sbagliata quando due `sys.shell` su comandi diversi sono in attesa
+    // (#745).
+    if (riga !== null) {
+      this.transcriptInSospeso
+        .get(riga.turnId)
+        ?.resolveAsk({ approvalId: riga.id, capability: riga.capability }, decisione === 'allow');
+    }
+    if (riga !== null && this.deps.loop.turns.wake(riga.turnId, now)) {
+      // Solo se la riga si è davvero mossa: svegliare la corsia per un turno
+      // che qualcun altro ha già preso è lavoro per niente.
+      try {
+        this.deps.onWork?.();
+      } catch (error) {
+        (this.deps.log ?? (() => {}))(
+          `telegram: corsia non svegliata — ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+
+    // The lane also reconciles recorded answers on restart. Never wake the
+    // Work after a Bot API await: it may already be waiting on a different ask.
+    await rispondi(decisione === 'allow' ? 'Consentito.' : 'Rifiutato.');
 
     // I pulsanti spariscono e il messaggio dice cosa è stato deciso: una
     // tastiera che resta premibile dopo la risposta invita a rispondere due
@@ -4137,29 +4162,6 @@ export class TelegramConnector {
         } catch {
           /* il messaggio può essere troppo vecchio per essere modificato: la decisione è già presa */
         }
-      }
-    }
-
-    // Il verdetto rientra nel passo che lo aveva chiesto. La ricerca è **per
-    // turno** e la chiave del passo è l'**id dell'approvazione**: un ripiego
-    // per chat risolverebbe il passo di un altro turno con la stessa
-    // capability, e una chiave per capability risolverebbe la domanda
-    // sbagliata quando due `sys.shell` su comandi diversi sono in attesa
-    // (#745).
-    if (riga !== null) {
-      this.transcriptInSospeso
-        .get(riga.turnId)
-        ?.resolveAsk({ approvalId: riga.id, capability: riga.capability }, decisione === 'allow');
-    }
-    if (riga !== null && this.deps.loop.turns.wake(riga.turnId, now)) {
-      // Solo se la riga si è davvero mossa: svegliare la corsia per un turno
-      // che qualcun altro ha già preso è lavoro per niente.
-      try {
-        this.deps.onWork?.();
-      } catch (error) {
-        (this.deps.log ?? (() => {}))(
-          `telegram: corsia non svegliata — ${error instanceof Error ? error.message : String(error)}`,
-        );
       }
     }
   }

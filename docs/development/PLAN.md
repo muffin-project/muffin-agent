@@ -153,6 +153,11 @@ approvazioni dei job (#1231) vale anche in presenza di una modalità storica.
 L1 in `interactive-work-740.accept.ts` verifica sul gateway compilato che il
 consenso dell’owner dopo il riavvio valga una volta e che la CLI e Telegram
 lascino aperta la domanda successiva. La rimozione di `/new` resta in A6.
+Per #1013 il gateway ricontrolla la risposta registrata anche se il
+segnale di ripresa si perde. La stessa prova interrompe il gateway fra le
+due scritture e verifica una sola esecuzione dopo il riavvio, senza un
+secondo tocco. La conferma Telegram in ritardo lascia intatta la domanda
+successiva.
 
 Progetti concessi, checkpoint, una corsia `exec`, file v2, processi, artefatti,
 coding su un progetto, poi pubblicazione. L'ADR-0117 supera ADR-0027 e aggiorna

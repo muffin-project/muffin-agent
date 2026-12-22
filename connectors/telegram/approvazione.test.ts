@@ -757,6 +757,47 @@ describe('un pulsante premuto dall owner', () => {
 });
 
 describe('il pulsante smette sempre di girare', () => {
+  it.each(['ok', 'no'])(
+    'releases the answered Work before Telegram acknowledges %s and leaves the next wait alone',
+    async (verb) => {
+      const h = harness();
+      const { turnId, approvalId } = turnoInAttesa(h);
+      let beforeAck: string | undefined;
+      let secondId: string | undefined;
+      vi.spyOn(h.api, 'answerCallbackQuery').mockImplementation(async () => {
+        // Another lane tick can complete a step while the Bot API is in flight.
+        beforeAck = h.turns.get(turnId)?.status;
+        const resumed = h.turns.claim(turnId);
+        if (!resumed) return false;
+        secondId = h.approvals.ask(
+          { turnId, capability: 'sys.shell', resource: 'echo second', prompt: 'second?', taint: 0 },
+          new Date(),
+        );
+        return h.turns.suspend(
+          turnId,
+          {
+            messages: [],
+            taint: 0,
+            counters: resumed.counters,
+            wakeAt: new Date(Date.now() + 3_600_000).toISOString(),
+            waitFor: encodeWaitFor({ kind: 'approval', id: secondId }),
+          },
+          resumed.claimToken,
+        );
+      });
+      await deliver(h, [premuto(`${verb}:${approvalId}`)]);
+      expect.soft(beforeAck).toBe('runnable');
+      expect(h.approvals.get(approvalId)?.decision).toBe(verb === 'ok' ? 'allow' : 'deny');
+      expect(secondId).toBeDefined();
+      expect(h.approvals.open(turnId)?.id).toBe(secondId);
+      expect(h.turns.get(turnId)).toMatchObject({
+        status: 'waiting',
+        waitFor: `approval:${secondId}`,
+      });
+      expect(h.spinte).toHaveLength(1);
+    },
+  );
+
   /**
    * Finché `answerCallbackQuery` non arriva, il client mostra il pulsante che
    * gira. Vale soprattutto per i casi storti: è lì che l'owner sta guardando
