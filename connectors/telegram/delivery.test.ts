@@ -91,6 +91,42 @@ describe('TelegramDeliveryStore — write ahead and crash recovery', () => {
     expect(store.parts('turn-race')[0]?.attemptId).toBe('winner');
   });
 
+  it.each([42, 43])('checks the competing plan after a stale empty read (chat %i)', (chatId) => {
+    const db = new DatabaseCtor(':memory:');
+    try {
+      const winner = new TelegramDeliveryStore(db);
+      const reader = new TelegramDeliveryStore(db);
+      const read = reader.parts.bind(reader);
+      vi.spyOn(reader, 'parts').mockImplementationOnce((id, lease) => {
+        const empty = read(id, lease);
+        winner.plan(id, [sendPart('original', 0), sendPart('suffix', 1)], at(), 1);
+        return empty;
+      });
+      const publish = () =>
+        reader.plan('race', [{ ...sendPart('new render', 0), chatId }], at(), 1);
+      if (chatId !== 42) expect(publish).toThrow(/altra chat/);
+      else expect(publish()).toMatchObject([{ html: 'original' }, { html: 'suffix' }]);
+      expect(reader.parts('race')).toHaveLength(2);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('rolls back a partial first plan before another process can adopt it', () => {
+    const db = new DatabaseCtor(':memory:');
+    try {
+      const store = new TelegramDeliveryStore(db);
+      db.exec(`CREATE TEMP TRIGGER omit_last BEFORE INSERT ON telegram_delivery_parts
+        WHEN NEW.part_index = 1 BEGIN SELECT RAISE(IGNORE); END`);
+      expect(() =>
+        store.plan('race', [sendPart('first', 0), sendPart('last', 1)], at(), 0),
+      ).toThrow(/piano parziale/);
+      expect(store.parts('race')).toHaveLength(0);
+    } finally {
+      db.close();
+    }
+  });
+
   it('only reconciles a terminal receipt from the current lease', () => {
     const db = new DatabaseCtor(':memory:');
     try {

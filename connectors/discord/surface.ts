@@ -125,13 +125,18 @@ export function discordSurface(
 
     deliver: async (channel, text, turn): Promise<DeliveryOutcome> => {
       const target = channelIdFor(channel, ownerUserId);
-      const ownerChanged = () => channel === DISCORD_ID && !isCurrentOwner();
-      if (ownerChanged())
+      // An explicit channel fixes the destination, but a daily answer
+      // still needs a live binding for this connector and bot credential.
+      const ownerChanged = () =>
+        (channel === DISCORD_ID || !!turn?.claimRoutine) && !isCurrentOwner();
+      if (ownerChanged()) {
+        if (turn?.claimRoutine) return notDelivered('Discord routine binding changed');
         return {
           delivered: false,
           status: 'deferred',
           why: 'binding Discord cambiato prima della consegna',
         };
+      }
       if (target === null)
         return notDelivered(`"${channel}" non è un canale discord indirizzabile`);
 
@@ -154,8 +159,14 @@ export function discordSurface(
             status: i === 0 ? 'deferred' : 'possibly_sent',
             why: 'binding Discord cambiato durante la consegna',
           };
-        if (i === 0 && turn?.claimRoutine && !turn.claimRoutine())
-          return { delivered: false, status: 'deferred', why: 'Discord attempt not claimed' };
+        if (i === 0 && turn?.claimRoutine) {
+          if (!turn.claimRoutine())
+            return { delivered: false, status: 'deferred', why: 'Discord attempt not claimed' };
+          // A competing SQLite writer can hold the claim across revocation.
+          // Re-read authority first, then sample the date after disk I/O.
+          if (ownerChanged())
+            return { delivered: false, status: 'deferred', why: 'Discord routine binding changed' };
+        }
         if (turn?.canAttemptRoutine?.() === false)
           return {
             delivered: false,

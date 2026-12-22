@@ -145,15 +145,18 @@ export class TelegramDeliveryStore {
     at: string,
     leaseIndex: number,
   ): TelegramDeliveryPart[] {
-    if (requested.length === 0) throw new Error(`telegram delivery senza parti per ${turnId}`);
-    const existing = this.parts(turnId, leaseIndex);
-    if (existing.length > 0) {
-      const first = requested[0]!;
-      if (existing[0]!.chatId !== first.chatId) {
+    const first = requested[0];
+    if (!first) throw new Error(`telegram delivery senza parti per ${turnId}`);
+    const frozen = () => {
+      const existing = this.parts(turnId, leaseIndex);
+      if (!existing[0]) return undefined;
+      if (existing[0].chatId !== first.chatId) {
         throw new Error(`telegram delivery ${turnId} già pianificata per un'altra chat`);
       }
       return existing;
-    }
+    };
+    const existing = frozen();
+    if (existing) return existing;
 
     for (const part of requested) {
       if (
@@ -166,7 +169,7 @@ export class TelegramDeliveryStore {
       }
     }
     const insert = this.db.prepare(
-      `INSERT OR IGNORE INTO telegram_delivery_parts
+      `INSERT INTO telegram_delivery_parts
           (turn_id, part_index, lease_index, operation, chat_id, thread_id, reply_to, edit_message_id, html,
            kind, rich_json, fallback_json,
            status, created_at, updated_at)
@@ -175,11 +178,11 @@ export class TelegramDeliveryStore {
            @kind, @richJson, @fallbackJson,
            'pending', @at, @at)`,
     );
-    this.db.transaction(() => {
-      // Il piano di una lease non riusa gli indici di un'altra: gli indici
-      // restano l'ordine totale del turno, e il filtro per lease è la colonna.
-      // La base si legge DENTRO la transazione, o due scrittori partono dallo
-      // stesso MAX e l'`OR IGNORE` del secondo perde una parte in silenzio.
+    const freeze = this.db.transaction(() => {
+      // Another process may have published this lease after the empty read.
+      // Check under the writer lock before allocating indices for the turn.
+      const winner = frozen();
+      if (winner) return winner;
       const base =
         (
           this.db
@@ -207,16 +210,15 @@ export class TelegramDeliveryStore {
           at,
         });
       });
-    })();
-    const planned = this.parts(turnId, leaseIndex);
-    // Un piano parziale è l'unica cosa che l'`OR IGNORE` può nascondere: se
-    // è successo, dirlo invece di consegnare metà messaggio.
-    if (planned.length !== requested.length) {
-      throw new Error(
-        `telegram delivery ${turnId}: piano parziale (${planned.length}/${requested.length})`,
-      );
-    }
-    return planned;
+      const planned = this.parts(turnId, leaseIndex);
+      if (planned.length !== requested.length) {
+        throw new Error(
+          `telegram delivery ${turnId}: piano parziale (${planned.length}/${requested.length})`,
+        );
+      }
+      return planned;
+    });
+    return freeze.immediate();
   }
 
   /**
@@ -351,12 +353,15 @@ export class TelegramDeliveryStore {
   }
 
   claim(turnId: string, partIndex: number, attemptId: string, at: string): boolean {
+    // A rich rejection already published its fallback. Even a reader that
+    // saw the original pending plan must never claim that rich part again.
     return (
       this.db
         .prepare(
           `UPDATE telegram_delivery_parts
            SET status = 'attempting', attempt_id = ?, error = NULL, updated_at = ?
-           WHERE turn_id = ? AND part_index = ? AND status IN ('pending','rejected')`,
+           WHERE turn_id = ? AND part_index = ?
+             AND (status = 'pending' OR (kind = 'legacy' AND status = 'rejected'))`,
         )
         .run(attemptId, at, turnId, partIndex).changes === 1
     );

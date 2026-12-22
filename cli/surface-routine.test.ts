@@ -112,6 +112,7 @@ function setup({
   });
   vi.stubGlobal('fetch', outbound);
   return {
+    home,
     runtime,
     outbound,
     write,
@@ -222,20 +223,116 @@ it.each(['ask', 'error'] as const)('still delivers %s after midnight', async (ou
   expect(outbound).toHaveBeenCalledTimes(1);
 });
 
-function onClaim(channel: string, advance: () => void) {
+function onClaim(channel: string, advance: (home: string) => void) {
   const fixture = setup({ channel });
   const { db } = fixture.runtime;
   const when = channel.startsWith('telegram')
     ? "status ON telegram_delivery_parts WHEN NEW.status = 'attempting'"
     : "delivery ON turns WHEN NEW.delivery = 'possibly_sent'";
   db.function('step_on_claim', () => {
-    advance();
+    advance(fixture.home);
     return 1;
   });
   db.exec(`CREATE TEMP TRIGGER step_claim AFTER UPDATE OF ${when}
            BEGIN SELECT step_on_claim(); END`);
   return fixture;
 }
+
+for (const channel of [
+  'discord',
+  'discord:666666',
+  'telegram',
+  'telegram:7',
+  'telegram:8',
+  'telegram:-100#12',
+]) {
+  const discord = channel.startsWith('discord');
+  it.each(['disable', 'rebind', 'rotate'])(
+    `stops a routine on ${channel} when the binding changes during the claim (%s)`,
+    async (change) => {
+      const revoke = vi.fn((home: string) => {
+        if (change === 'rotate') {
+          writeSecret(discord ? 'discord_token' : 'telegram_token', '001:rotated', home, 'home');
+          return;
+        }
+        const config = loadConfig(home);
+        if (change === 'disable') config.surfaces.enabled = ['cli'];
+        else if (discord) config.surfaces.discord = { ownerUserId: '777778' };
+        else
+          config.surfaces.telegram = {
+            ...config.surfaces.telegram,
+            ownerUserId: 9,
+            ownerChatId: 9,
+          };
+        saveConfig(config, home);
+      });
+      const { outbound, deliver, delivery, journal, silent } = onClaim(channel, revoke);
+      expect(await deliver()).toMatchObject({ delivered: false });
+      expect(revoke).toHaveBeenCalledOnce();
+      expect(silent()).toBe(false);
+      if (discord) expect(delivery()).toBe('possibly_sent');
+      else expect(journal()).toEqual(['pending']);
+      const next = await deliver();
+      expect(next).toMatchObject({ delivered: false });
+      if (!discord) expect(next).not.toHaveProperty('status', 'deferred');
+      expect(outbound).toHaveBeenCalledTimes(channel === 'discord' ? 1 : 0);
+      if (channel === 'discord')
+        expect(outbound.mock.calls[0]?.[0]).toContain('/users/@me/channels');
+    },
+  );
+}
+
+it('refuses a stale Telegram endpoint before a fallback without exposing the answer', async () => {
+  const { home, outbound, deliver, journal } = setup({ channel: 'telegram:8' });
+  outbound.mockImplementationOnce(async () => {
+    const config = loadConfig(home);
+    config.surfaces.telegram = { ...config.surfaces.telegram, apiBase: 'https://other.invalid' };
+    saveConfig(config, home);
+    return rejection(400);
+  });
+  expect(await deliver()).toMatchObject({ delivered: false });
+  expect(journal()).toEqual(['rejected', 'pending']);
+  expect(outbound).toHaveBeenCalledOnce();
+});
+
+it.each([200, 502])(
+  'preserves an in-flight Telegram send across revocation (HTTP %i)',
+  async (status) => {
+    const { home, outbound, deliver, recover, journal } = setup();
+    let concurrent: Awaited<ReturnType<typeof deliver>> | undefined;
+    outbound.mockImplementationOnce(async () => {
+      const config = loadConfig(home);
+      config.surfaces.enabled = ['cli'];
+      saveConfig(config, home);
+      concurrent = await deliver();
+      return status === 200
+        ? Response.json({ ok: true, result: { message_id: 25 } })
+        : rejection(status);
+    });
+    const result = await deliver();
+    expect(concurrent).toMatchObject({ delivered: false, status: 'deferred' });
+    expect(result).toMatchObject(
+      status === 200 ? { delivered: true } : { status: 'possibly_sent' },
+    );
+    expect(journal()).toEqual([status === 200 ? 'sent' : 'possibly_sent']);
+    expect(await recover()).toBe(status === 200 ? undefined : 'possibly_sent');
+    expect(outbound).toHaveBeenCalledOnce();
+  },
+);
+
+it('does not resume a partially delivered Telegram answer after revocation', async () => {
+  const { home, outbound, deliver, recover, journal } = setup({ channel: 'telegram:8' });
+  outbound.mockResolvedValueOnce(rejection(400)).mockImplementationOnce(async () => {
+    const config = loadConfig(home);
+    config.surfaces.enabled = ['cli'];
+    saveConfig(config, home);
+    return Response.json({ ok: true, result: { message_id: 24 } });
+  });
+  expect(await deliver('x'.repeat(4500))).toMatchObject({ delivered: false });
+  expect(await recover()).toBe('possibly_sent');
+  expect(journal()).toEqual(['rejected', 'sent', 'pending']);
+  expect(outbound).toHaveBeenCalledTimes(2);
+});
 
 it.each(['cli', 'discord', 'discord:666666', 'telegram:7'])(
   'checks the date after the SQLite claim on %s and records that no message started',

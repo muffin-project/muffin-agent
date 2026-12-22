@@ -21,7 +21,11 @@ import { DISCORD_ID, discordSurface } from '../connectors/discord/surface.js';
 import type { IngressPort } from '../connectors/shared/ingress/types.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { type ConnectorDeps, TelegramConnector } from '../connectors/telegram/connector.js';
-import { deliverTelegram, TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
+import {
+  deliverTelegram,
+  type TelegramDeliveryOutcome,
+  TelegramDeliveryStore,
+} from '../connectors/telegram/delivery.js';
 import { splitHtml, toTelegramHtml } from '../connectors/telegram/render.js';
 import {
   TELEGRAM_ID,
@@ -788,6 +792,23 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
   };
 }
 
+/** Expiry or revocation blocks a new send. It cannot revoke an earlier effect. */
+function interruptedTelegramRoutine(
+  journal: TelegramDeliveryStore,
+  record: TurnRecord,
+): TelegramDeliveryOutcome | undefined {
+  const outcome = journal.recordedOutcome(record.id, record.leaseIndex);
+  if (outcome !== undefined) return outcome;
+  const parts = journal.parts(record.id, record.leaseIndex);
+  if (parts.some((part) => part.status === 'attempting')) return 'deferred';
+  if (
+    parts.some((part) => part.status === 'sent' || part.status === 'possibly_sent') ||
+    record.replyTo?.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
+  )
+    return 'possibly_sent';
+  return undefined;
+}
+
 /**
  * Connects every enabled surface, inside this process.
  *
@@ -1178,16 +1199,8 @@ export function connectSurfaces(
     if (telegram) {
       // The date can change during delivery itself. Reconcile again before
       // recording silence, including a prefix sent earlier in this attempt.
-      const journal = telegramDelivery();
-      const outcome = journal.recordedOutcome(record.id, record.leaseIndex);
+      const outcome = interruptedTelegramRoutine(telegramDelivery(), record);
       if (outcome !== undefined) return telegramDeliveryResult(outcome);
-      const parts = journal.parts(record.id, record.leaseIndex);
-      if (parts.some((p) => p.status === 'attempting')) return telegramDeliveryResult('deferred');
-      if (
-        parts.some((p) => p.status === 'sent' || p.status === 'possibly_sent') ||
-        record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
-      )
-        return telegramDeliveryResult('possibly_sent');
     }
     runtime.jobFires.silenceAnswer(job.id, record.id);
     return expired;
@@ -1439,9 +1452,30 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     );
     return null;
   }
-  // The runtime's own vault, not a second one: `document_read` reads through
-  // that instance, and a connector indexing into a different root would
-  // produce documents the model cannot open.
+  // Pairing can complete while the gateway runs. Compare live authority
+  // against the same binding the connector uses, including a new pairing.
+  const connected: ConnectorDeps['config'] = {
+    token,
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(ownerChatId === undefined ? {} : { ownerChatId }),
+    ...(tg?.pairing === undefined ? {} : { pairing: tg.pairing }),
+  };
+  const currentRoutineBinding = (): boolean => {
+    try {
+      const current = loadConfig(home).surfaces;
+      const owner = telegramOwner(loadSealedOwner(home), current.telegram);
+      return (
+        current.enabled.includes(TELEGRAM_ID) &&
+        current.telegram?.apiBase === base &&
+        connected.ownerUserId !== undefined &&
+        owner.userId === connected.ownerUserId &&
+        (owner.chatId ?? owner.userId) === (connected.ownerChatId ?? connected.ownerUserId) &&
+        readSecret('secret://telegram_token', home) === token
+      );
+    } catch {
+      return false;
+    }
+  };
   const connector = new TelegramConnector({
     loop: runtime.deps,
     sessions: runtime.deps.sessions,
@@ -1449,6 +1483,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     inbox,
     delivery,
     api,
+    // Keep connector indexing and document_read on the same vault root.
     vault: telegramVault(runtime, vaultRoot),
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
@@ -1478,12 +1513,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     ...(runtime.deps.approvals === undefined ? {} : { approvals: runtime.deps.approvals }),
     ...(onWork === undefined ? {} : { onWork }),
     salute,
-    config: {
-      token,
-      ...(ownerUserId === undefined ? {} : { ownerUserId }),
-      ...(ownerChatId === undefined ? {} : { ownerChatId }),
-      ...(tg?.pairing === undefined ? {} : { pairing: tg.pairing }),
-    },
+    config: connected,
     // The pairing outcome has to reach disk, or the bind lasts until the
     // process exits and the owner has to do it again every restart.
     savePairing: (next) => {
@@ -1614,6 +1644,16 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       )
         return 'possibly_sent';
       const target = address.chatId;
+      // Include groups, topics and explicitly registered destinations. A
+      // stale bot cannot initiate a new effect or retry a rejected part.
+      const inWindow = turn.canAttemptRoutine;
+      if (inWindow && !currentRoutineBinding()) {
+        // A persistent revocation must not leave the oldest job due forever.
+        const outcome = interruptedTelegramRoutine(delivery, record);
+        if (outcome !== undefined) return outcome;
+        throw new Error('Telegram routine binding changed');
+      }
+      const canAttemptRoutine = inWindow ? () => currentRoutineBinding() && inWindow() : undefined;
       const jobId = record.jobId;
       const channel = record.replyTo?.channel;
       const declaredAddress =
@@ -1658,13 +1698,13 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
             base,
             (chatId) =>
               chatId === target && pairedPrivateChat() === ownerAtStart && hasExplicitRoute(),
-            turn.canAttemptRoutine,
+            canAttemptRoutine,
           );
           return connector.deliverTo(turn.id, address, text, scheduledApi);
         }
       }
-      const destination = turn.canAttemptRoutine
-        ? new TelegramApi(token, base, pairedChat, turn.canAttemptRoutine)
+      const destination = canAttemptRoutine
+        ? new TelegramApi(token, base, pairedChat, canAttemptRoutine)
         : api;
       return connector.deliverTo(turn.id, address, text, destination);
     }),
@@ -1724,6 +1764,11 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     );
     return null;
   }
+  const connected: DiscordConnectorDeps['config'] = {
+    token,
+    ...(ownerUserId === undefined ? {} : { ownerUserId }),
+    ...(dc?.pairing === undefined ? {} : { pairing: dc.pairing }),
+  };
   const connector = new DiscordConnector({
     loop: runtime.deps,
     sessions: runtime.deps.sessions,
@@ -1732,11 +1777,7 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
     api,
     vault: discordVault(runtime, vaultRoot),
     salute,
-    config: {
-      token,
-      ...(ownerUserId === undefined ? {} : { ownerUserId }),
-      ...(dc?.pairing === undefined ? {} : { pairing: dc.pairing }),
-    },
+    config: connected,
     // ADR-0054 §4: la stessa leva durevole che riceve Telegram. Prima della
     // fetta 15 Discord non la guardava, quindi `/pause` fermava i job e
     // Telegram e lasciava questa porta a rispondere.
@@ -1794,9 +1835,10 @@ function connectDiscord(ctx: PortConnectContext): PortConnection | null {
       try {
         const current = loadConfig(home);
         return (
-          ownerUserId !== undefined &&
+          connected.ownerUserId !== undefined &&
           current.surfaces.enabled.includes(DISCORD_ID) &&
-          discordOwner(loadSealedOwner(home), current.surfaces.discord).userId === ownerUserId &&
+          discordOwner(loadSealedOwner(home), current.surfaces.discord).userId ===
+            connected.ownerUserId &&
           readSecret('secret://discord_token', home) === token
         );
       } catch {

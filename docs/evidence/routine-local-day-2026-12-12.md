@@ -51,8 +51,9 @@ origin, audience and the normal occurrence key.
    fallback goes through the journal again and checks the original date.
    For the terminal, Discord owner DM and explicit Discord channel, the
    surface claims the bound Work once before the first write. Discord
-   resolves the DM and rechecks the binding before the claim. Each part
-   checks the date and requires a message ID for the resolved channel.
+   resolves the DM and rechecks the binding before and after the claim.
+   Each part checks the date and requires a message ID for the resolved
+   channel.
    A missing acknowledgement stops the remaining parts. The Work stays
    `possibly_sent` until the whole answer is acknowledged. A crash
    between claim and output can leave no visible message. SQLite cannot
@@ -240,6 +241,49 @@ in Rome. The Telegram plan was already frozen. The calls took 541–573 ms
 and all four recorded Sunday as silent. Each sent only the next day's
 regular lesson. The check concerns the start of transport. It cannot
 control when a remote service receives or displays an in-flight message.
+
+### Revocation during a claim
+
+On `0a284f3d`, a second SQLite connection held the writer for 500 ms.
+After 300 ms it changed the owner or disabled the connector in a disposable
+Home. Both Discord routes and a Telegram forum topic sent a routine answer
+after the owner changed. Disabling the connector also let both Telegram
+private destinations send. Private address validation alone could reject
+a different owner but missed a disabled bot with the same owner.
+
+The configured destination remains fixed under ADR-0021. Looking up
+a different recipient after a change would expose an existing answer.
+Checking only before the claim misses revocation while SQLite waits.
+Instead, each routine answer checks the connector's effective owner,
+enabled state and credential after the claim, then checks the date.
+Telegram also checks the configured API endpoint. Repeated checks cannot
+recall an in-flight request or make a file read atomic with HTTP.
+
+The compiled rerun used Discord DM and explicit channel, Telegram owner,
+another registered private chat and a forum topic. Across those five
+routes there were zero message requests after revocation or disablement
+and one per unchanged control. The Discord Work claim remains uncertain
+on same-day revocation. Telegram can release an unstarted part by attempt
+ID. The tests also cover token rotation, a changed endpoint before
+fallback, an in-flight send and a confirmed prefix. Reconciliation keeps
+these receipts even if the connector may no longer send.
+
+### Two readers of one Telegram plan
+
+Two compiled processes shared an answered Work and a fake Bot API that
+rejected rich messages with HTTP 400. On `0a284f3d`, the first reader
+paused after observing a pending rich part. The other process delivered
+the fallback. The first reader then claimed the rejected rich part and
+sent a second fallback. Pausing instead after observing an empty lease
+left an extra pending rich part after the other process had already sent.
+
+The journal now checks for an existing lease plan under the SQLite writer
+lock before allocating part indices. A competing plan wins unchanged if
+its destination agrees. A partial first plan rolls back. The SQL claim
+accepts pending parts and rejected legacy parts. A rich rejection already
+published its fallback in the same transaction, so it cannot be claimed
+again. Neither operation holds the lock across HTTP. Both process orders
+now leave one rejected rich part and one sent legacy part.
 
 ### Mutation checks and limits
 
