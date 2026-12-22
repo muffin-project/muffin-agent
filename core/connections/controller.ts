@@ -1,3 +1,6 @@
+import type { ConnectionProvider as Service } from './catalog.js';
+import type { PreparedCheck } from './check.js';
+
 /** Owner controls for the service card. This contract is never a model tool. */
 export type ConnectionAction =
   | { kind: 'status' }
@@ -31,13 +34,31 @@ export type ConnectionProvider = {
   handle(action: ConnectionAction, actor: ConnectionActor): Promise<ConnectionResult>;
 };
 
-export function createConnectionController(providers: readonly ConnectionProvider[]) {
+export function createConnectionController(
+  providers: readonly ConnectionProvider[],
+  prepare?: (id: Service) => PreparedCheck | null,
+) {
   const byId = new Map(providers.map((provider) => [provider.id, provider]));
   return {
     describe: Array.from(byId.values(), ({ id, browserConsentAvailable }) => ({
       id,
       browserConsentAvailable,
     })),
+    prepareCheck(actor: ConnectionActor, id: Service): PreparedCheck | null {
+      if (!actor.isCurrentOwnerDm()) return null;
+      const check = prepare?.(id);
+      if (!check) return null;
+      const current = () => actor.isCurrentOwnerDm() && check.current();
+      return {
+        provider: check.provider,
+        current,
+        async run(signal) {
+          if (!current() || signal.aborted) return 'failed';
+          const state = await check.run(signal);
+          return current() && !signal.aborted ? state : 'failed';
+        },
+      };
+    },
     async handle(
       actor: ConnectionActor,
       providerId: string,

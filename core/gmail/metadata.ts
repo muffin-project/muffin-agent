@@ -128,8 +128,8 @@ function projectMessage(data: unknown, id: string, token: string) {
   };
 }
 
-function failed(reason: Failure): { ok: false; message: string } {
-  return { ok: false, message: messages[reason] };
+function failed(reason: Failure): { ok: false; error: Failure; message: string } {
+  return { ok: false, error: reason, message: messages[reason] };
 }
 
 export function readGmailMetadata(home: string, signal?: AbortSignal) {
@@ -146,7 +146,7 @@ async function gmailRequest(
   home: string,
   mode: 'metadata' | 'verify',
   signal?: AbortSignal,
-): Promise<{ ok: true; content: string } | { ok: false; message: string }> {
+): Promise<{ ok: true; content: string } | { ok: false; error: Failure; message: string }> {
   const grant = grantForRead(home);
   if (typeof grant === 'string') return failed(grant);
   if (!allowsApi(home)) return failed('egress');

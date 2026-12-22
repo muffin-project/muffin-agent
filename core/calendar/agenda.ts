@@ -211,8 +211,8 @@ function projectEvent(
   return 'invalid';
 }
 
-function failure(reason: Failure): { ok: false; message: string } {
-  return { ok: false, message: messages[reason] };
+function failure(reason: Failure): { ok: false; error: Failure; message: string } {
+  return { ok: false, error: reason, message: messages[reason] };
 }
 
 export function readCalendarAgenda(home: string, signal?: AbortSignal) {
@@ -229,7 +229,7 @@ async function calendarRequest(
   home: string,
   mode: 'agenda' | 'verify',
   signal?: AbortSignal,
-): Promise<{ ok: true; content: string } | { ok: false; message: string }> {
+): Promise<{ ok: true; content: string } | { ok: false; error: Failure; message: string }> {
   const selection = selectionForAgenda(home);
   if (typeof selection === 'string') return failure(selection);
   if (!allowsCalendarApi(home)) return failure('egress');

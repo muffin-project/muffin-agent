@@ -19,6 +19,7 @@ export function connectionProvider(data: string | undefined): ConnectionProvider
 export function connectionView(
   status: ConnectionStatus,
   provider?: ConnectionProvider,
+  checkButton?: InlineButton,
 ): { text: string; keyboard: InlineButton[][] } {
   if (provider === undefined) {
     return {
@@ -31,21 +32,29 @@ export function connectionView(
       ]),
     };
   }
+  const local = status(provider);
+  const allowCheck = checkButton && local.state === 'configured' && provider !== 'mcp';
   return {
-    text: describeConnection(status(provider)),
+    text: describeConnection(local, Boolean(allowCheck)),
     keyboard: [
+      ...(allowCheck && checkButton ? [[checkButton]] : []),
       [{ text: 'Aggiorna stato', callback_data: CONNECTIONS_CALLBACK + provider }],
       [{ text: 'Connettori', callback_data: OPEN_CONNECTIONS_CALLBACK }],
     ],
   };
 }
 
-function describeConnection(status: LocalConnection): string {
+function describeConnection(status: LocalConnection, checkable: boolean): string {
   const service = services[status.provider];
   const heading = service.name + ' · ' + connectionLabels[status.state];
   const lines = [heading, service.scope, 'Nessuna verifica online.'];
   if (status.reason === 'configured' || status.reason === 'renewal') {
     if (status.count !== undefined) lines.push('Server registrati · ' + status.count);
+    if (checkable) {
+      lines.push(
+        'Tocca «Verifica accesso» per controllare il servizio senza leggere i tuoi contenuti.',
+      );
+    }
     if (status.reason === 'renewal')
       lines.push('Al prossimo accesso Muffin tenterà di rinnovare il token.');
     lines.push(
@@ -57,6 +66,7 @@ function describeConnection(status: LocalConnection): string {
       service.remove,
     );
     if (status.provider !== 'mcp') lines.push('La revoca presso il servizio è separata.');
+    else lines.push('Dopo la rimozione riavvia il gateway per chiudere il programma.');
   } else if (status.provider === 'mcp' && status.reason === 'credential') {
     lines.push(
       '',

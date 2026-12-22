@@ -201,6 +201,10 @@ Per #968, la [vista dei connettori](../user/CONNECTIONS.md) distingue la
 configurazione locale dalla verifica esplicita di accesso per servizio.
 La vista privata e la CLI usano la stessa proiezione senza identificatori
 personali. [Confronto e prove](../evidence/service-connections-2026-12-22.md).
+Il pulsante [Verifica accesso](../evidence/telegram-connection-checks-2026-12-22.md)
+sulla scheda confermata permette al proprietario di controllare GitHub,
+Gmail o Calendar una volta. Funziona solo nella conversazione privata e
+sulla selezione corrente. L'esito riguarda quel controllo.
 Resta da provare il riscontro di un errore durante il lavoro e la ripresa
 dopo il rinnovo del consenso, anche con un servizio reale autorizzato.
 

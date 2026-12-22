@@ -44,6 +44,7 @@ import {
 } from '../core/config/config.js';
 import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
+import { prepareConnectionCheck } from '../core/connections/check.js';
 import { createConnectionController } from '../core/connections/controller.js';
 import { localConnectionStatus } from '../core/connections/status.js';
 import { openDb } from '../core/db/open.js';
@@ -1375,7 +1376,9 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
           connectionStatus: (provider) => localConnectionStatus(home, provider),
         }
       : {}),
-    serviceConnections: createConnectionController([githubConnectionProvider(home)]),
+    serviceConnections: createConnectionController([githubConnectionProvider(home)], (id) =>
+      prepareConnectionCheck(home, id),
+    ),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,
     // ADR-0054 §4: il fatto durevole che scheduler e corsia leggono.

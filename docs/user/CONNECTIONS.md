@@ -27,6 +27,22 @@ The JSON field `online` is false because the overview is offline.
 The command returns 1 for a problem with a configured connection, 0 when
 none is detected and 78 for a usage error. An unused service is optional.
 
+## Check access from Telegram
+
+In the paired private chat, tap **Verifica accesso** on a configured GitHub,
+Gmail or Calendar card. Only this tap performs an online check. It uses the
+same selected repository, profile or calendar as the terminal check below.
+Muffin replies in that chat with the outcome. A successful profile check does
+not prove access to all messages. No mail or event fields are requested.
+Calendar may refresh an existing token. The check cannot grant new access.
+
+A check button works once on the latest card for that service, for up to five
+minutes. Use **Aggiorna stato** for a fresh button after a restart, a change
+of selection or an expired check. The response is a point-in-time result.
+If consent is required, restore it at the provider on the computer running
+Muffin. If verification fails, check the selection, network and permissions.
+MCP checks start programs and are available only in the terminal.
+
 ## Set up and check one service
 
 Keep credentials and authorization codes out of chat and command arguments.
@@ -61,6 +77,7 @@ and permissions again. No overview grants additional access.
 
 Run `muffin github disconnect`, `muffin gmail disconnect`,
 `muffin calendar disconnect` or `muffin mcp remove NAME` in the same Home.
-This removes the local selection or registration. Withdraw provider consent
-and retire credentials separately. Disconnecting cannot recall an operation
+This removes the local selection or registration. Restart the gateway after
+changing an MCP registration to unload the running program and refresh the
+available tools. Withdraw provider consent and retire credentials separately. Disconnecting cannot recall an operation
 already sent.
