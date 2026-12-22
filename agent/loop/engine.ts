@@ -57,6 +57,7 @@ import {
   openingPrivateHistoryAdmission,
   sessionHistoryForOwner,
   visiblePrivateHistoryScope,
+  voiceSessionBinding,
 } from './private-history.js';
 import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
@@ -985,7 +986,6 @@ async function runClaimedTurn(
       voiceEvidence?.scope === sourceHistoryScope
         ? voiceEvidence
         : undefined;
-    const voiceRoute = transcriptDestination ?? recordingRoute;
     deps.sessions.appendTurnIngress(input.session, {
       role: 'user',
       content:
@@ -998,7 +998,7 @@ async function runClaimedTurn(
           ? privateExcerpt.tier
           : record.taint,
       ...(sourceHistoryScope === undefined ? {} : { privateHistoryScope: sourceHistoryScope }),
-      ...(voiceRoute === undefined ? {} : { voiceTranscriptDestination: voiceRoute }),
+      ...voiceSessionBinding(input),
     });
     // Marked before the first model call, so a crash inside recall replays the
     // preamble (one duplicated episode, absorbed by consolidation) while a

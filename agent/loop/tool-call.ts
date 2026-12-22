@@ -712,6 +712,9 @@ export async function runTool(
          */
         if (
           deps.judgment !== undefined &&
+          // The optional judge receives owner_request on a separate route.
+          input.voiceTranscriptDestination === undefined &&
+          !input.audios?.length &&
           approvalId !== undefined &&
           deps.judgment.capabilities.has(capability)
         ) {

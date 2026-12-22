@@ -1,5 +1,8 @@
-import { expect, it } from 'vitest';
-import type { FallbackLink } from '../../core/config/config.js';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, it, vi } from 'vitest';
+import { type FallbackLink, writeSecret } from '../../core/config/config.js';
 import { audioDestination, connectionProvider } from './configured.js';
 import type { AudioBlock, ChatCall } from './types.js';
 
@@ -26,6 +29,63 @@ function fixture() {
   });
   return { requests, provider };
 }
+
+it('binds an implicit Anthropic endpoint at adapter construction and after restart', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'muffin-voice-endpoint-'));
+  const anthropic: FallbackLink = {
+    model: call.model,
+    provider: { kind: 'anthropic', apiKeyRef: 'secret://fixture_voice' },
+  };
+  const sent: Request[] = [];
+  const connect = (link = anthropic) =>
+    connectionProvider(link.provider, home, async (input, init) => {
+      sent.push(new Request(input, init));
+      return Response.json({ error: { message: 'fixture' } }, { status: 400 });
+    });
+  try {
+    writeSecret('fixture_voice', 'synthetic', home);
+    vi.stubEnv('ANTHROPIC_BASE_URL', undefined);
+    const original = connect();
+    const destination = audioDestination(anthropic);
+    const transcript = (voiceTranscriptDestination: string): ChatCall => ({
+      ...call,
+      messages: [
+        {
+          role: 'user',
+          content: [{ type: 'text', text: 'synthetic transcript' }],
+          voiceTranscriptDestination,
+        },
+      ],
+    });
+    vi.stubEnv('ANTHROPIC_BASE_URL', 'https://other.synthetic.test');
+    const changed = audioDestination(anthropic);
+    expect.soft(changed).not.toBe(destination);
+    const restarted = connect();
+    await expect
+      .soft(restarted.chat(transcript(destination)))
+      .rejects.toThrow('voice destination changed');
+    await expect
+      .soft(original.chat(transcript(changed)))
+      .rejects.toThrow('voice destination changed');
+    expect.soft(sent).toHaveLength(0);
+    const explicit = {
+      ...anthropic,
+      provider: { ...anthropic.provider, baseUrl: 'https://api.anthropic.com' },
+    };
+    expect.soft(audioDestination(explicit)).toBe(destination);
+    await expect(original.chat(transcript(destination))).rejects.toThrow();
+    await expect(connect(explicit).chat(transcript(destination))).rejects.toThrow();
+    await expect(restarted.chat(transcript(changed))).rejects.toThrow();
+    expect(sent.map((r) => [new URL(r.url).host, r.redirect])).toEqual([
+      ['api.anthropic.com', 'error'],
+      ['api.anthropic.com', 'error'],
+      ['other.synthetic.test', 'error'],
+    ]);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  }
+});
 
 it.each([false, true])(
   'prevents redirects for a non-project voice transcript (stream %s)',

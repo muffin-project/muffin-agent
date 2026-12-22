@@ -16,7 +16,7 @@ import {
   readChainState,
   writeLaneChainState,
 } from '../../core/config/provider-chain.js';
-import { providerFor } from '../../core/config/providers.js';
+import { PROVIDERS, providerFor } from '../../core/config/providers.js';
 import {
   XAI_OAUTH_REF,
   XaiOAuthConnection,
@@ -30,12 +30,23 @@ import { OpenAICompatProvider, routingBody, speaksXai } from './openai-compat.js
 import { type Provider, ProviderError } from './types.js';
 import { XaiResponsesProvider } from './xai-responses.js';
 
+// The Anthropic SDK reads its endpoint from the environment at construction
+// when configuration omits it. Resolve the same default for the receipt.
+function anthropicEndpoint(provider: InferenceProviderConfig): string {
+  return (
+    provider.baseUrl ?? (process.env.ANTHROPIC_BASE_URL?.trim() || PROVIDERS.anthropic.baseUrl)
+  );
+}
+
 /** One authenticated adapter for one connection — the only place adapters are chosen. */
 export function connectionProvider(
-  selected: InferenceProviderConfig,
+  configuration: InferenceProviderConfig,
   home: string,
   fetch?: typeof globalThis.fetch,
 ): Provider {
+  // Dispatch attests what this adapter was built with, even across a live change.
+  const selected = structuredClone(configuration);
+  if (selected.kind === 'anthropic') selected.baseUrl = anthropicEndpoint(selected);
   const dispatch = {
     audioDestination: (model: string) => audioDestination({ provider: selected, model }),
     ...(fetch ? { fetch } : {}),
@@ -118,7 +129,7 @@ export function audioDestination(link: FallbackLink): string {
   const { provider, model } = link;
   return paramsDigest('voice-destination', {
     kind: provider.kind,
-    endpoint: provider.baseUrl,
+    endpoint: provider.kind === 'anthropic' ? anthropicEndpoint(provider) : provider.baseUrl,
     account: keyRefOf(provider) ?? 'auth:none',
     model,
     routing: routingBody(provider.routing),

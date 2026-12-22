@@ -178,15 +178,20 @@ model discovery. An unknown capability leaves the recording in the vault.
 A configured audio adapter checks the recording's destination at dispatch,
 including the model, endpoint, credential reference and upstream routing
 preferences. A recording queued before this binding existed cannot be sent
-through that adapter. Changing the secret behind an unchanged reference
+through that adapter. For Anthropic, a missing endpoint resolves to the SDK's
+environment override or its default. The adapter uses the endpoint captured
+at construction. Changing the secret behind an unchanged reference
 does not change the identifier.
 
 Local fallback transcription requires a verified single route. New transcript
 checkpoints and session entries carry its identity across restarts. The same
 rule covers a private local excerpt of a directly heard recording. Replay
-requires the original binding and recipient, including for the reply on the
-same turn. Automatic recall skips a transcript query to avoid disclosing it
-to a separate embedding service. Voice inputs stay out of shared episodic
+requires the original binding and recipient. Interim and final replies on
+the same turn carry the destination themselves. If `/new` archives the
+opening request while a reply is in flight, the orphaned reply stays out of
+model history. Automatic recall skips a transcript query to avoid disclosing
+it to a separate embedding service. Voice turns also skip optional shadow
+judgment while preserving owner approval. Voice inputs stay out of shared episodic
 memory. Earlier plain text has no such marker and cannot be identified
 retrospectively. This check covers the marked evidence and its original turn,
 not independent later messages or tool arguments derived from it.

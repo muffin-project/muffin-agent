@@ -122,6 +122,14 @@ export function visiblePrivateHistoryScope(
   return source === undefined || source === current ? current : undefined;
 }
 
+/** A reply can be appended after /new has archived its matching ingress. */
+export function voiceSessionBinding(
+  input: Pick<TurnInput, 'voiceTranscriptDestination' | 'audios'>,
+): Pick<SessionMessage, 'voiceTranscriptDestination'> {
+  const route = input.voiceTranscriptDestination ?? input.audios?.[0]?.destination;
+  return route === undefined ? {} : { voiceTranscriptDestination: route };
+}
+
 export function sessionHistoryForOwner(
   history: SessionMessage[],
   current?: string,
@@ -136,7 +144,12 @@ export function sessionHistoryForOwner(
     // trace, including replies, before choosing the retained history window.
     if (message.voiceTranscriptDestination !== undefined && message.traceId !== undefined) {
       if (message.voiceTranscriptDestination !== voiceDestination) excluded.add(message.traceId);
-      else voiceRoutes.set(message.traceId, voiceDestination);
+      else if (
+        message.role === 'user' &&
+        current !== undefined &&
+        message.privateHistoryScope === current
+      )
+        voiceRoutes.set(message.traceId, voiceDestination);
     }
     if (
       message.role === 'user' &&
@@ -153,14 +166,15 @@ export function sessionHistoryForOwner(
   const visible: SessionMessage[] = [];
   for (const row of history) {
     const traceId = row.traceId;
+    const route = traceId === undefined ? undefined : voiceRoutes.get(traceId);
     if (
       row.privateHistoryScope === null ||
       (traceId !== undefined && excluded.has(traceId)) ||
-      (row.voiceTranscriptDestination !== undefined && traceId === undefined)
+      // An orphaned voice reply cannot establish the opening owner's scope.
+      (row.voiceTranscriptDestination !== undefined && route === undefined)
     ) {
       continue;
     }
-    const route = traceId === undefined ? undefined : voiceRoutes.get(traceId);
     const message = route === undefined ? row : { ...row, voiceTranscriptDestination: route };
     if (message.providerReceipt === undefined || (traceId !== undefined && scopes.has(traceId))) {
       visible.push(message);
