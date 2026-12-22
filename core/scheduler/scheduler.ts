@@ -118,6 +118,8 @@ export type RunJob = (
 /** Only a job policy can choose a silent receipt. Surfaces report actual attempts. */
 export type ScheduledDelivery =
   | DeliveryOutcome
+  // A pre-send refusal was recorded conditionally against pending Work.
+  | { delivered: false; failureRecorded: true; why: string; status?: never }
   | { delivered: false; silent: true; why: string; status?: never };
 
 /**
@@ -638,7 +640,7 @@ export class Scheduler {
     // advanced rather than a delivery nobody recorded — the same ordering the
     // Telegram connector uses, and the same reason.
     const silent = 'silent' in delivery && delivery.silent;
-    if (!silent && outcome.turnId !== null) {
+    if (!silent && !('failureRecorded' in delivery) && outcome.turnId !== null) {
       try {
         const state: DeliveryState = delivery.delivered
           ? 'sent'

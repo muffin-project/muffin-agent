@@ -1169,8 +1169,12 @@ export function connectSurfaces(
     if (record.outcome !== 'answered') return;
     const job = runtime.jobs.get(record.jobId);
     if (!job?.oncePerLocalDay) return;
-    if (record.delivery !== 'pending')
-      return { delivered: false, status: 'deferred', why: 'Routine attempt already claimed' };
+    const deferred: ScheduledDelivery = {
+      delivered: false,
+      status: 'deferred',
+      why: 'Routine receipt unavailable or already claimed',
+    };
+    if (record.delivery !== 'pending') return deferred;
     // An older executable could have exposed a pending answer. Reconcile
     // that uncertainty before deciding that yesterday's answer was silent.
     const workReceipt = usesRoutineWorkReceipt(channel);
@@ -1185,8 +1189,37 @@ export function connectSurfaces(
       silent: true,
       why: 'Routine answer expired on its local date',
     };
+    const initialWindow = runtime.jobFires.answerWindow(job, record.id);
+    // A competing sender may have claimed the Work while this process
+    // resolved a DM. Reconcile Telegram parts and close an unclaimed
+    // answer under the same writer lock. No transport call runs here.
+    const closeUnsent = (why?: string): ScheduledDelivery => {
+      try {
+        const journal = telegram ? telegramDelivery() : undefined;
+        return runtime.db
+          .transaction((): ScheduledDelivery => {
+            if (journal) {
+              const outcome = interruptedTelegramRoutine(journal, record);
+              if (outcome !== undefined) return telegramDeliveryResult(outcome);
+            }
+            if (why !== undefined) {
+              return runtime.jobFires.failPendingAnswer(job.id, record.id, record.leaseIndex, why)
+                ? { delivered: false, failureRecorded: true, why }
+                : deferred;
+            }
+            // Replay an existing receipt. A competing writer that closed
+            // this occurrence during dispatch wins the conditional write.
+            if (initialWindow !== 'silent') runtime.jobFires.silenceAnswer(job.id, record.id);
+            return expired;
+          })
+          .immediate();
+      } catch {
+        // Leave an unreadable or contested receipt for the next tick.
+        return deferred;
+      }
+    };
     const canAttemptRoutine = () => !runtime.jobFires.expiredAnswer(job, record.id);
-    if (canAttemptRoutine()) {
+    if (initialWindow === 'current') {
       if (!workReceipt && !telegram) return;
       let claimedAt: string | null = null;
       const claimRoutine = () => {
@@ -1199,7 +1232,12 @@ export function connectSurfaces(
         ? await registry.deliver(channel, text, {
             id: record.id,
             ...(recovered ? { recovered } : {}),
-            canAttemptRoutine,
+            // Telegram owns individual parts. A reader with a stale plan
+            // must still find a pending Work after claiming the next part.
+            canAttemptRoutine: telegram
+              ? () =>
+                  runtime.deps.turns.get(record.id)?.delivery === 'pending' && canAttemptRoutine()
+              : canAttemptRoutine,
             ...(workReceipt ? { singleAttempt: true, claimRoutine } : {}),
           })
         : notDelivered('Daily routine owner binding changed or unavailable');
@@ -1219,22 +1257,10 @@ export function connectSurfaces(
         }
         return { ...result, status: 'possibly_sent' };
       }
-      // The connector may be absent or unable to resume a frozen plan
-      // after a restart. A failed suffix cannot erase a delivered prefix.
-      if (telegram && !result.delivered && result.status === undefined) {
-        const outcome = interruptedTelegramRoutine(telegramDelivery(), record);
-        if (outcome !== undefined) return telegramDeliveryResult(outcome);
-      }
+      if (!result.delivered && result.status === undefined) return closeUnsent(result.why);
       if (result.delivered || result.status !== 'deferred' || canAttemptRoutine()) return result;
     }
-    if (telegram) {
-      // The date can change during delivery itself. Reconcile again before
-      // recording silence, including a prefix sent earlier in this attempt.
-      const outcome = interruptedTelegramRoutine(telegramDelivery(), record);
-      if (outcome !== undefined) return telegramDeliveryResult(outcome);
-    }
-    runtime.jobFires.silenceAnswer(job.id, record.id);
-    return expired;
+    return closeUnsent();
   }
   const deliverToChannel: Deliver = async (channel, text, turn) => {
     if (turn && !turn.singleAttempt) {
@@ -1284,6 +1310,7 @@ export function connectSurfaces(
         if (result) {
           if (result.delivered) return;
           if ('silent' in result) return 'silent';
+          if ('failureRecorded' in result) return 'failure_recorded';
           if (result.status !== undefined) return result.status;
           throw new Error(result.why);
         }

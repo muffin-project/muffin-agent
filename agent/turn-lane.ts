@@ -46,7 +46,7 @@ export type LaneDeliver = (
   turn: TurnRecord,
   text: string,
   recovered?: true,
-) => Promise<void | 'possibly_sent' | 'deferred' | 'silent'>;
+) => Promise<void | 'possibly_sent' | 'deferred' | 'silent' | 'failure_recorded'>;
 
 /**
  * Opens a live sink for a row the lane is about to resume, addressed at its
@@ -313,8 +313,8 @@ export function makeLaneRunner(
   ): Promise<void> {
     try {
       const outcome = await deliver(record, text, recovered);
-      // A deliberate non-send already has its durable job_fires receipt.
-      if (outcome === 'deferred' || outcome === 'silent') return;
+      // A deliberate non-send or conditional refusal has its own receipt.
+      if (outcome === 'deferred' || outcome === 'silent' || outcome === 'failure_recorded') return;
       mark(d, record.id, outcome === 'possibly_sent' ? 'possibly_sent' : 'sent');
     } catch (error) {
       mark(d, record.id, `failed:${error instanceof Error ? error.message : String(error)}`);

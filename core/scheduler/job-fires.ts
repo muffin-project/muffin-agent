@@ -258,19 +258,23 @@ export class JobFireStore {
 
   /** A wait may already have advanced jobs.next_fire_at. Only the binding
    * identifies which local date this particular answer belongs to. */
-  expiredAnswer(job: Job, turnId: string): boolean {
-    if (!job.oncePerLocalDay) return false;
+  answerWindow(job: Job, turnId: string): 'current' | 'expired' | 'silent' {
+    if (!job.oncePerLocalDay) return 'current';
     const fire = this.db
       .prepare('SELECT scheduled_for, silent FROM job_fires WHERE job_id = ? AND turn_id = ?')
       .get(job.id, turnId) as Pick<Row, 'scheduled_for' | 'silent'> | undefined;
     if (!fire) throw new Error('Missing routine occurrence');
-    if (fire.silent === 1) return true;
+    if (fire.silent === 1) return 'silent';
     const at = Date.parse(fire.scheduled_for);
     if (!Number.isFinite(at)) throw new Error('Invalid routine occurrence');
     // Read the clock last, after SQLite and local calendar resolution.
     const { start, end } = civilDay(at, job.timezone);
     const now = this.clock().getTime();
-    return !(now >= start.toMillis() && now < end.toMillis());
+    return now >= start.toMillis() && now < end.toMillis() ? 'current' : 'expired';
+  }
+
+  expiredAnswer(job: Job, turnId: string): boolean {
+    return this.answerWindow(job, turnId) !== 'current';
   }
 
   /** Only the winning terminal/Discord caller, before its first write,
@@ -293,13 +297,30 @@ export class JobFireStore {
       .immediate();
   }
 
+  /** A lookup or authorization failure owns no send claim. It can only
+   * close the still-pending answer of this non-silent occurrence. */
+  failPendingAnswer(jobId: string, turnId: string, lease: number, why: string): boolean {
+    const result = this.db
+      .prepare(`
+      UPDATE turns SET delivery = 'failed:' || @why, updated_at = @now
+      WHERE id = @turnId AND job_id = @jobId AND COALESCE(lease_index, 0) = @lease
+        AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
+        AND EXISTS (
+          SELECT 1 FROM job_fires f JOIN jobs j ON j.id = f.job_id
+          WHERE f.job_id = @jobId AND f.turn_id = @turnId AND f.silent = 0
+            AND j.once_per_local_day = 1 AND j.kind = 'goal' AND j.delivery = 'deliver'
+        )`)
+      .run({ jobId, turnId, lease, why, now: this.clock().toISOString() });
+    return result.changes === 1;
+  }
+
   /** Record intentional silence after a wait without moving its settlement.
    * Reconciliation of a prior send always precedes this write. */
   silenceAnswer(jobId: string, turnId: string): void {
     const result = this.db
       .prepare(`
       UPDATE job_fires SET silent = 1, settled_at = COALESCE(settled_at, @now)
-      WHERE job_id = @jobId AND turn_id = @turnId AND EXISTS (
+      WHERE job_id = @jobId AND turn_id = @turnId AND silent = 0 AND EXISTS (
         SELECT 1 FROM turns WHERE id = @turnId AND job_id = @jobId
           AND status = 'done' AND turn_outcome = 'answered' AND delivery = 'pending'
       )`)

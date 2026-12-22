@@ -6,7 +6,9 @@ import { buildRuntime } from '../agent/runtime.js';
 import { makeJobRunner, SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
 import { makeLaneRunner } from '../agent/turn-lane.js';
 import { TelegramApi } from '../connectors/telegram/api.js';
+import { TelegramDeliveryStore } from '../connectors/telegram/delivery.js';
 import { loadConfig, saveConfig, writeSecret } from '../core/config/config.js';
+import { Scheduler } from '../core/scheduler/scheduler.js';
 import { ModelLane } from '../core/turns/model-lane.js';
 import type { TurnOutcome } from '../core/turns/store.js';
 import { runInit } from './init.js';
@@ -76,6 +78,7 @@ function gateway(channel: string, oncePerLocalDay: boolean) {
   });
   vi.stubGlobal('fetch', outbound);
   return {
+    open,
     home,
     job,
     outbound,
@@ -164,7 +167,7 @@ function setup({
   };
 }
 
-async function handOff(app: ReturnType<typeof gateway>) {
+async function answer(app: ReturnType<typeof gateway>, text: string) {
   const { runtime } = app;
   const job = runtime.jobs.get(app.job.id);
   if (!job) throw new Error('Missing daily job');
@@ -174,7 +177,7 @@ async function handOff(app: ReturnType<typeof gateway>) {
       provider: {
         kind: 'openai-compat',
         chat: async () => ({
-          text: 'x'.repeat(4500),
+          text,
           toolCalls: [],
           stopReason: 'end',
           model: 'fixture',
@@ -190,6 +193,12 @@ async function handOff(app: ReturnType<typeof gateway>) {
   expect(app.outbound.mock.calls.some(([url]) => String(url).includes('/send'))).toBe(false);
   app.outbound.mockClear();
   expect(result).toMatchObject({ stopped: 'answered' });
+  return { job, id };
+}
+
+async function handOff(app: ReturnType<typeof gateway>) {
+  const { runtime } = app;
+  const { job, id } = await answer(app, 'x'.repeat(4500));
   runtime.jobFires.settle(job.id, job.nextFireAt.toISOString());
   runtime.jobs.markRan(job.id, job.nextFireAt);
   const resume = async () => {
@@ -201,6 +210,122 @@ async function handOff(app: ReturnType<typeof gateway>) {
   };
   return { id, resume };
 }
+
+for (const path of ['scheduler', 'lane'] as const) {
+  it.each([
+    ['late refusal', 200, 'sent'],
+    ['late refusal', 502, 'possibly_sent'],
+    ['late expiry', 200, 'sent'],
+    ['late expiry', 502, 'possibly_sent'],
+    ['refusal first', 200, 'failed'],
+    ['expiry first', 200, 'pending'],
+    ['both expire', 200, 'pending'],
+  ] as const)(
+    `preserves the winning Discord receipt in the ${path} (%s, HTTP %i)`,
+    async (order, code, expected) => {
+      const app = gateway('discord', true);
+      const { id, job } = await answer(app, 'One lesson.');
+      const { runtime, outbound } = app;
+      const slot = job.nextFireAt.toISOString();
+      if (path === 'lane') {
+        runtime.jobFires.settle(job.id, slot);
+        runtime.jobs.markRan(job.id, job.nextFireAt);
+      }
+      const peer = app.open();
+      const events: string[] = [];
+      const failures = vi.fn(() => 1);
+      peer.runtime.db.function('note_failure', failures);
+      peer.runtime.db.exec(`CREATE TEMP TRIGGER note_failure AFTER UPDATE OF delivery ON turns
+        WHEN NEW.delivery LIKE 'failed:%' BEGIN SELECT note_failure(); END`);
+      const consume = async ({ runtime, surfaces }: typeof peer) => {
+        if (path === 'lane') {
+          const pending = runtime.jobFires.pendingScheduledReply();
+          if (pending !== id) throw new Error('Missing daily answer');
+          await makeLaneRunner(runtime.deps, surfaces.deliver)(pending);
+          return;
+        }
+        const lane = new ModelLane();
+        const scheduler = new Scheduler(
+          runtime.jobs,
+          makeJobRunner(runtime.deps, runtime.jobFires),
+          surfaces.deliverToChannel,
+          undefined,
+          (event) => events.push(event.kind),
+          undefined,
+          undefined,
+          (turnId, state) => runtime.deps.turns.delivered(turnId, state),
+          lane,
+          undefined,
+          (job, opts) => runtime.jobFires.settle(job.id, job.nextFireAt.toISOString(), opts),
+        );
+        scheduler.tick();
+        for (let i = 0; i < 8 && lane.busy(); ++i)
+          await new Promise<void>((done) => setImmediate(done));
+        if (lane.busy()) throw new Error('Scheduler did not finish');
+      };
+      let lookups = 0;
+      let sends = 0;
+      const dm = () => Response.json({ id: '666666' });
+      const deny = () => Response.json({ message: 'refused' }, { status: 403 });
+      outbound.mockImplementation(async (url) => {
+        if (String(url).endsWith('/users/@me/channels')) {
+          if (++lookups === 1) {
+            // A waits for its DM while B processes the very same Work.
+            await consume(peer);
+            if (order === 'late expiry') vi.setSystemTime(midnight);
+            return order === 'late refusal' || order === 'expiry first' ? deny() : dm();
+          }
+          if (expected === 'pending') vi.setSystemTime(midnight);
+          return order === 'refusal first' ? deny() : dm();
+        }
+        sends++;
+        return Response.json({ id: '888888', channel_id: '666666' }, { status: code });
+      });
+      try {
+        await consume(app);
+        expect(lookups).toBe(2);
+        expect(sends).toBe(expected === 'failed' || expected === 'pending' ? 0 : 1);
+        expect(failures).toHaveBeenCalledTimes(expected === 'failed' ? 1 : 0);
+        expect(runtime.deps.turns.get(id)?.delivery).toEqual(
+          expected === 'failed' ? expect.stringMatching(/^failed:.*403/) : expected,
+        );
+        expect(runtime.jobFires.get(job.id, slot)?.silent).toBe(expected === 'pending');
+        expect(runtime.jobs.get(job.id)?.nextFireAt.toISOString()).toBe('2027-03-29T21:59:00.000Z');
+        expect(runtime.jobFires.pendingScheduledReply()).toBeUndefined();
+        if (path === 'scheduler') {
+          expect(events.filter((event) => event === 'ran')).toHaveLength(1);
+          expect(events.includes('delivery_failed')).toBe(expected === 'failed');
+        }
+      } finally {
+        await peer.surfaces.stop();
+        peer.runtime.close();
+      }
+    },
+  );
+}
+
+it('does not send a stale Telegram plan if another writer already recorded a refusal', async () => {
+  const app = gateway('telegram', true);
+  const { id, resume } = await handOff(app);
+  const peer = app.open();
+  const original = TelegramDeliveryStore.prototype.claim;
+  const claim = vi.spyOn(TelegramDeliveryStore.prototype, 'claim').mockImplementationOnce(function (
+    this: TelegramDeliveryStore,
+    ...args
+  ) {
+    peer.runtime.deps.turns.delivered(id, 'failed:concurrent refusal');
+    return original.apply(this, args);
+  });
+  try {
+    expect(await resume()).toBe('failed:concurrent refusal');
+    expect(claim).toHaveBeenCalledOnce();
+    expect(app.outbound).not.toHaveBeenCalled();
+  } finally {
+    claim.mockRestore();
+    await peer.surfaces.stop();
+    peer.runtime.close();
+  }
+});
 
 function removeBinding(app: ReturnType<typeof gateway>, id: string) {
   app.runtime.db

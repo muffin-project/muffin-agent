@@ -157,6 +157,8 @@ processi che riprendono lo stesso invio Telegram. Dopo il riavvio controlla
 anche il cambio del destinatario e la ricevuta di un messaggio parziale.
 Il vincolo sull'account vale per la singola risposta. Ogni nuova occorrenza
 risolve di nuovo l'alias del canale.
+La prova con due istanze sulla stessa Home copre anche il rifiuto tardivo
+di Discord e due tentativi che scadono insieme a mezzanotte.
 L'anteprima e la prova su una routine reale di C3 restano da fare.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)

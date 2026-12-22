@@ -334,6 +334,44 @@ published its fallback in the same transaction, so it cannot be claimed
 again. Neither operation holds the lock across HTTP. Both process orders
 now leave one rejected rich part and one sent legacy part.
 
+### A late Discord lookup after a competing receipt
+
+On `21ea46d3` two compiled runtimes shared a temporary Home and an
+answered daily Work. One runtime waited for the Discord DM address.
+The other posted one message and recorded `sent` on HTTP 200 or
+`possibly_sent` on HTTP 502. A late HTTP 403 for the first lookup
+overwrote either receipt with a failure. A successful lookup after
+midnight could do the same when the conditional silence write failed.
+Both the scheduler and the resumed Work lane reproduced the loss.
+
+Under [ADR-0042](../decisions/0042-un-turno-e-un-record.md), completing a
+Work and recording delivery have separate outcomes. A fresh read before
+the ordinary final write would still leave a race. Serializing the HTTP
+calls would hold up unrelated database writers. Applying one transition
+rule to all Work would also change ordinary replies and continuations.
+
+The shared daily delivery path now records an unclaimed refusal only
+while that answer remains pending on a non-silent fire. The successful
+writer reports the failure once. A competing claim, silence or receipt
+causes the other caller to defer without posting a failure or advancing
+the cursor. A previously recorded silence is still readable after restart.
+The SQLite writer covers the Telegram part check and conditional closure.
+A sender with a stale plan checks that the Work remains pending after
+claiming a part. All HTTP calls occur outside this transaction.
+
+`cli/surface-routine.test.ts` runs two schedulers or two recovery lanes
+with separate connections. It checks both response orders, a genuine
+refusal before any send, and two lookups crossing midnight. The compiled
+probe also delays the final POST response until after the competing 403.
+The winning attempt keeps its receipt in both HTTP cases. When refusal
+or expiry wins before the claim, there are zero message POSTs.
+
+In the two-process Telegram check, the first reader paused either before
+creating its plan or before claiming the first part. The other process
+recorded a refusal with Telegram disabled. Even after re-enabling the
+account, the stale reader sent zero requests. Controls with both processes
+authorized still produced one rich rejection and one successful fallback.
+
 ### Mutation checks and limits
 
 Four one-at-a-time changes to the compiled fixture each turned its check
