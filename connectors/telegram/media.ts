@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { basename, extname, join } from 'node:path';
 import type { Message } from '@grammyjs/types';
 import { causaDiRete } from '../../core/net/causa.js';
-import type { TelegramApiLike } from './api.js';
+import { matchesPrivateMessageReceipt, type TelegramApiLike } from './api.js';
 
 /**
  * Files in and files out.
@@ -214,13 +214,9 @@ class MediaTooLarge extends Error {
   }
 }
 
-/** Sends a disk file or an in-memory Blob as multipart. */
-export async function sendDocument(
-  api: TelegramApiLike,
-  chatId: number,
-  source: string | Blob,
-  options: { caption?: string; filename?: string; threadId?: number; replyTo?: number } = {},
-): Promise<void> {
+type DocumentOptions = { caption?: string; filename?: string; threadId?: number; replyTo?: number };
+
+function documentForm(chatId: number, source: string | Blob, options: DocumentOptions): FormData {
   const body = new FormData();
   body.append('chat_id', String(chatId));
   // Stessa ragione di `SendOptions.threadId` (`api.ts`): in un topic
@@ -241,5 +237,29 @@ export async function sendDocument(
     body.append('caption', options.caption.slice(0, 1024));
     body.append('parse_mode', 'HTML');
   }
-  await api.upload('sendDocument', body);
+  return body;
+}
+
+/** Sends a disk file or an in-memory Blob as multipart. */
+export async function sendDocument(
+  api: TelegramApiLike,
+  chatId: number,
+  source: string | Blob,
+  options: DocumentOptions = {},
+): Promise<void> {
+  await api.upload('sendDocument', documentForm(chatId, source, options));
+}
+
+/** Checked multipart receipt for a journaled attachment. */
+export function sendDocumentWithReceipt(
+  api: TelegramApiLike,
+  chatId: number,
+  source: Blob,
+  options: DocumentOptions,
+): Promise<{ message_id: number }> {
+  return api.upload('sendDocument', documentForm(chatId, source, options), (result) => {
+    if (!matchesPrivateMessageReceipt(result, chatId, options.threadId)) return false;
+    const document = (result as Partial<Message.DocumentMessage>).document;
+    return typeof document?.file_id === 'string' && document.file_id.trim() !== '';
+  });
 }

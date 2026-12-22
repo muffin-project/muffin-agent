@@ -82,6 +82,8 @@ export type ToolContext = {
   shareConversationMemory?: boolean;
   /** Runtime facts pinned with this turn, for truthful tools such as sys_inspect. */
   runtimeInfo?: TurnRuntimeInfo | undefined;
+  /** Hands visible Work references to the active presentation, without request text. */
+  reportActivity?: ((ids: readonly string[]) => void) | undefined;
   /**
    * The turn's taint **right now**.
    *
@@ -1078,6 +1080,7 @@ export type TurnDelta =
  */
 export type TurnEvent =
   | { type: 'round'; n: number }
+  | { type: 'activity_overview'; ids: readonly string[] }
   | { type: 'chatgpt_catalog'; checking: boolean }
   | {
       type: 'model_status';

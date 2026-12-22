@@ -466,6 +466,8 @@ export async function deliverTelegram(
   canAttempt?: (part: TelegramDeliveryPart) => boolean,
   /** Send without sound (`SendOptions.silent`). Not journaled: it only shapes the request. */
   silent = false,
+  /** Scoped presentation that reads its payload after the claim, without copying it into the journal. */
+  sendClaimed?: (part: TelegramDeliveryPart) => Promise<unknown>,
 ): Promise<TelegramDeliveryOutcome> {
   const parts = store.plan(turnId, requested, now(), leaseIndex);
   const transport = canAttempt === undefined ? undefined : { singleAttempt: true };
@@ -491,18 +493,20 @@ export async function deliverTelegram(
       // The write itself may have waited on a competing SQLite writer.
       if (api.canAttemptRoutine?.() === false) throw new TelegramAttemptExpired();
       const response =
-        part.kind === 'rich'
-          ? await sendRich(api, part, transport, silent)
-          : part.operation === 'edit'
-            ? await api.editMessageText(part.chatId, part.editMessageId!, part.html, transport)
-            : await api.sendMessage(part.chatId, part.html, {
-                // Su **ogni** pezzo, non solo sul primo: `reply_parameters`
-                // porta nel topic soltanto il messaggio che cita.
-                ...(part.threadId === null ? {} : { threadId: part.threadId }),
-                ...(part.replyTo === null ? {} : { replyTo: part.replyTo }),
-                ...(silent ? { silent: true } : {}),
-                ...transport,
-              });
+        sendClaimed !== undefined
+          ? await sendClaimed(part)
+          : part.kind === 'rich'
+            ? await sendRich(api, part, transport, silent)
+            : part.operation === 'edit'
+              ? await api.editMessageText(part.chatId, part.editMessageId!, part.html, transport)
+              : await api.sendMessage(part.chatId, part.html, {
+                  // Su **ogni** pezzo, non solo sul primo: `reply_parameters`
+                  // porta nel topic soltanto il messaggio che cita.
+                  ...(part.threadId === null ? {} : { threadId: part.threadId }),
+                  ...(part.replyTo === null ? {} : { replyTo: part.replyTo }),
+                  ...(silent ? { silent: true } : {}),
+                  ...transport,
+                });
       const messageId =
         typeof response === 'object' &&
         response !== null &&
@@ -514,7 +518,7 @@ export async function deliverTelegram(
         return 'possibly_sent';
       }
     } catch (error) {
-      if (error instanceof TelegramAttemptExpired) {
+      if (sendClaimed === undefined && error instanceof TelegramAttemptExpired) {
         try {
           if (store.releaseUnsent(turnId, part.partIndex, attemptId, now())) return 'deferred';
         } catch {
@@ -522,7 +526,14 @@ export async function deliverTelegram(
         }
         return 'possibly_sent';
       }
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason =
+        sendClaimed === undefined
+          ? error instanceof Error
+            ? error.message
+            : String(error)
+          : error instanceof TelegramError
+            ? `Telegram activity delivery (${error.status})`
+            : 'Activity delivery interrupted';
       if (transport?.singleAttempt && error instanceof TelegramError && error.status >= 500) {
         store.possiblySent(turnId, part.partIndex, attemptId, reason, now());
         return 'possibly_sent';
@@ -544,7 +555,11 @@ export async function deliverTelegram(
         continue;
       }
       if (error instanceof TelegramError && error.status > 0) {
-        if (part.kind === 'rich' && error.status === 429 && canAttempt !== undefined) {
+        if (
+          (part.kind === 'rich' || sendClaimed !== undefined) &&
+          error.status === 429 &&
+          canAttempt !== undefined
+        ) {
           store.rateLimited(turnId, part.partIndex, attemptId, reason, now());
           throw error;
         }

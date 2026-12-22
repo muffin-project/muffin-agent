@@ -245,6 +245,8 @@ export type UpdateDeps = {
   rollback?: boolean;
   /** Da quale ramo leggere. `main` (promosso) di default; `dev` è una scelta esplicita, mai un default salvato — vedi la testa di questo file. */
   channel?: Channel;
+  /** Full channel commit from a prior preview, checked before any installation effects. */
+  expectedTargetSha?: string;
   /** Real `spawnSync('git', …)` by default; overridden only for the pure unit tests below. */
   git?: GitRunner;
   /** Real `npm ci` inside the release by default — the one step tests fake, per the injection pattern already used for `npmCi`/probes elsewhere in this CLI. */
@@ -1248,6 +1250,16 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
   };
   const begin = (name: string): void => deps.onBegin?.(name);
 
+  const expected = deps.expectedTargetSha;
+  if (expected !== undefined && (!isFullBuildSha(expected) || deps.rollback)) {
+    step(
+      'target',
+      '`--expect-sha` richiede uno SHA completo e si applica solo agli aggiornamenti.',
+      false,
+    );
+    return { steps, code: 1 };
+  }
+
   // A package can sit under a consumer's Git tree. Establish the running
   // module's repository before asking Git for its primary worktree.
   const servingCheckout = resolveShippedDefaultSources(moduleDir).checkoutRoot;
@@ -1283,13 +1295,23 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
     return { steps, code: 1 };
   }
   const resolved = gitRunner(['rev-parse', channelRef], checkoutRoot);
-  const abbreviated = gitRunner(['rev-parse', '--short', channelRef], checkoutRoot);
   const newSha = resolved.stdout.trim();
+  if (resolved.status !== 0 || !isFullBuildSha(newSha)) {
+    step('fetch', 'Non riesco a identificare con certezza le build da confrontare.', false);
+    return { steps, code: 1 };
+  }
+  if (expected !== undefined && newSha !== expected) {
+    step(
+      'target',
+      `origin/${channel} è cambiato: atteso ${expected}, trovato ${newSha}. Ripeti l’anteprima prima di aggiornare.`,
+      false,
+    );
+    return { steps, code: 1 };
+  }
+  const abbreviated = gitRunner(['rev-parse', '--short', newSha], checkoutRoot);
   const newShort = abbreviated.stdout.trim();
   const baseline = currentOrBootstrap(checkoutRoot, gitRunner);
   if (
-    resolved.status !== 0 ||
-    !isFullBuildSha(newSha) ||
     abbreviated.status !== 0 ||
     !/^[a-f0-9]{4,64}$/.test(newShort) ||
     !newSha.startsWith(newShort) ||
@@ -1344,6 +1366,10 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
       behind === 0
         ? `${unchanged}${bootstrapNote}`
         : `dietro di ${behind} commit rispetto a origin/${channel} (${baseline.marker.sha.slice(0, 7)} → ${newShort})${bootstrapNote}`,
+    );
+    step(
+      'target',
+      `Per vincolare l’aggiornamento a questo SHA: muffin update --channel ${channel} --expect-sha ${newSha}`,
     );
     lag();
     return { steps, code: 0 };
@@ -1604,10 +1630,11 @@ export function runUpdate(deps: UpdateDeps = {}): UpdateResult {
 export const UPDATE_USAGE = `uso:
   muffin update [--dry-run] [--yes]     fetch del canale, costruisce una release
       [--channel main|dev]               affiancata (git worktree + npm ci),
-                                         backup, poi scambio atomico del/i
+      [--expect-sha SHA]                 backup, poi scambio atomico del/i
                                          launcher — il gateway vivo resta sul
                                          codice vecchio finché non riparte
-                                         --dry-run  quanto sei indietro, non tocca niente
+                                         --dry-run  mostra distanza e SHA del canale
+                                         --expect-sha  rifiuta se lo SHA del canale è cambiato
                                          --yes      salta la domanda «riavvio ora?»
                                          --channel  da quale ramo leggere (default: main,
                                                     la linea promossa). Qualunque canale
@@ -1648,7 +1675,13 @@ export function runningInContainerImage(): boolean {
 }
 
 export async function cmdUpdate(argv: string[]): Promise<number> {
-  let values: { 'dry-run'?: boolean; yes?: boolean; rollback?: boolean; channel?: string };
+  let values: {
+    'dry-run'?: boolean;
+    yes?: boolean;
+    rollback?: boolean;
+    channel?: string;
+    'expect-sha'?: string[];
+  };
   try {
     ({ values } = parseArgs({
       args: argv,
@@ -1657,6 +1690,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
         yes: { type: 'boolean' },
         rollback: { type: 'boolean' },
         channel: { type: 'string' },
+        'expect-sha': { type: 'string', multiple: true },
       },
       allowPositionals: false,
     }));
@@ -1664,6 +1698,13 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     process.stderr.write(UPDATE_USAGE);
     return 78;
   }
+
+  const pins = values['expect-sha'] ?? [];
+  if (pins.length > 1) {
+    process.stderr.write('Indica `--expect-sha` una sola volta.\n');
+    return 78;
+  }
+  const [expectedTargetSha] = pins;
 
   // Inside the experimental Docker image there is nothing to update in place:
   // the code tree is baked into the image and root-owned, and the gateway has
@@ -1709,6 +1750,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
   const result = runUpdate({
     home,
     channel: requested,
+    ...(expectedTargetSha === undefined ? {} : { expectedTargetSha }),
     dryRun: values['dry-run'] ?? false,
     rollback: values.rollback ?? false,
     onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
