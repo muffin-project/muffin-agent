@@ -24,7 +24,9 @@ On an installation authorized for this use, the operator adds
 `muffin secret set gmail_metadata_token` through its hidden input, and runs
 `muffin gmail select EMAIL` with the mailbox’s primary email address. Use
 `muffin gmail status` to inspect the local selection, egress configuration
-and credential presence offline. The first profile request on each read
+and credential presence offline. Run `muffin gmail status --verify` to
+check the primary address at Google without listing mail. The check cannot
+prove permission to read individual messages. The first profile request on each read
 verifies that the credential represents the selected account before asking
 for any message metadata.
 

@@ -160,6 +160,12 @@ async function checkGmailMetadata(debug: string) {
           egress,
           JSON.stringify({ schemaVersion: 1, allow: ['gmail.googleapis.com'] }),
         );
+        const missing = await run(['connections', '--json']);
+        expect(missing.code).toBe(1);
+        expect(JSON.parse(missing.out).connections).toContainEqual(
+          expect.objectContaining({ provider: 'gmail', state: 'needs-consent' }),
+        );
+        expect(missing.out).not.toContain(account);
         if (!debug) await turn('credential is missing', 1);
         await turn('takes no arguments', 1, 'Show Gmail metadata for OTHER-MAILBOX');
         expect(requests).toHaveLength(0);
@@ -198,11 +204,23 @@ async function checkGmailMetadata(debug: string) {
           ['fields', 'id,payload(headers(name,value))'],
         ]);
 
+        const beforeCheck = requests.length;
+        const check = await run(['gmail', 'status', '--verify']);
+        expect(check.code, check.err).toBe(0);
+        expect(check.out).toContain('Gmail profile matches');
+        expect(check.out).not.toContain(account);
+        expect(routes(beforeCheck)).toEqual([profile]);
+        expect(requests.at(-1)?.url.searchParams.get('fields')).toBe('emailAddress');
         respond = (url, reply) => {
           if (url.pathname === profile) reply({ emailAddress: other });
           else normal(url, reply);
         };
         let count = requests.length;
+        const mismatch = await run(['gmail', 'status', '--verify']);
+        expect(mismatch.code).toBe(1);
+        expect(mismatch.err).toContain('belongs to a different account');
+        expect(routes(count)).toEqual([profile]);
+        count = requests.length;
         await turn('belongs to a different account', 1);
         expect(routes(count)).toEqual([profile]);
 

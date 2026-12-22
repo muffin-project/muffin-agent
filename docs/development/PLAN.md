@@ -197,6 +197,13 @@ GitHub in sola lettura. Il menu può renderizzare lo stato e inviare le azioni
 tipizzate. Il completamento nel browser richiede una GitHub App autorizzata e
 la verifica della sua installazione sul repository scelto.
 
+Per #968, la [vista dei connettori](../user/CONNECTIONS.md) distingue la
+configurazione locale dalla verifica esplicita di accesso per servizio.
+La vista privata e la CLI usano la stessa proiezione senza identificatori
+personali. [Confronto e prove](../evidence/service-connections-2026-12-22.md).
+Resta da provare il riscontro di un errore durante il lavoro e la ripresa
+dopo il rinnovo del consenso, anche con un servizio reale autorizzato.
+
 ## Workstream U — Stato dell'attività (ADR-0118)
 
 Sapere sempre cosa sta facendo Muffin: stati chiusi derivati da righe e da

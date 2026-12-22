@@ -73,15 +73,20 @@ function currentGrantFailure(home: string, expected: GmailGrant): Failure | null
   return allowsApi(home) ? null : 'egress';
 }
 
-export function gmailMetadataStatus(home: string): { detail: string; blocked: boolean } {
+export function gmailMetadataStatus(home: string): {
+  state: Failure | 'configured';
+  detail: string;
+  blocked: boolean;
+} {
   const grant = grantForRead(home);
   if (typeof grant === 'string') {
-    return { detail: messages[grant], blocked: grant !== 'disconnected' };
+    return { state: grant, detail: messages[grant], blocked: grant !== 'disconnected' };
   }
-  if (!allowsApi(home)) return { detail: messages.egress, blocked: true };
+  if (!allowsApi(home)) return { state: 'egress', detail: messages.egress, blocked: true };
   try {
     if (locateSecret(SECRET, home)) {
       return {
+        state: 'configured',
         detail: 'Gmail metadata configured locally. Access is checked on read.',
         blocked: false,
       };
@@ -89,7 +94,7 @@ export function gmailMetadataStatus(home: string): { detail: string; blocked: bo
   } catch {
     // Report a fixed diagnostic without exposing a path or a secret.
   }
-  return { detail: messages.credential, blocked: true };
+  return { state: 'credential', detail: messages.credential, blocked: true };
 }
 
 function headerValue(payload: z.infer<typeof message>['payload'], key: string, token: string) {
@@ -122,9 +127,19 @@ function failed(reason: Failure): { ok: false; message: string } {
   return { ok: false, message: messages[reason] };
 }
 
-/** Dedicated credential sink. Account, routes, query parameters and limit do not come from the model. */
-export async function readGmailMetadata(
+export function readGmailMetadata(home: string, signal?: AbortSignal) {
+  return gmailRequest(home, 'metadata', signal);
+}
+
+/** Explicit, minimum-data access check. Never offered to the model. */
+export function verifyGmailProfile(home: string, signal?: AbortSignal) {
+  return gmailRequest(home, 'verify', signal);
+}
+
+/** Keep verification and reads behind the same credential, destination and grant checks. */
+async function gmailRequest(
   home: string,
+  mode: 'metadata' | 'verify',
   signal?: AbortSignal,
 ): Promise<{ ok: true; content: string } | { ok: false; message: string }> {
   const grant = grantForRead(home);
@@ -189,6 +204,16 @@ export async function readGmailMetadata(
   const verified = profile.safeParse(identity.data);
   if (!verified.success) return failed('response');
   if (verified.data.emailAddress !== grant.account) return failed('identity');
+
+  if (mode === 'verify') {
+    const revoked = currentGrantFailure(home, grant);
+    if (revoked) return failed(revoked);
+    if (requestSignal.aborted) return failed('unavailable');
+    return {
+      ok: true,
+      content: 'Gmail profile matches the selected account. Mail access is checked on read.',
+    };
+  }
 
   const route = `${encodeURIComponent(grant.account)}/messages`;
   const listed = await get(
