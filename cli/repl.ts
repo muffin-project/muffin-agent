@@ -12,7 +12,7 @@ import { makeCommitmentLane } from '../agent/commitment-run.js';
 import { privateHistoryAdmission } from '../agent/loop/private-history.js';
 import type { ApprovalRequest } from '../agent/loop.js';
 import { runTurn, type TurnDelta, type TurnEvent, type TurnResult } from '../agent/loop.js';
-import { attachMcp, buildRuntime, type Runtime } from '../agent/runtime.js';
+import { buildRuntime, type Runtime, readMcpStartup } from '../agent/runtime.js';
 import { makeJobRunner } from '../agent/scheduler-run.js';
 import { toolLine, toolPhrase } from '../agent/tool-phrase.js';
 import {
@@ -383,12 +383,15 @@ export function gatewayStandDown(
   db: Database.Database,
   say: (line: string) => void,
   ownedAtBoot: boolean,
+  ingressReady: () => boolean = () => true,
 ): StandDown {
   const watch = gatewayTransition(db, say, ownedAtBoot, {
     taken: (pid) =>
       `scheduler: passato al gateway (pid ${pid}) — i job girano lì adesso, non più in questa finestra`,
     released: () =>
-      `scheduler: il gateway non risponde più — i job tornano a girare in questa finestra`,
+      ingressReady()
+        ? 'scheduler: il gateway non risponde più — i job tornano a girare in questa finestra'
+        : 'scheduler: il gateway non risponde più — job bloccati: Event Intelligence non verificato; ripristina il gateway compatibile',
   });
   return () => watch() !== null;
 }
@@ -428,12 +431,15 @@ export function surfaceStandDown(
   db: Database.Database,
   say: (line: string) => void,
   servingAtBoot: boolean,
+  ingressReady: () => boolean = () => true,
 ): () => { pid: number } | null {
   return gatewayTransition(db, say, servingAtBoot, {
     taken: (pid) =>
       `superfici: le serve il gateway (pid ${pid}) — questa finestra smette di ricevere, ma manda ancora`,
     released: () =>
-      `superfici: il gateway non risponde più — questa finestra ricomincia a ricevere`,
+      ingressReady()
+        ? 'superfici: il gateway non risponde più — questa finestra ricomincia a ricevere'
+        : 'superfici: il gateway non risponde più — ricezione bloccata: Event Intelligence non verificato; ripristina il gateway compatibile',
   });
 }
 
@@ -566,6 +572,35 @@ export async function runRepl(
    * i job senza cedere la bocca — che e' il difetto del 03/09.
    */
   const gateway = readGateway(runtime.db);
+
+  // The gateway owns MCP when this REPL is a client. A local runtime must
+  // finish attachment before it can admit any work, including a surface turn.
+  let mcpAttached = false;
+  let mcpLines: string[] = [];
+  let exposureLines: string[] = [];
+  let startupRefused = false;
+  const ensureMcp = async (): Promise<void> => {
+    if (mcpAttached || startupRefused) return;
+    const mcpStartup = await readMcpStartup(runtime, home);
+    if (!mcpStartup.ok) {
+      startupRefused = true;
+      process.stderr.write(`${mcpStartup.refusal.message}\n`);
+      return;
+    }
+    mcpAttached = true;
+    mcpLines = mcpStartup.lines;
+  };
+  if (gateway === null) {
+    await ensureMcp();
+    if (startupRefused) {
+      runtime.close();
+      return 1;
+    }
+  }
+  // A client that loses its gateway cannot admit local EI work until a
+  // successful local attachment. Keep the existing non-EI handover policy.
+  const localIngressReady = (): boolean =>
+    process.env.MUFFIN_EVENT_INTELLIGENCE !== '1' || (mcpAttached && !startupRefused);
   /**
    * L'unica ModelLane di questo processo (#533): lo scheduler che gira qui
    * (solo con gateway o hatch, vedi sotto) e i turni in arrivo dalle superfici
@@ -602,7 +637,9 @@ export async function runRepl(
         process.stderr.write(`\n${line}\n`);
       },
       gateway !== null,
+      localIngressReady,
     ),
+    localIngressReady,
   );
   // DAY-1 requirement B14: a file the model produces can now reach the owner as a real
   // attachment on whichever surface this turn is on, not only as a path cited
@@ -632,32 +669,12 @@ export async function runRepl(
   /** `muffin --debug` decide il valore iniziale; `/debug` lo cambia da qui in poi. */
   let verbosity: Verbosity = opts.debug === true ? 'debug' : 'normale';
 
-  // Allowlisted MCP servers, verified against their pins. A suspension is
-  // boot-visible, not buried: the owner reads why before the first turn.
-  //
-  // Attached lazily (#533): quando il gateway possiede questa Home, i turni
-  // girano lì — generare figli MCP anche in questo cliente sarebbe il secondo
-  // runtime che questa slice toglie, con la sua copia dello stato dei tool.
-  // Il primo turno che gira davvero qui li attacca, e lo dice.
-  let mcpAttached = false;
-  let mcpLines: string[] = [];
-  let exposureLines: string[] = [];
-  const ensureMcp = async (): Promise<void> => {
-    if (mcpAttached) return;
-    mcpAttached = true;
-    try {
-      mcpLines = await attachMcp(runtime, home);
-    } catch (error) {
-      mcpLines = [`mcp: ${error instanceof Error ? error.message : String(error)}`];
-    }
-    // Same reason as `cli/gateway.ts`: `runtime.bootLines` was rendered inside
-    // `buildRuntime`, before `attachSendFile`/`attachMcp` above registered
-    // anything — `send_file` (DAY-1 B14) could never appear in a cut announced
-    // from that frozen array. Redo the cut against what actually exists now.
+  // Tool exposure must be recomputed after both MCP and send_file register.
+  const refreshMcpExposure = (): void => {
     exposureLines = runtime.recomputeExposure();
     for (const line of [...mcpLines, ...exposureLines.map((l) => `! ${l}`)]) status.line(line);
   };
-  if (gateway === null) await ensureMcp();
+  if (mcpAttached) refreshMcpExposure();
   else exposureLines = runtime.recomputeExposure();
 
   // Only when there is something to decide — see `reviewBootLine`.
@@ -918,6 +935,7 @@ export async function runRepl(
       process.stderr.write(`\n${line}\n`);
     },
     gateway !== null,
+    localIngressReady,
   );
   const commitments = makeCommitmentLane(runtime, deliver, {
     // Il REPL *e'* il terminale: se questa sessione esiste, l'owner e' davanti
@@ -962,7 +980,7 @@ export async function runRepl(
         }
       },
       undefined,
-      standDown,
+      () => standDown() || !localIngressReady(),
       // The outcome lands on the turn's row, same as `cli/gateway.ts`.
       (turnId, state) => runtime.deps.turns.delivered(turnId, state),
       // La stessa istanza passata a `connectSurfaces` qui sopra (#533): lo
@@ -1246,7 +1264,13 @@ export async function runRepl(
           process.stderr.write(
             `\nesecuzione: owner locale esplicito (hatch MUFFIN_EXEC_LOCAL=1, solo test) — in produzione i turni girano sul gateway\n`,
           );
+          const wasAttached = mcpAttached;
           await ensureMcp();
+          if (startupRefused) {
+            status.clear();
+            continue;
+          }
+          if (!wasAttached) refreshMcpExposure();
           if (!(await waitForForegroundModelLane(modelLane, controller.signal, status))) {
             status.line('attesa della corsia del modello annullata');
             continue;
