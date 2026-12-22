@@ -425,3 +425,22 @@ it('does not fall back to an ordinary run when an older gateway declines project
   ).rejects.toThrow('il gateway non supporta --project');
   expect(verbs).toEqual(['run-project']);
 });
+
+it('an old gateway never receives a preview as an ordinary run', async () => {
+  const h = home();
+  const verbs: string[] = [];
+  aperti.push(
+    await serveControlSocket(h, (verb) => {
+      verbs.push(verb);
+      return null;
+    }),
+  );
+  await expect(
+    runViaGateway(
+      h,
+      { text: 'fixture', sessionId: 'owner', previewNotes: [1] },
+      { approve: async () => 'unavailable' },
+    ),
+  ).rejects.toThrow('Gateway does not support --preview-notes');
+  expect(verbs).toEqual(['run-preview']);
+});

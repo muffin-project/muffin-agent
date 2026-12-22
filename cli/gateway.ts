@@ -29,6 +29,7 @@ import {
   makeLaneRunner,
   NO_SURFACE,
 } from '../agent/turn-lane.js';
+import { previewNotes } from '../agent/weekly-preview.js';
 import { startBackgroundNotices } from '../core/background/notify.js';
 import { ConfigError, loadConfig, paths } from '../core/config/config.js';
 import { ensurePrivateDir, tightenPrivateFile } from '../core/config/private-fs.js';
@@ -1168,6 +1169,7 @@ export async function cmdGatewayRun(
     turns: runtime.deps.turns,
     openSession: (id) => runtime.deps.sessions.open(id),
     execute: (input) => runTurn(runtime.deps, input),
+    preview: (request) => previewNotes(runtime.deps, request),
     model: () => runtime.config.models.main,
     log: (line) => process.stderr.write(`${line}\n`),
   });

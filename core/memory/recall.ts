@@ -1244,7 +1244,7 @@ function describeSource(who: string, when: string, surface?: string): string {
  * built to preserve. Unknown role fails closed: absence of attribution can
  * never be promoted to owner speech.
  */
-function describeEpisodeSource(
+export function describeEpisodeSource(
   role: EpisodeRole | null,
   tier: TrustTier,
   when: string,
