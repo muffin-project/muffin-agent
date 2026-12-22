@@ -278,7 +278,7 @@ Preferred progression:
 ```text
 owner RETURN / source-public preparation may overlap
 → repository source-public/pre-alpha when publication is safe
-→ owner 14-day dogfood
+→ formal DAY-1 and counted 14-day sustained use
 → 2–5 deliberately different trusted-alpha users
 → product public alpha
 → contribution volume grows
@@ -416,6 +416,8 @@ DAY-1 requirements only if the owner would otherwise be unable to start the
 fourteen-day dogfood window or if a concrete privacy/security boundary makes the
 work inseparable.
 
-The first roadmap after DAY-1 should be driven by observed direct-interface
-fallbacks, not by turning this strategy document — or an ecosystem audit — into
-a feature checklist.
+The product cycle uses observed direct-interface fallbacks together with
+concrete gaps from proactive audits of mature systems, established against
+Muffin's real product path. Neither this strategy document nor an ecosystem
+audit is a feature checklist. The [MVP criteria](../product/MVP.md#sequencing)
+govern the formal evidence window, not permission to repair an obvious gap.

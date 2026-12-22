@@ -80,6 +80,13 @@ the group gate in ADR-0063. The decision and peer comparison are in ADR-0077 and
 A Node identity is another orthogonal identity. "This is the paired MacBook" is
 not the same claim as "the owner authorised every capability on this MacBook".
 
+For the [future identity and peer direction](../product/VISION.md#a-distinct-identity-connected-relationships),
+a verified link between channel identities or agents must remain a transport
+recognition fact, not owner authority or a grant to read memory or call tools.
+The current owner-DM and group gates are unchanged. Any future peer ingestion,
+sharing or external-action scope must obtain its own security review and
+revocable grant before being exposed.
+
 ## 4. Provenance and taint
 
 Content trust and speaker identity are different axes.

@@ -92,8 +92,10 @@ idea is allowed to fail.
 
 Old: open source after the personality/narrative is mature enough.
 
-Current: owner DAY-1 → source-public/pre-alpha (inspectable and contributable;
-not product alpha) → 14-day real use → trusted alpha → product public alpha
+Current: safe RETURN-to-owner use and source-public/pre-alpha (inspectable
+and contributable; not product alpha) can overlap; formal DAY-1 and fourteen
+days of sustained evidence follow the [MVP gate](../product/MVP.md#sequencing)
+→ trusted alpha → product public alpha
 when install/update/recovery/security boundaries are understandable to an
 outsider. Voice remains important; it is not the only release gate.
 
@@ -292,8 +294,9 @@ Do not chase every private DAY-1 edit across public sites in real time.
 
 Preferred sequence:
 
-1. private repo establishes stable current authority and the README structure;
-2. owner reaches DAY-1 and begins real dogfood;
+1. repository establishes stable current authority and the README structure;
+2. safe real use and comparative product audits feed the same feedback cycle;
+   formal DAY-1 and counted use are measured by the MVP gate;
 3. README micro-scenarios and cognitive claims are tested against actual use;
 4. wording/examples are revised from evidence, including removing ideas that did
    not earn their place;

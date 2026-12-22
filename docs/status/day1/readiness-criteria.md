@@ -27,6 +27,21 @@ il database personale del vecchio Muffin non è un fallback e non è un blocker
 DAY-1: il vecchio agente è predecessor/archive, non la memoria nativa di questa
 generazione.
 
+## Uso reale prima e dopo DAY-1
+
+RETURN TO OWNER è una soglia di sicurezza diversa dalla completezza: dove
+safety, installazione e specifico percorso sono provati, l'owner può già usare
+Muffin e produrre osservazioni vere. Una limitation nota può diventare un
+fallback misurato; una perdita dati, violazione di authority/privacy, risultato
+falsamente positivo o effetto duplicato ferma il percorso interessato. Non
+chiedere all'owner di usare una capability non sicura per ottenere evidence.
+
+Ogni osservazione indica data, SHA effettivamente installato, outcome e
+limiti; non promuovere a “giorno 1” un test sintetico, un bot di prova o una
+build non installata. La regola di conteggio dei quattordici giorni e gestione
+delle release durante la finestra è in [MVP.md](../../product/MVP.md#sequencing).
+I criteri formali sottostanti restano tutti necessari.
+
 ## DAY-1 READY
 
 Prima di iniziare il giorno 1 devono essere vere tutte queste proprietà:
@@ -51,8 +66,9 @@ Prima di iniziare il giorno 1 devono essere vere tutte queste proprietà:
    `requirements-status.md` lo stato dei requisiti. Se la prosa è sbagliata si
    corregge la prosa, non si implementa
    ciecamente una promessa storica.
-6. **L'installazione dell'owner è la prova finale.** La build candidata viene
-   realmente installata/aggiornata sull'installazione che sarà usata, non solo
+6. **L'installazione dell'owner è la prova finale.** L'identità SHA della build
+   candidata è registrata e viene realmente installata/aggiornata sulla Home
+   che sarà usata, non solo
    in un HOME temporaneo. `muffin doctor` è sano oppure ogni warning residuo è
    compreso e deliberatamente accettato.
 7. **Il sistema integrato viene giudicato come insieme.** Dopo le slice, un
@@ -60,7 +76,10 @@ Prima di iniziare il giorno 1 devono essere vere tutte queste proprietà:
    concreta per cui l'owner uscirebbe da Muffin durante i quattordici giorni.
 8. **Domani non serve sviluppare prima di usare.** Quando DAY-1 è raggiunto, il
    prossimo atto normale è usare Muffin, non implementare un requisito già
-   noto.
+   noto. Le journey quotidiane Telegram dell'owner (connessioni supportate,
+   update/recovery, ingress multi-input e continuità) devono essere
+   indipendentemente osservabili; una nuova lane futura non sostituisce queste
+   prove. L'owner conosce build, limiti e scope e sceglie di iniziare.
 
 ## La domanda terminale
 

@@ -8,22 +8,49 @@ La regola è: una cosa compare qui soltanto se **deve precederne un'altra**. Se 
 solo un finding, un follow-up o una feature desiderabile, non è percorso
 critico.
 
-## Fase corrente
+## Dipendenze attuali (direzione owner 2026-12-22)
 
-La milestone **RETURN TO OWNER è conclusa**: l'installazione reale è stata
-eseguita e non è più “il prossimo passo”. La cronaca delle slice chiuse e delle
-promozioni resta in Git/PR e nella history, non in questo file — la regola di
-manutenzione in fondo lo dice, e una data copiata qui era già sbagliata.
+RETURN TO OWNER ha introdotto l'uso reale prima della completezza;
+[readiness criteria](readiness-criteria.md) distinguono quella soglia dalla
+partenza formale dei quattordici giorni. Non dedurre da una vecchia installazione
+che il candidato corrente sia già pronto. Le righe di stato, SHA e issue
+restano nei rispettivi riferimenti; questo ordine definisce soltanto le
+dipendenze.
 
-Il progetto è nella convergenza immediatamente precedente/al principio del
-**dogfood reale**: abbastanza vicino all'uso da far ordinare il lavoro ai
-failure osservati, ma con due problemi di Effects/Authority già misurati che
-vengono prima di allargare capability o architettura.
+1. **Safety prima dell'esposizione**: install/update/rollback e recovery
+   verificabili, integrità/authority/effetti, gate indipendenti. Un rischio
+   concreto high/critical, perdita dati o falso successo non passa dietro
+   a una nuova feature. Dove una capacità è già provata e sicura l'uso reale
+   avanza in parallelo e misura fallimenti, non aspetta tutta la repo.
+2. **Telegram usabile davvero**: su una build candidata, il proprietario
+   accede dalla superficie che usa ogni giorno; gestisce update e connessioni
+   supportate con stato/consenso/errore, invia testo/audio/immagini/file
+   insieme dove rappresentano una richiesta, riceve il risultato e non
+   deve ricominciare il Work dopo cambio modello, riavvio o nuovo messaggio.
+   Sono journey intere e osservabili, non un elenco di micro-fix. Il confronto
+   proattivo con sistemi maturi e standard, tracciato sul percorso reale
+   Muffin, identifica le lacune ovvie prima che l'owner ci cada; il dogfood
+   aggiunge i failure non trovati dall'audit. Non sono due processi. I vincoli
+   tecnici degli adapter (es. OAuth reale) devono essere espliciti.
+3. **Discord in parallelo**, sul medesimo ingresso, Work, contesto, authority
+   e consegna, senza un secondo motore. Mantenerlo WIP finché non passano i
+   suoi gate di sicurezza e journey; non blocca le osservazioni di Telegram.
+4. **Batch integrato e provato**: merge su dev e prova sul bot Test secondo
+   [working method](../../development/WORKING-METHOD.md), quindi soltanto
+   la promozione/installazione owner autorizzata. Registrare il candidato
+   installato e l'audit indipendente per la readiness formale; contare i
+   giorni nell'ordine stabilito in [MVP](../../product/MVP.md#sequencing).
+5. **Espansione successiva**: identità propria, binding verificati delle
+   persone e mailbox, poi canali aggiuntivi e collaborazione federata
+   secondo [ROADMAP](../../product/ROADMAP.md). Non competono con un blocco
+   attuale del percorso critico; possono avanzare come ricerca separata,
+   senza allargare la promessa DAY-1.
 
-## Ordine corrente
+## Evidenza storica dell'ordine precedente (settembre 2026)
+
 
 ```text
-0  dogfood reale — parte subito, in parallelo
+0  osservazioni di uso reale sicuro — in parallelo (non conteggio formale DAY-1)
         ↓
 1  le righe: il soffitto viene dalla riga di effetto (ADR-0053) — fatto
         ↓

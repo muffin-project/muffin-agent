@@ -20,7 +20,16 @@ Report with **PASS / FAIL / BLOCKED / NOT_RUN**. Keep fixture results apart from
 
 ## Research before design
 
-Before any non-mechanical design, research official docs and how peers do it (ChatGPT, Claude, Hermes, OpenClaw, and others as relevant), and **cite the sources** ([`RESEARCH.md`](RESEARCH.md)). A prior Muffin decision is a hypothesis; peer code is prior art, not authority.
+Before any non-mechanical design, research official docs and how peers do it
+(ChatGPT, Claude, Hermes, OpenClaw, and others as relevant), and **cite the
+sources** ([`RESEARCH.md`](RESEARCH.md)). A prior Muffin decision is a
+hypothesis; peer code is prior art, not authority. Proactively audit important
+product journeys against mature systems and standards: trace Muffin's real
+path and challenge it with representative inputs, then fix a demonstrated
+gap, review, verify and update. A concrete product gap need not wait for a
+human to fail first. Real use catches what proactive audits and fixtures miss;
+both feed the same issue/PR and feedback loop. No speculative framework or
+feature expansion merely because a peer has one.
 
 ## Definition of done
 
@@ -49,7 +58,33 @@ Reply to external contributors for triage and PR status. **Ask the owner first**
 
 ## Cost
 
-Few parallel workers and lean briefs; short reports. Free OpenRouter models only for mechanical work (tests, refactors, docs), always reviewed, never for security, sandbox or permissions.
+Use independent workers for independent outcomes, one primary writer per lane
+and lean briefs. Adapt model/effort to the uncertainty and risk of the task.
+Free OpenRouter models only for mechanical work (tests, refactors, docs),
+always reviewed, never for security, sandbox or permissions. Do not silently
+substitute configuration or model, or exceed an authorized budget.
+
+Measure **cost per verified owner outcome**, not per prompt, test or PR. For
+each existing issue or real-use observation that changes a decision, retain
+only the necessary redacted evidence: owner task/capability, installed or
+candidate SHA, evidence level, success/fallback/blocked, attempts, elapsed
+time, model calls/tokens and billed cost when known. Include failed retries and
+background inference attributable to the outcome; separate development/eval
+cost from runtime use and free/unknown subscription billing from measured
+tokens. Denominator = independently verified completed owner outcomes,
+not multiple checks of the same result. Zero completions is a failed sample,
+not free success. No private message dump or new parallel backlog.
+
+Start with deterministic checks and reuse exact evidence unchanged; use live
+inference to answer the quality or integration question it can actually
+answer. A quiet timer or empty deterministic check should not wake the main
+model. An unchanged provider rejection, identical prompt replay or an
+expensive idle extraction that consumes the task's budget is a signal to
+inspect/correct the cause before trying again, not a reason to buy more
+attempts. Escalate effort when uncertainty changes the next decision; retain
+CRITICAL, independent and real-user proof gates. The 2026-11-21
+[real trial](../evidence/dogfood-first-file-2026-11-21.md) observed these
+classes of waste; do not infer current cost from that dated trial.
 
 ## The Mac, secrets and local models
 
@@ -73,15 +108,25 @@ Two Telegram bots: the **test bot** may be dirtied; the **serious bot** starts e
 
 ## Deploy and verify (test bot)
 
-The test bot runs on the owner's Mac. If your session has no access to it (a cloud or other-machine session), you cannot do steps 2-4: leave the slice issue open, say "NOT_RUN: needs deploy and L3", and ask the owner for a deploy window as a concrete question.
+The test bot runs on the owner's Mac. If your session has no access to it (a
+cloud or other-machine session), you cannot do steps 2-4: leave the slice
+issue open, say "NOT_RUN: needs deploy and L3", and aggregate independently
+verified ready slices into one concrete deploy request instead of prompting
+for every small PR.
 
 1. The slices are merged to `dev` (queue drained, or a chosen batch).
 2. On the Mac, for the **test** home: `muffin update --channel dev`. It builds and smoke-tests the new commit in `.releases/<sha>`, takes a backup, then swings the launcher symlink; the running tree is never modified. `muffin update --rollback` is the inverse. See [`INSTALL.md`](../user/INSTALL.md). Make sure the gateway runs the new release afterwards.
 3. `muffin status` and `muffin doctor` on that home: the version is the merged commit, providers resolve, nothing is flagged.
 4. Run the L3 scenario each slice names in [`PLAN.md`](PLAN.md) from Telegram (for the activity work: `/stato`, silent progress notifications, the background-completion notice). Record PASS/FAIL/BLOCKED/NOT_RUN with evidence (turn trace, log line, message) in the slice issue.
 5. Feature flags that are off by default (for example `judgment.eventSignals`) are switched on **only on the test bot**, in its config.
-6. Close the slice issue only then. The serious bot is touched only at L4, by the owner. Batch deploys are fine: merge several, deploy once, verify each.
-7. After a verified deploy the owner may ask to promote `dev` to `main` and tag a pre-release. The runbook is in [`MAINTAINING.md`](MAINTAINING.md) (Releases) and in the open issue "Promote dev → main + first pre-release" (`gh issue list -R muffin-project/muffin-agent -m "OSS and maintenance" --search "Promote dev in:title"`). Never start it unasked.
+6. Close the slice issue only then. The serious bot is touched only at L4, by
+   the owner. Merge coherent reviewed batches, deploy once to Test and verify
+   the affected journeys. Do not wait for unrelated open lanes or for every
+   possible improvement. Keep integrated, Test-installed, customer/owner
+   installed and live-proven statuses distinct; a stale installation is not
+   evidence for new behavior. Preserve previously valid build-specific
+   observations per [MVP](../product/MVP.md#sequencing).
+7. When a substantive verified batch accumulates, bring it to the owner for a regular promotion checkpoint. After a verified deploy the owner may ask to promote `dev` to `main` and tag a pre-release. The runbook is in [`MAINTAINING.md`](MAINTAINING.md) (Releases) and in the open issue "Promote dev → main + first pre-release" (`gh issue list -R muffin-project/muffin-agent -m "OSS and maintenance" --search "Promote dev in:title"`). Never start it unasked.
 
 ## CI
 

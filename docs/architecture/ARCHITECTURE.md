@@ -318,7 +318,12 @@ A surface owns transport-specific concerns such as:
 
 A surface must not fork memory, identity, work or policy. Surface-specific
 session boundaries may exist for interaction ergonomics, but they are not a
-second personal agent.
+second personal agent. The owner-facing product direction and planned additional
+identities are in [Vision](../product/VISION.md#a-distinct-identity-connected-relationships);
+a future agent mailbox or peer connection is not a second continuity core or
+a Node. Existing principal/authority semantics still apply (see
+[Security](SECURITY.md#3-principals-and-tenant-boundary)); no such adapter is
+implemented merely by describing it here.
 
 ## 7. Node authority can only narrow Home authority
 

@@ -35,7 +35,12 @@ post-MVP product & hardware
 research only / consumer-triggered
 ```
 
-The phase list is when a deferred idea is reconsidered. The version train below is what the product is committed to build, in order. v0 is the start of the fourteen-day dogfood, not the completion of those days. v1 and later are not a feature sprint to finish before the owner starts using Muffin. Dogfood may pull a later version forward only when a repeated, observed failure is the reason.
+The phase list is when a deferred idea is reconsidered. The version train below
+is what the product is committed to build, in order. That order is not a ban on
+parallel work on independent slices or on collecting safe real-use evidence
+before DAY-1. The counted window is governed by [MVP](MVP.md#sequencing). v0 is the start of the fourteen-day dogfood, not the completion of those days. v1 and later are not a feature sprint to finish before the owner starts using Muffin. A later capability may move forward when real-use evidence or a demonstrated
+gap in the real product path makes it necessary; not because a peer feature
+list is long.
 
 ## Version train
 
@@ -53,7 +58,10 @@ Capabilities already on `dev` are not re-specified here. The exit is an observat
 
 **Objective.** The owner can install the reviewed candidate and start the fourteen days.
 
-**In.** The daily path on the installed candidate (#937). Truthful recovery read-back after that path (#939, sub-issue of #937). Proof of the existing capability families, not new ones (#874), including an authorized tool the cap currently hides (#469, sub-issue of #874). A short turn that does not pay for a second pass, and a new home that uses the machine timezone (#967, sub-issue of #942). #942 itself stays the latency measurement; #967 does not retune recall.
+**In.** The daily path on the installed candidate (#937): normal Telegram
+interaction, multi-input, continuity, update/recovery and truthful operation of
+supported connections. The [DAY-1 inventory](../status/day1/requirements-status.md)
+governs which gaps are blockers. Truthful recovery read-back after that path (#939, sub-issue of #937). Proof of the existing capability families, not new ones (#874), including an authorized tool the cap currently hides (#469, sub-issue of #874). A short turn that does not pay for a second pass, and a new home that uses the machine timezone (#967, sub-issue of #942). #942 itself stays the latency measurement; #967 does not retune recall.
 
 **Out.** New providers, guest mode, Node or remote write, self-modification, new cognitive mechanisms, the home lab as a project, and every removal in [#972](https://github.com/muffin-project/muffin-agent/issues/972). Completing the fourteen days is #938, on the existing MVP milestone, and is not this exit.
 
@@ -85,7 +93,14 @@ Capabilities already on `dev` are not re-specified here. The exit is an observat
 
 **Out.** A package or tool named after a household device or a single vendor. Guest mode. Writes on a machine other than the Home before the [#972](https://github.com/muffin-project/muffin-agent/issues/972) D3 approval is implemented.
 
-**Exit.** One real infrastructure change is done with shell and files on the machine that should run it, including when the request arrived on Telegram. A connection that job needs is shown in one of the three states, and the failed state does not look healthy and then stay silent. Removing the shared reporting path fails the fixture.
+**Exit.** One real infrastructure change is done with shell and files on the machine that should run it, including when the request arrived on Telegram. A connection that job needs can be opened from the ordinary Telegram
+connection menu; the provider's standard browser consent and verified callback
+return a truthful status, without pasting credentials or operating a terminal
+for the usual supported path. A failure/disconnect is visible and revocable;
+it is not a stale healthy badge. [Grok Bot's connection workflow](https://docs.grok.com/grok-bot/computer-and-apps#connect-an-app)
+is a peer example of app catalogue, browser consent and re-authorization, not
+a reason to adopt its account model. Removing the shared reporting path fails
+the fixture; the installed service journey is still required.
 
 **Depends on.** v1 if the job runs unattended. The D3 per-effect approval, implemented, before any non-Home write.
 
@@ -166,7 +181,15 @@ Current architecture findings that must be reconciled into DAY-1 include the own
 
 ### 14-day owner dogfood
 
-This phase is primarily an observation window, not a preloaded feature sprint.
+The counted window is sustained-use evidence, not a preloaded feature sprint
+or a prerequisite to correcting obvious product gaps. It is one part of the
+continuous cycle of real use, proactive comparative audit, implementation,
+proof and update.
+Collect real evidence opportunistically on verified usable releases before
+DAY-1 as well; only the qualifying window counts. See [MVP](MVP.md#sequencing)
+for the distinction. Prioritize a verified substantive batch over accumulating
+uninstalled fixes. The existing merge/review/deploy rules remain in
+[working method](../development/WORKING-METHOD.md#deploy-and-verify-test-bot).
 
 Record and count:
 
@@ -177,15 +200,19 @@ Record and count:
 - ASK fatigue and unsafe-looking effects;
 - retries/recovery failures;
 - ignored or annoying proactive behaviour;
-- context/latency/cost pressure;
+- context/latency/cost pressure and cost per verified owner outcome (see [working method](../development/WORKING-METHOD.md#cost));
 - tool-catalogue pressure: a needed capability exists but is not exposed, or the model repeatedly chooses the wrong tool as breadth grows;
 - reasons the owner reaches for another device/interface.
 
-Observed repeated pain outranks speculative roadmap items below.
+Observed repeated pain outranks speculative roadmap items below. A mature
+system's concrete missing capability, confirmed against Muffin's actual
+production path or a representative end-to-end witness, also outranks
+speculation: fix it without waiting for the owner to stumble into it.
 
 **Freeze cognitive growth by default during this window.** A new salience,
-decay, person-model, consolidation, ranking or other cognitive mechanism needs an
-observed failure it is meant to fix and a way to tell whether it helped. A
+decay, person-model, consolidation, ranking or other cognitive mechanism needs a concrete
+falsifiable gap (observed use or a comparative/production-path audit) and a way
+to tell whether it helped. A
 mechanism does not earn a place merely because it is plausible or inspired by a
 paper. Simplifying or deleting harness that no longer earns its cost is a valid
 dogfood result.
@@ -594,13 +621,102 @@ Hot revocation/removal may be promoted here if MCP is a supported public extensi
 
 ### Discord completion
 
-If Discord is a public supported Surface, finish any currently deferred parity such as resumed-turn delivery and run the same ingress/identity/provenance guarantees expected of supported surfaces.
+Develop Discord parity in parallel with Telegram, reusing the same ingress,
+context, Work, authority, connection/update operations and delivery contracts.
+Do not promote it yet: the current supported-path boundary and unresolved
+security findings stay in [STATUS](../STATUS.md#supported-surfaces). The
+independent exit is an owner journey exercising the same supported actions
+and resume/delivery after interruption on both surfaces, including
+multi-attachment and owner/peer identity boundaries. No new capability is
+terminal-only without a concrete transport or safety reason.
 
 ### General ingress contract
 
 After more than the initial Telegram consumer exists, generalize only the semantics proven common: typed parts, provenance, authenticated principal, transport idempotency and surface-owned composition. Do not create a universal field catalog before consumers exist.
 
+### Verified person bindings across supported surfaces
+
+As supported channels expand, prove identity continuity independently of
+authority. The same owner can explicitly bind a second surface to the one
+existing Home, and a known contact can link verified scoped identities without
+becoming an owner. A same-name stranger, forged sender, revoked binding and
+cross-surface replay must not start owner Work or expose memory. Use the
+existing principal/tenant model, not an identity heuristic in a prompt.
+
+
+
 ## Post-MVP product and hardware
+
+### Agent-owned mailbox and personal communication identity
+
+Reconsider after the ordinary owner experience is usable and an actual
+communication/sign-up workflow needs a separate agent address. The dependency
+order is verified canonical agent/owner/peer identity binding, a separately
+granted agent address, then eligible additional channel integrations, then
+federation. These later scopes are not conditions for the current Telegram
+journey; early research may run in parallel.
+[AgentMail inboxes](https://docs.agentmail.to/inboxes) provide distinct
+programmatic mailboxes; [Grok Bot](https://docs.grok.com/grok-bot/computer-and-apps)
+distinguishes its own inbox from connected user mail. These are useful
+comparators, not required vendors. Select an opt-in provider or owner-managed
+mailbox, reusing the normal connector and conversation boundaries.
+
+Exit: one dedicated Muffin address receives and replies under its own
+identity, with separate access from the owner's Gmail; a verified known
+sender can exercise a granted conversation route; an unknown sender cannot
+silently create Work or obtain a reply. Restart preserves the authorized
+thread and pending communication; revocation blocks further delivery.
+Test send/reply, recipient scope, unknown/spoofed sender and credentials
+remaining inaccessible to the model. Account creation, mail delivery and
+external effects remain explicit owner-governed operations.
+
+### Additional channels, including eligible Instagram accounts
+
+Follow the verified bindings and separately granted mailbox path above; add
+new communications adapters only when their actual owner/peer journey can be
+supported. Instagram is an eligible-adapter exploration, not promised support for every
+personal account. [Meta's conversation reference](https://developers.facebook.com/docs/graph-api/reference/conversation/)
+uses Instagram-scoped participant identifiers and describes messaging for
+professional accounts; supported login mode, permissions, app review and
+account eligibility must be verified before an adapter is offered. No
+credential scraping or platform-policy bypass. Telegram remains primary; supported Discord parity is ahead of additional channels.
+
+Exit: the owner can explicitly bind one eligible account using approved
+provider authorization, receive a message from a known verified peer without
+confusing it with owner speech, and respond only within its granted scope. An agent-owned profile, if offered,
+must identify Muffin and remain separate from any connected owner account.
+Unknown, revoked or ambiguous senders do not trigger work. A cross-channel
+continuation preserves the verified person relationship, not another
+channel's permission. If the official platform cannot support the account
+type or required communication behavior, label the limitation rather than
+claiming support.
+
+### Muffin Network (federated cooperation, consumer-triggered)
+
+Reconsider after a real requirement for recurring coordination between
+independent owners' agents and the verified identity/authority boundary above. Not an MVP exit or a new central account system.
+[How Muse built its Network](https://muse.ai/blog/how-we-built-muse-network)
+(2026-12-21) describes bilateral connection approval, encrypted VM-to-VM
+messages and isolated conversation agents whose proposed replies are checked
+before transmission; its backend still vouches for participants. Borrow the
+isolation and bilateral-consent ideas, not a mandatory central trust service.
+[A2A core concepts](https://a2a-protocol.org/latest/topics/key-concepts/)
+already supply discovery metadata, typed messages, task identifiers and
+long-running task interaction. Reuse an A2A adapter rather than fork Work or
+invent an agent communication protocol. Agent cards and authentication
+establish transport properties, not what the peer is entitled to know or do.
+
+Exit: two independently administered disposable Homes establish a mutually
+approved and revocable peer connection; arrange one bounded scheduling outcome
+with only offered availability, not calendars or private memory. A durable
+Work and receipt survive restart and retry without duplicate external effects.
+A spoofed/replayed invite, changed peer identity, revoked scope and hostile
+peer prompt cannot access other conversations, credentials or tools outside a
+specific local grant, and unknown peers receive no automatic response. The
+test must work without any required Muffin-project control plane. A hosted
+discovery convenience is separate and optional. Security/architecture review
+must settle authentication, keys, replay and isolation before opening an
+Internet endpoint.
 
 ### Core Deep Research (deferred direction, from #595)
 

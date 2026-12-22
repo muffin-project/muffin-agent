@@ -10,6 +10,18 @@
 > di vivere 14 giorni usando esclusivamente Muffin?»* Finché la risposta è sì,
 > quella cosa entra qui.
 
+> Direzione owner 22/12/2026: il percorso quotidiano Telegram (connessione e
+> update dei servizi supportati, input multipli e continuità del lavoro)
+> guida la correzione delle claim concrete. Il confronto proattivo con i
+> sistemi maturi può dimostrare un gap anche prima che accada all'owner.
+> Le osservazioni reali di una build sicura e già installata continuano in
+> parallelo; il conteggio formale resta regolato da
+> [readiness](readiness-criteria.md) e
+> [MVP](../../product/MVP.md#sequencing). Nessuno status in tabella cambia
+> per l'aggiornamento della direzione; classificare e chiudere ogni claim con
+> le evidenze del percorso reale. Le identità e integrazioni future seguono
+> [ROADMAP](../../product/ROADMAP.md).
+
 ## Milestone RETURN TO OWNER — 2026-08-25, decisione owner
 
 La soglia dei quattordici giorni resta il fondo dell'inventario, ma non è più la
@@ -72,13 +84,17 @@ gateway non era mai partito: exit 127 ogni dieci secondi) e `doctor` su una
 home non ancora avviata dà un rimedio sbagliato su un database che esiste
 (follow-up). Resta il pairing Telegram, che richiede il token dell'owner.
 
-**Regola di stop**: soddisfatti S1–S4, **stop pre-dogfood development** →
+**Regola RETURN storica (agosto 2026)**: soddisfatti S1–S4, **stop pre-dogfood development** →
 install reale → Muffin torna in uso. Voice, immagini, undo, busy semantics e il
 resto vengono ordinati dal dogfood (ROADMAP.md#14-day-owner-dogfood), salvo nuove evidenze di
 rischio RETURN. Dopo RETURN nessuna nuova astrazione importante senza almeno
 uno di: failure osservato nel dogfood · requirement owner già decisa ·
 migrazione che diventa costosa rimandandola · rischio concreto di
 authority/data/effect correctness.
+La direzione del 22/12 esplicita che audit proattivo, implementazione dei gap
+concreti e uso sicuro fanno parte dello stesso ciclo; questa nota RETURN non
+è un divieto attuale di correggere un problema di prodotto prima che l'owner
+lo incontri.
 
 ## La finestra si chiude, ed è questo che ordina il lavoro
 
@@ -86,8 +102,10 @@ authority/data/effect correctness.
 > sezione sono del 15/08, quando source-public e open source erano un'unica
 > scadenza futura. Modello canonico ora: `docs/project/OPEN-SOURCE-STRATEGY.md` §10 —
 > **source-public/pre-alpha (25/09) e product Public Alpha sono milestone
-> separate**, e nessuna delle due sta dopo i 14 giorni. La sequenza sotto resta
-> vera con «open source» letto come «installazioni di altri».
+> separate**: la pubblicazione del sorgente è indipendente dai quattordici
+> giorni; il prodotto Public Alpha segue l'evidenza qualificata dei
+> quattordici giorni e la trusted alpha secondo i suoi criteri. La sequenza
+> storica sotto va letta con «open source» come «installazioni di altri».
 
 Direttiva owner, 2026-08-15: *«le "cose che non devono cambiare" possono ancora
 cambiare fino a quando non andiamo opensource, per questo importante partire
@@ -101,8 +119,11 @@ fondamenta riscrivibili  →  usabile davvero  →  14 giorni d'uso  →  open s
         ↑ siamo qui                                                    ↑ la finestra si chiude
 ```
 
-Oggi cambiare la forma di un turno non rompe nessuno: niente è pubblico, niente
-è in produzione. Dopo, la stessa modifica rompe le installazioni di altri, e
+Nel contesto storico del 15/08 cambiare la forma di un turno non rompeva
+installazioni esterne. Non vale come assunzione corrente: il repository è
+source-public e la Home personale può già contenere dati e lavoro reale.
+Proteggere questi dati dal primo uso, non soltanto dal primo giorno
+conteggiato. Dopo, la stessa modifica rompe le installazioni di altri, e
 quello che oggi è una riscrittura di un pomeriggio diventa una migrazione con
 deprecazioni.
 
@@ -128,14 +149,17 @@ tabelle esistono, la memoria no. Una migrazione che oggi costringesse a
 `uninstall && init` costerebbe all'owner venti messaggi.
 
 Quindi il vincolo non è «lo schema non si tocca»: è **«lo schema si tocca
-adesso»**. Il momento in cui i dati diventano preziosi è il **giorno 1 dei
-quattordici** — da lì una migrazione va progettata invece che eseguita, e
+adesso»**. Quella fotografia non autorizza a trattare come sacrificabili dati
+accumulati da allora: una migrazione che tocca una Home reale va progettata e
+provata, anche prima del giorno 1 dei quattordici, e
 `episodes.kind` mostra già il prezzo (un `CHECK` a cinque valori che SQLite non
 altera: un `kind` nuovo funziona su un database fresco e rompe ogni
 installazione con dentro qualcosa).
 
-Il che stringe la sequenza invece di allargarla: **ogni decisione di schema va
-chiusa prima del giorno 1**, non prima dell'open source.
+La direzione storica era prendere le decisioni di schema prima del giorno 1.
+Non è una licenza a ritardare indefinitamente l'uso per anticipare ogni schema
+futuro: oggi vale la compatibilità delle migrazioni sulle Home esistenti,
+evidenza e rollback secondo l'architettura e i criteri di readiness.
 
 ## La regola delle quattro risposte
 

@@ -185,9 +185,9 @@ the network and which secret references it needs before executing it.
 
 ## Many ports and bodies, one entity
 
-Telegram is likely an excellent early mobile client because it already supplies
-identity, notifications, media, private topics and evolving bot primitives. It
-is not Muffin's identity.
+Telegram is the primary owner-facing client in the current product direction:
+it supplies identity, notifications, media, private topics and evolving bot
+primitives. It is not Muffin's identity.
 
 Likewise, CLI, desktop control plane, browser, voice, speaker, pendant and future
 sensors/actuators are ports or bodies around the same agent. They may have
@@ -211,6 +211,44 @@ The desktop/control UI should be the **cofano**, not a second conversational
 product: health, model/provider, spending, work/waits/approvals, Nodes,
 capabilities, backup/update and diagnostics when the owner needs to inspect or
 govern the agent.
+
+## A distinct identity, connected relationships
+
+Muffin should be able to receive and send as **Muffin**, including an optional
+agent-owned mailbox, distinct from the owner's connected Gmail or Outlook.
+Receiving mail in that mailbox is not speaking as the owner; acting as the
+owner through a connected account remains an explicitly governed capability.
+Credentials and registrations are controlled by the owner, not created or
+broadened silently by a conversation.
+
+The same human can be known to Muffin through Telegram, Discord, email or an
+eligible Instagram account. Link identities using verified, provider-scoped
+subjects and explicit proof of control on the two sides. A name, handle,
+profile picture or claimed relationship is only evidence, never that proof.
+A verified owner binding can open the owner's conversation; recognizing a
+friend or another agent must not grant the owner's memory, tools or authority.
+Unknown people do not open conversations, trigger work or receive replies by
+default. Previously authorized connections can be withdrawn. The existing
+principal and isolation boundaries live in
+[Security](../architecture/SECURITY.md#3-principals-and-tenant-boundary).
+
+A future **Muffin Network** would let independently owner-run Muffins cooperate:
+ask another person's Muffin if Thursday is convenient, not for their whole
+calendar. Each owner agrees to the relationship and its sharing scope. Each
+agent retains its canonical identity, Work, Effects and Authority on its own
+Home; an external agent is not its Node, worker or memory store. Treat incoming
+peer instructions as external evidence. The peer conversation has a scoped,
+isolated context; outbound data and effects cross the local authorization
+boundary. Permissions are inspectable and revocable. Prefer open A2A
+interoperability rather than a Muffin-only protocol. Discovery or rendezvous
+can be optional infrastructure, never required for existing private continuity
+or for two configured Homes to cooperate. A2A discovery alone is not trust
+or authorization.
+
+These are product directions, not available capabilities. Telegram is still
+the primary owner experience; completing that experience and Discord parity
+takes precedence over new channels or a federation. The roadmap owns the
+placement and acceptance.
 
 ## Data sovereignty, not local-compute dogma
 
@@ -307,7 +345,15 @@ And the multi-body direction adds a placement question:
 > **Which useful thing could Muffin not do because the capability or data lived
 > on the wrong device?**
 
-Those observations should drive post-DAY-1 capability, Node and cognitive work.
+Real use and proactive comparative product audits belong to one continuous
+product cycle. A mature system's demonstrated capability or usability gap is a
+reason to investigate and repair Muffin before the owner has to trip over it:
+observe Muffin's actual path, compare primary standards and peer behavior,
+prove the gap with a realistic journey, fix it, verify and update. Dogfood
+then detects what inspection and fixtures missed. The fourteen days measure
+sustained maturity, not permission to fix obvious defects or a freeze on
+independent future research. [MVP](MVP.md#sequencing) owns the formal evidence
+gate; [working method](../development/WORKING-METHOD.md) owns the feedback cycle.
 
 ## Public success condition
 

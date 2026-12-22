@@ -187,7 +187,8 @@ A unit/integration suite is necessary and insufficient for a personal agent.
 Before Public Alpha:
 
 1. owner reaches DAY-1 READY;
-2. owner completes the 14-day observation-first dogfood window;
+2. owner completes the 14-day sustained-use evidence window under the
+   [MVP criteria](../../product/MVP.md#sequencing);
 3. 2–5 deliberately different trusted-alpha users exercise the supported install/use/update/recovery journey;
 4. at least one trusted-alpha user is not contributing code and does not have founder context;
 5. failures requiring founder intervention are recorded and classified rather than silently coached through.

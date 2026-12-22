@@ -30,6 +30,9 @@ Exploring horizon and work status — is the
 Version scope and exit criteria are
 [product/ROADMAP.md](product/ROADMAP.md); version membership is the milestone
 and issues that section names, not a second copy in this file.
+The continuous product/use cycle and formal fourteen-day evidence gate are
+distinct from current Git state; see [MVP](product/MVP.md#sequencing) for how
+build-specific real observations are counted.
 
 ## Supported surfaces
 
@@ -40,7 +43,10 @@ and issues that section names, not a second copy in this file.
   default install, and two CodeQL findings inside it are accepted only while it
   stays WIP. They become blockers before Discord can return to the supported
   path; the remedies are tracked as #730 (critical SSRF) and #731 (high
-  resource exhaustion), and #715 keeps the exit criteria.
+  resource exhaustion), and #715 keeps the exit criteria. Parity is an active parallel product
+direction, not supported status. Future agent-owned identities and
+federation are planned in [Vision](product/VISION.md#a-distinct-identity-connected-relationships)
+and [Roadmap](product/ROADMAP.md), not current service availability.
 
 ## Release boundaries
 
