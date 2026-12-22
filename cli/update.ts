@@ -854,7 +854,10 @@ export function noteDopoLoSwing(args: {
  * second `launchctl` string that could drift from this one on the next macOS
  * quirk.
  */
-export function restartCommand(platform: NodeJS.Platform): {
+export function restartCommand(
+  platform: NodeJS.Platform,
+  serviceName = `${SERVICE_NAME}.service`,
+): {
   printable: string;
   argv: string[];
   timeoutMs: number;
@@ -871,10 +874,9 @@ export function restartCommand(platform: NodeJS.Platform): {
       timeoutMs,
     };
   }
-  const unit = `${SERVICE_NAME}.service`;
   return {
-    argv: ['systemctl', '--user', 'restart', unit],
-    printable: `systemctl --user restart ${unit}`,
+    argv: ['systemctl', '--user', 'restart', serviceName],
+    printable: `systemctl --user restart ${serviceName}`,
     timeoutMs,
   };
 }
@@ -1097,15 +1099,13 @@ export async function offerGatewayRestart(
 ): Promise<GatewayRestartOffer> {
   const promptFn = opts.promptFn ?? promptLine;
   const readGatewayPid = opts.readGatewayPid ?? (() => currentGatewayPid(home));
-  const status = checkSupervisor(
-    opts.platform,
-    home,
-    opts.gatewayRunning ?? readGatewayPid() !== null,
-    {
+  const gatewayRunning = opts.gatewayRunning ?? readGatewayPid() !== null;
+  const supervisor = () =>
+    checkSupervisor(opts.platform, home, gatewayRunning, {
       ...realSupervisorProbes(),
       ...opts.supervisorProbes,
-    },
-  );
+    });
+  const status = supervisor();
 
   const carryOn = (): void => {
     process.stderr.write(
@@ -1123,7 +1123,7 @@ export async function offerGatewayRestart(
     return { outcome: 'deferred' };
   }
 
-  const command = restartCommand(opts.platform);
+  const command = restartCommand(opts.platform, status.serviceName);
   const { printable } = command;
   const doRestart = async (): Promise<GatewayRestartOffer> => {
     const verdict = await restartSupervisedGateway(home, command, {
@@ -1151,6 +1151,14 @@ export async function offerGatewayRestart(
     process.stderr.write(`Va bene. Quando vuoi:\n  ${printable}\n`);
     carryOn();
     return { outcome: 'deferred' };
+  }
+  // The prompt can stay open while a service is rebound or replaced.
+  if (opts.platform === 'linux') {
+    const current = supervisor();
+    if (!current.engaged || current.serviceName !== status.serviceName) {
+      process.stderr.write('Riavvio rinviato. Verifica di nuovo la unità e la Home del gateway.\n');
+      return { outcome: 'deferred' };
+    }
   }
   return doRestart();
 }

@@ -16,6 +16,11 @@ it.runIf(process.platform === 'linux')(
 case "$*" in
   '--user show --property=WorkingDirectory --value muffin-gateway.service')
     cat "$FIXTURE_SYSTEMD_WORKING_DIRECTORY" ;;
+  '--user show --all --property='*' -- muffin-gateway.service')
+    unit="$XDG_CONFIG_HOME/systemd/user/muffin-gateway.service"
+    printf 'Id=muffin-gateway.service\\nLoadState=loaded\\nFragmentPath=%s\\nNeedDaemonReload=no\\nDropInPaths=\\n' "$unit"
+    printf 'WorkingDirectory=%s\\n' "$(cat "$FIXTURE_SYSTEMD_WORKING_DIRECTORY")"
+    printf 'Environment=%s\\nUnsetEnvironment=\\nPAMName=\\n' "$(sed -n 's/^Environment=//p' "$unit" | paste -sd ' ' -)" ;;
   '--user is-enabled --quiet muffin-gateway.service') test ! -f "$FIXTURE_SYSTEMD_FAILED" ;;
   '--user is-failed --quiet muffin-gateway.service') test -f "$FIXTURE_SYSTEMD_FAILED" ;;
   *) exit 1 ;;
@@ -48,13 +53,17 @@ esac
       // A source checkout can warn about its direct launcher after writing the unit.
       expect([0, 1], unit.err).toContain(unit.code);
       const unitPath = join(inst.xdg, 'systemd/user/muffin-gateway.service');
+      expect(unit.err).toContain(unitPath);
       const installed = readFileSync(unitPath, 'utf8');
       const configuredDirectory = /^WorkingDirectory=(.+)$/m.exec(installed)?.[1];
       expect(configuredDirectory).toBe(inst.home);
 
       const secondPlan = await inst.muffinAt(secondHome, ['gateway', 'install']);
       expect([0, 1], secondPlan.err).toContain(secondPlan.code);
-      expect(secondPlan.err).toContain(unitPath);
+      // Until the manager confirms the binding, B cannot claim A's unit or activate it.
+      expect(secondPlan.err).not.toContain('muffin-gateway.service');
+      expect(secondPlan.err).not.toMatch(/systemctl|loginctl/);
+      expect(secondPlan.err).toContain('gateway install --write');
       expect(secondPlan.out).toContain(`WorkingDirectory=${secondHome}\n`);
       const secondWrite = await inst.muffinAt(secondHome, ['gateway', 'install', '--write']);
       expect(secondWrite.code, secondWrite.err).toBe(2);
@@ -76,9 +85,11 @@ esac
 
       const alias = join(inst.workspace, 'home-alias');
       symlinkSync(inst.home, alias);
+      writeFileSync(unitPath, installed.replaceAll(inst.home, alias));
       writeFileSync(workingDirectory, `${alias}\n`);
       const aliased = await inst.muffin(doctor);
       expect(supervisor(aliased.out)).toMatchObject({ level: 'ok' });
+      writeFileSync(unitPath, installed);
 
       const unverifiedDetail = `WorkingDirectory di muffin-gateway.service non verificabile per la Home ${inst.home}`;
       writeFileSync(workingDirectory, `${join(inst.workspace, 'missing-directory')}\n`);
