@@ -2,7 +2,7 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Update } from '@grammyjs/types';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { type Controlli, eseguiComando } from '../../agent/comandi.js';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
@@ -93,7 +93,14 @@ function richTesto(rich: { html?: string; blocks?: unknown[] }): string {
   return Array.isArray(rich.blocks) ? rich.blocks.map(blockText).join('\n') : '';
 }
 
-function harness(script: Risposta[], opts: { notifications?: 'important' | 'all' } = {}) {
+function harness(
+  script: Risposta[],
+  opts: {
+    notifications?: 'important' | 'all';
+    status?: (replyTo?: number) => Promise<void>;
+    seed?: (inbox: UpdateInbox, previous: TelegramDeliveryStore) => void;
+  } = {},
+) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-busy-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-busy-tg-ws-'));
   runInit({ home, apiKey: 'sk-busy-never-called' });
@@ -128,6 +135,7 @@ function harness(script: Risposta[], opts: { notifications?: 'important' | 'all'
         ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
         ...(options?.silent === true ? { silent: true } : {}),
       });
+      if (text === 'overview') await opts.status?.(options?.replyTo);
       return { message_id: sent.length } as never;
     },
 
@@ -162,12 +170,18 @@ function harness(script: Risposta[], opts: { notifications?: 'important' | 'all'
   };
 
   const pausa = new Pausa(runtime.db);
+  const inbox = new UpdateInbox(runtime.db);
+  opts.seed?.(inbox, new TelegramDeliveryStore(runtime.db));
+  const delivery = new TelegramDeliveryStore(runtime.db);
   const connector = new TelegramConnector({
     loop: { ...runtime.deps, provider } satisfies LoopDeps,
     sessions: runtime.deps.sessions,
     lane: new ModelLane(),
-    inbox: new UpdateInbox(runtime.db),
-    delivery: new TelegramDeliveryStore(runtime.db),
+    inbox,
+    delivery,
+    ...(opts.status || opts.seed
+      ? { activity: { overview: () => ({ text: 'overview', ids: [] }), detail: () => null } }
+      : {}),
     api,
     config: { token: 't', ownerUserId: OWNER, ownerChatId: OWNER },
     notifications: () => opts.notifications,
@@ -200,7 +214,7 @@ function harness(script: Risposta[], opts: { notifications?: 'important' | 'all'
     await running;
     runtime.close();
   };
-  return { sent, chiamate, manda, chiudi, pausa, connector };
+  return { sent, chiamate, manda, chiudi, pausa, connector, inbox, delivery };
 }
 
 async function until(
@@ -256,6 +270,103 @@ describe('quali messaggi suonano (ADR-0118, U5)', () => {
       h.manda(msg(2, 'e poi questa'));
       await until(() => h.sent.some((s) => s.text.includes('in coda')));
       expect(h.sent.find((s) => s.text.includes('in coda'))?.silent).toBeUndefined();
+    } finally {
+      await h.chiudi();
+    }
+  });
+});
+
+describe('a full page of /stato updates', () => {
+  const batch = () => [
+    ...Array.from({ length: 50 }, (_, i) => msg(i + 2, '/stato')),
+    msg(52, 'ordinary input'),
+  ];
+
+  it('keeps /stop responsive and drains the next input without another poll result', async () => {
+    const first = tenuta(testo('cancelled'));
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    const h = harness([first.risposta, testo('ordinary answer')], {
+      status: async (id) => {
+        if (id !== 2) return;
+        await held;
+        throw new Error('lost receipt');
+      },
+    });
+    const state = h.connector as unknown as {
+      gestiti: Set<number>;
+      draining: Promise<void> | null;
+    };
+    try {
+      h.manda(msg(1, 'start'));
+      await until(() => h.chiamate.length === 1);
+      h.manda(...batch());
+      await until(() => h.sent.some((s) => s.text.includes('in coda') && s.replyTo === 52));
+      expect(state.gestiti.size).toBe(50);
+      expect(h.delivery.parts('activity-update:2')[0]?.status).toBe('attempting');
+      h.manda(msg(53, '/stop'));
+      await until(() => h.sent.some((s) => s.text.includes('fermato')));
+      await until(() => h.sent.some((s) => s.text === 'Interrotto.') && state.draining === null);
+      expect(state.gestiti.size).toBe(50);
+      // The next input was visible as soon as the lane freed up, even with
+      // the entire first page still reserved. The drain has gone idle.
+      expect(h.inbox.stats().pending).toBe(50);
+      const reads = vi.spyOn(h.inbox, 'pending');
+      release();
+      await until(() => state.gestiti.size === 0 && state.draining === null);
+      expect(h.inbox.stats().pending).toBe(0);
+      expect(h.sent.filter((s) => s.text === 'ordinary answer')).toHaveLength(1);
+      expect(h.chiamate).toHaveLength(2);
+      expect(testiUtente(h.chiamate[1]!)).toContain('ordinary input');
+      expect(h.sent.filter((s) => s.text === 'overview').map((s) => s.replyTo)).toEqual(
+        batch()
+          .slice(0, 50)
+          .map((u) => u.update_id),
+      );
+      expect(h.delivery.parts('activity-update:2')[0]?.status).toBe('possibly_sent');
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      release();
+      first.rilascia();
+      await h.chiudi();
+    }
+  });
+
+  it('reaches page two on startup without replaying a lost receipt', async () => {
+    const h = harness([testo('recovered')], {
+      seed(inbox, previous) {
+        const at = new Date().toISOString();
+        inbox.accept(batch(), at);
+        const key = 'activity-update:2';
+        const [part] = previous.plan(
+          key,
+          [
+            {
+              operation: 'send',
+              chatId: OWNER,
+              threadId: null,
+              replyTo: 2,
+              editMessageId: null,
+              html: 'activity overview',
+            },
+          ],
+          at,
+          0,
+        );
+        expect(previous.claim(key, part!.partIndex, 'before-crash', at)).toBe(true);
+      },
+    });
+    try {
+      await until(
+        () =>
+          h.sent.filter((s) => s.text === 'overview').length === 49 &&
+          (h.connector as unknown as { draining: Promise<void> | null }).draining === null,
+      );
+      expect(h.delivery.parts('activity-update:2')[0]?.status).toBe('possibly_sent');
+      expect(h.sent.some((s) => s.replyTo === 2)).toBe(false);
+      expect(h.inbox.stats().pending).toBe(0);
+      expect(h.sent.filter((s) => s.text === 'recovered')).toHaveLength(1);
+      expect(h.chiamate).toHaveLength(1);
     } finally {
       await h.chiudi();
     }

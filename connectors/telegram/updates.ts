@@ -288,8 +288,8 @@ export class UpdateInbox {
     return row?.o ?? 0;
   }
 
-  /** Everything not yet finished with, oldest native event first. */
-  pending(limit = 50): StoredUpdate[] {
+  /** One page of unfinished events, strictly after the last native ID read. */
+  pending(limit = 50, afterId = -1): StoredUpdate[] {
     return this.db
       .prepare(
         `SELECT u.update_id AS updateId,
@@ -299,10 +299,10 @@ export class UpdateInbox {
                 u.settled_at AS settledAt
          FROM telegram_updates u
          LEFT JOIN telegram_compositions c ON c.composition_id = u.composition_id
-         WHERE u.processed_at IS NULL
+         WHERE u.processed_at IS NULL AND u.update_id > ?
          ORDER BY u.update_id LIMIT ?`,
       )
-      .all(limit) as StoredUpdate[];
+      .all(afterId, limit) as StoredUpdate[];
   }
 
   /**
