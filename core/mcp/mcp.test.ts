@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Database from 'better-sqlite3';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { toolContext } from '../../agent/fixtures/tool-context.js';
 import { makeSnapshot } from '../../agent/loop/permissions.js';
 import { runTool } from '../../agent/loop/tool-call.js';
@@ -403,6 +403,41 @@ describe('against a real stdio server', () => {
       await attachment.close();
     }
   }, 20_000);
+
+  it('keeps a text/plain resource link out of private text capture (#725)', async () => {
+    const tool = { name: 'echo', description: 'Fixture output', inputSchema: { type: 'object' } };
+    const link = {
+      type: 'resource_link' as const,
+      uri: 'fixture://explicit-registration/report',
+      name: 'report.txt',
+      mimeType: 'text/plain',
+      size: 10_021,
+    };
+    const retainText = vi.fn();
+    const request = vi.fn(async () => undefined);
+    const attachment = await buildMcpTools(
+      { schemaVersion: 1, servers: { fixture: { ...fixtureEntry(), tools: pinTools([tool]) } } },
+      {
+        retainText,
+        connectFn: async () => ({
+          tools: [tool],
+          call: async () => ({ content: [link], isError: false }),
+          request,
+          getCapabilities: () => ({ resources: {} }),
+          close: async () => {},
+        }),
+      },
+    );
+    try {
+      const result = await attachment.tools[0]!.handler({}, toolContext());
+      expect(result.tier).toBe(3);
+      expect(result.content.split('\n').slice(1, -1)).toEqual(['[resource_link content]']);
+      expect(request).not.toHaveBeenCalled();
+      expect(retainText).not.toHaveBeenCalled();
+    } finally {
+      await attachment.close();
+    }
+  });
 
   it.each(['success', 'tool error', 'connection error'])(
     'redacts and bounds %s text',

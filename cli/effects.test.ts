@@ -75,6 +75,11 @@ describe('muffin effects', () => {
     }
     expect(cmdEffects([...receipt, '--record', 'fixture.txt', '--tail-bytes', '1'])).toBe(78);
     expect(cmdEffects(['--tail-bytes', '1'])).toBe(78);
+    expect(cmdEffects([...receipt, '--mcp'])).toBe(78);
+    expect(cmdEffects(['--mcp', '--tail-bytes', '1'])).toBe(78);
+    expect(cmdEffects([...receipt, '--record', 'fixture.txt', '--mcp', '--tail-bytes', '1'])).toBe(
+      78,
+    );
     expect(out).toEqual([]);
   });
 

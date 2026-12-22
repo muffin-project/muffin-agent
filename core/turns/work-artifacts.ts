@@ -19,7 +19,11 @@ import { z } from 'zod';
 import { secretDir } from '../config/config.js';
 import { ensurePrivateDir, PRIVATE_FILE_MODE } from '../config/private-fs.js';
 import { redactText } from '../tracing/redact.js';
-import { type ArtifactComparison, compareBoundWorkArtifact } from './compare-work-artifact.js';
+import {
+  type ArtifactComparison,
+  compareBoundWorkArtifact,
+  MAX_ARTIFACT_TAIL_BYTES,
+} from './compare-work-artifact.js';
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const receipt = z.strictObject({
@@ -57,11 +61,20 @@ export function privateArtifactWorkspace(
   turnId: string,
   sessionId: string,
 ): string | null {
+  return boundWorkspace(db, turnId, sessionId, 'done');
+}
+
+function boundWorkspace(
+  db: Database.Database,
+  turnId: string,
+  sessionId: string,
+  status: 'running' | 'done',
+) {
   const found = db
     .prepare(
       `SELECT artifact_workspace AS workspace FROM turns t
      WHERE t.id = ? AND t.session_id = ? AND t.tenant = 'host' AND t.surface = 'cli'
-       AND t.status = 'done' AND t.job_id IS NULL AND t.project_selection IS NULL
+       AND t.status = ? AND t.job_id IS NULL AND t.project_selection IS NULL
        AND json_extract(t.principal, '$.kind') = 'owner'
        AND json_extract(t.principal, '$.connector') = 'cli'
        AND json_extract(t.principal, '$.externalId') = 'local'
@@ -69,15 +82,19 @@ export function privateArtifactWorkspace(
          SELECT 1 FROM turn_tool_calls c WHERE c.turn_id = t.id AND c.undone_at IS NOT NULL
        )`,
     )
-    .get(turnId, sessionId) as { workspace: string | null } | undefined;
+    .get(turnId, sessionId, status) as { workspace: string | null } | undefined;
   const parsed = digest.safeParse(found?.workspace);
   return parsed.success ? parsed.data : null;
 }
 
-function receiptFile(home: string, turnId: string): string {
+function receiptFile(home: string, turnId: string, kind: 'file' | 'mcp' = 'file'): string {
   const key = createHash('sha256').update(turnId).digest('hex');
   // The existing Home secrets directory is excluded from fs and shell reads.
-  return join(secretDir('home', home), 'terminal-work-artifact-receipts', key);
+  return join(
+    secretDir('home', home),
+    'terminal-work-artifact-receipts',
+    kind === 'file' ? key : `mcp-${key}`,
+  );
 }
 
 function hashOpenFile(fd: number, bytes: number): string {
@@ -176,8 +193,14 @@ export function recordTerminalWorkArtifact(
 
 /** Called by the local terminal command after the same Work and workspace checks. */
 export function readTerminalWorkArtifact(home: string, turnId: string, workspace: string) {
+  const decoded = receipt.safeParse(
+    readReceipt(home, receiptFile(home, turnId), MAX_RECEIPT_BYTES),
+  );
+  return decoded.success && decoded.data.workspace === workspace ? decoded.data : null;
+}
+
+function readReceipt(home: string, file: string, limit: number): unknown {
   try {
-    const file = receiptFile(home, turnId);
     if (
       !lstatSync(secretDir('home', home)).isDirectory() ||
       !lstatSync(dirname(file)).isDirectory()
@@ -186,15 +209,120 @@ export function readTerminalWorkArtifact(home: string, turnId: string, workspace
     const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_RECEIPT_BYTES) return null;
+      if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) return null;
       const content = readFileSync(fd, 'utf8');
       if (redactText(content) !== content) return null;
-      const decoded = receipt.safeParse(JSON.parse(content));
-      return decoded.success && decoded.data.workspace === workspace ? decoded.data : null;
+      return JSON.parse(content);
     } finally {
       closeSync(fd);
     }
   } catch {
     return null;
   }
+}
+
+// Separate from the replaceable workspace file receipt. One write per Work,
+// only for an unambiguous MCP call, with the original tier and source.
+const MAX_MCP_BYTES = 32 * 1024;
+const mcpReceipt = receipt.omit({ path: true }).extend({
+  origin: digest,
+  source: z.string(),
+  tier: z.literal(3),
+  text: z.string(),
+});
+
+function mcpOrigin(
+  db: Database.Database,
+  turnId: string,
+  sessionId: string,
+  workspace: string,
+  activeSource?: string,
+) {
+  const calls = db
+    .prepare(`SELECT call_id AS id, capability AS source, ended_at, is_error, tier
+ FROM turn_tool_calls WHERE turn_id = ? AND capability GLOB 'mcp.*' LIMIT 2`)
+    .all(turnId) as {
+    id: string;
+    source: string;
+    ended_at: string | null;
+    is_error: number | null;
+    tier: number | null;
+  }[];
+  const call = calls[0];
+  if (calls.length !== 1 || !call) return null;
+  if (
+    activeSource !== undefined
+      ? call.ended_at !== null || call.source !== activeSource
+      : call.ended_at === null || call.is_error !== 0 || call.tier !== 3
+  )
+    return null;
+  const origin = createHash('sha256')
+    .update(JSON.stringify([turnId, sessionId, workspace, call.id, call.source]))
+    .digest('hex');
+  return { origin, source: call.source };
+}
+
+export function recordPrivateMcpText(
+  db: Database.Database,
+  home: string,
+  root: string,
+  ctx: { turnId: string; sessionId: string },
+  source: string,
+  text: string,
+): void {
+  if (text.length > MAX_MCP_BYTES || Buffer.byteLength(text) > MAX_MCP_BYTES) return;
+  const { turnId, sessionId } = ctx;
+  const workspace = boundWorkspace(db, turnId, sessionId, 'running');
+  if (!workspace || workArtifactWorkspace(root) !== workspace) return;
+  const origin = mcpOrigin(db, turnId, sessionId, workspace, source);
+  if (!origin || Buffer.from(text).toString() !== text || redactText(text) !== text) return;
+  const value = mcpReceipt.parse({
+    workspace,
+    ...origin,
+    tier: 3,
+    bytes: Buffer.byteLength(text),
+    sha256: createHash('sha256').update(text).digest('hex'),
+    text,
+  });
+  const content = JSON.stringify(value);
+  if (redactText(content) !== content) return;
+  const file = receiptFile(home, turnId, 'mcp');
+  if (!ensurePrivateDir(dirname(file))) return;
+  writeFileSync(file, content, { flag: 'wx', mode: PRIVATE_FILE_MODE });
+}
+
+export function privateMcpTail(
+  db: Database.Database,
+  home: string,
+  turnId: string,
+  sessionId: string,
+  roots: string[],
+  bytes: number,
+): Buffer | null {
+  if (!Number.isInteger(bytes) || bytes < 1 || bytes > MAX_ARTIFACT_TAIL_BYTES) return null;
+  const workspace = privateArtifactWorkspace(db, turnId, sessionId);
+  if (!workspace || !roots.some((root) => workArtifactWorkspace(root) === workspace)) return null;
+  const origin = mcpOrigin(db, turnId, sessionId, workspace);
+  if (!origin) return null;
+  // JSON can escape one byte as six characters.
+  const decoded = mcpReceipt.safeParse(
+    readReceipt(home, receiptFile(home, turnId, 'mcp'), 6 * MAX_MCP_BYTES + MAX_RECEIPT_BYTES),
+  );
+  if (!decoded.success) return null;
+  const saved = decoded.data;
+  if (
+    saved.workspace !== workspace ||
+    saved.origin !== origin.origin ||
+    saved.source !== origin.source ||
+    saved.bytes > MAX_MCP_BYTES ||
+    redactText(saved.text) !== saved.text
+  )
+    return null;
+  const body = Buffer.from(saved.text);
+  if (
+    body.length !== saved.bytes ||
+    createHash('sha256').update(body).digest('hex') !== saved.sha256
+  )
+    return null;
+  return body.subarray(-bytes);
 }

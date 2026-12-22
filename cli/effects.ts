@@ -18,6 +18,7 @@ import {
   ARTIFACTS_UNAVAILABLE,
   compareTerminalWorkArtifact,
   privateArtifactWorkspace,
+  privateMcpTail,
   readTerminalWorkArtifact,
   recordTerminalWorkArtifact,
 } from '../core/turns/work-artifacts.js';
@@ -45,7 +46,7 @@ import {
  * tra l'archivio privato della Home e il terminale.
  */
 export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM-DD | --today] [--db <path>]
-       muffin effects --artifacts --turn <id> --session <id> [--record <file> | --tail-bytes <n>]
+       muffin effects --artifacts --turn <id> --session <id> [--record <file> | [--mcp] --tail-bytes <n>]
   cosa e' passato senza domanda, per turno o per giornata: capability, risorsa,
   riga della matrice che l'ha ammesso, classe di reversibilita'.
   --turn  un turno preciso (l'id che il turno stampa alla fine)
@@ -56,8 +57,16 @@ export const EFFECTS_USAGE = `usage: muffin effects [--turn <id> | --day YYYY-MM
                usa la directory del REPL o il workspace configurato per il gateway
                confronta la ricevuta con il file corrente, se disponibile
   --record     registra o sostituisce la ricevuta di un file del Work
+  --mcp        seleziona il risultato testuale della singola chiamata MCP del Work
   --tail-bytes legge fino a ${MAX_ARTIFACT_TAIL_BYTES} byte finali in JSON base64 se il file corrisponde
 `;
+
+function printTail(tail: Buffer): number {
+  process.stdout.write(
+    `${JSON.stringify({ encoding: 'base64', tail: tail.toString('base64') })}\n`,
+  );
+  return 0;
+}
 
 function privateWorkArtifacts(
   home: string,
@@ -65,6 +74,7 @@ function privateWorkArtifacts(
   sessionId: string,
   selectedFile?: string,
   tailBytes?: number,
+  mcp = false,
 ): number {
   try {
     const configured = loadConfig(home).workspace;
@@ -88,12 +98,22 @@ function privateWorkArtifacts(
     const db = new DatabaseCtor(paths(home).db, { readonly: true, fileMustExist: true });
     const binding = (() => {
       try {
+        if (mcp && tailBytes !== undefined)
+          return privateMcpTail(
+            db,
+            home,
+            turnId,
+            sessionId,
+            scopes.map((scope) => scope.root),
+            tailBytes,
+          );
         return privateArtifactWorkspace(db, turnId, sessionId);
       } finally {
         db.close();
       }
     })();
     if (binding === null) throw new Error(ARTIFACTS_UNAVAILABLE);
+    if (Buffer.isBuffer(binding)) return printTail(binding);
     const findFile = (file: string) => {
       for (const scope of scopes) {
         const target = artifactWorkspacePath(scope, file, binding);
@@ -116,10 +136,7 @@ function privateWorkArtifacts(
     if (tailBytes !== undefined) {
       if (comparison.status !== 'matches' || comparison.tail === undefined)
         throw new Error(ARTIFACTS_UNAVAILABLE);
-      process.stdout.write(
-        `${JSON.stringify({ encoding: 'base64', tail: comparison.tail.toString('base64') })}\n`,
-      );
-      return 0;
+      return printTail(comparison.tail);
     }
     const statusText = {
       matches: 'Current workspace file matches the receipt.',
@@ -145,6 +162,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
     today?: boolean;
     db?: string;
     artifacts?: boolean;
+    mcp?: boolean;
     session?: string;
     record?: string;
     'tail-bytes'?: string;
@@ -158,6 +176,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
         today: { type: 'boolean' },
         db: { type: 'string' },
         artifacts: { type: 'boolean' },
+        mcp: { type: 'boolean' },
         session: { type: 'string' },
         record: { type: 'string' },
         'tail-bytes': { type: 'string' },
@@ -174,6 +193,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
   const tailValue = values['tail-bytes'];
   if (
     values.artifacts ||
+    values.mcp ||
     values.session !== undefined ||
     values.record !== undefined ||
     tailValue !== undefined
@@ -182,6 +202,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
     const tailBytes = tailValue === undefined ? undefined : Number(tailValue);
     if (
       artifacts !== true ||
+      (values.mcp && tailBytes === undefined) ||
       !isSafeControlToken(turn) ||
       !isSafeControlToken(session) ||
       record === '' ||
@@ -197,7 +218,7 @@ export function cmdEffects(argv: string[], now: () => Date = () => new Date()): 
       process.stderr.write(EFFECTS_USAGE);
       return 78;
     }
-    return privateWorkArtifacts(paths().home, turn, session, record, tailBytes);
+    return privateWorkArtifacts(paths().home, turn, session, record, tailBytes, values.mcp);
   }
 
   if (values.turn !== undefined && values.day !== undefined) {

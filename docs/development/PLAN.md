@@ -214,7 +214,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F6 | Contesto isolato e nota esplicita alla ripresa di un Work di progetto dal terminale. Gli appunti condivisi tra Work richiedono una decisione su lettura, identità e concessione. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. La modalità piano dipende dal passaggio autorizzato da sola lettura a esecuzione (F3) | F1 | proposta | #1101 |
 | F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
-| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
+| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Può rileggere la coda di un singolo risultato MCP testuale lungo conservato nel Work privato. Restano aperti i risultati multipli o ricchi, la creazione guidata dal modello, i Work su progetto, l’esportazione e la consegna. | F1 | proposta | #1104 |
 | F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
 | F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
@@ -333,8 +333,8 @@ di tutti i programmi resta disponibile omettendo il nome.
 La prima slice di [#725](https://github.com/muffin-project/muffin-agent/issues/725)
 conserva i tipi restituiti dal server stdio e mostra al modello testo limitato
 e indicatori per i contenuti ricchi, nello stesso recinto di provenienza. La
-prova usa un server locale sintetico. Il collegamento ai Work Artifact segue
-la slice F9 ([#1104](https://github.com/muffin-project/muffin-agent/issues/1104)).
+prova usa un server locale sintetico. Il terminale rilegge la coda dalla ricevuta privata
+della slice F9 ([#1104](https://github.com/muffin-project/muffin-agent/issues/1104)).
 
 ## Il resto del lavoro
 

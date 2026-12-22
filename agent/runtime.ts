@@ -60,7 +60,7 @@ import { discoverSkills, skillsPromptSection } from '../core/skills/skills.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import { describeInterrupted, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
-import { workArtifactWorkspace } from '../core/turns/work-artifacts.js';
+import { recordPrivateMcpText, workArtifactWorkspace } from '../core/turns/work-artifacts.js';
 import { UndoJournal } from '../core/undo/journal.js';
 import { Vault } from '../core/vault/vault.js';
 import { activityForTurn } from './activity.js';
@@ -1749,7 +1749,12 @@ export async function attachMcp(
 ): Promise<string[]> {
   const registry = loadMcpRegistry(home);
   if (Object.keys(registry.servers).length === 0) return [];
-  const attachment = await buildMcpTools(registry, { ...mcp, home });
+  const attachment = await buildMcpTools(registry, {
+    ...mcp,
+    home,
+    retainText: (ctx, source, text) =>
+      recordPrivateMcpText(runtime.db, home, runtime.workspace, ctx, source, text),
+  });
   // **Ordine deterministico, e non è pedanteria.** Nella gerarchia della cache
   // di prompt i `tools` vengono **prima** del `system` (documentazione
   // Anthropic sul prompt caching: «tools, system, then messages»), quindi un
