@@ -73,7 +73,15 @@ describe('Discord text create identity', () => {
         expect(await surface.deliver(`discord:${channel}`, 'a'.repeat(4800))).toMatchObject({
           delivered: true,
         });
-        expect(visible.length).toBeGreaterThan(3);
+        expect(posts).toHaveLength(6);
+        expect(visible).toHaveLength(5);
+        expect(visible.slice(2).map((part) => part.content.length)).toEqual([2000, 2000, 800]);
+        expect(
+          visible
+            .slice(2)
+            .map((part) => part.content)
+            .join(''),
+        ).toBe('a'.repeat(4800));
         expect(new Set(visible.map((post) => post.nonce)).size).toBe(visible.length);
       } finally {
         await fixture.close();
