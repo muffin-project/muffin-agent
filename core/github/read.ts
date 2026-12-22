@@ -140,6 +140,11 @@ function requireGrant(home: string): Grant {
   return { ...state.grant, revision: state.revision };
 }
 
+export function githubGrantRevision(home: string): string | null {
+  const state = loadState(home);
+  return state?.grant ? state.revision : null;
+}
+
 function requireEgress(home: string): void {
   try {
     if (hostAllowed(new URL(API).hostname, loadEgress(home))) return;
@@ -308,10 +313,14 @@ export async function connectGithubRead(
 
 export async function verifyGithubRead(
   home: string,
+  signal?: AbortSignal,
+  expectedRevision?: string,
 ): Promise<{ ok: true; repository: string } | { ok: false; error: Failure }> {
   try {
     const grant = requireGrant(home);
-    const { client, checkGrant } = adapter(home, grant);
+    if (expectedRevision !== undefined && grant.revision !== expectedRevision)
+      return { ok: false, error: 'changed' };
+    const { client, checkGrant } = adapter(home, grant, signal);
     await verifyRepo(client, grant.repository, grant.repoId);
     checkGrant();
     return { ok: true, repository: grant.repository };

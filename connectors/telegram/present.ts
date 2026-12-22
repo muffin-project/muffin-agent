@@ -105,6 +105,8 @@ export type PresentTarget = {
   keyboard?: InlineButton[][];
   /** Recheck live authority before each write; guarded writes cannot retry in transport. */
   canAttempt?: () => boolean;
+  /** The API result of the write carrying this keyboard. A no-op is not a receipt. */
+  onKeyboardReceipt?: (result: unknown) => void;
   /** Wrap only the send that carries the keyboard, before chunk errors are decorated. */
   sendWithKeyboard?: (
     send: () => Promise<{ message_id: number }>,
@@ -151,10 +153,11 @@ export async function present(
     if (canAttempt?.() === false) return 'deferred';
     try {
       if (target.editMessageId !== undefined) {
-        await api.editMessageRichText(target.chatId, target.editMessageId, p.rich, {
+        const receipt = await api.editMessageRichText(target.chatId, target.editMessageId, p.rich, {
           ...transport,
           ...(target.keyboard === undefined ? {} : { keyboard: target.keyboard }),
         });
+        if (target.keyboard) target.onKeyboardReceipt?.(receipt);
       } else {
         const rich = p.rich;
         const mandato = await send(target.keyboard, () =>
@@ -166,6 +169,7 @@ export async function present(
             ...(target.keyboard === undefined ? {} : { keyboard: target.keyboard }),
           }),
         );
+        if (target.keyboard) target.onKeyboardReceipt?.(mandato);
         onSent?.(mandato.message_id);
       }
       return 'rich';
@@ -205,11 +209,18 @@ export async function present(
     if (canAttempt?.() === false) return 'deferred';
     try {
       if (primo && target.editMessageId !== undefined) {
-        await api.editMessageText(target.chatId, target.editMessageId, html, options);
+        const receipt = await api.editMessageText(
+          target.chatId,
+          target.editMessageId,
+          html,
+          options,
+        );
+        if (keyboard) target.onKeyboardReceipt?.(receipt);
       } else {
         const mandato = await send(keyboard, () =>
           api.sendMessage(target.chatId, html, { ...topic, ...options }),
         );
+        if (keyboard) target.onKeyboardReceipt?.(mandato);
         onSent?.(mandato.message_id);
       }
     } catch (error) {

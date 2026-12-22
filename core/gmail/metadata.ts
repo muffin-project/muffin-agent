@@ -128,8 +128,8 @@ function projectMessage(data: unknown, id: string, token: string) {
   };
 }
 
-function failed(reason: Failure): { ok: false; message: string } {
-  return { ok: false, message: messages[reason] };
+function failed(reason: Failure): { ok: false; error: Failure; message: string } {
+  return { ok: false, error: reason, message: messages[reason] };
 }
 
 export function readGmailMetadata(home: string, signal?: AbortSignal) {
@@ -137,8 +137,8 @@ export function readGmailMetadata(home: string, signal?: AbortSignal) {
 }
 
 /** Explicit, minimum-data access check. Never offered to the model. */
-export function verifyGmailProfile(home: string, signal?: AbortSignal) {
-  return gmailRequest(home, 'verify', signal);
+export function verifyGmailProfile(home: string, signal?: AbortSignal, expectedRevision?: string) {
+  return gmailRequest(home, 'verify', signal, expectedRevision);
 }
 
 /** Keep verification and reads behind the same credential, destination and grant checks. */
@@ -146,9 +146,12 @@ async function gmailRequest(
   home: string,
   mode: 'metadata' | 'verify',
   signal?: AbortSignal,
-): Promise<{ ok: true; content: string } | { ok: false; message: string }> {
+  expectedRevision?: string,
+): Promise<{ ok: true; content: string } | { ok: false; error: Failure; message: string }> {
   const grant = grantForRead(home);
   if (typeof grant === 'string') return failed(grant);
+  if (expectedRevision !== undefined && grant.revision !== expectedRevision)
+    return failed('changed');
   if (!allowsApi(home)) return failed('egress');
   // Native HTTP diagnostics can log the wire response before it is projected.
   if (debuglog('http').enabled || debuglog('https').enabled) return failed('diagnostics');

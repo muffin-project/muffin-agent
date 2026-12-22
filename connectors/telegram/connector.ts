@@ -89,6 +89,7 @@ import {
 import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
 import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
+import { CHECK_CALLBACK, ConnectionChecks } from './connection-checks.js';
 import {
   CONNECTIONS_CALLBACK,
   CONNECTIONS_COMMAND,
@@ -1340,6 +1341,7 @@ export class TelegramConnector {
   }
 
   private readonly activityButtons = new Map<string, readonly string[]>();
+  private readonly connectionChecks = new ConnectionChecks();
 
   constructor(private readonly deps: ConnectorDeps) {
     this.port = telegramPort(deps.api, deps.config.ownerChatId);
@@ -2137,6 +2139,7 @@ export class TelegramConnector {
     this.running = false;
     this.stopping = true;
     this.abortController.abort();
+    const checks = this.connectionChecks.drain();
     const deadline = Date.now() + budgetMs;
     let finished = await awaitWithBudget(this.runDone, Math.max(0, deadline - Date.now()));
     // `this.draining` can be reassigned by `scheduleDrain()`'s own chained
@@ -2146,7 +2149,10 @@ export class TelegramConnector {
       finished = await awaitWithBudget(this.draining, Math.max(0, deadline - Date.now()));
     }
     if (finished) {
-      finished = await awaitWithBudget(this.statusReplies, Math.max(0, deadline - Date.now()));
+      finished = await awaitWithBudget(
+        Promise.all([this.statusReplies, checks]),
+        Math.max(0, deadline - Date.now()),
+      );
     }
     if (!finished) {
       log(
@@ -2209,13 +2215,24 @@ export class TelegramConnector {
     const status = this.deps.connectionStatus;
     const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
     if (status === undefined || !canAttempt()) return false;
-    const { text, keyboard } = connectionView(status, provider);
+    if (editMessageId !== undefined) this.connectionChecks.forget(chatId, editMessageId);
+    const check =
+      provider &&
+      this.deps.serviceConnections?.prepareCheck(
+        { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt },
+        provider,
+      );
+    const ticket = check ? this.connectionChecks.prepare(chatId, check, editMessageId) : undefined;
+    const { text, keyboard } = connectionView(status, provider, ticket?.button);
     const outcome = await present(
       this.deps.api,
       {
         chatId,
         keyboard,
         canAttempt,
+        ...(ticket && keyboard.some((row) => row.includes(ticket.button))
+          ? { onKeyboardReceipt: ticket.confirm }
+          : {}),
         ...(editMessageId === undefined ? {} : { editMessageId }),
       },
       presentationOfHtml(escapeHtml(text)),
@@ -4074,6 +4091,35 @@ export class TelegramConnector {
       return;
     }
 
+    if (query.data?.startsWith(CHECK_CALLBACK)) {
+      const message = query.message;
+      if (!message || !(message.date > 0) || this.stopping) return rispondi();
+      const address = messageAddress(message);
+      if (
+        !address?.isPrivate ||
+        address.threadId !== undefined ||
+        address.chatId !== query.from.id ||
+        this.currentOwnerChat() !== address.chatId
+      )
+        return rispondi();
+      const { chatId } = address;
+      return rispondi(
+        this.connectionChecks.start(
+          query.data,
+          chatId,
+          message.message_id,
+          this.abortController.signal,
+          async (text, canAttempt) => {
+            await present(
+              this.deps.api,
+              { chatId, canAttempt },
+              presentationOfHtml(escapeHtml(text)),
+            );
+          },
+        ),
+      );
+    }
+
     if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
       const messageId = query.message?.message_id;
       const provider = connectionProvider(query.data);
@@ -4096,6 +4142,10 @@ export class TelegramConnector {
     if (connection) {
       if (!this.deps.serviceConnections || chat?.type !== 'private' || query.from.id !== chat.id)
         return rispondi();
+      // A reusable verb has no binding to this message or to the current
+      // selection. Only issued tickets can perform an access check here.
+      if (connection.action.kind === 'verify' || connection.action.kind === 'disconnect')
+        return rispondi('Pulsante scaduto. Riapri la scheda con /connettori.');
       const result = await this.deps.serviceConnections.handle(
         {
           key: `telegram:${chat.id}`,
