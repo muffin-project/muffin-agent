@@ -50,10 +50,11 @@ const spec = (id: string): NewTurn => ({
 function world(
   over: {
     alive?: (pid: number) => boolean;
+    clock?: () => Date;
     approvals?: { answered: (id: string) => boolean };
   } = {},
 ) {
-  const store = new TurnStore(new DatabaseCtor(':memory:'));
+  const store = new TurnStore(new DatabaseCtor(':memory:'), over.clock);
   const events: LaneEvent[] = [];
   const ran: string[] = [];
   let resolveRun: (() => void) | null = null;
@@ -200,6 +201,48 @@ describe('le barriere a evento', () => {
    * regola dell'altra — un predicato che *qualcuno valuta*, qui la riga di una
    * tabella che questo processo sa leggere.
    */
+  it('checks approval barriers beyond the oldest batch and wraps on equal timestamps', async () => {
+    const now = new Date('2026-08-16T10:00:00.000Z');
+    const answered = new Set(['50']);
+    const checked: string[] = [];
+    const w = world({
+      clock: () => now,
+      approvals: {
+        answered: (id) => {
+          checked.push(id);
+          return answered.has(id);
+        },
+      },
+    });
+    for (let i = 0; i <= 50; i++) {
+      const id = String(i).padStart(2, '0');
+      const row = w.store.create(spec(id));
+      w.store.suspend(
+        id,
+        {
+          messages: [],
+          taint: 0,
+          counters: counters(),
+          wakeAt: '2026-08-16T16:00:00.000Z',
+          waitFor: encodeWaitFor({ kind: 'approval', id }),
+        },
+        row.claimToken,
+      );
+    }
+    w.lane.tick(now);
+    await settle();
+    expect(checked).toHaveLength(50);
+    expect(w.ran).toEqual([]);
+    answered.add('00');
+    w.lane.tick(now);
+    await settle();
+    expect(w.ran).toEqual(['50']);
+    w.lane.tick(now);
+    await settle();
+    expect(w.ran).toEqual(['50', '00']);
+    expect(w.store.get('01')?.status).toBe('waiting');
+  });
+
   it("sveglia in anticipo il turno a cui l'owner ha risposto", async () => {
     const risposte = new Set<string>();
     const w = world({ approvals: { answered: (id) => risposte.has(id) } });

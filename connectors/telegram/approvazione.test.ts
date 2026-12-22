@@ -757,6 +757,47 @@ describe('un pulsante premuto dall owner', () => {
 });
 
 describe('il pulsante smette sempre di girare', () => {
+  it.each(['ok', 'no'])(
+    'releases the answered Work before Telegram acknowledges %s and leaves the next wait alone',
+    async (verb) => {
+      const h = harness();
+      const { turnId, approvalId } = turnoInAttesa(h);
+      let beforeAck: string | undefined;
+      let secondId: string | undefined;
+      vi.spyOn(h.api, 'answerCallbackQuery').mockImplementation(async () => {
+        // Another lane tick can complete a step while the Bot API is in flight.
+        beforeAck = h.turns.get(turnId)?.status;
+        const resumed = h.turns.claim(turnId);
+        if (!resumed) return false;
+        secondId = h.approvals.ask(
+          { turnId, capability: 'sys.shell', resource: 'echo second', prompt: 'second?', taint: 0 },
+          new Date(),
+        );
+        return h.turns.suspend(
+          turnId,
+          {
+            messages: [],
+            taint: 0,
+            counters: resumed.counters,
+            wakeAt: new Date(Date.now() + 3_600_000).toISOString(),
+            waitFor: encodeWaitFor({ kind: 'approval', id: secondId }),
+          },
+          resumed.claimToken,
+        );
+      });
+      await deliver(h, [premuto(`${verb}:${approvalId}`)]);
+      expect.soft(beforeAck).toBe('runnable');
+      expect(h.approvals.get(approvalId)?.decision).toBe(verb === 'ok' ? 'allow' : 'deny');
+      expect(secondId).toBeDefined();
+      expect(h.approvals.open(turnId)?.id).toBe(secondId);
+      expect(h.turns.get(turnId)).toMatchObject({
+        status: 'waiting',
+        waitFor: `approval:${secondId}`,
+      });
+      expect(h.spinte).toHaveLength(1);
+    },
+  );
+
   /**
    * Finché `answerCallbackQuery` non arriva, il client mostra il pulsante che
    * gira. Vale soprattutto per i casi storti: è lì che l'owner sta guardando
@@ -1133,6 +1174,98 @@ describe('#745 review — stessa capability su risorse diverse', () => {
     expect(h.approvals.get(id1)?.decision).toBe('allow');
     await stream?.stop?.();
   });
+
+  it.each(['early ack', 'late ack', 'late keyboard removal'])(
+    'leaves the next question actionable on the same message after %s',
+    async (order) => {
+      const h = harness();
+      const { record, stream } = turnoVivo(h, 'e'.repeat(32));
+      const shown = latch();
+      const posted = latch();
+      const clicked = latch();
+      const ack = latch();
+      const cleared = latch();
+      const send = h.api.sendRichMessage.bind(h.api);
+      vi.spyOn(h.api, 'sendRichMessage').mockImplementationOnce(async (...args) => {
+        const message = await send(...args);
+        shown.resolve();
+        await posted.promise;
+        return message;
+      });
+      vi.spyOn(h.api, 'answerCallbackQuery').mockImplementationOnce(async () => {
+        clicked.resolve();
+        await ack.promise;
+        return true;
+      });
+      const markup = h.api.editMessageReplyMarkup.bind(h.api);
+      vi.spyOn(h.api, 'editMessageReplyMarkup').mockImplementationOnce(async (...args) => {
+        // A rate-limited edit can finish after the next question is ready.
+        await cleared.promise;
+        return markup(...args);
+      });
+      const ask = (resource: string) => {
+        const request: ApprovalRequest = {
+          capability: 'sys.shell.write',
+          prompt: 'Run this command?',
+          resource,
+          taint: 0,
+        };
+        const id = h.approvals.ask({ ...request, turnId: record.id }, new Date());
+        const result = h.connector.approval(request, {
+          surface: 'telegram',
+          turnId: record.id,
+          replyTo: { chatId: OWNER, messageId: 9 },
+          approvalId: id,
+        });
+        return { id, result };
+      };
+      try {
+        const first = ask('command: echo first');
+        await shown.promise;
+        const messageId = h.inviati.find((c) => c.method === 'sendMessage')!.messageId!;
+        if (order === 'late keyboard removal') {
+          posted.resolve();
+          await first.result;
+        } else cleared.resolve();
+        const callback = deliver(h, [
+          premuto(`no:${first.id}`, OWNER, 1, {
+            message_id: messageId,
+            chat: { id: OWNER, type: 'private' },
+            text: 'First question',
+          }),
+        ]);
+        await clicked.promise;
+        if (order !== 'late ack') {
+          ack.resolve();
+          await callback;
+        }
+        posted.resolve();
+        expect(await first.result).toBe('asked');
+        const second = ask('command: echo second');
+        if (order === 'late keyboard removal') {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          cleared.resolve();
+        }
+        expect(await second.result).toBe('asked');
+        ack.resolve();
+        await callback;
+        const edits = h.inviati.filter((c) => c.messageId === messageId);
+        expect(h.approvals.get(first.id)?.decision).toBe('deny');
+        expect(h.approvals.open(record.id)?.id).toBe(second.id);
+        expect(JSON.stringify(edits.findLast((c) => c.keyboard !== undefined)?.keyboard)).toContain(
+          `ok:${second.id}`,
+        );
+        const text = edits.findLast((c) => c.text !== undefined)?.text;
+        expect(text).toContain('comando: rifiutato');
+        expect(text).toContain('echo second');
+      } finally {
+        posted.resolve();
+        ack.resolve();
+        cleared.resolve();
+        await stream?.stop?.();
+      }
+    },
+  );
 
   it('un click che arriva prima della sospensione trova comunque il passo', async () => {
     const h = harness();

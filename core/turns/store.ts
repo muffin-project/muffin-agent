@@ -1182,7 +1182,8 @@ export class TurnStore {
     /** Only barriers evaluated by the lane; owner replies have their own ingress. */
     this.armedStmt = db.prepare(
       `SELECT * FROM turns WHERE status = 'waiting' AND wait_for NOT GLOB ${OWNER_REPLY_GLOB}
-       ORDER BY updated_at LIMIT @limit`,
+         AND (@since IS NULL OR (updated_at, id) > (@since, @id))
+       ORDER BY updated_at, id LIMIT @limit`,
     );
     this.wakeStmt = db.prepare(
       `UPDATE turns SET status = 'runnable', updated_at = @now
@@ -1901,8 +1902,13 @@ export class TurnStore {
     });
   }
 
-  armed(limit = 50): TurnRecord[] {
-    return (this.armedStmt.all({ limit }) as Row[]).map(toRecord);
+  armed(limit = 50, after?: Pick<TurnRecord, 'updatedAt' | 'id'>): TurnRecord[] {
+    const rows = this.armedStmt.all({
+      limit,
+      since: after?.updatedAt ?? null,
+      id: after?.id ?? null,
+    }) as Row[];
+    return rows.map(toRecord);
   }
 
   /** Waiting question rows only; delivery and ingress routing remain surface concerns. */

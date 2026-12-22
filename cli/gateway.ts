@@ -1337,6 +1337,9 @@ export async function cmdGatewayRun(
   };
   const turnLane = new TurnLane({
     turns: runtime.deps.turns,
+    // A Telegram decision may commit before the Work suspends or the
+    // callback wakes it. Recheck that exact barrier on subsequent ticks.
+    ...(runtime.deps.approvals ? { approvals: runtime.deps.approvals } : {}),
     pendingReply: () =>
       runtime.jobFires.pendingTelegramReply() ??
       runtime.deps.turns.pendingOwnerQuestionFinal()?.id ??

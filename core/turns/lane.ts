@@ -129,6 +129,7 @@ export class TurnLane {
   private readonly onEvent: (e: LaneEvent) => void;
   private readonly clock: () => Date;
   private readonly alive: (pid: number) => boolean;
+  private barrierCursor: { updatedAt: string; id: string } | undefined;
 
   constructor(private readonly deps: LaneDeps) {
     this.modelLane = deps.modelLane;
@@ -212,7 +213,14 @@ export class TurnLane {
    * It degrades to "this turn has only its deadline", which still ends.
    */
   private sweepBarriers(): void {
-    for (const row of this.deps.turns.armed()) {
+    // Unanswered questions can fill a whole batch. Continue past them on the
+    // next tick, then wrap. A woken row can leave the set between ticks.
+    const limit = 50;
+    const rows = this.deps.turns.armed(limit + 1, this.barrierCursor);
+    const last = rows[limit - 1];
+    this.barrierCursor =
+      last && rows.length > limit ? { updatedAt: last.updatedAt, id: last.id } : undefined;
+    for (const row of rows.slice(0, limit)) {
       const barrier = decodeWaitFor(row.waitFor);
       const risposto = this.deps.approvals?.answered.bind(this.deps.approvals);
       if (

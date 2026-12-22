@@ -193,7 +193,28 @@ it(
     await gateway.waitFor(/telegram: connesso/, 20_000);
     expect(work()).toEqual([{ id, status: 'waiting' }]);
     expect(receipts).toBe('ready\n');
-    await press(`ok:${first.id}`);
+    // Drop the wake-up, not the decision. This models the gateway dying
+    // between the two writes. Only the real Telegram callback may decide.
+    const fault = new Database(join(inst.home, 'muffin.db'), { fileMustExist: true });
+    try {
+      fault.exec(`CREATE TRIGGER lose_approval_wake BEFORE UPDATE OF status ON turns
+        WHEN OLD.status = 'waiting' AND NEW.status = 'runnable'
+         AND OLD.wait_for GLOB 'approval:*'
+        BEGIN SELECT RAISE(IGNORE); END`);
+      await press(`ok:${first.id}`);
+      await observe(() => asks()[0]?.decision === 'allow');
+      await gateway.kill();
+      expect(work()).toEqual([{ id, status: 'waiting' }]);
+      expect(asks()[0]).toMatchObject({ id: first.id, decided_by: 'owner', consumed_at: null });
+      expect(effects(id)).toEqual([]);
+      expect(receipts).toBe('ready\n');
+      fault.exec('DROP TRIGGER lose_approval_wake');
+    } finally {
+      fault.close();
+    }
+    // Restart without a second click or a manual resume.
+    gateway = await inst.gateway();
+    await gateway.waitFor(/telegram: connesso/, 20_000);
     await observe(() => {
       const status = work()[0]?.status;
       return status === 'done' || (status === 'waiting' && asks().length >= 2);
