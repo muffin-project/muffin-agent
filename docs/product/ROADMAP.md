@@ -600,7 +600,70 @@ If Discord is a public supported Surface, finish any currently deferred parity s
 
 After more than the initial Telegram consumer exists, generalize only the semantics proven common: typed parts, provenance, authenticated principal, transport idempotency and surface-owned composition. Do not create a universal field catalog before consumers exist.
 
+### Verified person bindings across supported surfaces
+
+As supported channels expand, prove identity continuity independently of
+authority. The same owner can explicitly bind a second surface to the one
+existing Home, and a known contact can link verified scoped identities without
+becoming an owner. A same-name stranger, forged sender, revoked binding and
+cross-surface replay must not start owner Work or expose memory. Use the
+existing principal/tenant model, not an identity heuristic in a prompt.
+
+Instagram is an eligible-adapter exploration, not promised support for every
+personal account. [Meta's conversation reference](https://developers.facebook.com/docs/graph-api/reference/conversation/)
+uses Instagram-scoped participant identifiers and describes messaging for
+professional accounts; supported login mode, permissions, app review and
+account eligibility must be verified before an adapter is offered. No
+credential scraping or platform-policy bypass. Telegram and Discord remain the
+primary mobile interaction paths.
+
 ## Post-MVP product and hardware
+
+### Agent-owned mailbox and personal communication identity
+
+Reconsider after the ordinary owner experience is usable and an actual
+communication/sign-up workflow needs a separate agent address.
+[AgentMail inboxes](https://docs.agentmail.to/inboxes) provide distinct
+programmatic mailboxes; [Grok Bot](https://docs.grok.com/grok-bot/computer-and-apps)
+distinguishes its own inbox from connected user mail. These are useful
+comparators, not required vendors. Select an opt-in provider or owner-managed
+mailbox, reusing the normal connector and conversation boundaries.
+
+Exit: one dedicated Muffin address receives and replies under its own
+identity, with separate access from the owner's Gmail; a verified known
+sender can exercise a granted conversation route; an unknown sender cannot
+silently create Work or obtain a reply. Restart preserves the authorized
+thread and pending communication; revocation blocks further delivery.
+Test send/reply, recipient scope, unknown/spoofed sender and credentials
+remaining inaccessible to the model. Account creation, mail delivery and
+external effects remain explicit owner-governed operations.
+
+### Muffin Network (federated cooperation, consumer-triggered)
+
+Reconsider after a real requirement for recurring coordination between
+independent owners' agents. Not an MVP exit or a new central account system.
+[How Muse built its Network](https://muse.ai/blog/how-we-built-muse-network)
+(2026-12-21) describes bilateral connection approval, encrypted VM-to-VM
+messages and isolated conversation agents whose proposed replies are checked
+before transmission; its backend still vouches for participants. Borrow the
+isolation and bilateral-consent ideas, not a mandatory central trust service.
+[A2A core concepts](https://a2a-protocol.org/latest/topics/key-concepts/)
+already supply discovery metadata, typed messages, task identifiers and
+long-running task interaction. Reuse an A2A adapter rather than fork Work or
+invent an agent communication protocol. Agent cards and authentication
+establish transport properties, not what the peer is entitled to know or do.
+
+Exit: two independently administered disposable Homes establish a mutually
+approved and revocable peer connection; arrange one bounded scheduling outcome
+with only offered availability, not calendars or private memory. A durable
+Work and receipt survive restart and retry without duplicate external effects.
+A spoofed/replayed invite, changed peer identity, revoked scope and hostile
+peer prompt cannot access other conversations, credentials or tools outside a
+specific local grant, and unknown peers receive no automatic response. The
+test must work without any required Muffin-project control plane. A hosted
+discovery convenience is separate and optional. Security/architecture review
+must settle authentication, keys, replay and isolation before opening an
+Internet endpoint.
 
 ### Core Deep Research (deferred direction, from #595)
 

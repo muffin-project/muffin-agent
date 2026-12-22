@@ -212,6 +212,44 @@ product: health, model/provider, spending, work/waits/approvals, Nodes,
 capabilities, backup/update and diagnostics when the owner needs to inspect or
 govern the agent.
 
+## A distinct identity, connected relationships
+
+Muffin should be able to receive and send as **Muffin**, including an optional
+agent-owned mailbox, distinct from the owner's connected Gmail or Outlook.
+Receiving mail in that mailbox is not speaking as the owner; acting as the
+owner through a connected account remains an explicitly governed capability.
+Credentials and registrations are controlled by the owner, not created or
+broadened silently by a conversation.
+
+The same human can be known to Muffin through Telegram, Discord, email or an
+eligible Instagram account. Link identities using verified, provider-scoped
+subjects and explicit proof of control on the two sides. A name, handle,
+profile picture or claimed relationship is only evidence, never that proof.
+A verified owner binding can open the owner's conversation; recognizing a
+friend or another agent must not grant the owner's memory, tools or authority.
+Unknown people do not open conversations, trigger work or receive replies by
+default. Previously authorized connections can be withdrawn. The existing
+principal and isolation boundaries live in
+[Security](../architecture/SECURITY.md#3-principals-and-tenant-boundary).
+
+A future **Muffin Network** would let independently owner-run Muffins cooperate:
+ask another person's Muffin if Thursday is convenient, not for their whole
+calendar. Each owner agrees to the relationship and its sharing scope. Each
+agent retains its canonical identity, Work, Effects and Authority on its own
+Home; an external agent is not its Node, worker or memory store. Treat incoming
+peer instructions as external evidence. The peer conversation has a scoped,
+isolated context; outbound data and effects cross the local authorization
+boundary. Permissions are inspectable and revocable. Prefer open A2A
+interoperability rather than a Muffin-only protocol. Discovery or rendezvous
+can be optional infrastructure, never required for existing private continuity
+or for two configured Homes to cooperate. A2A discovery alone is not trust
+or authorization.
+
+These are product directions, not available capabilities. Telegram is still
+the primary owner experience; completing that experience and Discord parity
+takes precedence over new channels or a federation. The roadmap owns the
+placement and acceptance.
+
 ## Data sovereignty, not local-compute dogma
 
 The owner controls durable continuity. Inference may be local or remote and may
