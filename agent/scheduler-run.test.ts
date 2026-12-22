@@ -497,6 +497,69 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(outcome.turnId).toBe(turnId);
   });
 
+  it('advances a settled weekly routine across the Lord Howe rollback before the next reminder', async ({
+    onTestFinished,
+  }) => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-weekly-'));
+    const { deps, db, provider } = fixture([answer('Sunday'), answer('Ordinary reminder')], home);
+    onTestFinished(() => {
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    });
+    let now = new Date('2027-03-26T23:00:00Z');
+    const clock = () => now;
+    const jobs = new JobStore(db, clock);
+    const weekly = jobs.add({
+      ...SPEC,
+      cron: '0 10 * * 0',
+      timezone: 'Australia/Lord_Howe',
+      oncePerLocalDay: true,
+    });
+    const run = makeJobRunner({ ...deps, jobs }, jobs.fires);
+    now = weekly.nextFireAt;
+    expect(now).toEqual(new Date('2027-03-27T23:00:00Z'));
+    const result = await run(weekly, undefined);
+    expect(result).toMatchObject({ stopped: 'answered', text: 'Sunday' });
+    if (!('turnId' in result) || !result.turnId) throw new Error('Missing weekly Work');
+    deps.turns.delivered(result.turnId, 'sent');
+    const slot = now.toISOString();
+    jobs.fires.settle(weekly.id, slot);
+    const settled = jobs.fires.get(weekly.id, slot);
+    expect(settled).toMatchObject({ turnId: result.turnId, settledAt: slot });
+    // Simulate a restart after settlement, before the schedule cursor moved.
+    const reminder = jobs.add({ ...SPEC, timezone: 'UTC', cron: '0 0 * * *' });
+    now = new Date('2027-03-28T00:15:00Z');
+    const deliver = vi.fn(async () => DELIVERED);
+    const events: SchedulerEvent[] = [];
+    const lane = new ModelLane();
+    const scheduler = new Scheduler(
+      jobs,
+      run,
+      deliver,
+      undefined,
+      (event) => events.push(event),
+      clock,
+      undefined,
+      (id, state) => deps.turns.delivered(id, state),
+      lane,
+      undefined,
+      (j, opts) => jobs.fires.settle(j.id, j.nextFireAt.toISOString(), opts),
+    );
+    for (let tick = 0; tick < 3; tick++) {
+      scheduler.tick();
+      await vi.waitFor(() => expect(lane.busy()).toBe(false));
+    }
+    expect(events).toMatchObject([
+      { kind: 'ran', job: { id: weekly.id } },
+      { kind: 'ran', job: { id: reminder.id } },
+    ]);
+    expect(jobs.get(weekly.id)?.nextFireAt).toEqual(new Date('2027-04-03T23:30:00Z'));
+    expect(jobs.fires.get(weekly.id, slot)).toEqual(settled);
+    expect(jobs.get(reminder.id)?.lastRunAt).toEqual(now);
+    expect(deliver).toHaveBeenCalledExactlyOnceWith('cli', 'Ordinary reminder', expect.anything());
+    expect(provider.calls).toBe(2);
+  });
+
   it.each(['daily', 'ordinary', 'one-shot'])(
     'repairs only a settled handoff and preserves the next slot for %s',
     (kind) => {

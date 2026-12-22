@@ -76,14 +76,33 @@ child's clock is offset. The provider, Telegram Bot API and Discord REST transpo
 | Rome on 28 March and 31 October 2027 | 10:30 local fires on the 23-hour and 25-hour days. |
 | Late start, same UTC slot in Kiritimati and Los Angeles, host in Honolulu | The terminal gets the English Monday fixture and a second Telegram address gets the Italian Sunday fixture. Each request contains its own local date and time. |
 
-The store test `core/scheduler/local-day.test.ts` also covers an existing
-database, invalid opt-ins, midnight, weekly schedules and a half-hour
-rollback. On 4 April 2027 in Lord Howe, cron-parser 5.10.0 reached its
-iteration limit searching forward from midnight for `0 10,16 * * *`.
-The daily cursor now uses the same parser in reverse from the end of
-that date if the forward search hits this limit during a fractional
-rollback. Both live advancement and late recovery retain 10:00 local.
-Ordinary scheduling still follows the original parser path.
+### Calendar regressions
+
+On `604437ee`, the March 26, 2027 run at 23:30 in Nuuk skipped the next morning.
+March 27 has no 23:30, so adding a day at that wall time already reached
+March 28. The calendar window now advances from the first instant of the
+date. Starting the cron search at the jump to midnight also keeps the
+consumed day's missing final hour out of the next day's schedule. The
+10:30 slot falls at 12:30 UTC on March 27 and 11:30 UTC on March 28.
+
+On April 4, 2027 in Lord Howe, cron-parser 5.10.0 reached its iteration limit
+searching for 10:00 local. The rollback is on the destination date, which
+can be a week away for `0 10 * * 0`. After this error, an opted-in job
+uses the same parsed fields on a fixed clock to locate the next wall
+time. It accepts a future match only after verifying the fractional
+rollback and the cron fields in the original zone. Ordinary reminders
+keep their existing scheduling path.
+
+The SQLite tests in `core/scheduler/local-day.test.ts` cover creation,
+legacy jobs, invalid opt-ins, downtime and repeated or skipped midnight.
+In `agent/scheduler-run.test.ts`,
+three ticks on the old build all reported `not_recorded` for one settled
+Work. The repaired cursor moves to April 3 at 23:30 UTC, the next tick
+delivers the overdue ordinary reminder once, and the original receipt stays
+unchanged. The compiled scenarios check both zones through the next two
+fires with the host time zone set to Honolulu.
+
+### Mutation checks and limits
 
 Four one-at-a-time changes to the compiled fixture each turned its check
 red. Omitting `prepareDue` started a second Work at 10:15. Removing

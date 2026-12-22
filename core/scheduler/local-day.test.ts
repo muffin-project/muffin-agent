@@ -13,6 +13,73 @@ const monday = new Date('2027-03-29T08:30:00Z');
 const tuesday = new Date('2027-03-30T08:30:00Z');
 
 describe('local-day routine policy', () => {
+  it('keeps the morning slot on both sides of the missing 23:30 in Nuuk', () => {
+    const db = new Database(':memory:');
+    let now = new Date('2027-03-26T23:00:00Z');
+    try {
+      const jobs = new JobStore(db, () => now);
+      const job = jobs.add({
+        ...schedule,
+        cron: '30 10,23 * * *',
+        timezone: 'America/Nuuk',
+        oncePerLocalDay: true,
+      });
+      now = job.nextFireAt;
+      expect(now).toEqual(new Date('2027-03-27T01:30:00Z')); // March 26 at 23:30
+      const morning = new Date('2027-03-27T12:30:00Z');
+      expect(jobs.markRan(job.id, now)?.nextFireAt).toEqual(morning);
+      now = morning;
+      // The skipped 23:30 belongs to the consumed date, not tomorrow at 00:30.
+      expect(jobs.markRan(job.id, now)?.nextFireAt).toEqual(new Date('2027-03-28T11:30:00Z'));
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each([
+    ['America/Havana', '2026-10-30T06:00:00Z', '2026-11-01T04:00:00Z', '2026-11-02T05:00:00Z'],
+    ['America/Sao_Paulo', '2018-11-02T05:30:00Z', '2018-11-04T03:00:00Z', '2018-11-05T02:00:00Z'],
+    ['America/Nuuk', '2027-03-26T06:00:00Z', '2027-03-28T01:00:00Z', '2027-03-29T01:00:00Z'],
+  ])(
+    'takes the first instant of each date across midnight DST in %s',
+    (timezone, at, day, next) => {
+      const db = new Database(':memory:');
+      let now = new Date(at);
+      try {
+        const jobs = new JobStore(db, () => now);
+        const job = jobs.add({ ...schedule, cron: '0 0 * * *', timezone, oncePerLocalDay: true });
+        now = job.nextFireAt;
+        expect(jobs.markRan(job.id, now)?.nextFireAt).toEqual(new Date(day));
+        now = new Date(day);
+        expect(jobs.markRan(job.id, now)?.nextFireAt).toEqual(new Date(next));
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it('selects the next scheduled Sunday after downtime across a fractional rollback', () => {
+    const db = new Database(':memory:');
+    let now = new Date('2027-03-26T23:00:00Z');
+    try {
+      const jobs = new JobStore(db, () => now);
+      const spec = {
+        ...schedule,
+        cron: '0 10 * * 0',
+        timezone: 'Australia/Lord_Howe',
+        oncePerLocalDay: true,
+      };
+      const missed = jobs.add(spec);
+      now = new Date('2027-03-29T00:00:00Z');
+      const next = new Date('2027-04-03T23:30:00Z');
+      expect(jobs.prepareDue(missed, now)).toBeNull();
+      expect(jobs.get(missed.id)).toMatchObject({ nextFireAt: next, lastRunAt: null });
+      expect(jobs.add(spec).nextFireAt).toEqual(next);
+    } finally {
+      db.close();
+    }
+  });
+
   it('retains the first slot through a half-hour rollback, including on late startup', () => {
     const db = new Database(':memory:');
     let now = new Date('2027-04-02T22:30:00Z');

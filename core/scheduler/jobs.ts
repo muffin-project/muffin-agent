@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type Database from 'better-sqlite3';
-import { CronExpressionParser } from 'cron-parser';
+import { CronExpression, CronExpressionParser } from 'cron-parser';
+import { DateTime } from 'luxon';
 import { civilDay } from '../calendar/civil-day.js';
 import { ensureColumn } from '../lock/durable.js';
 import type { TrustTier } from '../policy/types.js';
@@ -249,8 +250,15 @@ function assertTimezone(tz: string): void {
 
 /** Next fire strictly after `after`, in `tz`. Throws JobError on bad input. */
 export function nextFire(cron: string, tz: string, after: Date): Date {
+  return nextJobFire({ cron, timezone: tz }, after);
+}
+
+function nextJobFire(
+  { cron, timezone: tz, oncePerLocalDay }: Pick<NewJob, 'cron' | 'timezone' | 'oncePerLocalDay'>,
+  after: Date,
+): Date {
   assertTimezone(tz);
-  let interval: ReturnType<typeof CronExpressionParser.parse>;
+  let interval: CronExpression;
   try {
     interval = CronExpressionParser.parse(cron, { tz, currentDate: after });
   } catch (error) {
@@ -258,40 +266,46 @@ export function nextFire(cron: string, tz: string, after: Date): Date {
       `espressione cron non valida: "${cron}" — ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  return interval.next().toDate();
-}
-
-/** The parser's forward iterator can exhaust its loop on a fractional
- * rollback (cron-parser 5.10, Lord Howe at 10:00). In that case only,
- * use its reverse iterator on the same local date, keeping the first slot. */
-function nextJobFire(
-  job: Pick<NewJob, 'cron' | 'timezone' | 'oncePerLocalDay'>,
-  after: Date,
-): Date {
+  if (oncePerLocalDay) {
+    // At a jump from 22:59 to midnight, starting one millisecond earlier
+    // lets the parser carry yesterday's missing 23:xx into today's 00:xx.
+    // Include a real midnight match, then search from the new date itself.
+    const boundary = DateTime.fromMillis(after.getTime() + 1, { zone: tz });
+    if (boundary.hour === 0 && boundary.offset > boundary.minus(1).offset) {
+      if (interval.includesDate(boundary.toJSDate())) return boundary.toJSDate();
+      interval.reset(boundary.toJSDate());
+    }
+  }
   try {
-    return nextFire(job.cron, job.timezone, after);
+    return interval.next().toDate();
   } catch (error) {
     if (
-      !job.oncePerLocalDay ||
+      !oncePerLocalDay ||
       !(error instanceof Error) ||
       !error.message.includes('loop limit exceeded')
     )
       throw error;
-    const { start, end } = civilDay(after.getTime() + 1, job.timezone);
+    // cron-parser 5.10 can stall on a fractional rollback. The affected
+    // date may be a week away. Let the same cron fields find the first
+    // matching wall time on a clock without DST, then verify it in the job zone.
+    const wall = DateTime.fromJSDate(after, { zone: tz }).setZone('UTC', { keepLocalTime: true });
+    const next = CronExpression.fieldsToExpression(interval.fields, {
+      tz: 'UTC',
+      currentDate: wall.toJSDate(),
+    }).next();
+    const local = DateTime.fromJSDate(next.toDate(), { zone: 'UTC' }).setZone(tz, {
+      keepLocalTime: true,
+    });
+    const { start, end } = civilDay(local.toMillis(), tz);
     const rollbackMinutes = start.offset - end.offset;
     if (rollbackMinutes <= 0 || rollbackMinutes % 60 === 0) throw error;
-    const reverse = CronExpressionParser.parse(job.cron, {
-      tz: job.timezone,
-      currentDate: end.toJSDate(),
-    });
-    let first = reverse.prev().toDate();
-    if (first <= after) throw error;
-    for (;;) {
-      const previous = reverse.prev().toDate();
-      if (previous <= after) return first;
-      if (previous >= first) throw error;
-      first = previous;
-    }
+    const first = local
+      .getPossibleOffsets()
+      .map((time) => time.toJSDate())
+      .filter((time) => time > after)
+      .sort((a, b) => a.getTime() - b.getTime())[0];
+    if (!first || !interval.includesDate(first)) throw error;
+    return first;
   }
 }
 

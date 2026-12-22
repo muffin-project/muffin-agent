@@ -591,26 +591,44 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
 
   it.each([
     [
-      'spring',
+      'Europe/Rome',
+      '30 10 * * *',
       '2027-03-27T09:30:00.000Z',
       sunday,
       monday,
       /domenica 28 marzo 2027.*10:30.*Europe\/Rome/,
     ],
     [
-      'autumn',
+      'Europe/Rome',
+      '30 10 * * *',
       '2027-10-30T08:30:00.000Z',
       '2027-10-31T09:30:00.000Z',
       '2027-11-01T09:30:00.000Z',
       /domenica 31 ottobre 2027.*10:30.*Europe\/Rome/,
     ],
+    [
+      'America/Nuuk',
+      '30 10,23 * * *',
+      '2027-03-27T01:30:00.000Z',
+      '2027-03-27T12:30:00.000Z',
+      '2027-03-28T11:30:00.000Z',
+      /sabato 27 marzo 2027.*10:30.*America\/Nuuk/,
+    ],
+    [
+      'Australia/Lord_Howe',
+      '0 10 * * 0',
+      '2027-03-27T23:00:00.000Z',
+      '2027-04-03T23:30:00.000Z',
+      '2027-04-10T23:30:00.000Z',
+      /domenica 4 aprile 2027.*10:00.*Australia\/Lord_Howe/,
+    ],
   ] as const)(
-    'preserves Rome 10:30 through the %s clock change',
-    async (_, saturday, transition, next, local) => {
+    'keeps the first scheduled time in %s for %s across the clock change after %s',
+    async (timezone, cron, before, transition, next, local) => {
       const inst = await install({
         compiled: true,
-        env: { ...env, ROUTINE_NOW: new Date(Date.parse(saturday) - 60_000 * 30).toISOString() },
-        main: [{ text: 'Sabato.' }, { text: 'Domenica.' }],
+        env: { ...env, ROUTINE_NOW: new Date(Date.parse(before) - 60_000 * 30).toISOString() },
+        main: [{ text: 'Prima.' }, { text: 'Seconda.' }],
       });
       try {
         const added = await inst.muffin([
@@ -618,28 +636,28 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
           'add',
           '--once-per-local-day',
           '--cron',
-          '30 10 * * *',
+          cron,
           '--tz',
-          'Europe/Rome',
+          timezone,
           '--channel',
           'cli',
           'Giorno della settimana.',
         ]);
         expect(added.code, added.err).toBe(0);
-        expect(nextSlots(inst)).toEqual([saturday]);
-        const first = await boot(inst, saturday);
+        expect(nextSlots(inst)).toEqual([before]);
+        const first = await boot(inst, before);
         await until(() => nextSlots(inst)[0] === transition);
         await first.stop();
         const second = await boot(inst, transition);
         await until(() => nextSlots(inst)[0] === next);
         await second.stop();
         expect(receipts(inst)).toMatchObject([
-          { slot: saturday, delivery: 'sent' },
+          { slot: before, delivery: 'sent' },
           { slot: transition, delivery: 'sent' },
         ]);
         expect(inst.provider.main()).toHaveLength(2);
         expect(inst.provider.main()[1]?.transcript).toMatch(local);
-        expect(second.stdout()).toContain('⏰ Domenica.');
+        expect(second.stdout()).toContain('⏰ Seconda.');
       } finally {
         await inst.cleanup();
       }
