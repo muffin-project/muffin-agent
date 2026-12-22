@@ -89,17 +89,22 @@ function currentSelectionFailure(home: string, expected: CalendarSelection): Fai
   return allowsCalendarApi(home) ? null : 'egress';
 }
 
-export function calendarAgendaStatus(home: string): { detail: string; blocked: boolean } {
+export function calendarAgendaStatus(home: string): {
+  state: Failure | 'configured' | 'renewal' | 'oauth-policy';
+  detail: string;
+  blocked: boolean;
+} {
   const selection = selectionForAgenda(home);
   if (typeof selection === 'string') {
-    return { detail: messages[selection], blocked: selection !== 'disconnected' };
+    return { state: selection, detail: messages[selection], blocked: selection !== 'disconnected' };
   }
-  if (!allowsCalendarApi(home)) return { detail: messages.egress, blocked: true };
+  if (!allowsCalendarApi(home)) return { state: 'egress', detail: messages.egress, blocked: true };
   try {
     const oauth = calendarOAuthStatus(home, selection);
     if (oauth) return oauth;
     if (locateSecret(SECRET, home)) {
       return {
+        state: 'configured',
         detail: 'Google Calendar agenda configured. Access is checked on read.',
         blocked: false,
       };
@@ -107,7 +112,7 @@ export function calendarAgendaStatus(home: string): { detail: string; blocked: b
   } catch {
     // Show the same safe diagnostic as for a missing stored credential.
   }
-  return { detail: messages.credential, blocked: true };
+  return { state: 'credential', detail: messages.credential, blocked: true };
 }
 
 function firstInstantOfDay(date: DateTime): DateTime {
@@ -210,9 +215,19 @@ function failure(reason: Failure): { ok: false; message: string } {
   return { ok: false, message: messages[reason] };
 }
 
-/** The only Calendar credential sink. The query cannot take model-supplied resource arguments. */
-export async function readCalendarAgenda(
+export function readCalendarAgenda(home: string, signal?: AbortSignal) {
+  return calendarRequest(home, 'agenda', signal);
+}
+
+/** Explicit, minimum-data access check. Never offered to the model. */
+export function verifyCalendarAccess(home: string, signal?: AbortSignal) {
+  return calendarRequest(home, 'verify', signal);
+}
+
+/** Keep verification and reads behind the same credential, destination and grant checks. */
+async function calendarRequest(
   home: string,
+  mode: 'agenda' | 'verify',
   signal?: AbortSignal,
 ): Promise<{ ok: true; content: string } | { ok: false; message: string }> {
   const selection = selectionForAgenda(home);
@@ -231,6 +246,18 @@ export async function readCalendarAgenda(
   } catch {
     return failure('credential');
   }
+  const currentAccessFailure = (): Failure | null => {
+    const changed = currentSelectionFailure(home, selection);
+    if (changed) return changed;
+    if (oauth) return oauth.current() ? null : 'changed';
+    try {
+      // A new browser session takes precedence over the old static credential.
+      if (calendarOAuthStatus(home, selection)) return 'changed';
+      return readSecret(SECRET, home) === token ? null : 'credential';
+    } catch {
+      return 'credential';
+    }
+  };
   const day = agendaDay(Date.now(), selection.timeZone);
   const url = new URL(
     `/calendar/v3/calendars/${encodeURIComponent(selection.calendarId)}/events`,
@@ -241,17 +268,18 @@ export async function readCalendarAgenda(
     timeMax: day.end.toUTC().toISO() ?? '',
     singleEvents: 'true',
     orderBy: 'startTime',
-    maxResults: String(PAGE_SIZE),
+    maxResults: mode === 'verify' ? '1' : String(PAGE_SIZE),
     fields:
-      'kind,timeZone,accessRole,nextPageToken,items(id,status,summary,endTimeUnspecified,start(date,dateTime,timeZone),end(date,dateTime,timeZone),htmlLink)',
+      mode === 'verify'
+        ? 'kind,timeZone,accessRole'
+        : 'kind,timeZone,accessRole,nextPageToken,items(id,status,summary,endTimeUnspecified,start(date,dateTime,timeZone),end(date,dateTime,timeZone),htmlLink)',
   }).toString();
 
   const deadline = AbortSignal.timeout(12_000);
   const pinned = await resolvePinnedIp(HOST, (host) => lookup(host, { all: true }));
   if (pinned.error !== null) return failure('destination');
-  const blocked = currentSelectionFailure(home, selection);
+  const blocked = currentAccessFailure();
   if (blocked) return failure(blocked);
-  if (oauth && !oauth.current()) return failure('changed');
   let data: unknown;
   try {
     const response = await defaultPinnedFetch(buildPinnedUrl(url, pinned.address), {
@@ -296,6 +324,15 @@ export async function readCalendarAgenda(
   if (canonicalCalendarZone(page.timeZone) !== canonicalCalendarZone(selection.timeZone)) {
     return failure('zone');
   }
+  if (mode === 'verify') {
+    const revoked = currentAccessFailure();
+    if (revoked) return failure(revoked);
+    if (signal?.aborted || deadline.aborted) return failure('unavailable');
+    return {
+      ok: true,
+      content: 'Calendar access and time zone verified. No event fields requested.',
+    };
+  }
   const records = page.items
     .slice(0, PAGE_SIZE)
     .map((raw) => projectEvent(raw, day, selection.timeZone, token));
@@ -303,9 +340,8 @@ export async function readCalendarAgenda(
   if (page.nextPageToken || page.items.length > PAGE_SIZE)
     partialReasons.push('More events were available.');
   if (records.includes('invalid')) partialReasons.push('Some events had unusable data.');
-  const revoked = currentSelectionFailure(home, selection);
+  const revoked = currentAccessFailure();
   if (revoked) return failure(revoked);
-  if (oauth && !oauth.current()) return failure('changed');
   return {
     ok: true,
     content: JSON.stringify({

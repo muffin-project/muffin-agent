@@ -27,7 +27,6 @@ import type {
 } from '../../agent/loop.js';
 import { CONTINUATION_TTL_MS, routeContinuationTarget } from '../../agent/loop.js';
 import { recoveredText } from '../../agent/recovered-text.js';
-import type { ConnectionProvider } from '../../agent/tools/open-view.js';
 import { authenticatedOwnerInput } from '../../agent/tools/owner-ingress.js';
 import type { AttachStream } from '../../agent/turn-lane.js';
 import {
@@ -37,6 +36,7 @@ import {
 } from '../../core/activity/snapshot.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import type { ConnectionProvider } from '../../core/connections/catalog.js';
 import type { ConnectionController } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
 import { fence } from '../../core/memory/spotlight.js';

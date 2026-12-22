@@ -39,7 +39,11 @@ calendar’s civil day, including all-day events and overlaps, and carries
 event sources and an observation time. Pagination or unusable entries is
 reported as partial. The model has no calendar, date or filter arguments.
 
-Status is local. A saved Google authorization is bound to the selected
+Status is local. Run `muffin calendar status --verify` to check the selected
+calendar’s role and time zone with Google. The check requests no event fields.
+It may renew the saved access token, just like an agenda read.
+
+A saved Google authorization is bound to the selected
 calendar and the installed Desktop client. The agenda checks access at Google
 and attempts renewal when the stored access token is close to expiry. If
 Google rejects renewal because the grant is invalid, reconnect in the

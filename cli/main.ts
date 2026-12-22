@@ -37,6 +37,7 @@ import {
   wantsHelp,
 } from './command-surface.js';
 import { CONFIG_USAGE, cmdConfig } from './config.js';
+import { CONNECTIONS_USAGE, cmdConnections } from './connections.js';
 import { formatReport, runDoctor } from './doctor.js';
 import { cmdEffects, EFFECTS_USAGE } from './effects.js';
 import { cmdFallback, FALLBACK_USAGE } from './fallback.js';
@@ -241,6 +242,7 @@ Per un riassunto di poche righe: muffin status`,
   uninstall: 'uso: muffin uninstall [--yes]   rimuove la Home dopo conferma',
   memory: MEMORY_USAGE,
   vault: VAULT_USAGE,
+  connections: CONNECTIONS_USAGE,
   mcp: MCP_USAGE,
   github: GITHUB_USAGE,
   calendar: CALENDAR_USAGE,
@@ -396,6 +398,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdVault(rest);
     case 'surface':
       return cmdSurface(rest);
+    case 'connections':
+      return cmdConnections(paths().home, rest);
     case 'calendar':
       return cmdCalendar(paths().home, rest);
     case 'gmail':

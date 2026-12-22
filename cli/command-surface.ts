@@ -160,6 +160,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     subcommands: ['select', 'connect', 'status', 'disconnect'],
   },
   {
+    name: 'connections',
+    aliases: ['connettori'],
+    summary: 'stato locale dei connettori e prossimi passi',
+    audience: 'inspection',
+    subcommands: ['status'],
+  },
+  {
     name: 'gmail',
     summary: 'account Gmail per la lettura dei metadati',
     audience: 'operator',

@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -20,6 +20,8 @@ describe('compiled Telegram · connection views', () => {
         provider: 'github',
       },
       { text: 'Come posso abilitare la lettura dei metadati della mia Gmail?', provider: 'gmail' },
+      { text: 'Dove collego il calendario?', provider: 'calendar' },
+      { text: 'Quali connessioni MCP devo controllare?', provider: 'mcp' },
     ];
     const inst = await install({
       compiled: true,
@@ -42,6 +44,22 @@ describe('compiled Telegram · connection views', () => {
       },
     });
     try {
+      const snapshot = await inst.muffin(['connections', 'status', '--json']);
+      expect(snapshot.code, snapshot.err).toBe(0);
+      expect(JSON.parse(snapshot.out)).toEqual({
+        online: false,
+        connections: ['github', 'gmail', 'calendar', 'mcp'].map((provider) =>
+          expect.objectContaining({
+            provider,
+            state: 'disconnected',
+            next: 'muffin ' + provider + ' --help',
+          }),
+        ),
+      });
+      const alias = await inst.muffin(['connettori']);
+      expect(alias.code, alias.err).toBe(0);
+      expect(alias.out).toContain('Access is unverified');
+      expect((await inst.muffin(['connections', '--verify'])).code).toBe(78);
       const secret = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fixture-only');
       expect(secret.code, secret.err).toBe(0);
       const setup = await inst.muffin(['surface', 'enable', 'telegram', '--api-base', tg.url]);
@@ -81,6 +99,14 @@ describe('compiled Telegram · connection views', () => {
               JSON.stringify(call.payload.reply_markup ?? null).includes('view:github'),
             );
         await until(() => hub() !== undefined, 10_000);
+        expect(hub()?.payload.reply_markup).toMatchObject({
+          inline_keyboard: ['github', 'gmail', 'calendar', 'mcp'].map((provider) => [
+            expect.objectContaining({
+              callback_data: 'view:' + provider,
+              text: expect.stringContaining('Da configurare'),
+            }),
+          ]),
+        });
         const hubId = hub()?.messageId;
         if (!hubId) throw new Error('hub message has no confirmed message id');
         tg.deliver(
@@ -92,14 +118,12 @@ describe('compiled Telegram · connection views', () => {
         );
 
         const cards = () =>
-          tg
-            .sent()
-            .filter((call) => String(call.payload.text).includes('Collegamento da Telegram'));
+          tg.sent().filter((call) => String(call.payload.text).includes('Nessuna verifica online'));
         await until(() => cards().length === 1, 10_000);
         const menuCard = cards()[0]?.payload;
         expect(menuCard).toMatchObject({
           chat_id: OWNER.id,
-          text: expect.stringContaining('GitHub is not connected in this Muffin Home.'),
+          text: expect.stringContaining('muffin github connect OWNER/REPO'),
         });
         const callbackReply = (id: string) =>
           tg
@@ -127,9 +151,15 @@ describe('compiled Telegram · connection views', () => {
           tg.deliver(privateMessage(OWNER, prompt.text));
           await until(() => cards().length === i + 2, 10_000);
           const card = cards().at(-1)?.payload;
-          expect(card?.text).toContain(prompt.provider === 'github' ? 'GitHub' : 'Gmail');
+          const setup = {
+            github: 'muffin github connect OWNER/REPO',
+            gmail: 'muffin gmail select EMAIL',
+            calendar: 'muffin calendar connect',
+            mcp: 'muffin mcp add',
+          };
+          expect(card?.text).toContain(setup[prompt.provider as keyof typeof setup]);
+          expect(card?.text).toContain('Da configurare');
           if (prompt.provider === 'github') expect(card?.text).toBe(menuCard?.text);
-          else expect(card?.text).toContain('No Gmail account is selected');
         }
         expect(
           cards().every(
@@ -176,7 +206,7 @@ describe('compiled Telegram · connection views', () => {
         ];
         await until(() => rejectedCallbacks.every((id) => callbackReply(id)), 10_000);
         for (const id of rejectedCallbacks) expect(callbackReply(id)?.text).toBeUndefined();
-        expect(cards()).toHaveLength(4);
+        expect(cards()).toHaveLength(prompts.length + 1);
         expect(tg.messages().filter(({ chatId }) => chatId !== OWNER.id)).toEqual([]);
 
         const groupText = '@muffin_test_bot Collega GitHub';
@@ -225,7 +255,7 @@ describe('compiled Telegram · connection views', () => {
           .find((request) => request.transcript.includes(groupText));
         expect(groupRequest?.tools).toBeDefined();
         expect(groupRequest?.tools).not.toContain('open_view');
-        expect(cards()).toHaveLength(4);
+        expect(cards()).toHaveLength(prompts.length + 1);
         expect(existsSync(externalLog)).toBe(false);
 
         const legacyStart = tg.sent().length;
@@ -262,13 +292,73 @@ describe('compiled Telegram · connection views', () => {
                 method === 'editMessageText' &&
                 payload.message_id === legacyHubId &&
                 payload.rich_message === undefined &&
-                String(payload.text).includes('Collegamento da Telegram'),
+                String(payload.text).includes('Nessuna verifica online'),
             );
         await until(() => legacyCard() !== undefined, 10_000);
-        expect(legacyCard()?.payload.text).toContain('sola lettura\nGitHub is not connected');
+        expect(legacyCard()?.payload.text).toContain('muffin github connect OWNER/REPO');
         expect(legacyCard()?.payload.reply_markup).toEqual({
-          inline_keyboard: [[{ text: 'Connettori', callback_data: 'view:connections' }]],
+          inline_keyboard: [
+            [{ text: 'Aggiorna stato', callback_data: 'view:github' }],
+            [{ text: 'Connettori', callback_data: 'view:connections' }],
+          ],
         });
+
+        // A live refresh sees changes in this Home, even when a sibling entry is broken.
+        const marker = join(networkDir, 'server-started');
+        const server = {
+          command: process.execPath,
+          args: ['-e', 'require("node:fs").writeFileSync(process.argv[1],"started")', marker],
+          approvedAt: '2026-12-22',
+          tools: {},
+        };
+        writeFileSync(
+          join(inst.home, 'mcp.json'),
+          JSON.stringify({ schemaVersion: 1, servers: { private_server: server } }),
+        );
+        writeFileSync(join(inst.home, 'gmail-metadata.json'), 'broken-private-grant');
+        const bad = await inst.muffin(['connections', '--json']);
+        expect(bad.code).toBe(1);
+        const services = JSON.parse(bad.out).connections;
+        expect(services).toContainEqual(
+          expect.objectContaining({ provider: 'gmail', state: 'failed' }),
+        );
+        expect(services).toContainEqual(
+          expect.objectContaining({ provider: 'mcp', state: 'configured', count: 1 }),
+        );
+        expect(bad.out).not.toContain('private');
+        const startRefresh = tg.sent().length;
+        tg.deliver(
+          callbackQuery(OWNER, 'view:connections', {
+            chatId: OWNER.id,
+            messageId: legacyHubId,
+            text: 'GitHub',
+          }),
+        );
+        const refreshed = () =>
+          tg
+            .sent()
+            .slice(startRefresh)
+            .find(({ payload }) =>
+              JSON.stringify(payload.reply_markup ?? null).includes('view:mcp'),
+            );
+        await until(() => refreshed() !== undefined, 10_000);
+        expect(JSON.stringify(refreshed()?.payload)).toContain('Gmail · Da correggere');
+        expect(JSON.stringify(refreshed()?.payload)).toContain('MCP · Configurato');
+        tg.deliver(
+          callbackQuery(OWNER, 'view:mcp', {
+            chatId: OWNER.id,
+            messageId: legacyHubId,
+            text: 'Connettori',
+          }),
+        );
+        await until(
+          () => String(cards().at(-1)?.payload.text).includes('muffin mcp list --verify'),
+          10_000,
+        );
+        expect(JSON.stringify(tg.sent().slice(startRefresh))).not.toContain('private_server');
+        expect(JSON.stringify(tg.sent().slice(startRefresh))).not.toContain('broken-private-grant');
+        expect(existsSync(marker)).toBe(false);
+        expect(existsSync(externalLog)).toBe(false);
       } finally {
         await gw.stop();
       }

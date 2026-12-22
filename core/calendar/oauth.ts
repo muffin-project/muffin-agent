@@ -349,23 +349,30 @@ export function calendarOAuthStatus(home: string, selection: CalendarSelection) 
   if (!saved || saved.calendarRevision !== selection.revision) return null;
   try {
     if (saved.rejected || clientHash(loadClient(home)) !== saved.clientHash) {
-      return { detail: 'Google Calendar authorization needs reconnection.', blocked: true };
+      return {
+        state: 'credential' as const,
+        detail: 'Google Calendar authorization needs reconnection.',
+        blocked: true,
+      };
     }
   } catch (error) {
     return {
+      state: 'credential' as const,
       detail: error instanceof CalendarAuthError ? error.message : errors.client,
       blocked: true,
     };
   }
   if (saved.expires <= Date.now() + EXPIRY_WINDOW_MS) {
     return !canReachTokenEndpoint(home)
-      ? { detail: errors.policy, blocked: true }
+      ? { state: 'oauth-policy' as const, detail: errors.policy, blocked: true }
       : {
+          state: 'renewal' as const,
           detail: 'Saved Google Calendar access is expiring. Muffin will try renewal on read.',
           blocked: false,
         };
   }
   return {
+    state: 'configured' as const,
     detail: 'Google Calendar authorization saved. Calendar access is checked on read.',
     blocked: false,
   };
@@ -383,9 +390,11 @@ export async function calendarOAuthAccess(
     throw new CalendarAuthError('client');
   const current = () => {
     try {
+      const latest = readSession(home);
       return (
         sameSelection(home, selection) &&
-        readSession(home)?.sessionId === saved.sessionId &&
+        latest?.sessionId === saved.sessionId &&
+        !latest.rejected &&
         clientHash(loadClient(home)) === saved.clientHash
       );
     } catch {

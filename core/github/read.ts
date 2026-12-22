@@ -174,17 +174,22 @@ export function githubReadStatus(
 /** The only sink for the dedicated credential. The model never supplies a URL or header. */
 function adapter(home: string, grant?: Grant, signal?: AbortSignal) {
   requireEgress(home);
-  let token: string;
-  try {
-    token = readSecret(CREDENTIAL, home);
-    if (!token || /\s/.test(token)) throw new ReadError('credential');
-  } catch {
-    throw new ReadError('credential');
-  }
+  const credential = () => {
+    try {
+      const value = readSecret(CREDENTIAL, home);
+      if (!value || /\s/.test(value)) throw new ReadError('credential');
+      return value;
+    } catch {
+      throw new ReadError('credential');
+    }
+  };
+  const token = credential();
   const deadline = AbortSignal.timeout(15_000);
   const scopedSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
   const checkGrant = () => {
     if (grant && requireGrant(home).revision !== grant.revision) throw new ReadError('repository');
+    requireEgress(home);
+    if (credential() !== token) throw new ReadError('credential');
   };
   const client = request.defaults({
     baseUrl: API,
@@ -194,7 +199,6 @@ function adapter(home: string, grant?: Grant, signal?: AbortSignal) {
       log: { warn() {} },
       fetch: (url: string | URL | Request, options?: RequestInit) => {
         checkGrant();
-        requireEgress(home);
         if (new URL(String(url)).origin !== API || options?.method !== 'GET') {
           throw new ReadError('repository');
         }
@@ -279,9 +283,9 @@ export function prepareGithubReadGrant(home: string, repository: string) {
   const connect = async (consent?: VerifiedConsent): Promise<ReadConnectionResult> => {
     try {
       if (!isCurrent() || (consent && !consent.stillCurrent())) throw new ReadError('changed');
-      const { client } = adapter(home, undefined, consent?.signal);
+      const { client, checkGrant } = adapter(home, undefined, consent?.signal);
       const repoId = await verifyRepo(client, canonical, consent?.repositoryId);
-      requireEgress(home);
+      checkGrant();
       storeGrant(home, { repository: canonical, repoId }, previous, consent?.stillCurrent);
       return { ok: true };
     } catch (error) {
