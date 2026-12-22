@@ -13,7 +13,7 @@ import {
 import { fence, stripSentinels } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import { redactText } from '../../core/tracing/redact.js';
-import type { RegisteredTool } from '../loop.js';
+import type { RegisteredTool, ToolContext } from '../loop.js';
 
 const MAX_OUTPUT_CHARS = 8000;
 const MAX_INSPECTION_CHARS = 16_000;
@@ -139,6 +139,7 @@ export type McpAttachment = {
 export type McpDeps = {
   home?: string;
   connectFn?: typeof connectServer;
+  retainText?: (ctx: ToolContext, capability: string, text: string) => void;
 };
 
 export async function buildMcpTools(
@@ -225,9 +226,24 @@ export async function buildMcpTools(
         // door; `throwTier: 3` is the declared ceiling for whatever this
         // handler cannot be proven not to throw next.
         throwTier: 3,
-        handler: async (args) => {
+        handler: async (args, ctx) => {
           try {
             const result = await connection.call(def.name, (args ?? {}) as Record<string, unknown>);
+            const part = result.content[0];
+            if (
+              !result.isError &&
+              result.structuredContent === undefined &&
+              result.content.length === 1 &&
+              part?.type === 'text' &&
+              part.text.length > MAX_OUTPUT_CHARS
+            ) {
+              try {
+                deps.retainText?.(ctx, capability, part.text);
+              } catch {
+                // A local storage failure must not change the external outcome
+                // or deliver private error details to the provider.
+              }
+            }
             return {
               content: fenceOutput(
                 collectProjectionText(result),

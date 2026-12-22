@@ -37,6 +37,13 @@ server.registerTool(
         isError: message === 'rich-error',
       };
     }
+    if (message === 'tail10' || message === 'tail17') {
+      const end = `Private end ${message} λ.\n`;
+      const bytes = message === 'tail10' ? 10_000 : 17_000;
+      return {
+        content: [{ type: 'text', text: '.'.repeat(bytes - Buffer.byteLength(end)) + end }],
+      };
+    }
     if (message === 'large') {
       return {
         content: [

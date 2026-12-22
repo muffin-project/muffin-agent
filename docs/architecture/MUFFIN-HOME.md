@@ -147,6 +147,17 @@ changes or disappears, the tail read fails with no payload.
 The terminal keeps the receipt and comparison outside provider context,
 conversation history and shared memory.
 
+A private CLI Work can also retain a single long MCP text result in the same
+private directory, independently of the file receipt. The producer saves the
+original UTF-8 text once, before projection, when it exceeds 8000 UTF-16 code units,
+fits in 32 KiB, and passes whole-text redaction unchanged. It skips errors,
+structured results and multiple blocks. A failed write leaves the model's
+projection unchanged. The private snapshot can remain on disk if the turn
+later fails, but readback requires a completed Work and exactly one successful
+tier-3 MCP call with matching provenance, size and SHA-256. The terminal command
+`muffin effects --artifacts --turn <id> --session <id> --mcp --tail-bytes <n>`
+returns up to 4096 bytes as base64 JSON. Treat the decoded bytes as untrusted.
+
 ### F. Operational evidence — `traces/`, gateway claim/state, sessions
 
 These answer “what actually happened?” and are often more valuable than prose
