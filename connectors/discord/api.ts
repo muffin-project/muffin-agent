@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { causaDiRete } from '../../core/net/causa.js';
 import { sleep } from '../../core/net/sleep.js';
@@ -181,10 +182,14 @@ export class DiscordApi {
     content: string,
     options?: { singleAttempt: true },
   ): Promise<DiscordMessage> {
+    // One identity per visible message, including each part of a long reply.
+    // The existing retry reuses this payload. Within Discord's short nonce
+    // window it can recover the original receipt instead of posting twice.
+    const nonce = randomBytes(12).toString('hex');
     return this.call(
       'POST',
       `/channels/${channelId}/messages`,
-      { content },
+      { content, nonce, enforce_nonce: true },
       options?.singleAttempt ? 1 : 0,
     );
   }
