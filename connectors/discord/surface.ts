@@ -156,10 +156,10 @@ export function discordSurface(
           };
         if (i === 0 && turn?.claimRoutine && !turn.claimRoutine())
           return { delivered: false, status: 'deferred', why: 'Discord attempt not claimed' };
-        if (i > 0 && turn?.canAttemptRoutine?.() === false)
+        if (turn?.canAttemptRoutine?.() === false)
           return {
             delivered: false,
-            status: 'possibly_sent',
+            status: i === 0 ? 'deferred' : 'possibly_sent',
             why: 'Routine expired during Discord delivery',
           };
         try {

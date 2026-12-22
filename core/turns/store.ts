@@ -1941,8 +1941,9 @@ export class TurnStore {
   }
 
   /** Until the terminal or Discord acknowledges the entire answer, a crash
-   * leaves this Work uncertain and ineligible for automatic replay. */
-  claimRoutineDelivery(id: string, jobId: string, channel: string): boolean {
+   * leaves this Work uncertain and ineligible for automatic replay. The
+   * winner gets the update time for a conditional release before output. */
+  claimRoutineDelivery(id: string, jobId: string, channel: string): string | null {
     const claim = this.db.prepare(`
       UPDATE turns SET delivery = 'possibly_sent', updated_at = @now
       WHERE id = @id AND job_id = @jobId AND status = 'done'
@@ -1955,7 +1956,8 @@ export class TurnStore {
             AND j.channel = @channel AND j.kind = 'goal' AND j.once_per_local_day = 1
             AND j.run_once = 0 AND j.delivery = 'deliver'
         )`);
-    return claim.run({ id, jobId, channel, now: this.clock().toISOString() }).changes === 1;
+    const now = this.clock().toISOString();
+    return claim.run({ id, jobId, channel, now }).changes === 1 ? now : null;
   }
 
   /** After this before-send fence, a crash cannot authorize replay of a possible delivery. */

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import type Database from 'better-sqlite3';
 import { ensureColumn } from '../../core/lock/durable.js';
-import { type TelegramApiLike, TelegramError } from './api.js';
+import { type TelegramApiLike, TelegramAttemptExpired, TelegramError } from './api.js';
 import type { OutboundRich } from './rich.js';
 
 type TelegramDeliveryStatus = 'pending' | 'attempting' | 'sent' | 'rejected' | 'possibly_sent';
@@ -362,6 +362,20 @@ export class TelegramDeliveryStore {
     );
   }
 
+  /** Only the unexposed attempt can release its part. A rich row marked
+   * rejected would falsely imply that its fallback had been expanded. */
+  releaseUnsent(turnId: string, partIndex: number, attemptId: string, at: string): boolean {
+    return (
+      this.db
+        .prepare(`
+      UPDATE telegram_delivery_parts
+      SET status = 'pending', attempt_id = NULL, updated_at = ?
+      WHERE turn_id = ? AND part_index = ? AND status = 'attempting' AND attempt_id = ?
+    `)
+        .run(at, turnId, partIndex, attemptId).changes === 1
+    );
+  }
+
   sent(
     turnId: string,
     partIndex: number,
@@ -474,6 +488,8 @@ export async function deliverTelegram(
     if (!store.claim(turnId, part.partIndex, attemptId, now())) return 'deferred';
 
     try {
+      // The write itself may have waited on a competing SQLite writer.
+      if (api.canAttemptRoutine?.() === false) throw new TelegramAttemptExpired();
       const response =
         part.kind === 'rich'
           ? await sendRich(api, part, transport, silent)
@@ -498,6 +514,14 @@ export async function deliverTelegram(
         return 'possibly_sent';
       }
     } catch (error) {
+      if (error instanceof TelegramAttemptExpired) {
+        try {
+          if (store.releaseUnsent(turnId, part.partIndex, attemptId, now())) return 'deferred';
+        } catch {
+          // A lost claim or failed release cannot prove silence on recovery.
+        }
+        return 'possibly_sent';
+      }
       const reason = error instanceof Error ? error.message : String(error);
       if (transport?.singleAttempt && error instanceof TelegramError && error.status >= 500) {
         store.possiblySent(turnId, part.partIndex, attemptId, reason, now());

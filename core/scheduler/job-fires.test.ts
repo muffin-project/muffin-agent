@@ -83,7 +83,7 @@ it('recovers pending Telegram replies and only opted-in terminal and Discord ans
     turns.delivered('pending', 'sent');
     const ordinary = turns.get('cli')?.jobId;
     if (!ordinary) throw new Error('Missing ordinary job');
-    expect(turns.claimRoutineDelivery('cli', ordinary, 'cli')).toBe(false);
+    expect(turns.claimRoutineDelivery('cli', ordinary, 'cli')).toBeNull();
     for (const [id, channel] of [
       ['routine', 'cli'],
       ['routine-dm', 'discord'],
@@ -92,10 +92,10 @@ it('recovers pending Telegram replies and only opted-in terminal and Discord ans
       expect(fires.pendingScheduledReply()).toBe(id);
       const routine = turns.get(id)?.jobId;
       if (!routine) throw new Error('Missing routine');
-      expect(turns.claimRoutineDelivery(id, ordinary, channel)).toBe(false);
-      expect(turns.claimRoutineDelivery(id, routine, 'discord:999999')).toBe(false);
-      expect(turns.claimRoutineDelivery(id, routine, channel)).toBe(true);
-      expect(turns.claimRoutineDelivery(id, routine, channel)).toBe(false);
+      expect(turns.claimRoutineDelivery(id, ordinary, channel)).toBeNull();
+      expect(turns.claimRoutineDelivery(id, routine, 'discord:999999')).toBeNull();
+      expect(turns.claimRoutineDelivery(id, routine, channel)).toBe(NOW.toISOString());
+      expect(turns.claimRoutineDelivery(id, routine, channel)).toBeNull();
       expect(turns.get(id)?.delivery).toBe('possibly_sent');
     }
     expect(fires.pendingScheduledReply()).toBeUndefined();

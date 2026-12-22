@@ -1147,15 +1147,20 @@ export function connectSurfaces(
       record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
     )
       return { delivered: false, status: 'possibly_sent', why: 'No routine attempt receipt' };
+    const expired: ScheduledDelivery = {
+      delivered: false,
+      silent: true,
+      why: 'Routine answer expired on its local date',
+    };
     const canAttemptRoutine = () => !runtime.jobFires.expiredAnswer(job, record.id);
     if (canAttemptRoutine()) {
       if (!workReceipt && !telegram) return;
-      let claimed = false;
+      let claimedAt: string | null = null;
       const claimRoutine = () => {
         // Discord may have crossed midnight opening the owner's DM.
         if (!canAttemptRoutine()) return false;
-        claimed = runtime.deps.turns.claimRoutineDelivery(record.id, job.id, channel);
-        return claimed;
+        claimedAt = runtime.deps.turns.claimRoutineDelivery(record.id, job.id, channel);
+        return claimedAt !== null;
       };
       const result = await registry.deliver(channel, text, {
         id: record.id,
@@ -1163,7 +1168,22 @@ export function connectSurfaces(
         canAttemptRoutine,
         ...(workReceipt ? { singleAttempt: true, claimRoutine } : {}),
       });
-      if (claimed && !result.delivered) return { ...result, status: 'possibly_sent' };
+      if (claimedAt !== null && !result.delivered) {
+        // Only a deferral before the first write can release a Work claim.
+        // Partial delivery and an interrupted release both stay uncertain.
+        if (result.status === 'deferred') {
+          try {
+            if (
+              !canAttemptRoutine() &&
+              runtime.jobFires.silenceUnsentClaim(job.id, record.id, claimedAt)
+            )
+              return expired;
+          } catch {
+            // The original possibly_sent receipt survives a rollback.
+          }
+        }
+        return { ...result, status: 'possibly_sent' };
+      }
       if (result.delivered || result.status !== 'deferred' || canAttemptRoutine()) return result;
     }
     if (telegram) {
@@ -1181,7 +1201,7 @@ export function connectSurfaces(
         return telegramDeliveryResult('possibly_sent');
     }
     runtime.jobFires.silenceAnswer(job.id, record.id);
-    return { delivered: false, silent: true, why: 'Routine answer expired on its local date' };
+    return expired;
   }
   const deliverToChannel: Deliver = async (channel, text, turn) => {
     if (turn && !turn.singleAttempt) {
@@ -1412,7 +1432,8 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     const userId = owner?.userId;
     return userId !== undefined && (owner?.chatId ?? userId) === userId ? userId : undefined;
   };
-  const api = new TelegramApi(token, base, (chatId) => pairedPrivateChat() === chatId);
+  const pairedChat = (chatId: number) => pairedPrivateChat() === chatId;
+  const api = new TelegramApi(token, base, pairedChat);
   // Question answers and their inbox consumption commit together.
   const inbox = new UpdateInbox(runtime.db);
   const delivery = ctx.telegramDelivery();
@@ -1644,11 +1665,15 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
             base,
             (chatId) =>
               chatId === target && pairedPrivateChat() === ownerAtStart && hasExplicitRoute(),
+            turn.canAttemptRoutine,
           );
-          return connector.deliverTo(turn.id, address, text, scheduledApi, turn.canAttemptRoutine);
+          return connector.deliverTo(turn.id, address, text, scheduledApi);
         }
       }
-      return connector.deliverTo(turn.id, address, text, api, turn.canAttemptRoutine);
+      const destination = turn.canAttemptRoutine
+        ? new TelegramApi(token, base, pairedChat, turn.canAttemptRoutine)
+        : api;
+      return connector.deliverTo(turn.id, address, text, destination);
     }),
     start: avvia,
     // Fire-and-forget on purpose here: the mouth handoff is not a shutdown,

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
+import { TelegramApi } from '../connectors/telegram/api.js';
 import { loadConfig, saveConfig, writeSecret } from '../core/config/config.js';
 import { ModelLane } from '../core/turns/model-lane.js';
 import type { TurnOutcome } from '../core/turns/store.js';
@@ -17,7 +18,7 @@ afterEach(() => {
 });
 
 // Real Work, fire, connector, HTTP client and journal. Step Rome's clock only
-// after a specific request, keeping the process time zone out of the decision.
+// at an identified boundary, keeping the process time zone out of the decision.
 function setup({
   channel = 'telegram:7',
   oncePerLocalDay = true,
@@ -32,24 +33,27 @@ function setup({
   const home = mkdtempSync(join(tmpdir(), 'muffin-routine-'));
   runInit({ home, apiKey: 'fixture' });
   writeSecret('telegram_token', '000:fixture', home, 'home');
+  writeSecret('discord_token', 'discord-fixture', home, 'home');
   const config = loadConfig(home);
   saveConfig(
     {
       ...config,
       surfaces: {
         ...config.surfaces,
-        enabled: ['telegram'],
+        enabled: [channel.startsWith('discord') ? 'discord' : 'telegram'],
+        discord: { ownerUserId: '777777' },
         telegram: { ownerUserId: 7, ownerChatId: 7, apiBase: 'https://fixture.invalid' },
       },
     },
     home,
   );
   const runtime = buildRuntime(home, home);
+  const write = vi.fn(() => 'written');
   const surfaces = connectSurfaces(
     runtime,
     home,
     new ModelLane(),
-    () => {},
+    write,
     undefined,
     () => {},
     () => ({ pid: 4242 }),
@@ -100,12 +104,18 @@ function setup({
       turn.claimToken,
     ),
   ).toBe(true);
-  const outbound = vi.fn<typeof fetch>(async () =>
-    Response.json({ ok: true, result: { message_id: 23 } }),
-  );
+  const outbound = vi.fn<typeof fetch>(async (url) => {
+    if (String(url).endsWith('/users/@me/channels')) return Response.json({ id: '666666' });
+    if (String(url).endsWith('/messages'))
+      return Response.json({ id: '888888', channel_id: '666666' });
+    return Response.json({ ok: true, result: { message_id: 23 } });
+  });
   vi.stubGlobal('fetch', outbound);
   return {
+    runtime,
     outbound,
+    write,
+    delivery: () => runtime.deps.turns.get(id)?.delivery,
     deliver: (text = 'Lezione.') => surfaces.deliverToChannel(channel, text, { id }),
     recover: () => {
       const current = runtime.deps.turns.get(id);
@@ -210,4 +220,141 @@ it.each(['ask', 'error'] as const)('still delivers %s after midnight', async (ou
   expect(await deliver()).toEqual({ delivered: true });
   expect(silent()).toBe(false);
   expect(outbound).toHaveBeenCalledTimes(1);
+});
+
+function onClaim(channel: string, advance: () => void) {
+  const fixture = setup({ channel });
+  const { db } = fixture.runtime;
+  const when = channel.startsWith('telegram')
+    ? "status ON telegram_delivery_parts WHEN NEW.status = 'attempting'"
+    : "delivery ON turns WHEN NEW.delivery = 'possibly_sent'";
+  db.function('step_on_claim', () => {
+    advance();
+    return 1;
+  });
+  db.exec(`CREATE TEMP TRIGGER step_claim AFTER UPDATE OF ${when}
+           BEGIN SELECT step_on_claim(); END`);
+  return fixture;
+}
+
+it.each(['cli', 'discord', 'discord:666666', 'telegram:7'])(
+  'checks the date after the SQLite claim on %s and records that no message started',
+  async (channel) => {
+    const advance = vi.fn(() => vi.setSystemTime(midnight));
+    const { outbound, write, deliver, recover, journal, silent, delivery } = onClaim(
+      channel,
+      advance,
+    );
+    const sendRich = vi.spyOn(TelegramApi.prototype, 'sendRichMessage');
+    onTestFinished(() => {
+      sendRich.mockRestore();
+    });
+    const result = await deliver();
+    expect(advance).toHaveBeenCalledOnce();
+    expect(sendRich).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    // Opening the owner's DM may precede the claim. Sending text may not.
+    expect(outbound).toHaveBeenCalledTimes(channel === 'discord' ? 1 : 0);
+    if (channel === 'discord') expect(outbound.mock.calls[0]?.[0]).toContain('/users/@me/channels');
+    expect(result).toMatchObject({ delivered: false, silent: true });
+    expect(delivery()).toBe('pending');
+    expect(silent()).toBe(true);
+    if (channel === 'telegram:7') expect(journal()).toEqual(['pending']);
+    expect(await recover()).toBe('silent');
+    expect(write).not.toHaveBeenCalled();
+    expect(outbound).toHaveBeenCalledTimes(channel === 'discord' ? 1 : 0);
+  },
+);
+
+it.each(['cli', 'discord', 'discord:666666', 'telegram:7'])(
+  'still sends after an SQLite claim on %s just before midnight',
+  async (channel) => {
+    const advance = vi.fn(() => vi.setSystemTime(new Date(midnight.getTime() - 1)));
+    const { outbound, write, deliver, silent } = onClaim(channel, advance);
+    expect(await deliver()).toEqual({ delivered: true });
+    expect(advance).toHaveBeenCalledOnce();
+    expect(write).toHaveBeenCalledTimes(channel === 'cli' ? 1 : 0);
+    expect(outbound).toHaveBeenCalledTimes(channel === 'discord' ? 2 : channel === 'cli' ? 0 : 1);
+    expect(silent()).toBe(false);
+  },
+);
+
+it('rechecks the date after Telegram reads the private destination from disk', async () => {
+  const { runtime, outbound, deliver, journal, silent } = setup();
+  const owner = runtime.deps.workMessageOwner;
+  if (!owner) throw new Error('Missing private destination lookup');
+  runtime.deps.workMessageOwner = () => {
+    const binding = owner();
+    const claimed = runtime.db
+      .prepare("SELECT 1 FROM telegram_delivery_parts WHERE status = 'attempting'")
+      .get();
+    if (claimed) vi.setSystemTime(midnight);
+    return binding;
+  };
+  expect(await deliver()).toMatchObject({ delivered: false, silent: true });
+  expect(outbound).not.toHaveBeenCalled();
+  expect(journal()).toEqual(['pending']);
+  expect(silent()).toBe(true);
+});
+
+it.each(['cli', 'discord:666666', 'telegram:7'])(
+  'keeps an uncertain result when the unstarted %s attempt cannot be released',
+  async (channel) => {
+    const { runtime, deliver, outbound, write, delivery, silent, journal } = onClaim(channel, () =>
+      vi.setSystemTime(midnight),
+    );
+    runtime.db.exec(
+      channel === 'telegram:7'
+        ? `CREATE TEMP TRIGGER fail_release BEFORE UPDATE OF status ON telegram_delivery_parts
+         WHEN OLD.status = 'attempting' AND NEW.status = 'pending'
+         BEGIN SELECT RAISE(ABORT, 'no release'); END`
+        : `CREATE TEMP TRIGGER fail_silence BEFORE UPDATE OF silent ON job_fires
+         BEGIN SELECT RAISE(ABORT, 'no silence'); END`,
+    );
+    expect(await deliver()).toMatchObject({ delivered: false, status: 'possibly_sent' });
+    expect(silent()).toBe(false);
+    if (channel === 'telegram:7') expect(journal()).toEqual(['attempting']);
+    else expect(delivery()).toBe('possibly_sent');
+    expect(outbound).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  },
+);
+
+it.each(['discord:666666', 'telegram:7'])(
+  'does not release a changed claim on %s',
+  async (channel) => {
+    const { runtime, deliver, outbound, delivery, silent, journal } = onClaim(channel, () =>
+      vi.setSystemTime(midnight),
+    );
+    runtime.db.exec(
+      channel === 'telegram:7'
+        ? `CREATE TEMP TRIGGER changed AFTER UPDATE OF status ON telegram_delivery_parts
+         WHEN NEW.status = 'attempting'
+         BEGIN UPDATE telegram_delivery_parts SET attempt_id = 'other' WHERE turn_id = NEW.turn_id; END`
+        : `CREATE TEMP TRIGGER changed AFTER UPDATE OF delivery ON turns
+         WHEN NEW.delivery = 'possibly_sent'
+         BEGIN UPDATE turns SET updated_at = '2027-03-28T22:00:00.001Z' WHERE id = NEW.id; END`,
+    );
+    expect(await deliver()).toMatchObject({ delivered: false, status: 'possibly_sent' });
+    expect(silent()).toBe(false);
+    if (channel === 'telegram:7') expect(journal()).toEqual(['attempting']);
+    else expect(delivery()).toBe('possibly_sent');
+    expect(outbound).not.toHaveBeenCalled();
+  },
+);
+
+it('releases only the unstarted last Telegram part when a claim crosses midnight', async () => {
+  let claims = 0;
+  const { outbound, deliver, recover, journal, silent } = onClaim('telegram:8', () => {
+    if (++claims === 3) vi.setSystemTime(midnight);
+  });
+  outbound.mockResolvedValueOnce(rejection(400));
+  expect(await deliver('x'.repeat(4500))).toMatchObject({
+    delivered: false,
+    status: 'possibly_sent',
+  });
+  expect(await recover()).toBe('possibly_sent');
+  expect(journal()).toEqual(['rejected', 'sent', 'pending']);
+  expect(silent()).toBe(false);
+  expect(outbound).toHaveBeenCalledTimes(2);
 });

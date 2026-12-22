@@ -125,6 +125,12 @@ export function cliSurface(
       if (turn?.singleAttempt) {
         if (turn.claimRoutine && !turn.claimRoutine())
           return { delivered: false, status: 'deferred', why: 'Terminal attempt not claimed' };
+        if (turn.canAttemptRoutine?.() === false)
+          return {
+            delivered: false,
+            status: 'deferred',
+            why: 'Routine expired before terminal write',
+          };
         if ((await write(text, true)) !== 'written')
           return {
             delivered: false,

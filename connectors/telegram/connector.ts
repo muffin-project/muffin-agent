@@ -2117,7 +2117,6 @@ export class TelegramConnector {
     replyTo: Record<string, unknown>,
     text: string,
     api: TelegramApiLike = this.deps.api,
-    canAttemptRoutine?: () => boolean,
   ): Promise<TelegramDeliveryOutcome> {
     const chatId = replyTo['chatId'];
     if (typeof chatId !== 'number') {
@@ -2212,7 +2211,9 @@ export class TelegramConnector {
     });
 
     const canAttempt =
-      checkAuthority !== undefined || questionScope !== undefined || canAttemptRoutine !== undefined
+      checkAuthority !== undefined ||
+      questionScope !== undefined ||
+      api.canAttemptRoutine !== undefined
         ? (part: { chatId: number }) =>
             (checkAuthority?.(part.chatId) ?? true) &&
             (questionScope === undefined ||
@@ -2220,7 +2221,7 @@ export class TelegramConnector {
                 questionScope === `telegram:${chatId}` &&
                 record !== null &&
                 this.canSendWork(record, chatId))) &&
-            (canAttemptRoutine?.() ?? true)
+            (api.canAttemptRoutine?.() ?? true)
         : undefined;
     const send = async (plan: TelegramDeliveryPlanPart[]) => {
       if (questionScope !== undefined && canAttempt?.({ chatId }) === false) return 'deferred';

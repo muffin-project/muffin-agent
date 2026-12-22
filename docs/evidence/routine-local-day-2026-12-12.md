@@ -44,8 +44,8 @@ origin, audience and the normal occurrence key.
    precedence. A successful answer outside its date uses the existing
    `job_fires.silent` receipt, preserving its settlement time, the Work's
    `answered` outcome and its untouched `pending` delivery field. The
-   pending-reply scan excludes such receipts. Owner questions and faults
-   remain visible.
+   pending-reply scan excludes such receipts. The daily policy does not
+   suppress questions or faults.
 4. Telegram's owner chat, explicit chat and topic use the existing part
    journal. A daily answer uses one HTTP attempt per part claim. A retry or
    fallback goes through the journal again and checks the original date.
@@ -161,10 +161,44 @@ POST for Monday's own lesson.
 `cli/surface-routine.test.ts` checks the same-day retry, a recovered
 topic's legacy retry, an explicit private chat's partial delivery, a 502,
 an unconfirmed 429 and a confirmation received after midnight. An ordinary
-reminder can still retry after midnight. Questions and errors still reach
-the owner. In the Discord and Telegram multipart checks, the earlier
+reminder can still retry after midnight. The expiry rule does not suppress
+questions or faults. In the Discord and Telegram multipart checks, the earlier
 build sent the next part after midnight. The fix leaves the partial result
 `possibly_sent` with no automatic replay.
+
+### Midnight during a delivery claim
+
+SQLite can [wait for a competing writer](https://sqlite.org/c3ref/busy_timeout.html)
+when claiming the Work or the current Telegram part. On `50060495`, a
+claim started on Sunday and completed on Monday could therefore start a
+new Sunday message on Monday. The first date check preceded a blocking
+operation. This is separate from the remote transit time.
+
+| Option | Protection and limit |
+| --- | --- |
+| Check only before the claim | Handles a retry after a long backoff but misses time spent acquiring the claim itself. |
+| Keep the database locked across HTTP | Does not control the clock and can block unrelated jobs or recovery. |
+| Check after the claim and before transport | Stops a late start. Only an unexposed claim still held by this attempt can be released. A crash or lost receipt must retain uncertainty. |
+
+The third option rechecks the date after the claim. Telegram also checks
+after reading the live private destination, before calling `fetch`. A
+local refusal releases only the matching Telegram part by attempt ID.
+The terminal and Discord restore their own unstarted Work claim and
+record silence in one SQLite transaction. Losing the claim, interrupting
+the release or already sending a prefix leaves delivery uncertain.
+
+In `cli/surface-routine.test.ts`, temporary SQLite triggers advance the
+clock while claiming a Telegram part, the terminal, a Discord DM or an
+explicit Discord channel. All four started late on `50060495`, as did
+the separate private destination lookup case. They now produce no message.
+The same four claims still send one millisecond before midnight.
+
+A separate run against the compiled surfaces held `BEGIN IMMEDIATE` on
+a second connection for 480 ms, starting the Sunday attempt at 23:59:59.800
+in Rome. The Telegram plan was already frozen. The calls took 541–573 ms
+and all four recorded Sunday as silent. Each sent only the next day's
+regular lesson. The check concerns the start of transport. It cannot
+control when a remote service receives or displays an in-flight message.
 
 ### Mutation checks and limits
 

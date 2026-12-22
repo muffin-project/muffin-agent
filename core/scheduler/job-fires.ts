@@ -265,10 +265,32 @@ export class JobFireStore {
       .get(job.id, turnId) as Pick<Row, 'scheduled_for' | 'silent'> | undefined;
     if (!fire) throw new Error('Missing routine occurrence');
     if (fire.silent === 1) return true;
-    const { start, end } = civilDay(this.clock().getTime(), job.timezone);
     const at = Date.parse(fire.scheduled_for);
     if (!Number.isFinite(at)) throw new Error('Invalid routine occurrence');
-    return at < start.toMillis() || at >= end.toMillis();
+    // Read the clock last, after SQLite and local calendar resolution.
+    const { start, end } = civilDay(at, job.timezone);
+    const now = this.clock().getTime();
+    return !(now >= start.toMillis() && now < end.toMillis());
+  }
+
+  /** Only the winning terminal/Discord caller, before its first write,
+   * can undo its own claim. Never expose a replayable pending answer. */
+  silenceUnsentClaim(jobId: string, turnId: string, claimedAt: string): boolean {
+    return this.db
+      .transaction(() => {
+        const released = this.db
+          .prepare(`
+        UPDATE turns SET delivery = 'pending', updated_at = @now
+        WHERE id = @turnId AND job_id = @jobId AND updated_at = @claimedAt
+          AND delivery = 'possibly_sent' AND status = 'done' AND turn_outcome = 'answered'
+          AND (surface IN ('cli', 'discord') OR surface GLOB 'discord:*')
+      `)
+          .run({ jobId, turnId, claimedAt, now: this.clock().toISOString() });
+        if (released.changes !== 1) return false;
+        this.silenceAnswer(jobId, turnId);
+        return true;
+      })
+      .immediate();
   }
 
   /** Record intentional silence after a wait without moving its settlement.
