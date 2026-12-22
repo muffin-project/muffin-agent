@@ -38,7 +38,27 @@ export const TURN_TABLE_SCHEMA = `CREATE TABLE IF NOT EXISTS turns (
 )`;
 
 /** Fresh-install DDL for the complete durable turn store. */
+export const VISIBILITY_SCHEMA = `
+CREATE TABLE IF NOT EXISTS turn_visibility (
+ seq INTEGER PRIMARY KEY,
+ turn_id TEXT NOT NULL,
+ lease_index INTEGER NOT NULL,
+ action TEXT NOT NULL CHECK(action IN ('archive','restore')),
+ recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_turn_visibility ON turn_visibility(turn_id,lease_index,seq);`;
+
+// Older read-only Homes have no visibility history.
+export function visibleWork(db: import('better-sqlite3').Database): string {
+  return db
+    .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='turn_visibility'")
+    .get()
+    ? `COALESCE((SELECT action FROM turn_visibility WHERE turn_id=turns.id AND lease_index=turns.lease_index ORDER BY seq DESC LIMIT 1),'restore')='restore'`
+    : '1';
+}
+
 export const TURN_STORE_SCHEMA = `
+${VISIBILITY_SCHEMA}
 ${TURN_TABLE_SCHEMA};
 CREATE INDEX IF NOT EXISTS idx_turns_status ON turns(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_turns_due ON turns(status, wake_at);

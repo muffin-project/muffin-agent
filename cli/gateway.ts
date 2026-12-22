@@ -1533,9 +1533,19 @@ export async function cmdGatewayRun(
   // Telegram, il turno riparte subito invece che al prossimo battito.
   // La stessa istanza di scheduler, turn lane, turni in arrivo (`runWork`)
   // e turni inoltrati dal terminale (`forward`): una Home, una corsia (#533).
-  const surfaces = connectSurfaces(runtime, home, modelLane, gatewayCliWrite, () => {
-    turnLane.tick();
-  });
+  const surfaces = connectSurfaces(
+    runtime,
+    home,
+    modelLane,
+    gatewayCliWrite,
+    () => {
+      turnLane.tick();
+    },
+    undefined,
+    undefined,
+    undefined,
+    () => gateway.isServing() && lock.isCurrentClaim(process.pid, new Date()),
+  );
   stopSurfaces = surfaces.stop;
   // Bound now that the surfaces exist. Before this line a resumed turn would be
   // recorded `failed:` rather than sent nowhere quietly — the window is the boot

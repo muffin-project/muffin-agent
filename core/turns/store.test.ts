@@ -978,6 +978,45 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
     );
   };
 
+  it('serializes a competing resume and excludes the committed archive from grants', () => {
+    const root = mkdtempSync(join(tmpdir(), 'saved-race-'));
+    const file = join(root, 'work.db');
+    const db = new DatabaseCtor(file);
+    const peer = new DatabaseCtor(file, { timeout: 0 });
+    try {
+      const writer = new TurnStore(
+        db,
+        () => new Date(),
+        () => true,
+      );
+      const reader = new TurnStore(
+        peer,
+        () => new Date(),
+        () => true,
+      );
+      writer.create(spec(), 4242);
+      expect(releaseIt(writer)).toBe(true);
+      const before = writer.get('turn-1');
+      const append = db.prepare(
+        "INSERT INTO turn_visibility(turn_id,lease_index,action,recorded_at) VALUES ('turn-1',0,?,?)",
+      );
+      db.transaction(() => {
+        expect(() => grantIt(reader)).toThrow(/locked|busy/i);
+        append.run('archive', new Date().toISOString());
+      }).immediate();
+      expect(grantIt(reader)).toBeNull();
+      expect(reader.get('turn-1')).toEqual(before);
+      append.run('restore', new Date().toISOString());
+      expect(reader.get('turn-1')).toEqual(before);
+      expect(reader.retiredInvitation('turn-1', 0)).toBe(true);
+      expect(grantIt(reader)?.leaseIndex).toBe(1);
+    } finally {
+      peer.close();
+      db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it('releases a running lease as continuable with a typed reason, and frees the claim', () => {
     const s = store();
     const created = s.create(spec(), 4242);
@@ -1635,10 +1674,12 @@ describe('continuable · the lease ends, the work does not (P0-B)', () => {
       'idx_turn_leases_turn',
       'idx_turn_tool_calls_open',
       'idx_turn_tool_calls_started',
+      'idx_turn_visibility',
       'idx_turns_due',
       'idx_turns_status',
       'turn_leases',
       'turn_tool_calls',
+      'turn_visibility',
       'turns',
     ]);
     expect(objects.find((o) => o.name === 'turns')?.sql).toContain("'continuable'");

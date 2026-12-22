@@ -20,7 +20,7 @@ import {
   readEffectIntents,
   readEffects,
 } from './effects.js';
-import { TURN_STORE_SCHEMA } from './schema.js';
+import { TURN_STORE_SCHEMA, visibleWork } from './schema.js';
 import { decodeWaitFor, OWNER_REPLY_PREFIX } from './wait.js';
 
 /**
@@ -864,11 +864,11 @@ function prepareDue(db: Database.Database): Database.Statement {
       `SELECT * FROM turns
        WHERE status IN ('runnable','interrupted')
           OR (status = 'waiting' AND wake_at IS NOT NULL AND wake_at <= @now)
-          OR (status = 'continuable' AND job_id IS NOT NULL
+          OR (status = 'continuable' AND ${visibleWork(db)} AND job_id IS NOT NULL
               AND json_extract(principal, '$.kind') = 'system'
               AND json_extract(principal, '$.source') = 'scheduler'
               AND lease_index < 3)
-          OR (status = 'continuable' AND json_extract(principal, '$.kind') = 'owner'
+          OR (status = 'continuable' AND ${visibleWork(db)} AND json_extract(principal, '$.kind') = 'owner'
               AND json_extract(continuable_reason, '$.class') IN ('provider_empty','truncated','provider_transport','model_stall','model_deadline','turn_deadline','active_model_budget','recovery_exhausted','plan_open')
               AND json_type(counters, '$.activityAllowance.maxModelCalls') = 'integer'
               AND json_extract(counters, '$.activityAllowance.maxModelCalls') >= 1
@@ -1004,7 +1004,7 @@ export class TurnStore {
     this.getStmt = db.prepare(`SELECT * FROM turns WHERE id = ?`);
     this.latestActiveOfSessionStmt = db.prepare(
       `SELECT * FROM turns
-        WHERE session_id = ? AND status IN ('runnable','running','waiting','interrupted','continuable')
+        WHERE session_id = ? AND ${visibleWork(db)} AND status IN ('runnable','running','waiting','interrupted','continuable')
         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
     );
     // Fenced on `claim_token` (P19's second finding): a checkpoint from a
@@ -1217,7 +1217,7 @@ export class TurnStore {
        WHERE turn_id = @turnId AND call_id = @callId AND ended_at IS NOT NULL`,
     );
     this.continuableCountStmt = db.prepare(
-      `SELECT count(*) AS n, min(updated_at) AS oldest FROM turns WHERE status = 'continuable'`,
+      `SELECT count(*) AS n, min(updated_at) AS oldest FROM turns WHERE status = 'continuable' AND ${visibleWork(db)}`,
     );
   }
 
@@ -1295,7 +1295,7 @@ export class TurnStore {
                             ELSE NULL
                           END,
                           updated_at = @now
-         WHERE id = @id AND status = 'continuable'`,
+         WHERE id = @id AND status = 'continuable' AND ${visibleWork(db)}`,
       ),
       open: db.prepare(
         `INSERT OR IGNORE INTO turn_leases (turn_id, lease_index, started_at, transport_allowance) VALUES (@turnId, @leaseIndex, @now, @allowance)`,
@@ -1325,12 +1325,12 @@ export class TurnStore {
       /** Eligible continuable rows for one conversation, newest first. Principal matched in JS. */
       continuable: db.prepare(
         `SELECT id, principal, updated_at FROM turns
-         WHERE status = 'continuable' AND tenant = @tenant AND session_id = @session AND updated_at >= @since
+         WHERE status = 'continuable' AND ${visibleWork(db)} AND tenant = @tenant AND session_id = @session AND updated_at >= @since
          ORDER BY updated_at DESC`,
       ),
       /** Continuable rows the resolver's TTL no longer reaches — `doctor` names the split. */
       continuableExpired: db.prepare(
-        `SELECT count(*) AS n FROM turns WHERE status = 'continuable' AND updated_at < @since`,
+        `SELECT count(*) AS n FROM turns WHERE status = 'continuable' AND ${visibleWork(db)} AND updated_at < @since`,
       ),
       leases: db.prepare(
         `SELECT turn_id AS turnId, lease_index AS leaseIndex, started_at AS startedAt, ended_at AS endedAt,
@@ -1346,7 +1346,7 @@ export class TurnStore {
        * `recover`/delivery touch must not extend its TTL.
        */
       latestQuestion: db.prepare(
-        `SELECT principal, continuation_candidates AS candidates FROM turns
+        `SELECT principal, created_at, continuation_candidates AS candidates FROM turns
          WHERE tenant = @tenant AND session_id = @session
            AND continuation_candidates IS NOT NULL AND created_at >= @since
          ORDER BY created_at DESC, rowid DESC`,
@@ -1759,8 +1759,7 @@ export class TurnStore {
       });
       record = this.get(id);
     });
-    if (admission === undefined) tx();
-    else tx.immediate();
+    tx.immediate();
     return record;
   }
 
@@ -1909,8 +1908,9 @@ export class TurnStore {
     }) as Iterable<{
       principal: string;
       candidates: string;
+      created_at: string;
     }>;
-    let row: { candidates: string } | undefined;
+    let row: { candidates: string; created_at: string } | undefined;
     for (const candidate of rows) {
       if (!matchesSpeaker(candidate.principal, principal)) continue;
       row = candidate;
@@ -1926,11 +1926,24 @@ export class TurnStore {
     const legacy = Array.isArray(parsed);
     const values: unknown = legacy ? parsed : (parsed as { ids?: unknown } | null)?.ids;
     if (!Array.isArray(values)) return null;
+    const retired =
+      visibleWork(this.db) === '1'
+        ? undefined
+        : this.db.prepare(
+            'SELECT 1 FROM turn_visibility WHERE turn_id=? AND recorded_at>=? LIMIT 1',
+          );
+    const asked = row.created_at;
     // Keep the original positions, including any invalid entry in an old list.
     return values.map((value) => {
       const id: unknown = legacy ? (value as { id?: unknown } | null)?.id : value;
-      return typeof id === 'string' ? id : undefined;
+      return typeof id === 'string' && !retired?.get(id, asked) ? id : undefined;
     });
+  }
+
+  retiredInvitation(id: string, lease: number): boolean {
+    return !!this.db
+      .prepare('SELECT 1 FROM turn_visibility WHERE turn_id=? AND lease_index=? LIMIT 1')
+      .get(id, lease);
   }
 
   armed(limit = 50, after?: Pick<TurnRecord, 'updatedAt' | 'id'>): TurnRecord[] {

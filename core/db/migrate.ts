@@ -4,7 +4,7 @@ import type Database from 'better-sqlite3';
 import DatabaseCtor from 'better-sqlite3';
 import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
 import { ensureColumn } from '../lock/durable.js';
-import { TURN_TABLE_SCHEMA } from '../turns/schema.js';
+import { TURN_TABLE_SCHEMA, VISIBILITY_SCHEMA } from '../turns/schema.js';
 
 /**
  * Versioned schema lifecycle for the one SQLite file every store shares.
@@ -423,6 +423,13 @@ const MIGRATIONS: Migration[] = [
     up: (db) => {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'").get())
         ensureColumn(db, 'turns', 'artifact_workspace', 'artifact_workspace TEXT');
+    },
+  },
+  {
+    version: 15,
+    description: 'Fence pre-archive writers and record Work visibility',
+    up: (db) => {
+      db.exec(VISIBILITY_SCHEMA);
     },
   },
 ];

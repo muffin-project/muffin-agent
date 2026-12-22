@@ -28,6 +28,7 @@ import {
   TelegramDeliveryStore,
 } from '../connectors/telegram/delivery.js';
 import { splitHtml, toTelegramHtml } from '../connectors/telegram/render.js';
+import { savedReply } from '../connectors/telegram/saved.js';
 import {
   TELEGRAM_ID,
   telegramAddress,
@@ -155,6 +156,7 @@ type PortConnectContext = {
   readonly salute: SaluteSuperfici;
   readonly adesso: () => Date;
   readonly sealedOwner: SealedOwner;
+  readonly servingWork?: (() => boolean) | undefined;
   readonly gatewayAtBoot: { pid: number } | null;
   readonly onWork: (() => void) | undefined;
   /** Le righe d'avvio, per la porta che deve dire perché **non** parte. */
@@ -912,6 +914,7 @@ export function connectSurfaces(
   gatewayServes?: () => { pid: number } | null,
   /** A local REPL may not start receiving until its EI startup gate succeeds. */
   ingressReady: () => boolean = () => true,
+  servingWork?: () => boolean,
 ): {
   lines: string[];
   /**
@@ -1038,6 +1041,7 @@ export function connectSurfaces(
         salute,
         adesso,
         sealedOwner,
+        servingWork,
         gatewayAtBoot,
         onWork,
         lines,
@@ -1600,6 +1604,19 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
+    ...(ctx.servingWork
+      ? {
+          saved: (chat, input, quote, authorize) =>
+            savedReply(
+              runtime.db,
+              runtime.deps.turns,
+              chat,
+              input,
+              quote,
+              (t) => ctx.servingWork?.() === true && authorize(t),
+            ),
+        }
+      : {}),
     activity: {
       overview: (audience) => readActivityOverview(runtime.db, new Date(), audience),
       detail: (audience, id) => readActivityDetail(runtime.db, new Date(), audience, id),

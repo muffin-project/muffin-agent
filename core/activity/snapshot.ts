@@ -4,6 +4,7 @@ import type { Principal } from '../policy/types.js';
 import { telegramChannel } from '../surface/types.js';
 import { redactText } from '../tracing/redact.js';
 import { isOwnerActivityAutonomous } from '../turns/activity-allowance.js';
+import { visibleWork } from '../turns/schema.js';
 import {
   type ContinuableClass,
   isSchedulerAutonomous,
@@ -297,7 +298,7 @@ export function collectActivity(
               ORDER BY key LIMIT 1
             ) END AS opening_scope
        FROM turns
-      WHERE tenant = @tenant
+      WHERE tenant = @tenant AND ${selection.turnId === undefined ? visibleWork(db) : '1'}
         AND (@id IS NULL OR id = @id)
         AND (@exclude IS NULL OR id != @exclude)
         AND (@session IS NULL OR (
