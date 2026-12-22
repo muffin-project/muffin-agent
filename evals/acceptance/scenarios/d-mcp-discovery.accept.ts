@@ -33,6 +33,20 @@ it('checks only the named local server and keeps a bad sibling out of the verifi
     expect(rejected.code, rejected.err).toBe(1);
     expect(existsSync(cycle + '.closed')).toBe(true);
     expect(readFileSync(file, 'utf8')).toBe(before);
+    const reserved = join(inst.home, 'reserved');
+    const replace = await run([
+      'mcp',
+      'add',
+      'one',
+      '--',
+      process.execPath,
+      peer,
+      'reserved',
+      reserved,
+    ]);
+    expect(replace.code, replace.err).toBe(1);
+    expect(existsSync(`${reserved}.closed`)).toBe(true);
+    expect(readFileSync(file, 'utf8')).toBe(before);
     const registry = JSON.parse(before);
     registry.servers.loop = {
       ...registry.servers.one,

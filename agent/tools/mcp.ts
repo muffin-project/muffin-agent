@@ -162,7 +162,16 @@ export async function buildMcpTools(
       continue;
     }
 
-    const verdict = verifyTools(connection.tools, entry.tools);
+    let verdict: ReturnType<typeof verifyTools>;
+    try {
+      verdict = verifyTools(connection.tools, entry.tools);
+    } catch {
+      // A schema that cannot be serialized is a failure of this server.
+      // Keep later peers and the Event Intelligence startup check reachable.
+      await connection.close().catch(() => {});
+      report.push(`mcp:${server} — connessione fallita: MCP tool verification failed.`);
+      continue;
+    }
     if (!verdict.ok) {
       // The rug-pull gate. A changed description is an attempted instruction
       // with maximum standing; nothing from this server reaches the loop.

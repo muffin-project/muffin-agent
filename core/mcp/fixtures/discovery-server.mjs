@@ -52,6 +52,17 @@ input.on('line', (line) => {
     });
     return;
   }
+  if (mode === 'reserved') {
+    send({
+      result: {
+        tools: ['ordinary', '__proto__', 'constructor'].map((name) => ({
+          name,
+          inputSchema: { type: 'object' },
+        })),
+      },
+    });
+    return;
+  }
   if (mode === 'schema') {
     send({
       result: {

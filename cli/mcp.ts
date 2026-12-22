@@ -5,7 +5,6 @@ import {
   type McpServerEntry,
   pinTools,
   saveMcpRegistry,
-  toolHash,
   verifyTools,
 } from '../core/mcp/registry.js';
 import { type EgressWidenDeps, widenEgressForCapability } from '../core/rot/egress-writer.js';
@@ -70,7 +69,7 @@ export async function cmdMcpAdd(
     return 78;
   }
   const registry = loadMcpRegistry(home);
-  const existing = registry.servers[name];
+  const existing = Object.hasOwn(registry.servers, name) ? registry.servers[name] : undefined;
 
   let entry: McpServerEntry;
   if (command) {
@@ -95,13 +94,22 @@ export async function cmdMcpAdd(
       process.stderr.write(`${name} non espone alcun tool: niente da approvare.\n`);
       return 1;
     }
+    const lines: string[] = [];
+    try {
+      entry.tools = pinTools(connection.tools);
+      for (const tool of connection.tools) {
+        const pin = entry.tools[tool.name];
+        if (typeof pin !== 'string') throw new Error('Missing MCP pin');
+        const oneLine = tool.description.replace(/\s+/g, ' ').slice(0, 100);
+        lines.push(`  ${tool.name}  [${pin.slice(0, 12)}]\n    ${oneLine}\n`);
+      }
+    } catch {
+      process.stderr.write('MCP tool verification failed. No changes were saved.\n');
+      return 1;
+    }
     // The owner approves text they have seen. This listing IS the approval act.
     process.stdout.write(`${name} espone ${connection.tools.length} tool:\n\n`);
-    for (const tool of connection.tools) {
-      const oneLine = tool.description.replace(/\s+/g, ' ').slice(0, 100);
-      process.stdout.write(`  ${tool.name}  [${toolHash(tool).slice(0, 12)}]\n    ${oneLine}\n`);
-    }
-    entry.tools = pinTools(connection.tools);
+    for (const line of lines) process.stdout.write(line);
     registry.servers[name] = entry;
     saveMcpRegistry(registry, home);
     process.stdout.write(
@@ -153,19 +161,20 @@ export async function cmdMcpList(
     }
     throw error;
   }
-  if (requested !== undefined && !Object.hasOwn(registry.servers, requested)) {
+  const entries = Object.entries(registry.servers).filter(
+    ([name]) => requested === undefined || name === requested,
+  );
+  if (requested !== undefined && entries.length === 0) {
     process.stderr.write(`Server MCP "${requested}" assente. Controlla muffin mcp list.\n`);
     return 1;
   }
-  const names = requested === undefined ? Object.keys(registry.servers) : [requested];
-  if (names.length === 0) {
+  if (entries.length === 0) {
     process.stdout.write('nessun server MCP approvato. `muffin mcp add` per iniziare.\n');
     return 0;
   }
 
   let drifted = false;
-  for (const name of names) {
-    const entry = registry.servers[name]!;
+  for (const [name, entry] of entries) {
     const head = `${name.padEnd(16)} ${Object.keys(entry.tools).length} tool · approvato ${entry.approvedAt.slice(0, 10)} · ${entry.command}`;
     if (!verify) {
       process.stdout.write(`${head}\n`);
@@ -203,7 +212,7 @@ export async function cmdMcpList(
 
 export function cmdMcpRemove(home: string, name: string): number {
   const registry = loadMcpRegistry(home);
-  if (!registry.servers[name]) {
+  if (!Object.hasOwn(registry.servers, name)) {
     process.stderr.write(`"${name}" non è nel registro.\n`);
     return 1;
   }

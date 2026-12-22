@@ -51,6 +51,13 @@ only events still has a valid empty tool inventory. Supplying the original
 descriptor to `callTool` preserves SDK validation of structured output even
 though the page requests bypass its aggregate cache. This is stdio only.
 
+The registry uses a Zod record, which drops a key named `__proto__`. An
+unchanged three-tool peer could get two pins and fail its next check.
+Reject the entire inventory before printing or replacing an approval.
+If processing a schema fails during verification, close just that connection
+and continue. In particular, a malformed listing must never turn an Event
+Intelligence legacy-store refusal into a warning and let the gateway start.
+
 ## Peer evidence
 
 - [Hermes](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/mcp.md)

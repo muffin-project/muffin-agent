@@ -69,6 +69,52 @@ describe('MCP discovery over a real local stdio transport', () => {
     expect(existsSync(join(home, 'duplicate.closed'))).toBe(true);
   });
 
+  it('keeps later peers available and closes the transport when verification throws', async () => {
+    const badClose = vi.fn(async () => {});
+    const healthyClose = vi.fn(async () => {});
+    const bad = server('bad');
+    const healthy = server('healthy');
+    const attachment = await buildMcpTools(
+      { schemaVersion: 1, servers: { bad, healthy } },
+      {
+        connectFn: async (entry) => ({
+          tools: ['first', 'second'].map((name) => ({
+            name,
+            description: name,
+            get inputSchema() {
+              if (entry === bad) throw new Error('private-schema-error');
+              return { type: 'object' };
+            },
+          })),
+          call: async () => ({ content: [], isError: false }),
+          request: async () => ({}),
+          getCapabilities: () => ({}),
+          close: entry === bad ? badClose : healthyClose,
+        }),
+      },
+    );
+    try {
+      expect(badClose).toHaveBeenCalledOnce();
+      expect(healthyClose).not.toHaveBeenCalled();
+      expect(attachment.report[0]).toContain('connessione fallita');
+      expect(attachment.report.join(' ')).not.toContain('private-schema-error');
+      expect(attachment.tools.map((t) => t.spec.name)).toEqual([
+        'mcp_healthy_first',
+        'mcp_healthy_second',
+      ]);
+      expect(attachment.eventConnections.map((c) => c.serverId)).toEqual(['healthy']);
+    } finally {
+      await attachment.close();
+    }
+    expect(badClose).toHaveBeenCalledOnce();
+    expect(healthyClose).toHaveBeenCalledOnce();
+  });
+
+  it('rejects a name the registry cannot round-trip before handing the session to a consumer', async () => {
+    await expect(connectServer(server('reserved'))).rejects.toMatchObject({ reason: 'discovery' });
+    expect(existsSync(join(home, 'reserved.closed'))).toBe(true);
+  });
+
   it('rejects a repeating nonterminal page even when the first page matches every pin', async () => {
     const attachment = await buildMcpTools({
       schemaVersion: 1,

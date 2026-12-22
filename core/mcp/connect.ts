@@ -71,8 +71,11 @@ async function discoverTools(
       options,
     );
     for (const tool of page.tools) {
-      // The registry can pin only one definition per name.
-      if (definitions.has(tool.name)) throw new Error('Duplicate MCP tool');
+      // A Zod record discards __proto__ on parse. Reject a list that could
+      // not round-trip through the registry before any of it is approved.
+      if (tool.name === '__proto__' || definitions.has(tool.name)) {
+        throw new Error('Unrepresentable MCP tool inventory');
+      }
       definitions.set(tool.name, tool);
     }
     cursor = page.nextCursor;
