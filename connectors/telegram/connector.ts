@@ -3093,11 +3093,28 @@ export class TelegramConnector {
     );
   }
 
+  /**
+   * A page can consist entirely of reserved /stato replies, paused inputs or
+   * failed deliveries. Advance by the last ID read even when none settled.
+   * The cursor lives for one drain only. A scheduled rerun starts at the
+   * oldest pending row again, including any reservation released meanwhile.
+   */
+  private *pendingUpdates(): Generator<StoredUpdate> {
+    const pageSize = 50;
+    let afterId: number | undefined;
+    do {
+      const page = this.deps.inbox.pending(pageSize, afterId);
+      yield* page;
+      if (page.length < pageSize) return;
+      afterId = page.at(-1)!.updateId;
+    } while (!this.stopping && !this.drainAgain);
+  }
+
   /** Everything not yet answered, oldest first. Also the crash-recovery path. */
   private async drain(): Promise<void> {
     const log = this.deps.log ?? (() => {});
     await this.publishQuestions();
-    for (const stored of this.deps.inbox.pending()) {
+    for (const stored of this.pendingUpdates()) {
       if (this.gestiti.has(stored.updateId)) continue;
       const update = JSON.parse(stored.payload) as Update;
       // Prima di `parseUpdate`, che di un `callback_query` non sa niente e
