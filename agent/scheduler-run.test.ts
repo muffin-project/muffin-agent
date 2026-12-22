@@ -370,6 +370,160 @@ describe('makeJobRunner — B7 identity resolution', () => {
     },
   );
 
+  it.each([
+    ['expired routine', true, true, null],
+    ['expired capped routine', true, true, 0],
+    ['in-time routine', true, false, null],
+    ['in-time capped routine', true, false, 0],
+    ['ordinary reminder', false, true, null],
+  ] as const)(
+    'checks admission after acquiring the SQLite writer for a new Work (%s)',
+    async (_, daily, late, cap) => {
+      const home = mkdtempSync(join(tmpdir(), 'muffin-admission-'));
+      const path = join(home, 'work.db');
+      const db = new DatabaseCtor(path);
+      db.pragma('journal_mode = WAL');
+      const peer = new DatabaseCtor(path, { timeout: 0 });
+      try {
+        const { deps, provider } = fixture([answer('Lesson')], home, db);
+        let now = new Date('2027-03-28T21:58:00Z');
+        const boundary = new Date(late ? '2027-03-28T22:00:00Z' : '2027-03-28T21:59:59.999Z');
+        let bound = false;
+        let checkedUnderLock = false;
+        let inserts = 0;
+        // Move time only once this connection actually owns the writer.
+        // A deferred transaction with a read lock would still let the peer in.
+        const clock = () => {
+          if (bound && !inserts && db.inTransaction) {
+            try {
+              peer.exec('BEGIN IMMEDIATE; ROLLBACK');
+            } catch (error) {
+              if (!(error instanceof DatabaseCtor.SqliteError) || error.code !== 'SQLITE_BUSY')
+                throw error;
+              checkedUnderLock = true;
+              now = boundary;
+            }
+          }
+          return now;
+        };
+        db.function('observe_insert', () => {
+          inserts++;
+          now = boundary;
+          return 1;
+        });
+        db.exec(
+          'CREATE TEMP TRIGGER opening BEFORE INSERT ON turns BEGIN SELECT observe_insert(); END',
+        );
+        const jobs = new JobStore(db, clock);
+        const job = jobs.add({
+          ...SPEC,
+          cron: '59 23 * * *',
+          oncePerLocalDay: daily,
+          perJobUsd: cap,
+        });
+        now = new Date('2027-03-28T21:59:59.800Z');
+        const slot = job.nextFireAt.toISOString();
+        const run = makeJobRunner({ ...deps, jobs, now: clock }, jobs.fires, null, null, {
+          jobMonthUsd: () => 0,
+        });
+        const chat = provider.chat.bind(provider);
+        provider.chat = (call) => {
+          peer.exec('BEGIN IMMEDIATE; ROLLBACK');
+          return chat(call);
+        };
+        const pending = run(job, undefined);
+        const id = jobs.fires.get(job.id, slot)?.turnId;
+        if (!id) throw new Error('Missing binding before Work admission');
+        bound = true;
+        const outcome = await pending;
+        if (daily && late) {
+          expect(outcome).toEqual({ deferred: true });
+          expect(inserts).toBe(0);
+          expect(provider.calls).toBe(0);
+          expect(deps.turns.get(id)).toBeNull();
+          expect(deps.turns.leaseStartedAt(id, 0)).toBeNull();
+          expect(jobs.prepareDue(job, now)).toBeNull();
+          expect(jobs.get(job.id)?.nextFireAt).toEqual(new Date('2027-03-29T21:59:00Z'));
+        } else {
+          expect(outcome).toMatchObject({ stopped: cap === 0 ? 'budget' : 'answered', turnId: id });
+          expect(inserts).toBe(1);
+          expect(provider.calls).toBe(cap === 0 ? 0 : 1);
+        }
+        expect(checkedUnderLock).toBe(daily);
+      } finally {
+        peer.close();
+        db.close();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.each(['cap', 'disable'] as const)(
+    'rechecks a routine %s committed after preparation but before Work insertion',
+    async (change) => {
+      const { deps, jobs, fires, provider } = fixture([answer('Stale answer')]);
+      const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+      const prepareTurn = () => {
+        if (change === 'cap') jobs.setPerJobUsd(job.id, 0);
+        else jobs.disable(job.id);
+      };
+      const run = makeJobRunner(
+        { ...deps, jobs, now: () => job.nextFireAt, prepareTurn },
+        fires,
+        null,
+        null,
+        { jobMonthUsd: () => 0 },
+      );
+      expect(await run(job, undefined)).toEqual({ deferred: true });
+      const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+      if (!id) throw new Error('Missing binding');
+      expect(deps.turns.get(id)).toBeNull();
+      const next = await run(job, undefined);
+      if (change === 'cap') expect(next).toMatchObject({ stopped: 'budget', turnId: id });
+      else expect(next).toEqual({ deferred: true });
+      expect(provider.calls).toBe(0);
+    },
+  );
+
+  it('defers a routine writer timeout without consuming the binding or reporting a job error', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'muffin-admission-busy-'));
+    const path = join(home, 'work.db');
+    const db = new DatabaseCtor(path, { timeout: 0 });
+    db.pragma('journal_mode = WAL');
+    const peer = new DatabaseCtor(path);
+    try {
+      const { deps, jobs, fires, provider } = fixture([answer('Lesson')], home, db);
+      const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+      const run = makeJobRunner({ ...deps, jobs, now: () => job.nextFireAt }, fires);
+      const pending = run(job, undefined);
+      const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+      if (!id) throw new Error('Missing binding');
+      peer.exec('BEGIN IMMEDIATE');
+      expect(await pending).toEqual({ deferred: true });
+      expect(deps.turns.get(id)).toBeNull();
+      expect(provider.calls).toBe(0);
+      peer.exec('ROLLBACK');
+      expect(await run(job, undefined)).toMatchObject({ stopped: 'answered', turnId: id });
+      expect(provider.calls).toBe(1);
+    } finally {
+      peer.close();
+      db.close();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('defers the second caller opening the same bound routine and recovers the first Work', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('One lesson')]);
+    const job = jobs.add({ ...SPEC, oncePerLocalDay: true });
+    const run = makeJobRunner({ ...deps, jobs, now: () => job.nextFireAt }, fires);
+    const [first, second] = await Promise.all([run(job, undefined), run(job, undefined)]);
+    const id = fires.get(job.id, job.nextFireAt.toISOString())?.turnId;
+    expect(first).toMatchObject({ stopped: 'answered', turnId: id });
+    expect(second).toEqual({ deferred: true });
+    expect(await run(job, undefined)).toMatchObject({ recovered: true, turnId: id });
+    expect(provider.calls).toBe(1);
+  });
+
   it('a fresh occurrence creates exactly one turn and binds the fire to it', async () => {
     const { deps, db, jobs, fires, provider } = fixture([answer('ecco il brief')]);
     const job = jobs.add(SPEC);

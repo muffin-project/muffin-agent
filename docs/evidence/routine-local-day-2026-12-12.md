@@ -138,6 +138,47 @@ for Sunday's 23:59 slot. The runner now checks the local date again before
 spending. At midnight the next tick expires the unstarted binding, while
 one millisecond earlier the Sunday goal still runs.
 
+### Midnight before Work insertion
+
+A bound fire does not yet have a Work. On `29a5fcdb`, the scheduler
+checked the day after binding, but another SQLite writer could hold
+the lock until Monday. Starting a new Work for Sunday's lesson spent
+a model call even though the message was later suppressed.
+
+| Option | Protection and limit |
+| --- | --- |
+| Check after binding | Avoids some unnecessary work but leaves the wait for the writer outside the check. |
+| Check after creating the Work | A running Work and lease already exist. Recovery would need a new cancellation policy. |
+| Check inside the opening write transaction | SQLite [BEGIN IMMEDIATE](https://sqlite.org/lang_transaction.html) acquires the writer lock first. As with the existing continuation admission in `TurnStore`, a refusal must leave no new lease. |
+
+Only opted-in goals use the third option. The initial check after binding
+still avoids preparation for an already expired slot. The final check
+runs after acquiring the writer and preparing the row, before inserting
+either a normal Work or the record of a budget refusal. A closed window,
+a competing Work or a writer timeout defers the fire. The next tick
+recovers existing Work or expires an unstarted occurrence.
+
+On the compiled path from `Scheduler.tick` to `connectSurfaces`, a second
+WAL connection held the writer for 500 ms between binding and opening the
+Work. The starting clock was 23:59:59.800 on Sunday in Rome. On `463376e0`
+the Sunday INSERT ran at 00:00:00.436 and called the fake provider at
+00:00:00.462, giving four calls and three messages. After the fix the
+Sunday lesson opened no Work. The overdue ordinary reminder and both
+Monday jobs produced three calls, three messages and zero remaining due
+jobs. Starting at 23:59:55 instead still produced all four calls and
+messages.
+
+`agent/scheduler-run.test.ts` uses a competing WAL connection to confirm
+the writer lock is held for the date check and available to the provider.
+It also checks an in-time capped routine, an expired capped routine,
+a timed-out lock and concurrent opens of the same bound Work.
+
+A second lock experiment changed the spending cap to zero before
+releasing the writer. With a time check alone the stale decision still
+made one model call. The same opening guard now checks that the
+occurrence and cap still match. A change defers the decision to the next
+tick, which applies the new cap or skips a disabled job.
+
 ### Midnight between message attempts
 
 The [scheduled Telegram delivery evidence](scheduled-telegram-delivery-2026-11-09.md)

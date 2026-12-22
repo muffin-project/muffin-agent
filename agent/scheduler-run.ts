@@ -12,6 +12,7 @@ import type {
 } from '../core/scheduler/scheduler.js';
 import {
   CAPPED_MODEL,
+  type NewTurn,
   SCRIPT_MODEL,
   type TurnCounters,
   type TurnOutcome,
@@ -24,7 +25,7 @@ import {
   type RuntimeEvent,
 } from './automation.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
-import { type LoopDeps, runTurn, type TurnResult } from './loop.js';
+import { type LoopDeps, runTurn, type TurnInput, type TurnResult } from './loop.js';
 import { recoveredText } from './recovered-text.js';
 
 /**
@@ -242,14 +243,24 @@ async function runFresh(
   // here; a turn that already exists must keep its own checkpoint instead.
   const job = currentOccurrence(deps, selected);
   if (!job) return { deferred: true };
-  // The bind can straddle local midnight. No Work exists yet, so the next
-  // tick can still expire this slot without spending budget or calling the model.
-  if (
-    job.oncePerLocalDay &&
-    (deps.now?.().getTime() ?? Date.now()) >=
-      civilDay(job.nextFireAt.getTime(), job.timezone).end.toMillis()
-  ) {
-    return { deferred: true };
+  // Both the bind and the wait for SQLite's writer can cross midnight.
+  // Check before doing any preparation and again just before the INSERT.
+  let admit: (() => boolean) | undefined;
+  if (job.oncePerLocalDay) {
+    const end = civilDay(job.nextFireAt.getTime(), job.timezone).end.toMillis();
+    const inTime = () => (deps.now?.().getTime() ?? Date.now()) < end;
+    if (!inTime()) return { deferred: true };
+    admit = () => {
+      // The writer ahead of us may itself have retired the job or
+      // changed its spending cap. Re-evaluate that decision next tick.
+      const current = currentOccurrence(deps, job);
+      return (
+        current?.oncePerLocalDay === true &&
+        current.timezone === job.timezone &&
+        current.perJobUsd === job.perJobUsd &&
+        inTime()
+      );
+    };
   }
   /**
    * **Il tetto per-job, e sta qui perché qui è l'unico punto che chiama il
@@ -269,10 +280,11 @@ async function runFresh(
    */
   if (job.perJobUsd !== null) {
     if (jobBudget === null) {
-      return skipForBudget(deps, job, turnId, null, job.perJobUsd);
+      return skipForBudget(deps, job, turnId, null, job.perJobUsd, admit);
     }
     const spent = jobBudget.jobMonthUsd(job.id);
-    if (spent >= job.perJobUsd) return skipForBudget(deps, job, turnId, spent, job.perJobUsd);
+    if (spent >= job.perJobUsd)
+      return skipForBudget(deps, job, turnId, spent, job.perJobUsd, admit);
   }
   const runtimeEvent: RuntimeEvent = {
     occurrenceId: turnId,
@@ -295,7 +307,7 @@ async function runFresh(
         }
       : {
           mode: 'agent',
-          run: () => runGoal(deps, job, turnId, signal),
+          run: () => runGoal(deps, job, turnId, signal, admit),
         };
 
   // The durable job row is already the rule definition for schedule.fire:
@@ -320,9 +332,10 @@ async function runGoal(
   job: Extract<Job, { kind: 'goal' }>,
   turnId: string,
   signal: AbortSignal | undefined,
+  admit: (() => boolean) | undefined,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
-  const result = await runTurn(deps, {
+  const input: TurnInput = {
     principal: { kind: 'system', source: 'scheduler' },
     tenant: fireTenant(job),
     surface: job.channel,
@@ -376,7 +389,9 @@ async function runGoal(
     // the same destination the job's own text answer will.
     replyChannel: job.channel,
     ...(signal ? { signal } : {}),
-  });
+  };
+  const result = await runTurn(deps, input, admit);
+  if (!result) return { deferred: true };
   // Fault point 5, made observable: a real `SIGKILL` here lands after the
   // turn reaches `done` and before `Scheduler` ever calls `deliver`/`markRan`.
   // Skipped for a turn that suspended — there is nothing "done" about it yet,
@@ -601,7 +616,8 @@ function skipForBudget(
   /** Quanto ha speso questo mese, o `null` quando non c'è modo di misurarlo. */
   spentUsd: number | null,
   capUsd: number,
-): JobOutcome {
+  admit: (() => boolean) | undefined,
+): JobOutcome | FireDeferred {
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   // Tutti a zero, e sono la prova: nessun giro, nessuna tool call, nessun
   // token, nessuna spesa. La riga *dichiara* che il modello non è stato
@@ -633,7 +649,7 @@ function skipForBudget(
         `\`muffin jobs cap ${breve} none\` per toglierlo.`;
   // La riga prima dell'esito, come ovunque in questo file: `create` apre e
   // conia il claim token, `finish` chiude solo la riga di cui è titolare.
-  const aperta = deps.turns.create({
+  const opening: NewTurn = {
     id: turnId,
     principal: { kind: 'system', source: 'scheduler' },
     tenant: fireTenant(job),
@@ -656,7 +672,9 @@ function skipForBudget(
     taint: fireTaint(job),
     counters,
     replyTo: jobReplyTo(job),
-  });
+  };
+  const aperta = admit ? deps.turns.createIf(opening, admit) : deps.turns.create(opening);
+  if (!aperta) return { deferred: true };
   deps.turns.finish(
     turnId,
     {
