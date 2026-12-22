@@ -1,20 +1,19 @@
-import type { Update } from '@grammyjs/types';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { Update } from '@grammyjs/types';
 import { describe, expect, it } from 'vitest';
 import { COMANDI } from '../../agent/comandi.js';
-import type { Controlli } from '../../agent/comandi.js';
 import type { LoopDeps } from '../../agent/loop.js';
 import type { ChatResult, Provider } from '../../agent/providers/types.js';
 import { buildRuntime } from '../../agent/runtime.js';
 import { runInit } from '../../cli/init.js';
+import { ModelLane } from '../../core/turns/model-lane.js';
 import type { TelegramApi } from './api.js';
 import { TelegramError } from './api.js';
-import { TELEGRAM_MAX } from './render.js';
 import { TelegramConnector } from './connector.js';
-import { ModelLane } from '../../core/turns/model-lane.js';
 import { TelegramDeliveryStore } from './delivery.js';
+import { TELEGRAM_MAX } from './render.js';
 import { UpdateInbox } from './updates.js';
 
 /**
@@ -31,7 +30,10 @@ import { UpdateInbox } from './updates.js';
 const OWNER = 555001;
 const STRANGER = 555002;
 
-const msg = (id: number, over: { chatId: number; fromId: number; text: string; type?: string }): Update =>
+const msg = (
+  id: number,
+  over: { chatId: number; fromId: number; text: string; type?: string },
+): Update =>
   ({
     update_id: id,
     message: {
@@ -68,14 +70,28 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
       return true;
     },
     sendMessage: async (chatId: number, text: string, options?: { replyTo?: number }) => {
-      sent.push({ method: 'sendMessage', chatId, text, ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+      sent.push({
+        method: 'sendMessage',
+        chatId,
+        text,
+        ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
+      });
       return {} as never;
     },
     // La lane rich si registra come il suo gemello legacy; con `failRich` il
     // rifiuto è deterministico e `present` scende ai pezzi sotto il limite.
-    sendRichMessage: async (chatId: number, rich: { html?: string; blocks?: unknown[] }, options?: { replyTo?: number }) => {
+    sendRichMessage: async (
+      chatId: number,
+      rich: { html?: string; blocks?: unknown[] },
+      options?: { replyTo?: number },
+    ) => {
       if (failRich.value) throw new TelegramError(400, 'Bad Request: ricco rifiutato (simulato)');
-      sent.push({ method: 'sendRichMessage', chatId, text: rich.html ?? JSON.stringify(rich.blocks ?? []), ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }) });
+      sent.push({
+        method: 'sendRichMessage',
+        chatId,
+        text: rich.html ?? JSON.stringify(rich.blocks ?? []),
+        ...(options?.replyTo === undefined ? {} : { replyTo: options.replyTo }),
+      });
       return {} as never;
     },
     sendChatAction: async () => true,
@@ -108,8 +124,6 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
     api,
     config: { token: 't', ownerUserId: OWNER, ownerChatId: OWNER },
     ...(comandi ? { comandi } : {}),
-    // Come `cli/surface.ts`: senza registro i pulsanti non si mandano e la
-    // leva di delega non si costruisce — l'harness deve dirlo come la produzione.
     ...(runtime.deps.approvals === undefined ? {} : { approvals: runtime.deps.approvals }),
   });
   return { connector, sent, turns, menu, controller, failRich, runtime };
@@ -162,7 +176,10 @@ describe('un comando dell owner non passa dal modello', () => {
    * supera — scende ai pezzi legacy, mai troncata.
    */
   it('e una risposta lunga arriva tutta — ricca in un messaggio, o a pezzi sotto il limite', async () => {
-    const lunga = Array.from({ length: 150 }, (_, i) => `riga numero ${i} del catalogo dei modelli`).join('\n');
+    const lunga = Array.from(
+      { length: 150 },
+      (_, i) => `riga numero ${i} del catalogo dei modelli`,
+    ).join('\n');
     const h = harness(async () => ({ testo: lunga }));
 
     await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/model --list' })]);
@@ -201,7 +218,9 @@ describe('un comando che non è dell owner non è un comando', () => {
       return { testo: 'segreto' };
     });
 
-    await deliver(h, [msg(1, { chatId: -900, fromId: STRANGER, text: '/spend', type: 'supergroup' })]);
+    await deliver(h, [
+      msg(1, { chatId: -900, fromId: STRANGER, text: '/spend', type: 'supergroup' }),
+    ]);
 
     expect(chiamato).toBe(false);
     expect(h.turns).toEqual(['turn ran']);
@@ -255,81 +274,14 @@ describe('il menu dei comandi lo dichiara l avvio', () => {
   });
 });
 
-describe('/yolo dal telefono: la leva è vera, e solo dell owner', () => {
-  /**
-   * Il fake non decide: cattura i controlli che il connettore passa ai
-   * comandi veri, così qui si prova che `tryCommand` costruisce la leva sugli
-   * store del loop — non che `eseguiComando` sa leggere una leva (quello sta
-   * in `agent/comandi.test.ts`).
-   */
-  type Visto = { riga: string; controlli: Controlli };
-  const leve = () => {
-    const visti: Visto[] = [];
-    const comandi = async (riga: string, _sessione: string, controlli?: Controlli) => {
-      visti.push({ riga, controlli: controlli! });
-      return { testo: 'ok' };
-    };
-    return { visti, comandi };
-  };
-
-  const accodaLavoro = (h: ReturnType<typeof harness>) =>
-    h.runtime.deps.turns.enqueue({
-      id: 'lavoro-in-corso',
-      principal: { kind: 'owner', connector: 'telegram', externalId: String(OWNER) },
-      tenant: 'host',
-      surface: 'telegram',
-      sessionId: 'owner',
-      model: 'm',
-      messages: [],
-      taint: 0,
-      counters: {
-        iterations: 0,
-        recoveriesUsed: 0,
-        transportRetriesLeft: 2,
-        truncationsUsed: 0,
-        toolCallsMade: 0,
-        nudgedForCompletion: false,
-        usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 },
-        spentUsd: 0,
-        resumes: 0,
-        contextBuilt: false,
-      },
-    });
-
-  it('la leva arriva ai comandi e si lega al lavoro della conversazione', async () => {
-    const l = leve();
-    const h = harness(l.comandi);
-    accodaLavoro(h);
-
-    await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/yolo' })]);
-
-    expect(h.turns).toEqual([]);
-    expect(l.visti).toHaveLength(1);
-    const esito = l.visti[0]!.controlli.delega?.metti('yolo');
-    expect(esito?.turnId).toBe('lavoro-in-corso');
-    expect(h.runtime.deps.delega?.modo('lavoro-in-corso')).toBe('yolo');
+it('does not hand a mode switch to the Telegram command handler', async () => {
+  const controls: string[] = [];
+  const h = harness(async (_line, _session, supplied?: object) => {
+    controls.push(...Object.keys(supplied ?? {}));
+    return { testo: 'ok' };
   });
-
-  it('senza lavoro la leva c è ma non lega niente', async () => {
-    const l = leve();
-    const h = harness(l.comandi);
-
-    await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/yolo' })]);
-
-    expect(h.turns).toEqual([]);
-    expect(l.visti[0]!.controlli.delega).toBeDefined();
-    expect(l.visti[0]!.controlli.delega?.metti('yolo')).toBeNull();
-  });
-
-  it('un estraneo non riceve leve e il testo va al modello', async () => {
-    const l = leve();
-    const h = harness(l.comandi);
-    accodaLavoro(h);
-
-    await deliver(h, [msg(1, { chatId: -900, fromId: STRANGER, text: '/yolo', type: 'supergroup' })]);
-
-    expect(l.visti).toEqual([]);
-    expect(h.turns).toEqual(['turn ran']);
-    expect(h.runtime.deps.delega?.modo('lavoro-in-corso')).toBe('manual');
-  });
+  await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/help' })]);
+  expect(controls).toContain('stop');
+  expect(controls).not.toContain('delega');
+  expect(h.turns).toEqual([]);
 });

@@ -178,6 +178,7 @@ describe('sys_inspect dice cosa sta usando adesso', () => {
       }),
     );
     expect(result.content).toContain('capability esposte: bound_tool\n');
+    expect(result.content).not.toContain('delega:');
   });
 
   it('mostra da dove viene il profilo quando il runtime lo sa (#764)', async () => {

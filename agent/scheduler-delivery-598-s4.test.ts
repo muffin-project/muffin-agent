@@ -8,7 +8,6 @@ import { formatRunStatus, runStatus } from '../core/autonomy/run-status.js';
 import { createDecide } from '../core/policy/decide.js';
 import { POLICY_FLOOR } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
-import { Delega } from '../core/runtime/delega.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, JobStore } from '../core/scheduler/jobs.js';
 import {
@@ -321,7 +320,6 @@ function loopWorld(script: ChatResult[]) {
   const jobs = new JobStore(db);
   const fires = new JobFireStore(db);
   const approvals = new ApprovalStore(db);
-  const delega = new Delega(db);
   const provider = new Scripted(script);
   const eseguiti = { probe: 0 };
   const tools: RegisteredTool[] = [
@@ -359,7 +357,6 @@ function loopWorld(script: ChatResult[]) {
     budgetExhausted: () => false,
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite in un gruppo.' },
     approvals,
-    delega,
     // Come la produzione senza approvatore sulla superficie del job: la domanda
     // resta scritta e il turno chiude `ask` (stesso cablaggio del mondo S3).
     approve: async () => 'unavailable' as const,

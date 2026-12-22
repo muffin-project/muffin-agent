@@ -128,6 +128,7 @@ describe('muffin judgments report', () => {
       const { err } = cattura();
       expect(cmdJudgments([])).toBe(78);
       expect(err.join('')).toContain('usage: muffin judgments <report>');
+      expect(err.join('')).not.toMatch(/\/(manual|auto|yolo)\b/);
     });
   });
 

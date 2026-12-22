@@ -62,6 +62,10 @@ export async function resumeApprovedInvocations(
       result = errorResult(
         "Non posso verificare se la chiamata approvata abbia avuto effetto. Non l'ho ripetuta.",
       );
+    } else if (approval.decidedBy !== 'owner' || approval.withdrawnAt !== null) {
+      result = errorResult(
+        "Manca una decisione valida dell'owner. Non ho eseguito la chiamata alla ripresa.",
+      );
     } else if (approval.consumedAt !== null) {
       result = errorResult(
         approval.decision === 'deny'

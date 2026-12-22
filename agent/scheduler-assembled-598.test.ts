@@ -11,7 +11,6 @@ import { Gateway } from '../core/gateway/service.js';
 import { createDecide } from '../core/policy/decide.js';
 import { POLICY_FLOOR } from '../core/policy/matrix.js';
 import type { CapabilityDecl } from '../core/policy/types.js';
-import { Delega } from '../core/runtime/delega.js';
 import { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, JobStore } from '../core/scheduler/jobs.js';
 import { Scheduler, type SchedulerEvent } from '../core/scheduler/scheduler.js';
@@ -95,7 +94,6 @@ function world(script: ChatResult[]) {
   const jobs = new JobStore(db);
   const fires = new JobFireStore(db);
   const approvals = new ApprovalStore(db);
-  const delega = new Delega(db);
   const provider = new Scripted(script);
   const executed = { reads: new Map<string, number>() };
   const tools: RegisteredTool[] = [
@@ -138,9 +136,7 @@ function world(script: ChatResult[]) {
     budgetExhausted: () => false,
     systemPrompts: { owner: 'Sei Muffin.', group: 'Sei Muffin, ospite in un gruppo.' },
     approvals,
-    delega,
-    // Production shape with no approver on the job surface: a manual ASK stays
-    // queued, a yolo ASK consumes via the same registry (S3 — reused, not redefined).
+    // A job with no approver leaves the question open.
     approve: async () => 'unavailable' as const,
   };
   // No per-job ceiling on the armed goal, so the counter reads zero everywhere;

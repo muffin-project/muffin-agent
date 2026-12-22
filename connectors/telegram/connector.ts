@@ -44,7 +44,6 @@ import { sleep } from '../../core/net/sleep.js';
 import { replyCapability } from '../../core/policy/doors.js';
 import type { TrustTier } from '../../core/policy/types.js';
 import { ProjectIdSchema, projectSelectionNotice } from '../../core/projects/registry.js';
-import { levaDelega } from '../../core/runtime/delega.js';
 import type { SessionStore } from '../../core/session/store.js';
 import {
   type IncomingIdentity,
@@ -4208,32 +4207,13 @@ export class TelegramConnector {
     // archiviare la conversazione che il turno successivo riaprirà, non
     // un'altra con lo stesso nome.
     const sessione = this.deps.sessions.open(sessionKey);
-    // La delega (issue #740) si lega al lavoro attivo di questa conversazione:
-    // la leva legge gli stessi store del loop, quindi un comando e un ask
-    // vedono la stessa verità anche dopo un riavvio. Assente dove il runtime
-    // non l'ha cablata, e i comandi lo dicono invece di fingere.
-    const delega =
-      this.deps.loop.delega !== undefined && this.deps.approvals !== undefined
-        ? levaDelega({
-            delega: this.deps.loop.delega,
-            approvals: this.deps.approvals,
-            turns: this.deps.loop.turns,
-            sessionId: () => sessione.id,
-            ...(this.deps.onWork === undefined ? {} : { onWork: this.deps.onWork }),
-          })
-        : undefined;
     return tryControlCommand({
       principal,
       text: incoming.text,
       sessionId: sessione.id,
       // Le leve di ADR-0054, per **questa** chat: il turno vivo è quello della
       // sua corsia, e `/stop` dal gruppo non ferma il turno della privata.
-      controlli: controlliPerCorsia(
-        this.corsie,
-        this.corsia(incoming.chatId),
-        this.deps.pausa,
-        delega,
-      ),
+      controlli: controlliPerCorsia(this.corsie, this.corsia(incoming.chatId), this.deps.pausa),
       esegui: this.deps.comandi,
       ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
       // Il dialetto resta qui. La politica di presentazione (rich-first, con
