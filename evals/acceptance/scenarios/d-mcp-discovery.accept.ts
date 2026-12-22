@@ -18,7 +18,27 @@ it('checks only the named local server and keeps a bad sibling out of the verifi
     const add = await run(['mcp', 'add', 'one', '--', process.execPath, peer, 'good', good]);
     expect(add.code, add.err).toBe(0);
     expect(existsSync(good + '.closed')).toBe(true);
-    const registry = JSON.parse(readFileSync(file, 'utf8'));
+    const cycle = join(inst.home, 'cycle');
+    const before = readFileSync(file, 'utf8');
+    const rejected = await run([
+      'mcp',
+      'add',
+      'loop',
+      '--',
+      process.execPath,
+      peer,
+      'cycle',
+      cycle,
+    ]);
+    expect(rejected.code, rejected.err).toBe(1);
+    expect(existsSync(cycle + '.closed')).toBe(true);
+    expect(readFileSync(file, 'utf8')).toBe(before);
+    const registry = JSON.parse(before);
+    registry.servers.loop = {
+      ...registry.servers.one,
+      args: [peer, 'cycle', join(inst.home, 'loop')],
+      tools: { first: registry.servers.one.tools.first },
+    };
     registry.servers.two = { ...registry.servers.one, args: [peer, 'broken', bad] };
     writeFileSync(file, JSON.stringify(registry));
     const input = readFileSync(file, 'utf8');
@@ -35,6 +55,11 @@ it('checks only the named local server and keeps a bad sibling out of the verifi
     expect(check.out).not.toContain('two');
     expect(existsSync(bad)).toBe(false);
 
+    const loop = await run(['mcp', 'list', '--verify', 'loop']);
+    expect(loop.code, loop.err).toBe(1);
+    expect(loop.out).toContain('CONNESSIONE FALLITA');
+    expect(loop.out).not.toContain('PIN OK');
+    expect(existsSync(join(inst.home, 'loop.closed'))).toBe(true);
     const full = await run(['mcp', 'list', '--verify']);
     expect(full.code).toBe(1);
     expect(full.out).toContain('CONNESSIONE FALLITA');
@@ -48,6 +73,7 @@ it('checks only the named local server and keeps a bad sibling out of the verifi
       const output = gateway.stderr() + gateway.stdout();
       expect(output).toContain('mcp:one — 2 tool verificati e attivi');
       expect(output).toContain('mcp:two — connessione fallita');
+      expect(output).toContain('mcp:loop — connessione fallita');
       expect(output).not.toContain('private-error-from-peer');
     } finally {
       await gateway.stop();

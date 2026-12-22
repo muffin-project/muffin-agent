@@ -36,6 +36,21 @@ failures. Only complete, validated tool definitions may reach approval.
 Tool execution, side-effect retries, remote MCP, grant scopes, approval rules
 and Event Intelligence storage stay outside this change.
 
+## Pagination and startup checks
+
+A synthetic peer returned the same page twice with the same nonterminal
+cursor. The SDK's aggregate `listTools()` (2.3.0, `_listAllPages`) stopped
+early and removed `nextCursor`. The CLI approved a partial list and later
+reported matching pins. Checking for duplicates in the aggregate was too
+late. A matching prefix cannot establish what else the server offers.
+
+Read each page through the SDK's typed `request` method and the negotiated
+codec. Treat cursors as opaque, including the empty string. Fail on repeated
+cursors, duplicate names, or a request for a 65th page. A peer that advertises
+only events still has a valid empty tool inventory. Supplying the original
+descriptor to `callTool` preserves SDK validation of structured output even
+though the page requests bypass its aggregate cache. This is stdio only.
+
 ## Peer evidence
 
 - [Hermes](https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/mcp.md)
@@ -62,4 +77,7 @@ initialization must still work. A silent or slowly paginating server must
 time out without publishing partial tools. Inspecting one named server must
 start only that server and resolve its credentials in the selected Home.
 A model or an offline status query must never initiate these checks.
+Exercise a cyclic listing against both a new registration and an existing
+matching prefix. Verify that neither the tools nor an event session are
+attached, the pins remain unchanged and a healthy sibling still works.
 Use disposable Homes and local synthetic stdio peers only.

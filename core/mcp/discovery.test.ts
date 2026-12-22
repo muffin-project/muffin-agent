@@ -69,6 +69,64 @@ describe('MCP discovery over a real local stdio transport', () => {
     expect(existsSync(join(home, 'duplicate.closed'))).toBe(true);
   });
 
+  it('rejects a repeating nonterminal page even when the first page matches every pin', async () => {
+    const attachment = await buildMcpTools({
+      schemaVersion: 1,
+      servers: {
+        stale: { ...server('cycle'), tools: { first: tools['first'] ?? '' } },
+        healthy: server('good'),
+      },
+    });
+    try {
+      expect(existsSync(join(home, 'cycle.closed'))).toBe(true);
+      expect(attachment.report[0]).toContain('connessione fallita');
+      expect(attachment.tools.map((t) => t.spec.name)).toEqual([
+        'mcp_healthy_first',
+        'mcp_healthy_second',
+      ]);
+      expect(attachment.eventConnections.map((c) => c.serverId)).toEqual(['healthy']);
+    } finally {
+      await attachment.close();
+    }
+  });
+
+  it.each([
+    ['empty', 2],
+    ['events', 0],
+    ['limit', 64],
+  ] as const)('accepts a complete %s inventory', async (mode, size) => {
+    const connection = await connectServer(server(mode));
+    try {
+      expect(connection.tools).toHaveLength(size);
+    } finally {
+      await connection.close();
+    }
+  });
+
+  it('rejects a repeated cursor even when every page has a different tool', async () => {
+    await expect(connectServer(server('same-cursor'))).rejects.toMatchObject({
+      reason: 'discovery',
+    });
+    expect(existsSync(join(home, 'same-cursor.closed'))).toBe(true);
+  });
+
+  it('rejects a nonterminal page 64 and releases the peer', async () => {
+    await expect(connectServer(server('long'))).rejects.toMatchObject({ reason: 'discovery' });
+    expect(existsSync(join(home, 'long.closed'))).toBe(true);
+  });
+
+  it('retains the SDK output schema check when calling a discovered tool', async () => {
+    const connection = await connectServer(server('schema'));
+    try {
+      expect((await connection.call('typed', { count: 4 })).structuredContent).toEqual({
+        count: 4,
+      });
+      await expect(connection.call('typed', { count: 'four' })).rejects.toThrow(/schema|valid/i);
+    } finally {
+      await connection.close();
+    }
+  });
+
   it.each(['silent', 'stuck'])(
     'bounds %s discovery and releases the peer without partial registration',
     async (mode) => {

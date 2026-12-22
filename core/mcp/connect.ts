@@ -1,4 +1,4 @@
-import { type CallToolResult, Client } from '@modelcontextprotocol/client';
+import { type CallToolResult, Client, type Tool } from '@modelcontextprotocol/client';
 // Node-only transport lives behind a subpath in 2.0.0 stable (the root entry
 // is runtime-agnostic) — probed on the installed package, the alpha-era docs
 // still show it on the root export.
@@ -51,6 +51,38 @@ export function mcpStartupMessage(error: unknown): string {
   return error instanceof McpStartupError ? error.message : 'MCP connection unavailable.';
 }
 
+// Keep the SDK's default page bound. Its aggregate listTools() can silently
+// truncate a repeated nonterminal page, which is not an approvable inventory.
+// request() still decodes each tools/list result against the negotiated schema.
+const MAX_TOOL_PAGES = 64;
+
+async function discoverTools(
+  client: Client,
+  options: { signal: AbortSignal; timeout: number },
+): Promise<Map<string, Tool>> {
+  const definitions = new Map<string, Tool>();
+  if (!client.getServerCapabilities()?.tools) return definitions;
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let i = 0; i < MAX_TOOL_PAGES; i++) {
+    options.signal.throwIfAborted();
+    const page = await client.request(
+      { method: 'tools/list', ...(cursor === undefined ? {} : { params: { cursor } }) },
+      options,
+    );
+    for (const tool of page.tools) {
+      // The registry can pin only one definition per name.
+      if (definitions.has(tool.name)) throw new Error('Duplicate MCP tool');
+      definitions.set(tool.name, tool);
+    }
+    cursor = page.nextCursor;
+    if (cursor === undefined) return definitions;
+    if (seen.has(cursor)) throw new Error('Repeated MCP cursor');
+    seen.add(cursor);
+  }
+  throw new Error('Incomplete MCP inventory');
+}
+
 export async function connectServer(
   entry: McpServerEntry,
   options: { home?: string; startupTimeoutMs?: number } = {},
@@ -71,22 +103,18 @@ export async function connectServer(
   let closing: Promise<void> | undefined;
   transport.close = () => (closing ??= closeTransport());
 
-  // One deadline for negotiation AND all tools/list pages. The SDK aggregates
-  // pages and enforces a page limit. Keep the deadline off subsequent tool calls.
+  // One deadline for negotiation and all tools/list pages, independent of later calls.
   const timeout = options.startupTimeoutMs ?? 30_000;
   const signal = AbortSignal.timeout(timeout);
   const tools: McpToolDef[] = [];
+  let definitions: Map<string, Tool>;
   let connected = false;
   try {
     await client.connect(transport, { signal, timeout });
     connected = true;
-    const listed = await client.listTools(undefined, { signal, timeout });
+    definitions = await discoverTools(client, { signal, timeout });
     signal.throwIfAborted();
-    const seen = new Set<string>();
-    for (const t of listed.tools) {
-      // The registry can pin only one definition per name.
-      if (seen.has(t.name)) throw new Error('Duplicate MCP tool');
-      seen.add(t.name);
+    for (const t of definitions.values()) {
       const annotations = normalizzaAnnotazioni(t.annotations);
       tools.push({
         name: t.name,
@@ -116,10 +144,14 @@ export async function connectServer(
   return {
     tools,
     async call(name, args) {
-      const { content, structuredContent, isError } = await client.callTool({
-        name,
-        arguments: args,
-      });
+      // Page-level requests bypass the SDK's list cache. Supply the original
+      // descriptor to keep its tool result / outputSchema validation intact.
+      const toolDefinition = definitions.get(name);
+      if (!toolDefinition) throw new Error('Unknown MCP tool');
+      const { content, structuredContent, isError } = await client.callTool(
+        { name, arguments: args },
+        { toolDefinition },
+      );
       return {
         content,
         ...(structuredContent === undefined ? {} : { structuredContent }),
