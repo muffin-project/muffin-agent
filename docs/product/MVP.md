@@ -1,8 +1,9 @@
 # Muffin MVP (trusted alpha)
 
-Status: maintainer proposal, 2026-10-21. Ratification by the owners is requested
-on the three points at the bottom; everything else cites decisions already on
-record.
+Status: 2026-10-21 proposal, direction reconciled with owner instructions
+2026-12-22. No readiness or dogfood completion is asserted here. This
+reconciliation makes Telegram-first use the immediate product outcome and
+separates daily evidence from the formal sustained-use gate.
 
 This document owns **what MVP means and what proves it**. Phase placement stays
 in [ROADMAP.md](ROADMAP.md); DAY-1 requirement status stays in
@@ -27,10 +28,16 @@ For fourteen consecutive days the owner performs the in-scope jobs through
 Muffin (Telegram and CLI) **without falling back to another general-purpose
 agent**; every fallback is recorded and either fixed or explicitly accepted.
 Supporting claim: every in-scope capability family has one acceptance journey on
-the real binary, and removing its wiring makes that journey fail (#874).
+the real binary, and removing its wiring makes that journey fail
+([#874](https://github.com/muffin-project/muffin-agent/issues/874)).
+The installed candidate and owner-side witness are tracked in
+[#937](https://github.com/muffin-project/muffin-agent/issues/937), not in
+another rollout ledger.
 
-If the owner reaches for another agent, the MVP is not done — whatever the
-feature list says. Fallbacks are the metric, not a footnote.
+An unaccepted fallback on an in-scope job invalidates the sustained-use claim,
+whatever the feature list says. Out-of-scope work and deliberate accepted
+limitations are recorded as such; they cannot be silently relabelled to make a
+day pass. Fallbacks are the metric, not a footnote.
 
 ## In scope (P0)
 
@@ -45,9 +52,16 @@ feature list says. Fallbacks are the metric, not a footnote.
 4. **Presence.** The input side stays alive while work runs: queue, steer, stop,
    pause/resume; long work can suspend, wake and report; the owner can always
    tell whether Muffin is working, waiting or asking.
-5. **Surfaces.** Telegram (owner-facing) and CLI (developer/operator/recovery)
-   both ways, same owner, same session, same entity. Discord stays out of the
-   supported path.
+5. **Surfaces and ordinary operation.** Telegram is the primary owner-facing
+   path. CLI remains an equivalent interaction port and an operator/recovery
+   interface, not a prerequisite for everyday use. One owner, one continuity,
+   same Work and effects. A supported service can be connected, checked and
+   disconnected from Telegram; the owner can inspect/update the installation
+   through the normal owner interface with truthful status and safe recovery.
+   A text, voice, file, image or multiple attachments belong to their actual
+   request with provenance and modality-aware handling; later inputs can arrive
+   while work runs. Discord parity is developed in parallel; it enters the
+   supported path only on its independent security and journey exit.
 6. **Self-knowledge.** Muffin can truthfully say what it can do now, what is
    disabled and why, and what the current turn can actually reach
    (`sys_inspect` / capability search), including catalogue truncation.
@@ -61,10 +75,14 @@ feature list says. Fallbacks are the metric, not a footnote.
    machinery, survive a continuable interruption, and finish or escalate (#598,
    owner priority 2026-09-19).
 
-## Out of scope until after the fourteen days
+## Deliberately deferred from the MVP exit
 
-- New integrations as a reason to delay proof: email, calendar, browser
-  automation, GitHub capability (#871, #872, #873, #665).
+- New vendor breadth as a reason to delay proof. Existing intended daily
+  connections (GitHub, Gmail, Calendar, and available browser/MCP capabilities)
+  must have honest, usable owner journeys where supported; no promise of every
+  provider or permission for the first window. Missing ordinary paths are
+  reconciled into the DAY-1 inventory by consequence, not assumed complete
+  by a menu or declared out because implementation is difficult.
 - Multi-user, groups beyond the shipped gate, and guest mode (#924).
 - Node/mesh/remote execution and the Mac capability Node (ADR-0050). The
   project root is the declared boundary for now.
@@ -74,10 +92,14 @@ feature list says. Fallbacks are the metric, not a footnote.
 - Extension marketplace, plugin framework, portable Agent Plugins (#672).
 - Model breadth, provider presets and new provider adapters (#524).
 - New cognitive mechanisms, salience/decay/consolidation work, performance
-  tuning. Frozen by default during dogfood unless an observed failure demands
-  one.
+  tuning. Frozen by default unless a real-use observation or a demonstrated
+  comparative/production-path gap demands a change with a falsifier.
 - Hardware, voice-first UX, public product alpha promises.
-- Discord (WIP, out of the supported path; #730/#731/#715).
+- Discord remains WIP until its safety and parity gates (#730/#731/#715);
+  completing its parallel lane does not postpone evidence from Telegram.
+- Agent-owned email, verified contact linking on additional channels,
+  Instagram and federated agent cooperation are subsequent directions in
+  [ROADMAP.md](ROADMAP.md), not new preconditions for the sustained-use gate.
 
 **Rule:** work that neither moves a scorecard row nor closes a dogfood blocker
 does not delay the MVP.
@@ -102,8 +124,10 @@ closed only when both are true. The baseline below is historical.
 | Onboarding | `e2e-giro-owner`, `a-lifecycle` | partial | OAuth end-to-end + key persistence on the real `init` path still open (#507) |
 | Safety / backup / restore | `a-lifecycle`, `d-capability`, `d15-registro-effetti` | partial | backup+restore proven; full public-alpha security claims out of scope |
 
-The scorecard is the MVP backlog. A family that fails becomes a slice; a family
-that passes with its mutation is **proven**, not assumed.
+The dated scorecard explains the acceptance shape, not live issue status. A
+family that fails becomes a slice in the existing GitHub/requirements state;
+a family that passes with its mutation is **proven at that evidence level**,
+not assumed to be installed.
 
 Baseline observed 2026-10-21 on `fix/reliability-remediation` + G2/G3.1/G4/G5:
 eight family scenarios run, 28/28 green after B4 was corrected to the ADR-0104
@@ -113,35 +137,66 @@ mutation proof: the wiring-removal treatment is still what closes a row.
 
 ## Sequencing
 
-```text
-0  deploy reconcile + baseline on HEAD            (G0, done 2026-10-21; dirty build)
-1  #874 scorecard: run each journey, add mutation  (now)
-2  G3 presence: foreground/preemption              (now–next)
-3  close the eight DAY-1 dogfood blockers          (now)
-4  #507 onboarding                                 (next)
-5  #598 one durable unattended goal                (next)
-6  fourteen-day owner dogfood                      (the gate)
-   ↓
-   MVP / trusted alpha
-```
+See [critical path](../status/day1/critical-path.md) for the actual dependencies
+and [requirements status](../status/day1/requirements-status.md) for which
+claims remain open. No static blocker or test count belongs here.
 
-The 14-day window must run on HEAD. While the live install is behind, the
-window measures old code and the result is not evidence.
+One continuous product cycle both improves and uses Muffin: compare mature
+systems and relevant standards, trace the real product path, identify a
+concrete gap, fix and test the complete journey, integrate and update, observe
+what the owner actually needs next. A gap demonstrated in the real design or
+a realistic end-to-end witness does not require the human to fail first.
+Dogfood is an additional source of discovery, not a separate process.
+
+Three distinct **evidence milestones** replace the ambiguous instruction to
+wait for HEAD; they are not sequential development permission gates:
+
+1. **Real use can and should happen now** on an independently verified, safe
+   installation, within its known limits. Record actual observed tasks,
+   fallbacks, failures and installed SHA. This is RETURN-to-owner evidence,
+   even when formal DAY-1 is not yet ready. Do not exercise an unsafe or
+   unverified capability to manufacture a success.
+2. **Formal DAY-1 readiness** begins only after the installed candidate and
+   other [readiness criteria](../status/day1/readiness-criteria.md) pass,
+   with the owner knowing the scope and choosing to begin.
+3. **Fourteen consecutive days of sustained evidence** are the MVP gate. Count
+   only qualified owner-use days in the owner's local calendar. Each day needs
+   actual evidence of ordinary owner use or active presence that genuinely
+   did not need action, installed SHA, relevant outcomes and any fallback.
+   A quiet day counts only with evidence of Muffin's usable continuity and
+   the owner's confirmation that no in-scope need was handled elsewhere. Missing observations stay NOT_RUN/unknown, not success. Do not
+   invent tasks or pretend a green CI run is a day of use.
+
+The window belongs to the **owner's continuity and reviewed installed release
+sequence**, not to the moving tip of dev. An unrelated dev merge is not a
+reason to discard yesterday's verified experience. Substantive changes reach
+the user in independently reviewed batches under the usual installation,
+recovery and release gates; record old/new installed SHA and check the
+affected journeys and continuity. Prior evidence is evidence of that dated
+build, and can support unchanged claims; it never certifies new code that the
+owner did not install. Recheck readiness when a material change invalidates a
+readiness guarantee. Stop counting affected days on an unaccepted in-scope
+fallback or a stop-the-line safety/continuity defect; begin a new consecutive
+qualified streak only after the relevant failure is fixed and its installed
+path re-proven. Preserve earlier evidence and failed attempts rather than
+resetting the whole history. No high/critical or release gate is waived.
 
 ## Why this boundary
 
-The repository already has more breadth than the MVP needs: 425 test files,
-5,569 passing tests, 33 acceptance scenarios (64 manifest rows), 38 open issues in the
-"MVP / trusted alpha" milestone. The risk is not missing features; it is
-**unproven wiring and unbounded scope**. #874 exists because a mechanism
-existing is not proof the production path reaches it. This MVP says: prove the
-spine, live with it for two weeks, and let observed failures — not the milestone
-list — choose what comes next.
+The risk is not a missing feature list but the difference between a runtime
+with passing tests and an agent the owner can use. The dated
+[independent review](../evidence/2026-10-18-independent-technical-review.md)
+already found a growing code/test surface without sustained real use. The
+[real file trial](../evidence/dogfood-first-file-2026-11-21.md) subsequently
+found a wrong artifact location, repeated provider refusal, and a background
+memory extraction consuming the trial's token cap; fixture restarts did not
+close installed restart or Telegram proof. These are historical examples,
+not today's measurements.
 
-## Owner ratification requested
-
-1. The in/out boundary above, especially: no new integrations, no Node/mesh, no
-   dashboard as owner surface, and Discord out.
-2. Autonomy P0 (#598) **inside** the MVP rather than after it.
-3. Telegram + CLI as the only supported surfaces for the fourteen days, with
-   everything else opt-in and outside the promise.
+Use both comparative audits and real observations to select complete outcomes:
+a connection that actually works after consent, an update that survives restart,
+an attachment request correctly completed, or a suspended Work resumed once.
+The [working method](../development/WORKING-METHOD.md#cost) owns how effort and
+cost are measured per verified result. An unattended goal remains required by
+the existing MVP definition; extending breadth does not remove it or its
+evidence gate.

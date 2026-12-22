@@ -80,7 +80,13 @@ Contratti possibili:
 - **MCP/A2A adapter** — standard boundary verso server/agenti esterni.
 
 Possono condividere packaging, manifest, install/update e governance senza
-condividere per forza il lifecycle runtime.
+condividere per forza il lifecycle runtime. Un futuro indirizzo mail di Muffin
+e l'account Gmail dell'owner richiedono risorse/grant distinti, pur riusando il
+contratto di connessione. Un adapter A2A non conferisce accesso a peer,
+memoria o tool perché installato; vale la stessa separazione
+package/capability/grant. Destinazione e fase sono in
+[Vision](../product/VISION.md#a-distinct-identity-connected-relationships) e
+[Roadmap](../product/ROADMAP.md#muffin-network-federated-cooperation-consumer-triggered).
 
 ## 4. Manifest prima del codice
 

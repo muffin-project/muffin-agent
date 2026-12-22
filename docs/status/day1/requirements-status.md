@@ -10,6 +10,18 @@
 > di vivere 14 giorni usando esclusivamente Muffin?»* Finché la risposta è sì,
 > quella cosa entra qui.
 
+> Direzione owner 22/12/2026: il percorso quotidiano Telegram (connessione e
+> update dei servizi supportati, input multipli e continuità del lavoro)
+> guida la correzione delle claim concrete. Il confronto proattivo con i
+> sistemi maturi può dimostrare un gap anche prima che accada all'owner.
+> Le osservazioni reali di una build sicura e già installata continuano in
+> parallelo; il conteggio formale resta regolato da
+> [readiness](readiness-criteria.md) e
+> [MVP](../../product/MVP.md#sequencing). Nessuno status in tabella cambia
+> per l'aggiornamento della direzione; classificare e chiudere ogni claim con
+> le evidenze del percorso reale. Le identità e integrazioni future seguono
+> [ROADMAP](../../product/ROADMAP.md).
+
 ## Milestone RETURN TO OWNER — 2026-08-25, decisione owner
 
 La soglia dei quattordici giorni resta il fondo dell'inventario, ma non è più la
@@ -101,8 +113,11 @@ fondamenta riscrivibili  →  usabile davvero  →  14 giorni d'uso  →  open s
         ↑ siamo qui                                                    ↑ la finestra si chiude
 ```
 
-Oggi cambiare la forma di un turno non rompe nessuno: niente è pubblico, niente
-è in produzione. Dopo, la stessa modifica rompe le installazioni di altri, e
+Nel contesto storico del 15/08 cambiare la forma di un turno non rompeva
+installazioni esterne. Non vale come assunzione corrente: il repository è
+source-public e la Home personale può già contenere dati e lavoro reale.
+Proteggere questi dati dal primo uso, non soltanto dal primo giorno
+conteggiato. Dopo, la stessa modifica rompe le installazioni di altri, e
 quello che oggi è una riscrittura di un pomeriggio diventa una migrazione con
 deprecazioni.
 
@@ -128,14 +143,17 @@ tabelle esistono, la memoria no. Una migrazione che oggi costringesse a
 `uninstall && init` costerebbe all'owner venti messaggi.
 
 Quindi il vincolo non è «lo schema non si tocca»: è **«lo schema si tocca
-adesso»**. Il momento in cui i dati diventano preziosi è il **giorno 1 dei
-quattordici** — da lì una migrazione va progettata invece che eseguita, e
+adesso»**. Quella fotografia non autorizza a trattare come sacrificabili dati
+accumulati da allora: una migrazione che tocca una Home reale va progettata e
+provata, anche prima del giorno 1 dei quattordici, e
 `episodes.kind` mostra già il prezzo (un `CHECK` a cinque valori che SQLite non
 altera: un `kind` nuovo funziona su un database fresco e rompe ogni
 installazione con dentro qualcosa).
 
-Il che stringe la sequenza invece di allargarla: **ogni decisione di schema va
-chiusa prima del giorno 1**, non prima dell'open source.
+La direzione storica era prendere le decisioni di schema prima del giorno 1.
+Non è una licenza a ritardare indefinitamente l'uso per anticipare ogni schema
+futuro: oggi vale la compatibilità delle migrazioni sulle Home esistenti,
+evidenza e rollback secondo l'architettura e i criteri di readiness.
 
 ## La regola delle quattro risposte
 

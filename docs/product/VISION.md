@@ -185,9 +185,9 @@ the network and which secret references it needs before executing it.
 
 ## Many ports and bodies, one entity
 
-Telegram is likely an excellent early mobile client because it already supplies
-identity, notifications, media, private topics and evolving bot primitives. It
-is not Muffin's identity.
+Telegram is the primary owner-facing client in the current product direction:
+it supplies identity, notifications, media, private topics and evolving bot
+primitives. It is not Muffin's identity.
 
 Likewise, CLI, desktop control plane, browser, voice, speaker, pendant and future
 sensors/actuators are ports or bodies around the same agent. They may have
@@ -345,7 +345,15 @@ And the multi-body direction adds a placement question:
 > **Which useful thing could Muffin not do because the capability or data lived
 > on the wrong device?**
 
-Those observations should drive post-DAY-1 capability, Node and cognitive work.
+Real use and proactive comparative product audits belong to one continuous
+product cycle. A mature system's demonstrated capability or usability gap is a
+reason to investigate and repair Muffin before the owner has to trip over it:
+observe Muffin's actual path, compare primary standards and peer behavior,
+prove the gap with a realistic journey, fix it, verify and update. Dogfood
+then detects what inspection and fixtures missed. The fourteen days measure
+sustained maturity, not permission to fix obvious defects or a freeze on
+independent future research. [MVP](MVP.md#sequencing) owns the formal evidence
+gate; [working method](../development/WORKING-METHOD.md) owns the feedback cycle.
 
 ## Public success condition
 
