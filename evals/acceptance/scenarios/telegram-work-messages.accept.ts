@@ -1,12 +1,14 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
+import { readSpans } from '../../../cli/trace.js';
 import { TELEGRAM_MAX } from '../../../connectors/telegram/render.js';
 import { EXIT_STOPPED } from '../../../core/gateway/service.js';
 import { seal } from '../../../core/rot/verify.js';
+import { ATTR } from '../../../core/tracing/types.js';
 import { decodeWaitFor } from '../../../core/turns/wait.js';
 import { type Install, install, until } from '../harness.js';
 import type { ScriptedReply } from '../provider.js';
@@ -315,7 +317,8 @@ describe('acceptance · Telegram messages during work', () => {
     'resumes the same Work after a native reply (question receipt: %s)',
     async (receipt) => {
       const filename = 'pickup-notes.txt';
-      const request = `Can you draft a pickup confirmation from ${filename}?`;
+      const output = 'confirmation.txt';
+      const request = `Read ${filename}, ask me for the missing detail and only then save the pickup confirmation in ${output}. Leave the notes unchanged.`;
       const location = 'North counter';
       const question =
         receipt === 'confirmed'
@@ -324,17 +327,21 @@ describe('acceptance · Telegram messages during work', () => {
       const answer = receipt === 'confirmed' ? '/stop/archive' : 'Saturday, 12 December';
       const wrongAnswer = 'Sunday, 13 December';
       const final = `Pickup confirmation for the ${location}: ${answer}.`;
+      const source = `Pickup location: ${location}. Detail not yet chosen.\n`;
       await withTelegram(
         [
           { tool: { name: 'fs_read', args: { path: filename } } },
           { tool: { name: 'work_message', args: { text: question, wait_for_reply: true } } },
+          { tool: { name: 'fs_write', args: { path: output, content: `${final}\n` } } },
           { text: final },
         ],
         async (inst, telegram) => {
-          writeFileSync(
-            join(inst.workspace, filename),
-            `Pickup location: ${location}. Day not yet chosen.\n`,
-          );
+          const notes = join(inst.workspace, filename);
+          writeFileSync(notes, source);
+          const checkPending = () => {
+            expect(readdirSync(inst.workspace)).toEqual([filename]);
+            expect(readFileSync(notes, 'utf8')).toBe(source);
+          };
           await withGateway(inst, async (kill) => {
             if (receipt === 'lost on crash') telegram.withholdNextSendResponse();
             if (receipt === 'readable 502') telegram.failNextAcceptedSendResponse();
@@ -354,6 +361,7 @@ describe('acceptance · Telegram messages during work', () => {
             if (receipt === 'lost on crash') await kill();
           });
 
+          checkPending();
           const rows = turns(inst);
           const [waiting] = rows;
           expect(rows).toEqual([
@@ -395,6 +403,7 @@ describe('acceptance · Telegram messages during work', () => {
             await until(
               () => inbox(inst).find((row) => row.update_id === 102)?.processed_at != null,
             );
+            checkPending();
             expect(turns(inst)).toEqual([waiting]);
             expect(deliveryParts(inst)).toEqual([questionPart]);
             expect(bubbles(telegram)).toEqual([asked]);
@@ -436,9 +445,46 @@ describe('acceptance · Telegram messages during work', () => {
           expect(deliveryParts(inst)).toEqual([questionPart, sentPart(waiting.id, sent[1]?.id)]);
 
           const calls = inst.provider.main();
-          expect(calls).toHaveLength(3);
+          expect(calls).toHaveLength(4);
+          expect(readdirSync(inst.workspace).sort()).toEqual([output, filename]);
+          expect(readFileSync(notes, 'utf8')).toBe(source);
+          expect(readFileSync(join(inst.workspace, output))).toEqual(Buffer.from(`${final}\n`));
+          const spans = readSpans(inst.home, { traceId: waiting.id, limit: Infinity });
+          const attempts = spans.filter((span) => span.name === 'muffin.turn');
+          expect(attempts.map((span) => span.traceId)).toEqual([waiting.id, waiting.id]);
+          expect(attempts[1]?.attributes[ATTR.turnId]).toBe(waiting.id);
+          // Automatic memory recall has its own operation span but no model call ID.
+          const actions = spans.filter(
+            (span) =>
+              span.name === 'muffin.tool_call' &&
+              span.attributes[ATTR.operationName] !== 'memory.recall',
+          );
+          expect(actions.map((span) => span.attributes[ATTR.toolName])).toEqual([
+            'fs_read',
+            'work_message',
+            'fs_write',
+          ]);
+          const ledger = inst.db((db) =>
+            db
+              .prepare(
+                'SELECT turn_id, call_id, tool, is_error, content FROM turn_tool_calls ORDER BY rowid',
+              )
+              .all(),
+          );
+          expect(ledger).toEqual(
+            actions.map(({ attributes }) =>
+              expect.objectContaining({
+                turn_id: waiting.id,
+                call_id: attributes[ATTR.toolCallId],
+                tool: attributes[ATTR.toolName],
+                is_error: 0,
+              }),
+            ),
+          );
+          expect(ledger[0]).toMatchObject({ content: expect.stringContaining(source.trim()) });
           const resumed = calls[2];
           if (!resumed) throw new Error('No model request for the resumed turn');
+          expect(resumed.tools).toContain('fs_write');
           expect(resumed.transcript).toContain(request);
           expect(resumed.transcript).toContain(location);
           expect(resumed.transcript).not.toContain(wrongAnswer);

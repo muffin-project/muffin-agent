@@ -62,6 +62,15 @@ Ogni slice dichiara a che livello si prova (ADR-0116 §12): **L0** unit/CI,
 **bot di test** con la sua `MUFFIN_HOME`, **L4** controllo di rilascio sul **bot
 serio** con la sua, mai con scenari sintetici. Nessun dato attraversa L3→L4.
 
+Per [#852](https://github.com/muffin-project/muffin-agent/issues/852) due
+prove L1 confrontano la risposta con gli effetti. In
+`1100-patch-move-rollback.accept.ts` la stessa risposta accompagna sia il
+rollback sia lo spostamento riuscito. In `telegram-work-messages.accept.ts`
+la ripresa dopo il riavvio collega la lettura della fonte, la domanda e la
+scrittura alla stessa traccia e alla ricevuta Telegram. Con provider simulato
+queste prove verificano l’esecuzione di azioni prescritte. La scelta autonoma
+del modello resta da misurare a L2.
+
 ## Workstream A — Filo e contesto (ADR-0116)
 
 Una conversazione per agente, filo append-only, riassunto con compattazione,
