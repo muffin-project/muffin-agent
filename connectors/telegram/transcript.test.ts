@@ -491,7 +491,7 @@ describe('approval messages', () => {
     },
   );
 
-  it('reattaches and deduplicates a re-asked approval with the same id', async () => {
+  it('reuses an already visible approval without a second keyboard write', async () => {
     const { api, calls } = recordingApi();
     const t = startTranscript(api, 1, { negotiation: DM });
     const input = { request, approvalId };
@@ -499,7 +499,8 @@ describe('approval messages', () => {
     const messageId = calls.find(isSend)?.messageId;
     const beforeReask = calls.length;
     await expect(t.ask(input)).resolves.toBe(true);
-    expect(lastKeyboard(calls.slice(beforeReask))?.messageId).toBe(messageId);
+    expect(calls).toHaveLength(beforeReask);
+    expect(lastKeyboard(calls)?.messageId).toBe(messageId);
     expect(callbacks(lastKeyboard(calls))).toEqual(['ok:aabb', 'no:aabb']);
 
     t.resolveAsk({ approvalId, capability: request.capability }, true);

@@ -1158,8 +1158,37 @@ describe('#745 review — stessa capability su risorse diverse', () => {
     expect(h.approvals.get(id1)?.questionMessageIds).toEqual([first!.messageId]);
     expect(h.approvals.get(id2)?.questionMessageIds).toEqual([second!.messageId]);
 
-    return { record, stream, id1, id2, first: first!, second: second! };
+    return { record, stream, id1, id2, first: first!, second: second!, request: uno };
   }
+
+  it('does not duplicate a live question after an overlapping ask and a refused keyboard update', async () => {
+    const h = harness();
+    const { record, stream, id1, id2, first, second, request } = await askTogether(h);
+    const markup = vi
+      .spyOn(h.api, 'editMessageReplyMarkup')
+      .mockRejectedValue(new TelegramError(429, 'Too many requests', 0));
+    try {
+      await expect(
+        h.connector.approval(request, {
+          surface: 'telegram',
+          turnId: record.id,
+          replyTo: { chatId: OWNER, messageId: 9 },
+          approvalId: id1,
+        }),
+      ).resolves.toBe('asked');
+      expect(h.inviati.filter((c) => c.method === 'sendMessage')).toHaveLength(2);
+      expect(h.approvals.get(id1)?.questionMessageIds).toEqual([first.messageId]);
+      expect(h.approvals.get(id2)?.questionMessageIds).toEqual([second.messageId]);
+      expect(h.approvals.get(id1)?.telegramQuestionPending).toBe(false);
+      expect(markup).not.toHaveBeenCalled();
+    } finally {
+      markup.mockRestore();
+    }
+    await deliver(h, [premuto('no:' + id1, OWNER, 1), premuto('ok:' + id2, OWNER, 2)]);
+    expect(h.approvals.get(id1)?.decision).toBe('deny');
+    expect(h.approvals.get(id2)?.decision).toBe('allow');
+    await stream?.stop?.();
+  });
 
   it.each([0, 1])(
     'preserves the other keyboard if action %i wakes the lane during presence cleanup',
@@ -1209,6 +1238,32 @@ describe('#745 review — stessa capability su risorse diverse', () => {
       expect(h.approvals.get(remaining.id)?.decision).toBeNull();
       expect(JSON.stringify(last?.keyboard)).toContain('ok:' + remaining.id);
       expect(JSON.stringify(last?.keyboard)).toContain('no:' + remaining.id);
+      const next = h.turns.claim(record.id)!;
+      const resumed = h.connector.resumeStream(next);
+      h.turns.suspend(
+        next.id,
+        {
+          messages: [],
+          taint: 0,
+          counters: next.counters,
+          wakeAt: new Date(Date.now() + 3600000).toISOString(),
+          waitFor: 'approval:' + remaining.id,
+        },
+        next.claimToken,
+      );
+      await deliver(h, [
+        premuto('ok:' + remaining.id, OWNER, 2, {
+          message_id: remaining.message.messageId,
+          date: 0,
+          chat: { id: OWNER, type: 'private' },
+          text: remaining.message.text,
+        }),
+      ]);
+      await resumed?.stop?.();
+      expect(h.approvals.get(remaining.id)?.decision).toBe('allow');
+      expect(
+        h.modifiche.filter((msg) => msg.messageId === remaining.message.messageId).at(-1)?.html,
+      ).toContain('consentito');
     },
   );
 

@@ -926,53 +926,34 @@ export function startTranscript(
     },
 
     async ask({ request, approvalId, begin }) {
-      if (stopped || disabled) return false;
-      let seg = current();
-      let esistente: { seg: Segment; step: Step } | undefined;
-      for (let i = segments.length - 1; i >= 0 && esistente === undefined; i--) {
-        const s = segments[i]!;
-        const step = [...s.steps]
-          .reverse()
-          .find((x) => x.state === 'waiting' && x.approvalId === approvalId);
-        if (step !== undefined) esistente = { seg: s, step };
-      }
-      if (esistente === undefined) {
-        const step = {
-          line: askHtml(request),
-          plain: askPlain(request),
-          state: 'waiting' as const,
-          approvalId,
-        };
-        // A long question belongs to the standalone approver, which splits
-        // it and adds buttons only to the last part. Never truncate an ASK.
-        if (!fits({ ...seg, steps: [] }, step)) return false;
-        if (begin?.() === false) return 'uncertain';
-        addStep(step);
-        // `addStep` può aver ruotato il segmento: la domanda vive
-        // dove è stata scritta davvero.
-        seg = current();
-      } else {
-        if (begin?.() === false) return 'uncertain';
-        seg = esistente.seg;
-      }
+      if (stopped) return false;
+      // A repeated call for the same open ID already owns its buttons. A
+      // rejected attempt to reattach them must never create a second post.
+      const prior = pendingAsks.find((entry) => entry.approvalId === approvalId);
+      if (prior) return prior.seg.messageId === null ? 'uncertain' : true;
+      if (disabled) return false;
+      const step = {
+        line: askHtml(request),
+        plain: askPlain(request),
+        state: 'waiting' as const,
+        approvalId,
+      };
+      // Only a standalone question can split. Never truncate an ASK.
+      if (!fits({ ...current(), steps: [] }, step)) return false;
+      if (begin?.() === false) return 'uncertain';
+      addStep(step);
+      const seg = current();
       // La tastiera non vive su un'anteprima effimera: da qui in poi il turno
       // ha il suo messaggio vero, e la risposta che si forma lo edita.
       messaggioDelTurno = true;
       abbandonaDraft();
-      // Una voce per **approvazione**: un re-ask della stessa domanda (stesso
-      // id, riusato dallo store) riusa la voce e la sposta in coda; una
-      // seconda domanda della stessa capability su un'altra risorsa è
-      // un'altra voce, con la sua riga e la sua tastiera (#745).
-      const voce = pendingAsks.findIndex((p) => p.approvalId === approvalId);
       const pending = { capability: request.capability, approvalId, seg };
-      if (voce !== -1) pendingAsks.splice(voce, 1);
       pendingAsks.push(pending);
       // Serializzata col writer, e **dopo** una prima pittura in volo: in un
       // gruppo/topic il primo tool può aver già avviato la sua `sendMessage`
       // (`trySyncFirstPaint`), e senza aspettarla questa domanda ne manderebbe
       // una seconda invece di editarla — e scriverebbe l'id sbagliato nel
       // segmento (review 2026-09-29).
-      const shownPrima = seg.shown;
       await enqueue(async () => {
         await sendSegment(seg, '');
       });
@@ -981,30 +962,6 @@ export function startTranscript(
         const i = pendingAsks.indexOf(pending);
         if (i !== -1) pendingAsks.splice(i, 1);
         return uncertainApprovalId === approvalId ? 'uncertain' : false;
-      }
-      // La tastiera si (ri)attacca quando nessun edit è partito — testo
-      // identico, cioè il re-ask della stessa capability dopo una decisione:
-      // `sendSegment` esce senza toccare il filo e la domanda resterebbe
-      // visibile ma muta.
-      if (seg.shown === shownPrima) {
-        try {
-          await api.editMessageReplyMarkup(
-            chatId,
-            seg.messageId,
-            askKeyboard(request.capability, approvalId),
-          );
-        } catch (error) {
-          if (!nonModificato(error)) {
-            log(
-              `telegram: tastiera della domanda non attaccata — ${error instanceof Error ? error.message : String(error)}`,
-            );
-            const i = pendingAsks.indexOf(pending);
-            if (i !== -1) pendingAsks.splice(i, 1);
-            if (error instanceof TelegramError && error.status > 0) return false;
-            disabled = true;
-            return 'uncertain';
-          }
-        }
       }
       // La domanda è sul messaggio del turno: chi registra la scrive nel
       // registro durevole (#784). Protetta: la domanda è già mostrata, e un

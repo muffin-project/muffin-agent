@@ -2567,7 +2567,8 @@ export class TelegramConnector {
         // mostra, come nel percorso fresco qui sotto.
         onAsked: (mostrata) => this.notaDomanda(mostrata.approvalId, mostrata.messageId),
       });
-    this.transcriptInSospeso.delete(record.id);
+    // A second answer may arrive while the lane checks the next barrier.
+    // Keep an existing per-Work binding until finalization removes it.
     this.transcriptVivi.set(chatId, transcript);
     const presencePromise = startPresence(this.deps.api, chatId, threadId);
 
@@ -2729,7 +2730,7 @@ export class TelegramConnector {
       // Telegram may already have posted the question. Wait for its callback
       // on the existing approval row; do not post a second keyboard.
       if (presa === 'uncertain') return 'asked';
-      const answer = began ? approvals.get(approvalId) : null;
+      const answer = began || presa ? approvals.get(approvalId) : null;
       const answered = answer?.decidedBy === 'owner' && answer.withdrawnAt === null;
       if (presa) {
         this.transcriptInSospeso.set(turnId, transcript);
