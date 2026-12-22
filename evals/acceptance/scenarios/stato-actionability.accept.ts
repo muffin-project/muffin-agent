@@ -222,3 +222,153 @@ it('separates old work and orphaned confirmations from live activity in compiled
     await telegram.close();
   }
 }, 60_000);
+
+it('reports owner activity before an in-flight Telegram turn can finish', async () => {
+  let releaseTurn = () => {};
+  const turn = new Promise<void>((resolve) => {
+    releaseTurn = resolve;
+  });
+  const inst = await install({
+    compiled: true,
+    env: { MUFFIN_EXEC_LOCAL: '' },
+    main: [{ text: 'SYNTHETIC TURN COMPLETE', waitUntil: turn }, { text: 'QUEUE DRAINED' }],
+  });
+  const telegram = await startFakeTelegram();
+  const owner = { id: 424242 };
+  try {
+    const token = await inst.muffin(['secret', 'set', 'telegram_token'], '123:fixture-only');
+    expect(token.code, token.err).toBe(0);
+    const enabled = await inst.muffin([
+      'surface',
+      'enable',
+      'telegram',
+      '--api-base',
+      telegram.url,
+    ]);
+    expect(enabled.code, enabled.err).toBe(0);
+    const code = /\n\s{6}([A-Z0-9-]{4,})\n/.exec(enabled.err)?.[1];
+    if (!code) throw new Error('pairing code not displayed');
+    const gateway = await inst.gateway();
+    await gateway.waitFor(/telegram: conness/);
+    telegram.deliver(privateMessage(owner, code));
+    await until(() => telegram.messages().some((m) => m.text.includes('Sei tu.')), 12_000);
+    telegram.deliver(privateMessage(owner, 'SYNTHETIC STATUS WORK'));
+    await until(() => inst.provider.main().length === 1, 10_000);
+    const row = () =>
+      inst.db((db) =>
+        db
+          .prepare(
+            "SELECT id, session_id, status, lease_index FROM turns WHERE input_text LIKE '%SYNTHETIC STATUS WORK%'",
+          )
+          .get(),
+      );
+    const active = row() as { id: string };
+    expect(active).toMatchObject({ status: 'running' });
+    const request = (text: string, id: number) => {
+      const update = privateMessage(owner, text);
+      return {
+        ...update,
+        update_id: id,
+        message: { ...(update.message as Record<string, unknown>), message_id: id },
+      };
+    };
+    const externalReplies = (id: number) =>
+      telegram
+        .sent()
+        .filter(
+          ({ method, payload }) =>
+            (method === 'sendMessage' || method === 'sendDocument') &&
+            (payload.reply_parameters as { message_id?: number } | undefined)?.message_id === id,
+        );
+    const receipt = (id: number) =>
+      inst.db(
+        (db) =>
+          db
+            .prepare(
+              `SELECT p.status, p.telegram_message_id, u.processed_at
+             FROM telegram_updates u JOIN telegram_delivery_parts p
+             ON p.turn_id = 'activity-update:' || u.update_id WHERE u.update_id = ?`,
+            )
+            .get(id) as { status: string; processed_at: string | null } | undefined,
+      );
+
+    // Ordinary input waits. The read must report the original live Work before
+    // the provider barrier opens, without quoting either private message.
+    telegram.deliver(request('SYNTHETIC QUEUED REQUEST', 7299));
+    await until(() => telegram.messages().some((m) => m.text.includes('in coda')), 4_000);
+    const readStatus = request('/stato', 7300);
+    telegram.deliver(readStatus);
+    telegram.deliver(readStatus);
+    await until(() => externalReplies(7300).length > 0, 4_000);
+    const overview = externalReplies(7300)[0];
+    expect(overview?.method).toBe('sendMessage');
+    expect(overview?.payload.text).toContain('in corso (1)');
+    expect(overview?.payload.text).toContain(active.id);
+    expect(JSON.stringify(overview?.payload.reply_markup)).toContain(`work:${active.id}`);
+    expect(String(overview?.payload.text).split('\n')).toHaveLength(2);
+    await until(() => Boolean(receipt(7300)?.processed_at));
+    expect(receipt(7300)).toMatchObject({
+      status: 'sent',
+      telegram_message_id: overview?.messageId,
+      processed_at: expect.any(String),
+    });
+    expect(row()).toEqual(active);
+    expect(inst.provider.main()).toHaveLength(1);
+    telegram.deliver(readStatus);
+
+    // The first replay is in the same batch and the second is in a later poll.
+    telegram.failNextAcceptedSendResponse();
+    const uncertain = request('/stato@muffin_test_bot', 7301);
+    telegram.deliver(uncertain);
+    telegram.deliver(uncertain);
+    await until(() => Boolean(receipt(7301)?.processed_at));
+    expect(receipt(7301)).toMatchObject({
+      status: 'possibly_sent',
+      telegram_message_id: null,
+      processed_at: expect.any(String),
+    });
+    telegram.deliver(uncertain);
+
+    telegram.withholdNextSendResponse();
+    telegram.deliver(request('/stato', 7302));
+    await until(() => externalReplies(7302).length === 1, 4_000);
+    expect(receipt(7302)).toMatchObject({ status: 'attempting', processed_at: null });
+    expect(row()).toEqual(active);
+    telegram.deliver(request('/stop', 7303));
+    await until(() => externalReplies(7303).length === 1, 4_000);
+    expect(JSON.stringify(externalReplies(7303))).toContain('fermato');
+    expect(telegram.messages().filter((m) => m.text.includes('in coda'))).toHaveLength(1);
+    for (const id of [7300, 7301, 7302]) {
+      expect(externalReplies(id)).toHaveLength(1);
+      expect(JSON.stringify(externalReplies(id))).not.toContain('SYNTHETIC');
+    }
+    releaseTurn();
+    await until(() => telegram.messages().some((m) => m.text.includes('QUEUE DRAINED')), 10_000);
+    expect(inst.provider.main()).toHaveLength(2);
+    expect(inst.provider.main()[1]?.transcript).toContain('SYNTHETIC QUEUED REQUEST');
+    expect(telegram.messages().some((m) => m.text.includes('SYNTHETIC TURN COMPLETE'))).toBe(false);
+    expect(externalReplies(7301)).toHaveLength(1);
+
+    // A crash between the send and its receipt must not turn the pending
+    // inbox entry into a second overview on startup.
+    expect(receipt(7302)).toMatchObject({ status: 'attempting', processed_at: null });
+    await gateway.kill();
+    const restarted = await inst.gateway();
+    await restarted.waitFor(/telegram: conness/);
+    telegram.deliver(request('/stato', 7302));
+    telegram.deliver(request('/stato', 7304));
+    await until(() => receipt(7304)?.status === 'sent');
+    expect(receipt(7302)).toMatchObject({
+      status: 'possibly_sent',
+      telegram_message_id: null,
+      processed_at: expect.any(String),
+    });
+    expect(externalReplies(7302)).toHaveLength(1);
+    expect(inst.provider.main()).toHaveLength(2);
+    await restarted.stop();
+  } finally {
+    releaseTurn();
+    await inst.cleanup();
+    await telegram.close();
+  }
+}, 60_000);

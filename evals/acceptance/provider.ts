@@ -46,6 +46,8 @@ export type ScriptedReply = {
    * production file, not the test double). Not used by any other scenario.
    */
   delayMs?: number;
+  /** Optional wire barrier, released explicitly by a concurrent acceptance scenario. */
+  waitUntil?: Promise<void>;
 };
 
 export type RecordedRequest = {
@@ -450,7 +452,8 @@ export async function startFakeProvider(options: FakeProviderOptions): Promise<F
       // See `ScriptedReply.delayMs`'s own comment: held here, on the wire,
       // rather than faked inside `transcript.ts` — the file under test never
       // learns this scenario exists.
-      if (reply.delayMs !== undefined && reply.delayMs > 0) setTimeout(respond, reply.delayMs);
+      if (reply.waitUntil !== undefined) void reply.waitUntil.then(respond, () => res.destroy());
+      else if (reply.delayMs !== undefined && reply.delayMs > 0) setTimeout(respond, reply.delayMs);
       else respond();
     });
   });
