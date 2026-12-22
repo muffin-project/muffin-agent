@@ -41,6 +41,21 @@ requires answering queries promptly and warns that the message may have
 no button carrying the received data. Use the actual issued reference and
 confirmed receipt, never the displayed text.
 
+## Dispatch and confirmation
+
+An earlier adapter accepted reusable Telegram callback names for GitHub
+verification and removal even though the built-in menu never issued them.
+Those buttons now direct the owner back to the card. The trusted controller
+remains available to an in-process host. Browser completion and cancellation
+still require the pending request identifier.
+
+The reply must carry a matching private message receipt, including the
+original message id for an edit. A plain boolean, a different destination or
+a “message is not modified” error cannot confirm a new button. Each service
+compares the expected revision with the actual grant it opened before any
+credential lookup, renewal or network request. This covers a concurrent CLI
+selection between the card's initial check and adapter dispatch.
+
 ## Acceptance
 
 Use a compiled gateway, temporary Home and loopback provider. Navigation,

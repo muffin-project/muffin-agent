@@ -2215,29 +2215,21 @@ export class TelegramConnector {
         { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt },
         provider,
       );
-    const ticket = check ? this.connectionChecks.prepare(chatId, check) : undefined;
+    const ticket = check ? this.connectionChecks.prepare(chatId, check, editMessageId) : undefined;
     const { text, keyboard } = connectionView(status, provider, ticket?.button);
-    let receipt = editMessageId;
     const outcome = await present(
       this.deps.api,
       {
         chatId,
         keyboard,
         canAttempt,
+        ...(ticket && keyboard.some((row) => row.includes(ticket.button))
+          ? { onKeyboardReceipt: ticket.confirm }
+          : {}),
         ...(editMessageId === undefined ? {} : { editMessageId }),
       },
       presentationOfHtml(escapeHtml(text)),
-      (id) => {
-        receipt = id;
-      },
     );
-    if (
-      outcome !== 'deferred' &&
-      receipt !== undefined &&
-      ticket &&
-      keyboard.some((row) => row.includes(ticket.button))
-    )
-      ticket.confirm(receipt);
     return outcome !== 'deferred';
   }
 
@@ -4104,6 +4096,10 @@ export class TelegramConnector {
     if (connection) {
       if (!this.deps.serviceConnections || chat?.type !== 'private' || query.from.id !== chat.id)
         return rispondi();
+      // A reusable verb has no binding to this message or to the current
+      // selection. Only issued tickets can perform an access check here.
+      if (connection.action.kind === 'verify' || connection.action.kind === 'disconnect')
+        return rispondi('Pulsante scaduto. Riapri la scheda con /connettori.');
       const result = await this.deps.serviceConnections.handle(
         {
           key: `telegram:${chat.id}`,

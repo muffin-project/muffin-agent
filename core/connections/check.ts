@@ -49,7 +49,7 @@ export function prepareConnectionCheck(
       async run(signal) {
         if (signal.aborted || !current()) return 'failed';
         try {
-          const result = await verify[provider](home, signal);
+          const result = await verify[provider](home, signal, expected);
           if (signal.aborted || !current()) return 'failed';
           if (result.ok) return 'usable';
           if (

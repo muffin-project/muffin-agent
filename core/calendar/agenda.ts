@@ -220,8 +220,12 @@ export function readCalendarAgenda(home: string, signal?: AbortSignal) {
 }
 
 /** Explicit, minimum-data access check. Never offered to the model. */
-export function verifyCalendarAccess(home: string, signal?: AbortSignal) {
-  return calendarRequest(home, 'verify', signal);
+export function verifyCalendarAccess(
+  home: string,
+  signal?: AbortSignal,
+  expectedRevision?: string,
+) {
+  return calendarRequest(home, 'verify', signal, expectedRevision);
 }
 
 /** Keep verification and reads behind the same credential, destination and grant checks. */
@@ -229,9 +233,12 @@ async function calendarRequest(
   home: string,
   mode: 'agenda' | 'verify',
   signal?: AbortSignal,
+  expectedRevision?: string,
 ): Promise<{ ok: true; content: string } | { ok: false; error: Failure; message: string }> {
   const selection = selectionForAgenda(home);
   if (typeof selection === 'string') return failure(selection);
+  if (expectedRevision !== undefined && selection.revision !== expectedRevision)
+    return failure('changed');
   if (!allowsCalendarApi(home)) return failure('egress');
   let oauth: Awaited<ReturnType<typeof calendarOAuthAccess>>;
   try {

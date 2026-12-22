@@ -314,9 +314,12 @@ export async function connectGithubRead(
 export async function verifyGithubRead(
   home: string,
   signal?: AbortSignal,
+  expectedRevision?: string,
 ): Promise<{ ok: true; repository: string } | { ok: false; error: Failure }> {
   try {
     const grant = requireGrant(home);
+    if (expectedRevision !== undefined && grant.revision !== expectedRevision)
+      return { ok: false, error: 'changed' };
     const { client, checkGrant } = adapter(home, grant, signal);
     await verifyRepo(client, grant.repository, grant.repoId);
     checkGrant();

@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { services } from '../../core/connections/catalog.js';
 import type { AccessState, CheckableService, PreparedCheck } from '../../core/connections/check.js';
-import type { InlineButton } from './api.js';
+import { type InlineButton, matchesPrivateMessageReceipt } from './api.js';
 
 export const CHECK_CALLBACK = 'check:';
 const LIFETIME_MS = 5 * 60_000;
@@ -56,12 +56,15 @@ export class ConnectionChecks {
   prepare(
     chatId: number,
     check: PreparedCheck,
-  ): { button: InlineButton; confirm(messageId: number): void } {
+    editMessageId?: number,
+  ): { button: InlineButton; confirm(receipt: unknown): void } {
     const data = CHECK_CALLBACK + randomBytes(16).toString('hex');
     return {
       button: { text: 'Verifica accesso', callback_data: data },
-      confirm: (messageId) => {
-        if (!check.current() || !Number.isSafeInteger(messageId) || messageId <= 0) return;
+      confirm: (receipt) => {
+        if (!matchesPrivateMessageReceipt(receipt, chatId) || !check.current()) return;
+        const messageId = receipt.message_id;
+        if (editMessageId !== undefined && messageId !== editMessageId) return;
         for (const [key, ticket] of this.tickets) {
           if (ticket.check.provider === check.provider) this.tickets.delete(key);
         }

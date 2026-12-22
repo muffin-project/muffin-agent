@@ -178,8 +178,8 @@ it('keeps browser consent separate from the compiled gateway owner controls', as
         vi.unstubAllGlobals();
       }
 
-      const press = async (action: string, user = owner) => {
-        const update = callbackQuery(user, `svc:github:${action}`, {
+      const tap = async (data: string, user = owner) => {
+        const update = callbackQuery(user, data, {
           chatId: owner.id,
           messageId: 41,
           text: 'Synthetic service card',
@@ -198,12 +198,43 @@ it('keeps browser consent separate from the compiled gateway owner controls', as
         return response();
       };
 
-      expect((await press('status'))?.text).toContain('configurato');
-      expect((await press('disconnect', { id: 1 }))?.text).toBeUndefined();
-      expect((await press('verify'))?.text).toContain('Lettura di controllo riuscita');
-      expect((await press('disconnect'))?.text).toContain('Scollegato da questa Home');
-      expect((await press('verify'))?.text).toContain('scollegato da questa Home');
+      expect((await tap('svc:github:status'))?.text).toContain('configurato');
+      expect((await tap('svc:github:disconnect', { id: 1 }))?.text).toBeUndefined();
+      // A verb alone was never a receipt for a button on this message.
+      for (const verb of ['verify', 'disconnect']) {
+        expect((await tap(`svc:github:${verb}`))?.text).toContain('scheda');
+      }
+      expect(requests).toEqual([`GET /repos/${repository}`]);
+      expect((await tap('svc:github:status'))?.text).toContain('configurato');
+
+      await tap('view:github');
+      const keyboard = () =>
+        telegram
+          .sent()
+          .find(
+            ({ payload }) =>
+              payload.message_id === 41 &&
+              JSON.stringify(payload.reply_markup ?? '').includes('Verifica accesso'),
+          )?.payload.reply_markup as
+          | { inline_keyboard: { text: string; callback_data: string }[][] }
+          | undefined;
+      await until(() => !!keyboard());
+      const button = keyboard()
+        ?.inline_keyboard.flat()
+        .find((b) => b.text === 'Verifica accesso');
+      if (!button) throw new Error('Missing GitHub access check');
+      expect((await tap(button.callback_data))?.text).toContain('in corso');
+      await until(() =>
+        telegram
+          .messages()
+          .some((m) => m.chatId === owner.id && m.text.includes('GitHub · Accesso verificato')),
+      );
+      await tap(button.callback_data);
       expect(requests).toEqual([`GET /repos/${repository}`, `GET /repos/${repository}`]);
+      expect(await production.handle(actor, 'github', { kind: 'disconnect' })).toEqual({
+        state: 'disconnected',
+      });
+      expect((await tap('svc:github:status'))?.text).toContain('scollegato da questa Home');
       expect(inst.provider.main()).toEqual([]);
       expect(JSON.stringify(telegram.sent())).not.toContain(credential);
       expect(gateway.stdout() + gateway.stderr()).not.toContain(credential);
