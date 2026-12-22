@@ -1,4 +1,9 @@
-import { connectServer, type McpConnection, type McpToolResult } from '../../core/mcp/connect.js';
+import {
+  connectServer,
+  type McpConnection,
+  type McpToolResult,
+  mcpStartupMessage,
+} from '../../core/mcp/connect.js';
 import {
   type McpRegistry,
   type McpToolDef,
@@ -132,6 +137,7 @@ export type McpAttachment = {
 
 /** Injectable for tests. */
 export type McpDeps = {
+  home?: string;
   connectFn?: typeof connectServer;
 };
 
@@ -149,9 +155,9 @@ export async function buildMcpTools(
   for (const [server, entry] of Object.entries(registry.servers)) {
     let connection: McpConnection;
     try {
-      connection = await connectFn(entry);
+      connection = await connectFn(entry, deps.home === undefined ? {} : { home: deps.home });
     } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
+      const detail = mcpStartupMessage(error);
       report.push(`mcp:${server} — connessione fallita: ${detail}`);
       continue;
     }

@@ -4,7 +4,7 @@ import { type CallToolResult, Client } from '@modelcontextprotocol/client';
 // still show it on the root export.
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { z } from 'zod';
-import { readSecret } from '../config/config.js';
+import { readSecret, requireOrdinarySecretName, requireSecretRef } from '../config/config.js';
 import type { McpServerEntry, McpToolAnnotations, McpToolDef } from './registry.js';
 
 /**
@@ -35,42 +35,83 @@ export type McpConnection = {
   close(): Promise<void>;
 };
 
-export async function connectServer(entry: McpServerEntry): Promise<McpConnection> {
+type StartupFailure = 'credential' | 'timeout' | 'startup' | 'discovery';
+
+class McpStartupError extends Error {
+  constructor(
+    readonly reason: StartupFailure,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** Protocol diagnostics can include anything the local program received. */
+export function mcpStartupMessage(error: unknown): string {
+  return error instanceof McpStartupError ? error.message : 'MCP connection unavailable.';
+}
+
+export async function connectServer(
+  entry: McpServerEntry,
+  options: { home?: string; startupTimeoutMs?: number } = {},
+): Promise<McpConnection> {
   const client = new Client({ name: 'muffin', version: '0.2.0' });
   const transport = new StdioClientTransport({
     command: entry.command,
     args: [...entry.args],
-    // I valori `secret://nome` si risolvono **qui**, nel sink privilegiato che
-    // avvia il server, e non prima: il registro su disco tiene il riferimento,
-    // il figlio riceve il valore nel proprio env (non in argv), e nessuna
-    // struttura intermedia lo porta in giro (ADR-0048 §Revisione 18/08).
-    env: resolveEnv(entry.env),
-    // The server's stderr is diagnostics, not conversation: keep it out of the
-    // parent's inherited stderr so a chatty server cannot scribble on the REPL.
-    stderr: 'pipe',
+    // Resolve only in this sink. The registry and credential must belong to the same Home.
+    env: resolveEnv(entry.env, options.home),
+    // A pipe with no consumer stalls a verbose program before it can reply.
+    stderr: 'ignore',
   });
-  await client.connect(transport);
 
+  // The SDK starts close() without awaiting it when initialization fails.
+  // Share the first close promise, including when a caller awaits cleanup.
+  const closeTransport = transport.close.bind(transport);
+  let closing: Promise<void> | undefined;
+  transport.close = () => (closing ??= closeTransport());
+
+  // One deadline for negotiation AND all tools/list pages. The SDK aggregates
+  // pages and enforces a page limit. Keep the deadline off subsequent tool calls.
+  const timeout = options.startupTimeoutMs ?? 30_000;
+  const signal = AbortSignal.timeout(timeout);
   const tools: McpToolDef[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await client.listTools(cursor ? { cursor } : {});
-    for (const t of page.tools) {
+  let connected = false;
+  try {
+    await client.connect(transport, { signal, timeout });
+    connected = true;
+    const listed = await client.listTools(undefined, { signal, timeout });
+    signal.throwIfAborted();
+    const seen = new Set<string>();
+    for (const t of listed.tools) {
+      // The registry can pin only one definition per name.
+      if (seen.has(t.name)) throw new Error('Duplicate MCP tool');
+      seen.add(t.name);
       const annotations = normalizzaAnnotazioni(t.annotations);
       tools.push({
         name: t.name,
         description: t.description ?? '',
         inputSchema: (t.inputSchema ?? { type: 'object' }) as Record<string, unknown>,
-        // The authority for the reversible flag (ADR-0074 punto 5,
-        // `reversibleFromAnnotations` in `registry.ts`). Dropped before this
-        // slice, which is why every MCP call asked: nothing downstream could
-        // read what the listing never kept. Normalized to the five known
-        // fields so only reviewed vocabulary reaches the hash.
+        // Only reviewed fields reach the pin and the reversible flag (ADR-0074).
         ...(annotations !== undefined ? { annotations } : {}),
       });
     }
-    cursor = page.nextCursor;
-  } while (cursor);
+  } catch {
+    const timedOut = signal.aborted;
+    // No attachment will be returned to own this transport.
+    await transport.close().catch(() => {});
+    if (timedOut)
+      throw new McpStartupError('timeout', 'MCP startup timed out. Check the program and retry.');
+    if (connected)
+      throw new McpStartupError(
+        'discovery',
+        'MCP tool discovery failed. Check the server and its tool list.',
+      );
+    throw new McpStartupError(
+      'startup',
+      'MCP startup failed. Check the command and its configuration.',
+    );
+  }
 
   return {
     tools,
@@ -110,11 +151,25 @@ export async function connectServer(entry: McpServerEntry): Promise<McpConnectio
 function resolveEnv(env: Record<string, string>, home?: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
-    out[key] = value.startsWith('secret://')
-      ? home === undefined
-        ? readSecret(value)
-        : readSecret(value, home)
-      : value;
+    if (!value.startsWith('secret://')) {
+      out[key] = value;
+      continue;
+    }
+    let name: string;
+    try {
+      name = requireSecretRef(value);
+      requireOrdinarySecretName(name);
+    } catch {
+      throw new McpStartupError('credential', 'Invalid MCP credential reference.');
+    }
+    try {
+      out[key] = readSecret(value, home);
+    } catch {
+      throw new McpStartupError(
+        'credential',
+        `missing secret "${name}" or unreadable credential. Check muffin secret set.`,
+      );
+    }
   }
   return out;
 }

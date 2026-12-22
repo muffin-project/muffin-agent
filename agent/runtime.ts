@@ -1744,7 +1744,7 @@ export async function attachMcp(
 ): Promise<string[]> {
   const registry = loadMcpRegistry(home);
   if (Object.keys(registry.servers).length === 0) return [];
-  const attachment = await buildMcpTools(registry, mcp);
+  const attachment = await buildMcpTools(registry, { ...mcp, home });
   // **Ordine deterministico, e non è pedanteria.** Nella gerarchia della cache
   // di prompt i `tools` vengono **prima** del `system` (documentazione
   // Anthropic sul prompt caching: «tools, system, then messages»), quindi un

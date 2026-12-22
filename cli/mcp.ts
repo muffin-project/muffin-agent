@@ -1,4 +1,4 @@
-import { connectServer } from '../core/mcp/connect.js';
+import { connectServer, mcpStartupMessage } from '../core/mcp/connect.js';
 import {
   loadMcpRegistry,
   McpConfigError,
@@ -33,7 +33,8 @@ import { looksLikeSecretValue } from '../core/tracing/redact.js';
  */
 
 export const MCP_USAGE = `usage:
-  muffin mcp list [--verify]          i server approvati; --verify riconnette e ricontrolla i pin
+  muffin mcp list                    i server approvati, nessun avvio
+  muffin mcp list --verify [name]    avvia e verifica un server, tutti se ometti il nome
   muffin mcp add <name> [--env K=V]... [--host HOST]... -- <command> [args...]
   muffin mcp add <name>               ri-approva un server esistente (ripinna i tool)
   muffin mcp remove <name>
@@ -83,11 +84,9 @@ export async function cmdMcpAdd(
 
   let connection: Awaited<ReturnType<typeof connectServer>>;
   try {
-    connection = await connectServer(entry);
+    connection = await connectServer(entry, { home });
   } catch (error) {
-    process.stderr.write(
-      `connessione fallita: ${error instanceof Error ? error.message : String(error)}\n`,
-    );
+    process.stderr.write(`connessione fallita: ${mcpStartupMessage(error)}\n`);
     return 1;
   }
 
@@ -135,7 +134,15 @@ export async function cmdMcpAdd(
   }
 }
 
-export async function cmdMcpList(home: string, verify: boolean): Promise<number> {
+export async function cmdMcpList(
+  home: string,
+  verify: boolean,
+  requested?: string,
+): Promise<number> {
+  if (requested !== undefined && (!verify || !NAME_RE.test(requested))) {
+    process.stderr.write(MCP_USAGE);
+    return 78;
+  }
   let registry: ReturnType<typeof loadMcpRegistry>;
   try {
     registry = loadMcpRegistry(home);
@@ -146,7 +153,11 @@ export async function cmdMcpList(home: string, verify: boolean): Promise<number>
     }
     throw error;
   }
-  const names = Object.keys(registry.servers);
+  if (requested !== undefined && !Object.hasOwn(registry.servers, requested)) {
+    process.stderr.write(`Server MCP "${requested}" assente. Controlla muffin mcp list.\n`);
+    return 1;
+  }
+  const names = requested === undefined ? Object.keys(registry.servers) : [requested];
   if (names.length === 0) {
     process.stdout.write('nessun server MCP approvato. `muffin mcp add` per iniziare.\n');
     return 0;
@@ -161,9 +172,13 @@ export async function cmdMcpList(home: string, verify: boolean): Promise<number>
       continue;
     }
     try {
-      const connection = await connectServer(entry);
-      const verdict = verifyTools(connection.tools, entry.tools);
-      await connection.close().catch(() => {});
+      const connection = await connectServer(entry, { home });
+      let verdict: ReturnType<typeof verifyTools>;
+      try {
+        verdict = verifyTools(connection.tools, entry.tools);
+      } finally {
+        await connection.close().catch(() => {});
+      }
       if (verdict.ok) {
         process.stdout.write(`${head} · PIN OK\n`);
       } else {
@@ -179,9 +194,7 @@ export async function cmdMcpList(home: string, verify: boolean): Promise<number>
       }
     } catch (error) {
       drifted = true;
-      process.stdout.write(
-        `${head} · CONNESSIONE FALLITA (${error instanceof Error ? error.message : String(error)})\n`,
-      );
+      process.stdout.write(`${head} · CONNESSIONE FALLITA (${mcpStartupMessage(error)})\n`);
     }
   }
   // Scriptable: a clean audit exits 0, anything suspicious does not.
