@@ -27,7 +27,7 @@ export type ModelDiscovery =
   /** No answer to read: network, timeout, rejected credential, server error, redirect. */
   | { status: 'unreachable'; reason: 'network' | 'timeout' | 'auth' | 'http'; detail: string };
 
-export type DiscoverOptions = {
+type DiscoverOptions = {
   baseUrl: string;
   /** Sent as `Authorization: Bearer` when present and non-empty; never echoed in `detail`. */
   apiKey?: string | undefined;
@@ -35,7 +35,7 @@ export type DiscoverOptions = {
   fetch?: typeof globalThis.fetch | undefined;
 };
 
-export const DISCOVERY_TIMEOUT_MS = 5_000;
+const DISCOVERY_TIMEOUT_MS = 5_000;
 
 export async function discoverOpenAICompatModels(opts: DiscoverOptions): Promise<ModelDiscovery> {
   const url = `${opts.baseUrl.replace(/\/+$/, '')}/models`;
