@@ -47,13 +47,16 @@ origin, audience and the normal occurrence key.
    pending-reply scan excludes such receipts. Owner questions and faults
    remain visible.
 4. Telegram's owner chat, explicit chat and topic use the existing part
-   journal. For the terminal, Discord owner DM and explicit Discord channel,
-   the surface claims the bound Work once before the first write. Discord
+   journal. A daily answer uses one HTTP attempt per part claim. A retry or
+   fallback goes through the journal again and checks the original date.
+   For the terminal, Discord owner DM and explicit Discord channel, the
+   surface claims the bound Work once before the first write. Discord
    resolves the DM and rechecks the binding before the claim. Each part
-   requires a message ID for the resolved channel. A missing acknowledgement
-   stops the remaining parts. The Work stays `possibly_sent` until the whole
-   answer is acknowledged. A crash between claim and output can leave no
-   visible message. SQLite cannot commit atomically with stdout or HTTP.
+   checks the date and requires a message ID for the resolved channel.
+   A missing acknowledgement stops the remaining parts. The Work stays
+   `possibly_sent` until the whole answer is acknowledged. A crash
+   between claim and output can leave no visible message. SQLite cannot
+   commit atomically with stdout or HTTP.
    The answer remains recoverable without automatic replay.
 
 ## Reproduction and checks
@@ -134,6 +137,34 @@ binding and Work creation. The old runner called the provider on Monday
 for Sunday's 23:59 slot. The runner now checks the local date again before
 spending. At midnight the next tick expires the unstarted binding, while
 one millisecond earlier the Sunday goal still runs.
+
+### Midnight between message attempts
+
+The [scheduled Telegram delivery evidence](scheduled-telegram-delivery-2026-11-09.md)
+distinguishes rejection from an unknown effect. A [Bot API rate limit](https://core.telegram.org/bots/api#responseparameters)
+can require a delay before another attempt. The original slot may expire
+in that delay, while selecting the fallback or while sending earlier parts.
+
+| Option | Evidence and risk |
+| --- | --- |
+| Check once before the plan | A 23:59 rejection can lead to a new POST on Monday for Sunday. |
+| Forbid retries and fallback entirely | A same-day rate limit or formatting rejection would lose a deliverable answer. |
+| Apply the original date to every attempt | The existing part journal and guarded transport can retry a definitive rejection on the same day. Partial and ambiguous receipts must survive expiry. |
+
+On `5ca8c56a` the compiled gateway sent Sunday's 23:59 Rome lesson
+again on Monday after both a 429 rate limit and a 400 rich rejection.
+The fixture moves the child clock forward one minute as the fake sends
+the rejection. With the per-attempt check the same two runs each show a
+rejected Sunday POST, a silent Sunday fire and one successful Monday
+POST for Monday's own lesson.
+
+`cli/surface-routine.test.ts` checks the same-day retry, a recovered
+topic's legacy retry, an explicit private chat's partial delivery, a 502,
+an unconfirmed 429 and a confirmation received after midnight. An ordinary
+reminder can still retry after midnight. Questions and errors still reach
+the owner. In the Discord and Telegram multipart checks, the earlier
+build sent the next part after midnight. The fix leaves the partial result
+`possibly_sent` with no automatic replay.
 
 ### Mutation checks and limits
 

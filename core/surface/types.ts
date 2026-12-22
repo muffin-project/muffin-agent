@@ -55,6 +55,8 @@ export type DeliveryTurn = {
   singleAttempt?: true;
   /** Claim once, after address resolution and immediately before the first write. */
   claimRoutine?: () => boolean;
+  /** Recheck the original local day before each part, fallback or retry. */
+  canAttemptRoutine?: () => boolean;
 };
 
 /** The successful answer, named so call sites read as sentences. */

@@ -235,6 +235,62 @@ describe('acceptance · #1091 · one routine delivery per local day', () => {
     }
   }, 60_000);
 
+  async function checkTelegramMidnight(status: number) {
+    const inst = await install({
+      compiled: true,
+      env: { ...env, ROUTINE_NOW: '2027-03-28T21:30:00Z' },
+      main: [{ text: 'Domenica violetta.' }, { text: 'Lunedì rosa.' }],
+    });
+    const telegram = await startFakeTelegram();
+    try {
+      await pair(inst, telegram);
+      const added = await inst.muffin([
+        ...schedule.map((arg) => (arg === '30 10 * * *' ? '59 23 * * *' : arg)),
+        '--once-per-local-day',
+        'Lezione del giorno.',
+      ]);
+      expect(added.code, added.err).toBe(0);
+      telegram.guasta(
+        'sendMessage',
+        status,
+        status === 429 ? 'Too Many Requests' : 'Unsupported rich message',
+      );
+      const step = join(inst.workspace, 'advance-one-minute');
+      telegram.beforeNextResponse('sendRichMessage', () => writeFileSync(step, 'next minute'));
+      const first = await inst.gateway({
+        ROUTINE_NOW: '2027-03-28T21:59:15Z',
+        ROUTINE_NEXT_MINUTE: step,
+      });
+      await first.waitFor(/muffin gateway/, 15_000);
+      await until(() => existsSync(step));
+      await until(() => nextSlots(inst)[0] === '2027-03-29T21:59:00.000Z');
+      await first.stop();
+      const second = await boot(inst, '2027-03-29T21:59:15Z');
+      await until(() => nextSlots(inst)[0] === '2027-03-30T21:59:00.000Z');
+      await second.stop();
+      // The fake records rejected attempts too. The first request had a
+      // definitive rejection, and only Monday's own lesson should have reached it later.
+      expect(telegram.messages().map((m) => m.text)).toEqual([
+        expect.stringContaining('Domenica violetta.'),
+        expect.stringContaining('Lunedì rosa.'),
+      ]);
+      expect(receipts(inst)).toMatchObject([
+        { slot: '2027-03-28T21:59:00.000Z', delivery: 'pending', silent: 1 },
+        { slot: '2027-03-29T21:59:00.000Z', delivery: 'sent', silent: 0 },
+      ]);
+      expect(inst.provider.main()).toHaveLength(2);
+    } finally {
+      await inst.cleanup();
+      await telegram.close();
+    }
+  }
+
+  it.each([429, 400])(
+    'rechecks the daily slot during Telegram retry or fallback after %i',
+    checkTelegramMidnight,
+    60_000,
+  );
+
   async function checkWaitRecovery(fault: 'settlement' | 'cursor') {
     const goal = 'Lezione di botanica.';
     const reminder = 'Ricordami la serra.';

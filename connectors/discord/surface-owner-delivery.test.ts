@@ -94,3 +94,23 @@ it.each([
   expect(outbound).toHaveBeenCalledTimes(2);
   for (const [, init] of outbound.mock.calls) expect(init?.redirect).toBe('error');
 });
+
+it('stops the remaining routine parts after midnight without reclaiming the Work', async () => {
+  let today = true;
+  const outbound = vi.fn(async () => {
+    today = false;
+    return Response.json({ id: '777777', channel_id: dm });
+  });
+  vi.stubGlobal('fetch', outbound);
+  const surface = discordSurface(new DiscordApi('fixture'), owner);
+  const claimRoutine = vi.fn(() => true);
+  expect(
+    await surface.deliver(`discord:${dm}`, 'x'.repeat(4500), {
+      id: 'work',
+      claimRoutine,
+      canAttemptRoutine: () => today,
+    }),
+  ).toMatchObject({ delivered: false, status: 'possibly_sent' });
+  expect(claimRoutine).toHaveBeenCalledTimes(1);
+  expect(outbound).toHaveBeenCalledTimes(1);
+});

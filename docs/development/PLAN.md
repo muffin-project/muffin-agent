@@ -149,8 +149,9 @@ Per [#1091](https://github.com/muffin-project/muffin-agent/issues/1091) il
 copre il vincolo esplicito di una consegna per giorno locale (#1267). La prova
 L1 usa gateway compilato, provider e Bot API simulati e controlla gli orari
 di Roma, Nuuk e Lord Howe al cambio dell'ora. Verifica anche il riavvio
-dopo un errore di scrittura subito dopo `wait`. L'anteprima e la prova
-su una routine reale di C3 restano da fare.
+dopo un errore di scrittura subito dopo `wait` e la scadenza a mezzanotte
+fra due tentativi Telegram. L'anteprima e la prova su una routine reale
+di C3 restano da fare.
 
 ## Workstream D — Fondamenta agentiche (Muffin vive nel computer)
 

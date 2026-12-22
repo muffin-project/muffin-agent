@@ -1127,8 +1127,11 @@ export function connectSurfaces(
     recovered?: true,
   ): Promise<ScheduledDelivery | undefined> {
     if (record.jobId === null || record.replyTo?.channel !== channel) return;
-    const telegram = recovered && isTelegramChannel(channel) ? telegramDelivery() : undefined;
-    const receipt = telegram?.recordedOutcome(record.id, record.leaseIndex);
+    const telegram = isTelegramChannel(channel);
+    const receipt =
+      recovered && telegram
+        ? telegramDelivery().recordedOutcome(record.id, record.leaseIndex)
+        : undefined;
     if (receipt !== undefined) return telegramDeliveryResult(receipt);
     if (record.outcome !== 'answered') return;
     const job = runtime.jobs.get(record.jobId);
@@ -1144,24 +1147,32 @@ export function connectSurfaces(
       record.replyTo.scheduledDeliveryVersion !== SCHEDULED_DELIVERY_VERSION
     )
       return { delivered: false, status: 'possibly_sent', why: 'No routine attempt receipt' };
-    if (!runtime.jobFires.expiredAnswer(job, record.id)) {
-      if (!workReceipt) return;
+    const canAttemptRoutine = () => !runtime.jobFires.expiredAnswer(job, record.id);
+    if (canAttemptRoutine()) {
+      if (!workReceipt && !telegram) return;
       let claimed = false;
+      const claimRoutine = () => {
+        // Discord may have crossed midnight opening the owner's DM.
+        if (!canAttemptRoutine()) return false;
+        claimed = runtime.deps.turns.claimRoutineDelivery(record.id, job.id, channel);
+        return claimed;
+      };
       const result = await registry.deliver(channel, text, {
         id: record.id,
-        singleAttempt: true,
-        claimRoutine: () => {
-          // Discord may have crossed midnight opening the owner's DM.
-          if (runtime.jobFires.expiredAnswer(job, record.id)) return false;
-          claimed = runtime.deps.turns.claimRoutineDelivery(record.id, job.id, channel);
-          return claimed;
-        },
+        ...(recovered ? { recovered } : {}),
+        canAttemptRoutine,
+        ...(workReceipt ? { singleAttempt: true, claimRoutine } : {}),
       });
-      return claimed && !result.delivered ? { ...result, status: 'possibly_sent' } : result;
+      if (claimed && !result.delivered) return { ...result, status: 'possibly_sent' };
+      if (result.delivered || result.status !== 'deferred' || canAttemptRoutine()) return result;
     }
     if (telegram) {
-      // A partially sent plan is neither a complete delivery nor silence.
-      const parts = telegram.parts(record.id, record.leaseIndex);
+      // The date can change during delivery itself. Reconcile again before
+      // recording silence, including a prefix sent earlier in this attempt.
+      const journal = telegramDelivery();
+      const outcome = journal.recordedOutcome(record.id, record.leaseIndex);
+      if (outcome !== undefined) return telegramDeliveryResult(outcome);
+      const parts = journal.parts(record.id, record.leaseIndex);
       if (parts.some((p) => p.status === 'attempting')) return telegramDeliveryResult('deferred');
       if (
         parts.some((p) => p.status === 'sent' || p.status === 'possibly_sent') ||
@@ -1634,10 +1645,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
             (chatId) =>
               chatId === target && pairedPrivateChat() === ownerAtStart && hasExplicitRoute(),
           );
-          return connector.deliverTo(turn.id, address, text, scheduledApi);
+          return connector.deliverTo(turn.id, address, text, scheduledApi, turn.canAttemptRoutine);
         }
       }
-      return connector.deliverTo(turn.id, address, text);
+      return connector.deliverTo(turn.id, address, text, api, turn.canAttemptRoutine);
     }),
     start: avvia,
     // Fire-and-forget on purpose here: the mouth handoff is not a shutdown,

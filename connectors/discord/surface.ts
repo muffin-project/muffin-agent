@@ -156,6 +156,12 @@ export function discordSurface(
           };
         if (i === 0 && turn?.claimRoutine && !turn.claimRoutine())
           return { delivered: false, status: 'deferred', why: 'Discord attempt not claimed' };
+        if (i > 0 && turn?.canAttemptRoutine?.() === false)
+          return {
+            delivered: false,
+            status: 'possibly_sent',
+            why: 'Routine expired during Discord delivery',
+          };
         try {
           const message =
             turn?.singleAttempt || turn?.claimRoutine
