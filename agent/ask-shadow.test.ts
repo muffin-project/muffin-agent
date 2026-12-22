@@ -23,6 +23,7 @@ import { TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
 import {
   type ApprovalWhere,
+  enqueueTurn,
   type LoopDeps,
   type RegisteredTool,
   resumeTurn,
@@ -232,6 +233,31 @@ describe('buildRuntime: il giudice senza segreto si dice, non si rompe', () => {
 });
 
 describe('il giudizio shadow parte accanto alla domanda e non la tocca', () => {
+  it('keeps the queued voice transcript out of the optional judge without suppressing the ask', async () => {
+    const port = porto(['ok']);
+    const judge = vi.spyOn(port, 'judge');
+    const h = harness([chiamata('voice', 'stampa la parola ciao')], port);
+    h.deps.voiceTranscriptDestination = 'synthetic-route';
+    h.deps.workMessageOwner = () => ({ userId: 4242, chatId: 4242 });
+    const id = enqueueTurn(h.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'telegram',
+      session: h.deps.sessions.open('owner'),
+      replyTo: { chatId: 4242, messageId: 7, channel: 'telegram:4242' },
+      text: 'synthetic voice transcript',
+      contentTaint: 2,
+      authoredText: '',
+      voiceTranscriptDestination: 'synthetic-route',
+    });
+    expect(await resumeTurn(h.deps, id)).toMatchObject({ stopped: 'suspended' });
+    expect(h.chieste).toHaveLength(1);
+    expect(h.chieste[0]?.approvalId).toBeDefined();
+    expect(h.eseguito.volte).toBe(0);
+    expect(judge).not.toHaveBeenCalled();
+    expect(h.judgmentStore.count()).toBe(0);
+  });
+
   it('riga ok: judgment per l ask della famiglia shell, join per approval id', async () => {
     const p = porto(['ok']);
     const h = harness([chiamata('c1', 'stampa la parola ciao')], p);

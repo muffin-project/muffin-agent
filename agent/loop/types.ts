@@ -622,6 +622,8 @@ export type LoopDeps = {
   jobs?: Pick<JobStore, 'get'> | undefined;
   /** Refresh persisted main-model settings immediately before a turn enters execution. */
   prepareTurn?: (() => void) | undefined;
+  /** Single destination admitted for transcript delivery in this turn snapshot. */
+  voiceTranscriptDestination?: string | undefined;
   /** The active runtime facts; entry points snapshot these before running. */
   runtimeInfo?: TurnRuntimeInfo | undefined;
   provider: Provider;
@@ -903,6 +905,8 @@ export type TurnInput = {
    */
   audios?: AudioBlock[];
   privateVoiceEvidence?: PrivateVoiceEvidence;
+  /** Internal route fingerprint of a locally transcribed note, never authority. */
+  voiceTranscriptDestination?: string;
   signal?: AbortSignal;
   /**
    * Le correzioni dell'owner arrivate mentre il turno gira (`/steer`,

@@ -1,5 +1,5 @@
 import OpenAI from 'openai';
-import { clientForDispatch } from './dispatch-guard.js';
+import { clientForDispatch, type DispatchOptions } from './dispatch-guard.js';
 import {
   conversationCacheKey,
   providerErrorFromWire,
@@ -72,16 +72,16 @@ export class XaiResponsesProvider implements Provider {
   // the chain, billing and the doctor key on that, not on the wire dialect.
   readonly kind = 'openai-compat' as const;
   private readonly client: OpenAI;
-  private readonly transport: typeof globalThis.fetch | undefined;
+  private readonly dispatch: DispatchOptions;
 
   constructor(
     /** A key, or a getter called before every request (the refreshing xAI login, ADR-0113). */
     apiKey: string | (() => Promise<string>),
     baseURL: string = XAI_BASE_URL,
     headers: Record<string, string> = {},
-    opts: { fetch?: typeof globalThis.fetch } = {},
+    opts: DispatchOptions = {},
   ) {
-    this.transport = opts.fetch;
+    this.dispatch = opts;
     this.client = new OpenAI({
       apiKey,
       baseURL,
@@ -122,7 +122,7 @@ export class XaiResponsesProvider implements Provider {
     let stream: AsyncIterable<OpenAI.Responses.ResponseStreamEvent>;
     const startedAt = performance.now();
     try {
-      stream = await clientForDispatch(this.client, call, this.transport).responses.create(body, {
+      stream = await clientForDispatch(this.client, call, this.dispatch).responses.create(body, {
         ...(call.signal ? { signal: call.signal } : {}),
         ...(key === undefined ? {} : { headers: { 'x-grok-conv-id': key } }),
       });

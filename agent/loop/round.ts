@@ -66,7 +66,11 @@ import {
 } from './message-origin.js';
 import { isParallelReadAllow, PARALLEL_READ_CONCURRENCY } from './parallel-reads.js';
 import { resourceFor } from './permissions.js';
-import { projectHistoryForModel, visiblePrivateHistoryScope } from './private-history.js';
+import {
+  projectHistoryForModel,
+  visiblePrivateHistoryScope,
+  voiceSessionBinding,
+} from './private-history.js';
 import { safeProjectMessage } from './project-context.js';
 import type { TurnRun } from './run-state.js';
 import {
@@ -615,6 +619,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       deps.sessions.append(input.session, {
         role: 'assistant',
         content: UPDATE_WITHOUT_DETAILS,
+        ...voiceSessionBinding(input),
         surface: record.surface,
         createdAt: now().toISOString(),
         traceId: record.id,
@@ -1460,6 +1465,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         deps.sessions.append(input.session, {
           role: 'assistant',
           content: text,
+          ...voiceSessionBinding(input),
           surface: input.surface,
           createdAt: now().toISOString(),
           traceId: turn.traceId,

@@ -1,3 +1,4 @@
+import { paramsDigest } from '../../core/config/actions-digest.js';
 import { ChatGPTConnection } from '../../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -15,30 +16,43 @@ import {
   readChainState,
   writeLaneChainState,
 } from '../../core/config/provider-chain.js';
-import { providerFor } from '../../core/config/providers.js';
+import { PROVIDERS, providerFor } from '../../core/config/providers.js';
 import {
   XAI_OAUTH_REF,
   XaiOAuthConnection,
   XaiReauthenticationRequired,
 } from '../../core/config/xai-oauth.js';
 import { AnthropicProvider } from './anthropic.js';
-import { type ChainEvent, type ChainLink, providerChain } from './chain.js';
+import { type ChainEvent, type ChainLink, nextChainLink, providerChain } from './chain.js';
+import { audioAccettato } from './modalita.js';
 import { OpenAIChatGPTProvider } from './openai-chatgpt.js';
-import { OpenAICompatProvider, speaksXai } from './openai-compat.js';
+import { OpenAICompatProvider, routingBody, speaksXai } from './openai-compat.js';
 import { type Provider, ProviderError } from './types.js';
 import { XaiResponsesProvider } from './xai-responses.js';
 
+// The Anthropic SDK reads its endpoint from the environment at construction
+// when configuration omits it. Resolve the same default for the receipt.
+function anthropicEndpoint(provider: InferenceProviderConfig): string {
+  return (
+    provider.baseUrl ?? (process.env.ANTHROPIC_BASE_URL?.trim() || PROVIDERS.anthropic.baseUrl)
+  );
+}
+
 /** One authenticated adapter for one connection — the only place adapters are chosen. */
 export function connectionProvider(
-  selected: InferenceProviderConfig,
+  configuration: InferenceProviderConfig,
   home: string,
   fetch?: typeof globalThis.fetch,
 ): Provider {
+  // Dispatch attests what this adapter was built with, even across a live change.
+  const selected = structuredClone(configuration);
+  if (selected.kind === 'anthropic') selected.baseUrl = anthropicEndpoint(selected);
+  const dispatch = {
+    audioDestination: (model: string) => audioDestination({ provider: selected, model }),
+    ...(fetch ? { fetch } : {}),
+  };
   if (selected.kind === 'openai-chatgpt') {
-    return new OpenAIChatGPTProvider(
-      new ChatGPTConnection(home, fetch ? { fetch } : {}),
-      fetch ? { fetch } : {},
-    );
+    return new OpenAIChatGPTProvider(new ChatGPTConnection(home, fetch ? { fetch } : {}), dispatch);
   }
   const ref = keyRefOf(selected);
   // `auth: 'none'` (openai-compat only, enforced by the schema): no secret is
@@ -53,36 +67,74 @@ export function connectionProvider(
           : readSecret(ref, home);
   if (selected.kind === 'anthropic') {
     if (typeof key !== 'string') throw new Error('secret://xai_oauth is not an Anthropic key');
-    return new AnthropicProvider(key, selected.baseUrl, fetch ? { fetch } : {});
+    return new AnthropicProvider(key, selected.baseUrl, dispatch);
   }
   // xAI's developer API goes over the Responses API: it is the only wire that
   // hands the model its encrypted reasoning back (docs.x.ai, A10). A lookalike
   // host is not xAI (`speaksXai` is exact-host), and a `reasoningDialect` the
   // owner declared by hand is a statement about a Chat Completions endpoint.
   // An explicit keyless connection also uses the generic Chat Completions wire.
-  if (
-    key !== null &&
-    selected.kind === 'openai-compat' &&
-    speaksXai(selected.baseUrl) &&
-    !selected.reasoningDialect
-  ) {
-    return new XaiResponsesProvider(
-      key,
-      selected.baseUrl,
-      { 'X-Title': 'muffin' },
-      fetch ? { fetch } : {},
-    );
+  if (key !== null && usesXaiResponses(selected)) {
+    return new XaiResponsesProvider(key, selected.baseUrl, { 'X-Title': 'muffin' }, dispatch);
   }
   return new OpenAICompatProvider(
     key,
     selected.baseUrl,
     { 'HTTP-Referer': 'https://github.com/muffin-ai/muffin', 'X-Title': 'muffin' },
     {
+      ...dispatch,
       ...(selected.routing ? { routing: selected.routing } : {}),
       ...(selected.reasoningDialect ? { reasoningDialect: selected.reasoningDialect } : {}),
-      ...(fetch ? { fetch, metadataFetch: fetch } : {}),
+      ...(fetch ? { metadataFetch: fetch } : {}),
     },
   );
+}
+
+function usesXaiResponses(selected: InferenceProviderConfig): boolean {
+  return (
+    selected.kind === 'openai-compat' &&
+    selected.auth !== 'none' &&
+    speaksXai(selected.baseUrl) &&
+    !selected.reasoningDialect
+  );
+}
+
+/** Ask the live chain for its next link. Only the adapter can attest the actual send. */
+export function voiceTarget(config: Config, provider?: Provider): FallbackLink | undefined {
+  const [main, ...fallbacks] = inferenceChain(config);
+  if (fallbacks.length === 0) return main;
+  const next = provider && nextChainLink(provider);
+  if (!next) return undefined;
+  // The primary always uses the caller's current model, including after a hot switch.
+  return next.model === undefined ? main : fallbacks.find((link) => linkId(link) === next.id);
+}
+
+export async function configuredAudio(target: FallbackLink | undefined): Promise<{
+  accepted: boolean | undefined;
+  destination?: string;
+}> {
+  if (!target) return { accepted: undefined };
+  if (target.provider.kind !== 'openai-compat' || usesXaiResponses(target.provider)) {
+    return { accepted: false, destination: audioDestination(target) };
+  }
+  const accepted = await audioAccettato(target.provider.baseUrl, target.model);
+  return accepted === undefined
+    ? { accepted }
+    : { accepted, destination: audioDestination(target) };
+}
+
+export function audioDestination(link: FallbackLink): string {
+  // Bind the configured recipient, including upstream restrictions. The chain's
+  // health key omits routing. Only the account reference is used here.
+  const { provider, model } = link;
+  return paramsDigest('voice-destination', {
+    kind: provider.kind,
+    endpoint: provider.kind === 'anthropic' ? anthropicEndpoint(provider) : provider.baseUrl,
+    account: keyRefOf(provider) ?? 'auth:none',
+    model,
+    routing: routingBody(provider.routing),
+    reasoningDialect: provider.reasoningDialect,
+  });
 }
 
 function failMissingRef(): never {

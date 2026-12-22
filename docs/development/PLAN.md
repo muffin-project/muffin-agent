@@ -77,6 +77,7 @@ verifica, scenario) è nell'ADR.
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
 | A0 | Livelli di test e istanze. Su Linux il secondo servizio ha un nome persistente per Home. Restano gli scenari E1…E11 e la verifica su un gestore reale | — | `legacy-and-second-gateway-install.accept.ts` verifica l'isolamento tra Home, il recupero e il rifiuto di associazioni ambigue con systemd simulato | proposta | #1259 |
 | A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno ed estratti vocali locali confinati alla cronologia privata associata | A12 | E1, E2 | proposta | #1074 |
+| A1, vocali | Verifica del destinatario per audio anche nei video, trascrizioni locali e risposte dopo `/new`. Esclusione della trascrizione dal richiamo automatico tramite embedder e dal giudizio facoltativo | A1, estratti privati | C8, cambio di destinazione dopo il riavvio e rotazione durante la risposta | su dev | #1275 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
 | A3 | Digest dei tool richiamabili e nota «dove eravamo» | A2 | E4, E5 | proposta | — |
 | A4 | Igiene del recall, governance dell'embedder, correzioni che ritirano i fatti | — | E6, E1 bis | proposta | #1077 |

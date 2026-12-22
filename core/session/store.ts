@@ -34,6 +34,8 @@ export type SessionMessage = {
   traceId?: string;
   /** Owner-private admission binding. Null withholds new unattested rows. Absent preserves legacy replay. */
   privateHistoryScope?: string | null;
+  /** Recipient of voice evidence. Session replay must check it again. */
+  voiceTranscriptDestination?: string;
   /**
    * Set when this row is a mid-turn conversational interim that was actually
    * delivered (ADR-0111 amendment 2026-11-26). The final answer of the same
@@ -413,7 +415,8 @@ export class SessionStore {
         redactText(prior.content) !== redactText(message.content) ||
         prior.surface !== message.surface ||
         prior.tier !== message.tier ||
-        prior.privateHistoryScope !== message.privateHistoryScope
+        prior.privateHistoryScope !== message.privateHistoryScope ||
+        prior.voiceTranscriptDestination !== message.voiceTranscriptDestination
       ) {
         throw new Error(
           `session ${session.id}: conflicting ingress projection for turn ${message.traceId}`,

@@ -4,7 +4,8 @@ import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
-import { audioAccettato, immagineAccettata } from '../agent/providers/modalita.js';
+import { audioDestination, configuredAudio, voiceTarget } from '../agent/providers/configured.js';
+import { immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION } from '../agent/scheduler-run.js';
 import { makeSendFileTool, sendFileCapability } from '../agent/tools/deliver.js';
@@ -606,22 +607,6 @@ export function cmdSurfaceDisable(home: string, id: string): number {
 }
 
 /**
- * Come questa installazione tratta le note vocali.
- *
- * Costruita qui e non dentro il connettore: è il punto che ha già in mano sia
- * la config sia il provider, e il connettore non deve conoscere nessuno dei
- * due. La decisione fra «lo manda al modello» e «lo trascrive in casa» la
- * prende `decidiVoce` misurando le modalità del modello sul provider, non una
- * manopola che qualcuno deve ricordarsi di girare.
- *
- * **Senza chiave.** L'elenco modelli di OpenRouter risponde uguale senza
- * autenticazione — misurato il 28/08/2026 — quindi la domanda «questo modello
- * accetta audio?» non ha nessun bisogno del segreto, e un segreto che non
- * serve non si fa viaggiare. Un endpoint compatibile che invece la volesse
- * risponderebbe non-ok, cioè «non so»: si trascrive in casa, che è il ramo
- * conservativo.
- */
-/**
  * A gateway log line carries its time.
  *
  * `gateway.err` recorded only failures and never dated them: it said *how
@@ -649,22 +634,36 @@ export function rigaDatata(line: string): string {
 /** Dove finisce una riga di log di superficie: stderr, o la regione sopra la casella. */
 export type SinkDiLog = (line: string) => void;
 
+/** Probe public model metadata only. An unverified route keeps the note in the vault. */
 export function voceFor(runtime: Runtime, home: string): VoiceReader {
   const audio = runtime.config.audio;
   const modello = audio?.whisperModel ?? paths(home).whisperModel;
-  return (percorso, retainPrivateHistory) =>
-    decidiVoce(percorso, {
-      baseUrl: inferenceProvider(runtime.config, 'main').baseUrl,
-      model: runtime.config.models.main,
+  return async (percorso, retainPrivateHistory) => {
+    // Attachment intake runs before runTurn, including while the execution lane is busy.
+    // Use the same live model refresh and chain order as the turn itself.
+    const current = () => {
+      runtime.deps.prepareTurn?.();
+      return voiceTarget(runtime.config, runtime.deps.provider);
+    };
+    const capability = await configuredAudio(current());
+    // A catalogue request can outlive a model switch. Never start a local reader
+    // or load original bytes on the strength of a different destination.
+    const live = current();
+    const verified = live !== undefined && audioDestination(live) === capability.destination;
+    const chained = (runtime.config.fallbacks?.main?.length ?? 0) > 0;
+    const result = await decidiVoce(percorso, {
       carica: loadAudio,
-      misuraAudio: audioAccettato,
+      misuraAudio: async () => (verified ? capability.accepted : undefined),
+      directOnly: chained,
       whisperModel: modello,
       retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
-      // Prepare the local model only for an attachment that needs local transcription.
-      provisiona: true,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
       ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
     });
+    if (result.modo === 'no' || capability.destination === undefined) return result;
+    if (result.modo === 'trascritto') return { ...result, destination: capability.destination };
+    return { ...result, blocco: { ...result.blocco, destination: capability.destination } };
+  };
 }
 
 /**

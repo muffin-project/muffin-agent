@@ -15,6 +15,7 @@ import { TurnStore } from '../../core/turns/store.js';
 import { TodoStore } from '../../core/turns/todo.js';
 import * as barrel from '../loop.js';
 import { CONSERVATIVE } from '../profiles/profile.js';
+import { connectionProvider } from '../providers/configured.js';
 import {
   type ChatCall,
   type ChatResult,
@@ -860,6 +861,93 @@ describe('i rifiuti terminali restano con le porte d ingresso', () => {
 });
 
 describe('a live model switch is atomic at the turn boundary', () => {
+  it('does not send an unbound pre-upgrade audio checkpoint to a new endpoint', async () => {
+    const w = world([]);
+    const id = barrel.enqueueTurn(w.deps, {
+      principal: owner,
+      tenant: 'host',
+      surface: 'cli',
+      session: w.sessions.open('legacy-voice'),
+      text: 'synthetic recording',
+      audios: [{ type: 'audio', mediaType: 'audio/ogg', data: 'T2dnUw==' }],
+    });
+    const transport = vi.fn(async () => Response.json({}, { status: 400 }));
+    w.deps.provider = connectionProvider(
+      { kind: 'openai-compat', auth: 'none', baseUrl: 'https://other.example.test/v1' },
+      '/unused',
+      transport,
+    );
+    const result = await barrel.resumeTurn(w.deps, id);
+    expect(transport).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ stopped: 'error' });
+  });
+
+  it.each(['original-account', 'another-account', undefined])(
+    'projects checkpointed voice history only to its original recipient (%s)',
+    async (destination) => {
+      const w = world([answer('a normal follow-up')]);
+      const session = w.sessions.open('saved-voice-history');
+      const id = barrel.enqueueTurn(w.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: 'continue the current question',
+      });
+      const row = w.turns.get(id);
+      const claim = w.turns.claim(id, process.pid, NOW());
+      if (!row || !claim) throw new Error('Missing fixture claim');
+      const historical = 'saved voice evidence';
+      expect(
+        w.turns.suspend(
+          id,
+          {
+            messages: [
+              {
+                role: 'user',
+                content: [{ type: 'text', text: historical }],
+                voiceTranscriptDestination: 'original-account',
+              },
+              ...providerMessages(row),
+            ],
+            taint: row.taint,
+            counters: { ...row.counters, contextBuilt: true },
+            wakeAt: NOW().toISOString(),
+            waitFor: null,
+          },
+          claim.claimToken,
+        ),
+      ).toBe(true);
+      w.deps.voiceTranscriptDestination = destination;
+      expect(await barrel.resumeTurn(w.deps, id)).toMatchObject({ stopped: 'answered' });
+      const prompt = JSON.stringify((w.deps.provider as Scripted).seen[0]?.messages);
+      expect(prompt).toContain('continue the current question');
+      expect(prompt.includes(historical)).toBe(destination === 'original-account');
+    },
+  );
+
+  it.each(['another-account', undefined])(
+    'withholds a queued transcript on the same model if its destination becomes %s',
+    async (destination) => {
+      const w = world([answer('must not run')]);
+      const session = w.sessions.open('queued-voice');
+      const id = barrel.enqueueTurn(w.deps, {
+        principal: owner,
+        tenant: 'host',
+        surface: 'cli',
+        session,
+        text: 'synthetic voice marker',
+        authoredText: '',
+        voiceTranscriptDestination: 'original-account',
+      });
+      w.deps.voiceTranscriptDestination = destination;
+      const result = await barrel.resumeTurn(w.deps, id);
+      expect((w.deps.provider as Scripted).seen).toHaveLength(0);
+      expect(result).toMatchObject({ stopped: 'error', reason: 'voice_destination_changed' });
+      expect(JSON.stringify(w.sessions.read(session))).not.toContain('synthetic voice marker');
+    },
+  );
+
   it('moves a never-started queued turn to the model selected before its first attempt', async () => {
     const providerA = new Scripted([answer('risposta A')]);
     const providerB = new Scripted([answer('risposta B')]);
