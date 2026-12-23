@@ -124,6 +124,21 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: 'backup', summary: 'backup online del database', audience: 'recovery' },
   { name: 'restore', summary: 'ripristino esplicito da backup', audience: 'recovery' },
   {
+    name: 'ei-legacy',
+    summary: 'backup, diagnosi e staging in pausa di una Home Event Intelligence 0.11',
+    audience: 'recovery',
+    subcommands: [
+      'backup',
+      'diagnose',
+      'inspect',
+      'reconcile',
+      'stage',
+      'activate',
+      'rollback',
+      'verify-backup',
+    ],
+  },
+  {
     name: 'rot',
     summary: 'Configurazione in rot/: verifica e migrazione dei default',
     audience: 'recovery',
