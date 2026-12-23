@@ -9,6 +9,7 @@ Start here when you do not already know Muffin:
 - [Calendar agenda](user/CALENDAR.md) — read today from one selected Google calendar.
 - [Workspace](user/WORKSPACE.md) — declare the project a turn may read and write.
 - [Routines and recent events](user/ROUTINES-AND-RECENT-EVENTS.md) — what a routine knows about what happened lately, its size and the opt-in typed signals.
+- [Event Intelligence 0.11 Home recovery](user/EVENT-INTELLIGENCE-LEGACY-HOME.md) — whole-Home backup, fail-closed startup refusal, paused staging, and L3 checks.
 - [Architecture](architecture/ARCHITECTURE.md) — present semantic shape.
 - [Security](architecture/SECURITY.md) — current trust and authority boundaries.
 - [Contributing](../CONTRIBUTING.md) — contribution rules and inbound agreement.

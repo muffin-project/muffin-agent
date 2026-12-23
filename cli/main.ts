@@ -40,6 +40,7 @@ import { CONFIG_USAGE, cmdConfig } from './config.js';
 import { CONNECTIONS_USAGE, cmdConnections } from './connections.js';
 import { formatReport, runDoctor } from './doctor.js';
 import { cmdEffects, EFFECTS_USAGE } from './effects.js';
+import { cmdEiLegacy, EI_LEGACY_USAGE } from './ei-legacy.js';
 import { cmdFallback, FALLBACK_USAGE } from './fallback.js';
 import {
   cmdGatewayInstall,
@@ -239,6 +240,7 @@ Per un riassunto di poche righe: muffin status`,
   senza argomenti mostra cosa si può adottare; non copia niente.`,
   backup: BACKUP_USAGE,
   restore: BACKUP_USAGE,
+  'ei-legacy': EI_LEGACY_USAGE,
   uninstall: 'uso: muffin uninstall [--yes]   rimuove la Home dopo conferma',
   memory: MEMORY_USAGE,
   vault: VAULT_USAGE,
@@ -381,6 +383,8 @@ async function main(rawArgv: string[]): Promise<number> {
       return cmdBackup(rest);
     case 'restore':
       return cmdRestore(rest);
+    case 'ei-legacy':
+      return cmdEiLegacy(rest);
     case 'update':
       return cmdUpdate(rest);
     case 'migrate':
