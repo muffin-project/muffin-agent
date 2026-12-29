@@ -82,6 +82,7 @@ import {
   isEventIntelligenceLegacyStartupRefusal,
 } from './event-intelligence-startup.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
+import { createTurnTimingRegistry } from './loop/turn-timing.js';
 import type { Approver, LoopDeps, RegisteredTool, SpendEntry, TurnRuntimeInfo } from './loop.js';
 import {
   CONSERVATIVE,
@@ -1755,6 +1756,8 @@ export function buildRuntime(
       // hand-typed caller it has had since M2 — which is why an install's facts
       // stay at zero and recall stays keyword-only for its whole life.
       onTurnEnd: ({ tenant }) => consolidation.notify(tenant),
+      // Last-turn timing for «perché lento» and /debug (#1325).
+      turnTiming: createTurnTimingRegistry(),
       systemPrompts: renderSystemPrompts(promptBlocks),
       // Jobs select this. Same boot, same skill catalogue, same operating
       // block — without the sealed pact.

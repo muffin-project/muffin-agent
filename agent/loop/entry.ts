@@ -1225,9 +1225,64 @@ async function drive(
       onTurnEnd: undefined,
     };
   }
+  // Last-turn timing for the diagnostic answer and /debug (#1325):
+  // measured here, at the funnel every ending passes, from the same
+  // progress events the surface sees — model ms is the loop's own
+  // timing, tool ms is wall between tool_start/tool_end, the rest is
+  // labelled a remainder. Owner turns only; names and counts, no args.
+  const timingStartedAt = Date.now();
+  let modelMs = 0;
+  let toolMs = 0;
+  let toolStartedAt: number | undefined;
+  let retries = 0;
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  const toolsCalled: string[] = [];
+  if (deps.turnTiming !== undefined && record.principal.kind === 'owner') {
+    const inner = opzioni.onProgress;
+    opzioni.onProgress = (event) => {
+      if (event.type === 'model') {
+        modelMs += event.ms;
+        inputTokens = event.inputTokens;
+        outputTokens = event.outputTokens;
+      } else if (event.type === 'tool_start') {
+        toolsCalled.push(event.name);
+        toolStartedAt = Date.now();
+      } else if (event.type === 'tool_end' && toolStartedAt !== undefined) {
+        toolMs += Date.now() - toolStartedAt;
+        toolStartedAt = undefined;
+      } else if (event.type === 'model_retry' || event.type === 'tool_retry') {
+        retries += 1;
+      }
+      return inner?.(event);
+    };
+  }
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);
+    if (deps.turnTiming !== undefined && record.principal.kind === 'owner') {
+      const totalMs = Date.now() - timingStartedAt;
+      const ctx = deps.turnTiming.context();
+      deps.turnTiming.record({
+        totalMs,
+        modelMs,
+        toolMs,
+        otherMs: Math.max(0, totalMs - modelMs - toolMs),
+        model: deps.model,
+        at: new Date().toISOString(),
+        toolsCalled,
+        ...(inputTokens === undefined ? {} : { inputTokens }),
+        ...(outputTokens === undefined ? {} : { outputTokens }),
+        retries,
+        outcome: risultato.reason ?? risultato.stopped,
+        ...(ctx === undefined
+          ? {}
+          : {
+              stateIncluded: ctx.stateIncluded,
+              toolsExposed: ctx.toolsExposed,
+            }),
+      });
+    }
   } catch (error) {
     // Il rethrow: il provider ha esaurito i ritentativi, `finish` non viene
     // mai raggiunto e il `finally` del connettore sta per cancellare la voce

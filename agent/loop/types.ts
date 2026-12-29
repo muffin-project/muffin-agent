@@ -37,6 +37,7 @@ import type {
   Provider,
   ToolSpec,
 } from '../providers/types.js';
+import type { TurnTimingRegistry } from './turn-timing.js';
 
 /**
  * Types and constants for the agent loop, moved out of `agent/loop.ts` in pure
@@ -919,6 +920,13 @@ export type LoopDeps = {
   onTurnEnd?:
     | ((info: { tenant: TenantId; principal: Principal; stopped: TurnResult['stopped'] }) => void)
     | undefined;
+  /**
+   * Last answered owner turn's measured split (#1325), read by the
+   * deterministic diagnostic answer («che modello sei / perché lento»)
+   * and written by `drive`. Absent in tests that do not wire it: the
+   * diagnostic then says no turn is measured yet, never invents one.
+   */
+  turnTiming?: TurnTimingRegistry | undefined;
   now?: () => Date;
 };
 

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
+import { renderDebugReport } from '../agent/loop/turn-timing.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
 import {
@@ -97,6 +98,7 @@ import {
 import type { ModelLane } from '../core/turns/model-lane.js';
 import type { TurnRecord } from '../core/turns/store.js';
 import { decidiVista, type Vista } from '../core/vista/vista.js';
+import { runDoctor } from './doctor.js';
 import { cmdModel } from './model.js';
 import { secretStoreHint } from './prompt.js';
 
@@ -1155,6 +1157,31 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
       puoiUscire: false,
       model: (argv, out) => cmdModel(home, argv, { out }),
       sistema,
+      // /debug (#1325): live dispatch facts + offline doctor. The
+      // connector gates this to the owner DM before it can run;
+      // doctor details are check names/details/remedies only — the
+      // same lines `muffin doctor` prints, no secrets by construction.
+      debug: async (dettaglio) => {
+        let doctor: Awaited<ReturnType<typeof runDoctor>>['checks'] | undefined;
+        try {
+          doctor = (await runDoctor(home)).checks;
+        } catch {
+          doctor = undefined;
+        }
+        return renderDebugReport(
+          {
+            model: runtime.deps.model,
+            providerKind: runtime.deps.runtimeInfo?.providerKind,
+            providerBaseUrl: runtime.deps.runtimeInfo?.providerBaseUrl,
+            lightModel: runtime.deps.runtimeInfo?.lightModel,
+            last: runtime.deps.turnTiming?.last(),
+            totals: runtime.deps.turnTiming?.totals(),
+            doctor,
+            safeMode: runtime.safeMode?.reason ?? null,
+          },
+          dettaglio,
+        );
+      },
     });
     if (esito.sconosciuto === true) return { testo: `comando sconosciuto.\n${aiuto(false)}` };
     if (esito.nuovaSessione === true) {

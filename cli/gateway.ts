@@ -1385,6 +1385,10 @@ export async function cmdGatewayRun(
     stillOwner: () => lock.isCurrentClaim(),
     paused: () => pausa.attiva(),
   });
+  // Foreground wins (#1325): when a job (or a turn) frees the model
+  // lane, queued owner work starts immediately instead of waiting for
+  // the next gateway tick.
+  modelLane.onRelease = () => turnLane.tick();
   onAssembled?.({ turnLane, lock });
 
   let stopSurfaces: ((budgetMs: number) => Promise<void>) | null = null;

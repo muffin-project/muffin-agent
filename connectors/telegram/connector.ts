@@ -4812,6 +4812,15 @@ export class TelegramConnector {
       (!this.isConnectionOwnerDm(incoming) || incoming.originalDirectMessage !== true)
     )
       return false;
+    // /debug (#1325) names model, lane, timings and doctor state:
+    // owner-private DM only, never group/topic/forwarded/non-owner.
+    // Silent refusal, same as above — the text continues to the model
+    // like any sentence and reveals nothing about the command.
+    if (
+      command === 'debug' &&
+      (!this.isConnectionOwnerDm(incoming) || incoming.originalDirectMessage !== true)
+    )
+      return false;
     if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 

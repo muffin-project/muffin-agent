@@ -289,3 +289,36 @@ it('does not hand a mode switch to the Telegram command handler', async () => {
   expect(controls).not.toContain('delega');
   expect(h.turns).toEqual([]);
 });
+
+describe('/debug è solo DM owner (#1325)', () => {
+  it('owner DM: il comando gira, nessun turno modello', async () => {
+    const visti: string[] = [];
+    const h = harness(async (riga) => {
+      visti.push(riga);
+      return { testo: 'Modello: openrouter/free' };
+    });
+    await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/debug' })]);
+    expect(visti).toEqual(['/debug']);
+    expect(h.turns).toEqual([]);
+    expect(h.sent.some((s) => s.text.includes('openrouter/free'))).toBe(true);
+  });
+
+  it('canary: gruppo (anche owner) e DM non-owner non vedono il comando', async () => {
+    let chiamato = false;
+    const h = harness(async () => {
+      chiamato = true;
+      return { testo: 'segreto-debug' };
+    });
+    await deliver(h, [msg(1, { chatId: -900, fromId: OWNER, text: '/debug', type: 'supergroup' })]);
+    expect(chiamato).toBe(false);
+    expect(h.sent.some((s) => s.text.includes('segreto-debug'))).toBe(false);
+
+    const h2 = harness(async () => {
+      chiamato = true;
+      return { testo: 'segreto-debug' };
+    });
+    await deliver(h2, [msg(1, { chatId: STRANGER, fromId: STRANGER, text: '/debug dettaglio' })]);
+    expect(chiamato).toBe(false);
+    expect(h2.sent.some((s) => s.text.includes('segreto-debug'))).toBe(false);
+  });
+});

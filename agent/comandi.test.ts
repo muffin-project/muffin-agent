@@ -320,3 +320,20 @@ describe('/riavvia e /aggiorna (commodity C2)', () => {
     expect((await eseguiComando('/aggiorna', contesto())).testo).toContain('non posso');
   });
 });
+
+describe('/debug (#1325)', () => {
+  it('con report cablato: semplice default, dettaglio a richiesta, on/off restano toggle', async () => {
+    const ctx = {
+      ...contesto(),
+      debug: async (dettaglio: boolean) => (dettaglio ? 'dettaglio tecnico' : 'parole semplici'),
+    };
+    expect((await eseguiComando('/debug', ctx)).testo).toBe('parole semplici');
+    expect((await eseguiComando('/debug dettaglio', ctx)).testo).toBe('dettaglio tecnico');
+    expect((await eseguiComando('/debug on', ctx)).verbosity).toBe('debug');
+    expect((await eseguiComando('/debug off', ctx)).verbosity).toBe('normale');
+  });
+
+  it('senza report (REPL): /debug resta il toggle verbosity', async () => {
+    expect((await eseguiComando('/debug', contesto())).verbosity).toBe('debug');
+  });
+});
