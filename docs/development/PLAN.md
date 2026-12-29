@@ -480,6 +480,16 @@ senza contenuto con ultimo vocale in doctor, sonda catalogo autenticata e
 se l'elaborazione è lunga; L3 NOT_RUN (vocali veri sulla macchina
 dell'owner). Poi browser read-only, MCP remoto read, spike subagente.
 
+| Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
+|---|---|---|---|---|---|
+| C4 | Capability plugin auto-installate + doctor in parole semplici (#1323, fetta 1): manifest tipizzato pinnato (URL https + sha256 + byte, host dichiarati, autorità dichiarata, licenza), consenso esplicito legato all'hash della proposta (senza sì: nessun download, nessuna scrittura), install atomico in `<home>/capabilities/` con staging, tetto dimensione, checksum, smoke, ricevute senza contenuti, enable/disable/remove/update (autorità allargata = nuovo sì), CLI `muffin capability`, finding doctor ready/can-fix/needs-owner con azione tappabile e sezione «In parole semplici». Catalogo spedito: solo `piper-voice` bloccata su decisione licenza (motore GPL-3.0, voce da verificare) e pacchetto piattaforma non pinnato — nessuna URL/checksum inventati. Fuori: estrazione archivi/wheel, superficie pulsante Telegram, classificazione di tutti i check doctor, grant per-capability nel kernel (dettaglio e fette successive in `docs/architecture/EXTENSIONS.md` §13) | S5 | `core/capabilities/capabilities.test.ts`: no consenso → nulla, consenso altra proposta rifiutato, checksum errato → rifiuto senza file, install/smoke reale su fixture, toggle/remove, update con autorità allargata e smoke fallito con rollback, doctor ready/can-fix/needs-owner senza gergo; `cli/capability.test.ts`: CLI install senza/con `--yes`, Piper bloccata, wiring doctor findings (rimuovere il wiring → rosso) | proposta | #1323 |
+
+Stato onesto C4: L1 come sopra, fixture locali e fetcher iniettato — nessun
+download vero, nessun Piper vero. L3 **NOT_RUN**: servono merge su `dev`,
+decisione licenza dell'owner, manifest Piper con artefatti verificati per
+piattaforma (fetta archivi/ambiente Python) e uso vero. La riga passa a
+`su dev` solo col merge.
+
 ## Il resto del lavoro
 
 Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.

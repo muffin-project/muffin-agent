@@ -339,3 +339,68 @@ La forma riuscita è:
 
 Il catalogo serve a scoprire e mantenere capability. Il kernel continua a
 decidere cosa possono realmente fare su ogni Muffin.
+## 13. Prima fetta implementata: capability installabili + doctor in parole semplici (#1323)
+
+La prima fetta non è il catalogo pubblico né le extension di terzi: è il
+contratto minimo per cui **Muffin installa da solo una capacità dichiarata,
+solo dopo un sì esplicito dell'owner a quella proposta esatta**, e `doctor`
+smette di assegnare compiti tecnici all'owner.
+
+Modello (`core/capabilities/`):
+
+- **Manifest tipizzato** (`manifest.ts`): id, versione, piattaforma,
+  licenza/redistribuzione, artefatti pinnati (URL https + sha256 + byte),
+  host di rete dichiarati (gli unici contattabili, redirect inclusi),
+  budget disco, autorità richiesta da un vocabolario chiuso. Il manifest è
+  dato, mai istruzioni: niente shell, niente script di installazione,
+  niente codice inventato dal modello. La proposta mostrata all'owner è
+  hashata per intero; il consenso vale solo per quell'hash.
+- **Stato nella home** (`store.ts`): `<home>/capabilities/state.json`
+  (scrittura atomica), ricevute append-only senza contenuti
+  (`receipts.jsonl`: id, versione, hash, host, esito — mai URL completi,
+  mai testo dell'owner), file sotto `plugins/<id>/<versione>-<hash>/`.
+- **Installer** (`installer.ts`): senza consenso non scrive niente e non
+  scarica niente. Con consenso: download in staging dentro la cartella del
+  plugin, tetto di dimensione dichiarato applicato in streaming, verifica
+  sha256, smoke (file integri o esecuzione di un artefatto con argomenti
+  fissi da manifest, mai shell), rename atomico, flip atomico dello stato.
+  Un fallimento lascia la versione precedente intatta; la cartella della
+  vecchia versione resta per il rollback. Enable/disable/remove sono
+  azioni esplicite con ricevuta. Un update che allarga l'autorità è una
+  nuova proposta e richiede un nuovo sì, con il permesso nuovo nominato in
+  parole semplici (§5).
+- **Doctor come conversazione** (`doctor.ts`): ogni finding è `ready` /
+  `can-fix` / `needs-owner` — «Pronto / Posso sistemarlo io / Serve te» —
+  con una frase semplice e, quando Muffin può agire, un'azione tappabile
+  (`label` + id breve da `callback_data` + hash della proposta). Il
+  dettaglio tecnico resta disponibile per log e `--json`, mai come titolo
+  né come rimedio da eseguire a mano. `muffin doctor` chiude con la sezione
+  «In parole semplici»; `muffin capability list|status|install|enable|
+  disable|remove` è la superficie CLI dello stesso contratto.
+
+Confini onesti di questa fetta:
+
+- Solo file semplici: archivi (wheel/zip/tar) richiedono una fetta con
+  difese di estrazione dedicate (zip-slip, symlink, path traversal) e non
+  sono installabili finché non esiste.
+- Il catalogo spedito contiene solo `piper-voice`, **bloccata**: motore
+  Piper GPL-3.0, licenza della voce italiana da verificare, pacchetto per
+  piattaforma non ancora pinnato. Nessuna URL o checksum inventati; doctor
+  nomina la decisione dell'owner e l'installer rifiuta. La via manuale in
+  `docs/user/INSTALL.md` resta valida.
+- L'autorità dichiarata è grossolana (vocabolario chiuso di cinque voci),
+  non ancora le grant per-capability del §1: installare non concede
+  autorità runtime oltre quella dichiarata e consentita, e il collegamento
+  al kernel/policy è una fetta successiva.
+- Le azioni tappabili in chat Telegram sono il contratto già pronto
+  (`CapabilityAction`), ma la superficie pulsante è una fetta separata:
+  oggi il sì passa da `muffin capability install <id> --yes`.
+
+Fette successive proposte, in ordine: (1) superficie chat tappabile
+Telegram sulle azioni doctor, con consenso legato all'hash e scadenza;
+(2) estrazione archivi difesa + ambiente Python isolato nella home, poi
+manifest Piper reale con artefatti verificati per piattaforma e decisione
+licenza dell'owner; (3) doctor completo sul modello finding (classificare
+tutti i check esistenti ready/can-fix/needs-owner con auto-riparazioni
+consentite, non solo le capability); (4) grant per-capability collegate a
+policy/kernel e catalogo oltre il first-party.

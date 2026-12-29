@@ -26,6 +26,7 @@ import { cmdAdopt } from './adopt.js';
 import { AUTH_USAGE, cmdAuth } from './auth.js';
 import { BACKUP_USAGE, cmdBackup, cmdRestore } from './backup.js';
 import { CALENDAR_USAGE, cmdCalendar } from './calendar.js';
+import { CAPABILITY_USAGE, cmdCapability } from './capability.js';
 import { CHATGPT_USAGE, cmdChatGPT } from './chatgpt.js';
 import {
   allHelp,
@@ -234,6 +235,7 @@ Senza --session apre una sessione nuova. Un obiettivo che comincia con «-» va 
   --online   prova anche i collegamenti ai provider (una chiamata minima ciascuno)
   --json     il rapporto completo per uno script
 Per un riassunto di poche righe: muffin status`,
+  capability: CAPABILITY_USAGE,
   config: CONFIG_USAGE,
   adopt: `uso: muffin adopt [<percorso>... | --tutto]
   senza argomenti mostra cosa si può adottare; non copia niente.`,
@@ -372,6 +374,10 @@ async function main(rawArgv: string[]): Promise<number> {
       });
     case 'doctor':
       return cmdDoctor(rest);
+    case 'capability':
+      return cmdCapability(paths().home, rest, {
+        out: (line) => process.stdout.write(`${line}\n`),
+      });
     case 'adopt': {
       const style = styleFor(process.stdout);
       process.stdout.write(`${style.header('muffin adopt', paths().home)}\n`);
