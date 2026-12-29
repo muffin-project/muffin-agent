@@ -66,6 +66,7 @@ import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
 import { prepareConnectionCheck } from '../core/connections/check.js';
 import { createConnectionController } from '../core/connections/controller.js';
+import { prepareConnectionDisconnect } from '../core/connections/disconnect.js';
 import { localConnectionStatus } from '../core/connections/status.js';
 import { openDb } from '../core/db/open.js';
 import { HEARTBEAT_MS } from '../core/gateway/lock.js';
@@ -1991,8 +1992,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
           connectionStatus: (provider) => localConnectionStatus(home, provider),
         }
       : {}),
-    serviceConnections: createConnectionController([githubConnectionProvider(home)], (id) =>
-      prepareConnectionCheck(home, id),
+    serviceConnections: createConnectionController(
+      [githubConnectionProvider(home)],
+      (id) => prepareConnectionCheck(home, id),
+      (id) => prepareConnectionDisconnect(home, id),
     ),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,

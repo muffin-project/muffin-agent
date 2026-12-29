@@ -4,7 +4,13 @@ import {
   formatApprovalCard,
   renderApprovalCardPlain,
 } from '../../core/approvals/card.js';
-import { type InlineButton, type TelegramApi, type TelegramApiLike, TelegramError } from './api.js';
+import {
+  type CallbackButton,
+  type InlineButton,
+  type TelegramApi,
+  type TelegramApiLike,
+  TelegramError,
+} from './api.js';
 import { type Presentation, present, presentationOfHtml } from './present.js';
 import { escapeHtml, TELEGRAM_MAX } from './render.js';
 
@@ -99,7 +105,7 @@ function approvalPresentation(request: ApprovalRequest): Presentation {
 }
 
 /** I due pulsanti della domanda, con l'id già scritto nel registro. */
-export function askKeyboard(capability: string, approvalId: string): InlineButton[][] {
+export function askKeyboard(capability: string, approvalId: string): CallbackButton[][] {
   return [
     [
       { text: allowLabelFor(capability), callback_data: `ok:${approvalId}`, style: 'success' },

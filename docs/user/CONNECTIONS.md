@@ -1,8 +1,13 @@
 # Service connections
 
-In a private Telegram chat paired to your Muffin Home, open `/connettori`.
-Choose a service to see its scope and next steps. You can also ask Muffin
-to open the card. Use **Aggiorna stato** after changing the setup.
+In a private Telegram chat paired to your Muffin Home, open `/connetti`
+(or `/connettori`). Choose a service to see, in plain words, whether it is
+connected, what Muffin may read, the exact permissions to grant, and how to
+disconnect it. You can also ask Muffin in natural language ("connetti
+Gmail", "scollega Calendar") to open the card. Only you, from that private
+chat, can verify or disconnect; Muffin cannot do it alone, and the card
+does not exist in groups or other chats. Use **Aggiorna stato** after
+changing the setup.
 
 On the computer running Muffin, use the same Home as the gateway.
 
@@ -18,10 +23,10 @@ Individual terminal commands can display your local selection.
 
 | Local result | Meaning | Next step |
 | --- | --- | --- |
-| `disconnected` | No selection or approved server | Set up only the service you need. |
+| `disconnected` | No selection or approved server | Follow the guided steps on the card. |
 | `needs-consent` | A credential is missing or authorization needs renewal | Restore the dedicated credential or reconnect at the provider. |
 | `failed` | The selection cannot be read or a required host is blocked | Check the named service and your Home’s egress policy. |
-| `configured` | A local selection exists. Access is unverified. | Use the explicit check below. Calendar may need to renew its token. |
+| `configured` | A local selection exists. Access is unverified. | Tap **Verifica accesso** on the card. Calendar may need to renew its token. |
 
 The JSON field `online` is false because the overview is offline.
 The command returns 1 for a problem with a configured connection, 0 when
@@ -42,6 +47,27 @@ of selection or an expired check. The response is a point-in-time result.
 If consent is required, restore it at the provider on the computer running
 Muffin. If verification fails, check the selection, network and permissions.
 MCP checks start programs and are available only in the terminal.
+
+## Guided start and disconnect from Telegram
+
+A disconnected GitHub, Gmail or Calendar card shows the declared
+permissions, guided steps and a button to the provider's official page
+(GitHub fine-grained tokens, Google Cloud credentials). It also states the
+one step that is still manual: saving the credential on the computer
+running Muffin. Muffin has no registered GitHub App or Google OAuth client
+yet, and Google offers no device flow for the Gmail metadata scope, so a
+full in-chat connection would require pasting a secret into chat. That is
+never asked. Registering those apps is the follow-up that removes the
+manual step; widening the network policy from chat is deliberately not
+offered.
+
+A configured card offers **Scollega da Muffin**: one tap asks, a second
+explicit tap on the confirmation message disconnects the local selection,
+and Muffin sends a receipt stating what was removed and what was not. The
+provider credential stays valid until you revoke it; the card links to the
+official revoke page (GitHub token settings, Google account permissions).
+Disconnect buttons are one-time, bound to that private message, and expire
+after five minutes.
 
 ## Set up and check one service
 
@@ -75,7 +101,8 @@ and permissions again. No overview grants additional access.
 
 ## Disconnect
 
-Run `muffin github disconnect`, `muffin gmail disconnect`,
+From Telegram, use **Scollega da Muffin** on the service card (above). In
+the terminal, run `muffin github disconnect`, `muffin gmail disconnect`,
 `muffin calendar disconnect` or `muffin mcp remove NAME` in the same Home.
 This removes the local selection or registration. Restart the gateway after
 changing an MCP registration to unload the running program and refresh the

@@ -1,13 +1,17 @@
 import {
   type ConnectionProvider,
+  connectionAuthority,
   connectionLabels,
   connectionProviders,
+  connectionStateSentence,
   type LocalConnection,
   services,
 } from '../../core/connections/catalog.js';
 import type { InlineButton } from './api.js';
 
 export const CONNECTIONS_COMMAND = 'connettori';
+export const CONNECT_COMMAND = 'connetti';
+export const CONNECTIONS_COMMANDS: readonly string[] = [CONNECTIONS_COMMAND, CONNECT_COMMAND];
 export const CONNECTIONS_CALLBACK = 'view:';
 export const OPEN_CONNECTIONS_CALLBACK = 'view:connections';
 export type ConnectionStatus = (provider: ConnectionProvider) => LocalConnection;
@@ -20,10 +24,14 @@ export function connectionView(
   status: ConnectionStatus,
   provider?: ConnectionProvider,
   checkButton?: InlineButton,
+  disconnectButton?: InlineButton,
 ): { text: string; keyboard: InlineButton[][] } {
   if (provider === undefined) {
     return {
-      text: 'Connettori\nScegli un servizio per configurarlo o controllarne l’accesso. Lo stato è locale.',
+      text:
+        'Connettori\n' +
+        'Scegli un servizio: vedi in parole semplici se è collegato, cosa può leggere e come scollegarlo.\n' +
+        connectionAuthority,
       keyboard: connectionProviders.map((id) => [
         {
           text: services[id].name + ' · ' + connectionLabels[status(id).state],
@@ -33,11 +41,22 @@ export function connectionView(
     };
   }
   const local = status(provider);
+  const service = services[provider];
   const allowCheck = checkButton && local.state === 'configured' && provider !== 'mcp';
+  const allowDisconnect = disconnectButton && local.state !== 'disconnected' && provider !== 'mcp';
+  const linkButtons: InlineButton[][] = [];
+  if (local.state === 'disconnected' || local.state === 'needs-consent') {
+    if ('start' in service.links)
+      linkButtons.push([{ text: service.links.start.text, url: service.links.start.url }]);
+  }
+  if (local.state === 'configured' && 'revoke' in service.links)
+    linkButtons.push([{ text: service.links.revoke.text, url: service.links.revoke.url }]);
   return {
     text: describeConnection(local, Boolean(allowCheck)),
     keyboard: [
       ...(allowCheck && checkButton ? [[checkButton]] : []),
+      ...linkButtons,
+      ...(allowDisconnect && disconnectButton ? [[disconnectButton]] : []),
       [{ text: 'Aggiorna stato', callback_data: CONNECTIONS_CALLBACK + provider }],
       [{ text: 'Connettori', callback_data: OPEN_CONNECTIONS_CALLBACK }],
     ],
@@ -46,41 +65,37 @@ export function connectionView(
 
 function describeConnection(status: LocalConnection, checkable: boolean): string {
   const service = services[status.provider];
-  const heading = service.name + ' · ' + connectionLabels[status.state];
-  const lines = [heading, service.scope, 'Nessuna verifica online.'];
-  if (status.reason === 'configured' || status.reason === 'renewal') {
-    if (status.count !== undefined) lines.push('Server registrati · ' + status.count);
-    if (checkable) {
+  const lines = [
+    service.name + ' · ' + connectionLabels[status.state],
+    connectionStateSentence(status),
+    'Nessuna verifica online è stata fatta per mostrarti questa scheda.',
+    '',
+    'Cosa può fare Muffin: ' + service.scope,
+    service.permissions,
+    connectionAuthority,
+  ];
+  if (status.count !== undefined) lines.push('Server registrati: ' + status.count + '.');
+  if (status.state === 'configured') {
+    if (checkable)
       lines.push(
+        '',
         'Tocca «Verifica accesso» per controllare il servizio senza leggere i tuoi contenuti.',
       );
-    }
-    if (status.reason === 'renewal')
-      lines.push('Al prossimo accesso Muffin tenterà di rinnovare il token.');
     lines.push(
       '',
-      'Per verificare dal terminale di Muffin',
-      service.check,
-      '',
-      'Per scollegare da questa Home',
-      service.remove,
+      'Per scollegare: tocca «Scollega da Muffin» qui sotto. Ti chiederò conferma e ti manderò una ricevuta.',
+      'Lo scollegamento rimuove la selezione locale; la revoca della credenziale presso il servizio è separata (pulsante qui sotto).',
     );
-    if (status.provider !== 'mcp') lines.push('La revoca presso il servizio è separata.');
-    else lines.push('Dopo la rimozione riavvia il gateway per chiudere il programma.');
+    if (status.provider === 'mcp')
+      lines.push('Dopo una rimozione sul computer, riavvia il gateway per chiudere il programma.');
   } else if (status.provider === 'mcp' && status.reason === 'credential') {
     lines.push(
       '',
-      'Manca almeno una credenziale dei server registrati. Controlla i riferimenti secret:// nella Home.',
-      service.inspect,
-      'muffin secret set NOME',
+      'Manca almeno una credenziale dei server registrati. Va ripristinata sul computer di Muffin.',
       'Tieni chiavi e codici fuori dalla chat.',
     );
   } else if (status.reason === 'invalid') {
-    lines.push(
-      '',
-      'Impossibile leggere la configurazione. Controllala sul computer di Muffin.',
-      service.inspect,
-    );
+    lines.push('', 'Impossibile leggere la configurazione. Controllala sul computer di Muffin.');
   } else if (status.reason === 'egress' || status.reason === 'oauth-policy') {
     const host =
       status.reason === 'oauth-policy'
@@ -90,18 +105,11 @@ function describeConnection(status: LocalConnection, checkable: boolean): string
           : '';
     lines.push(
       '',
-      'Accesso di rete bloccato per ' + host + '. Controlla la policy della Home.',
-      service.inspect,
+      'La policy di rete di questa Home blocca ' + host + '.',
+      'Allargare la rete è una decisione tua sul computer di Muffin: da chat non la cambio.',
     );
   } else {
-    if (status.reason === 'credential') lines.push('Credenziale mancante o consenso da rinnovare.');
-    lines.push('', 'Dal terminale di Muffin', ...service.setup);
-    if ('access' in service)
-      lines.push(
-        'La policy deve consentire ' +
-          service.access +
-          (status.provider === 'calendar' ? ' e oauth2.googleapis.com.' : '.'),
-      );
+    lines.push('', 'Per collegarlo:', ...service.guided, '', service.remaining);
     lines.push('', 'Tieni chiavi e codici fuori dalla chat.');
   }
   return lines.join('\n');

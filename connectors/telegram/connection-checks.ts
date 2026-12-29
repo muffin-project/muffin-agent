@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { services } from '../../core/connections/catalog.js';
 import type { AccessState, CheckableService, PreparedCheck } from '../../core/connections/check.js';
-import { type InlineButton, matchesPrivateMessageReceipt } from './api.js';
+import { type CallbackButton, matchesPrivateMessageReceipt } from './api.js';
 
 export const CHECK_CALLBACK = 'check:';
 const LIFETIME_MS = 5 * 60_000;
@@ -20,14 +20,12 @@ function resultText(provider: CheckableService, state: AccessState): string {
     case 'needs-consent':
       return (
         service.name +
-        ' · Autorizzazione richiesta\nControlla la credenziale sul computer di Muffin. Tieni i codici fuori dalla chat.\n' +
-        (provider === 'calendar' ? 'muffin calendar connect' : service.inspect)
+        ' · Autorizzazione richiesta\nLa credenziale va ripristinata sul computer di Muffin. Tieni i codici fuori dalla chat. Apri /connetti per i passi guidati.'
       );
     case 'failed':
       return (
         service.name +
-        ' · Verifica non riuscita\nControlla le autorizzazioni e la connessione. Puoi riprovare dalla scheda o dal terminale.\n' +
-        service.check
+        ' · Verifica non riuscita\nControlla le autorizzazioni e la connessione. Puoi riprovare dalla scheda /connetti.'
       );
   }
 }
@@ -57,7 +55,7 @@ export class ConnectionChecks {
     chatId: number,
     check: PreparedCheck,
     editMessageId?: number,
-  ): { button: InlineButton; confirm(receipt: unknown): void } {
+  ): { button: CallbackButton; confirm(receipt: unknown): void } {
     const data = CHECK_CALLBACK + randomBytes(16).toString('hex');
     return {
       button: { text: 'Verifica accesso', callback_data: data },

@@ -488,7 +488,12 @@ nessun testo del server fuori dal fence, fallback sulle risposte DNS già
 validate; L3 NOT_RUN (link vero mandato su Telegram + guscio JS onesto,
 dopo merge su `dev` e installazione sul bot di test). Browser headless
 solo se la misura sui link veri mostra gusci dominanti, con disegno
-egress proprio. Poi MCP remoto read, spike subagente.
+egress proprio. C5: connettori guidati da DM (#1327) — `/connetti` alias di
+`/connettori`, catalogo in parole semplici con permessi/autorità dichiarati,
+avvio guidato con link ufficiali e passo manuale residuo dichiarato (niente
+segreti in chat, nessuna GitHub App/client Google registrato ancora),
+scollegamento locale a ticket monouso con conferma e ricevuta, canary
+gruppo/non-owner; L3 NOT_RUN. Poi MCP remoto read, spike subagente.
 
 ## Il resto del lavoro
 

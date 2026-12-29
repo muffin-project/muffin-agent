@@ -81,17 +81,20 @@ describe('compiled Telegram · connection views', () => {
         ).not.toEqual(expect.arrayContaining([expect.objectContaining({ command: 'connettori' })]));
         expect(menus().at(-1)?.payload).toMatchObject({
           scope: { type: 'chat', chat_id: OWNER.id },
-          commands: expect.arrayContaining([expect.objectContaining({ command: 'connettori' })]),
+          commands: expect.arrayContaining([
+            expect.objectContaining({ command: 'connetti' }),
+            expect.objectContaining({ command: 'connettori' }),
+          ]),
         });
 
         tg.deliver(privateMessage(OWNER, '/help'));
         const ownerHelp = () =>
           tg.messages().find(({ chatId, text }) => chatId === OWNER.id && text.includes('/stop'));
         await until(() => ownerHelp() !== undefined, 10_000);
-        expect(ownerHelp()?.text).toContain('/connettori');
+        expect(ownerHelp()?.text).toContain('/connetti');
         expect(ownerHelp()?.text).not.toContain('/yolo');
 
-        tg.deliver(privateMessage(OWNER, '/connettori'));
+        tg.deliver(privateMessage(OWNER, '/connetti'));
         const hub = () =>
           tg
             .sent()
@@ -103,7 +106,7 @@ describe('compiled Telegram · connection views', () => {
           inline_keyboard: ['github', 'gmail', 'calendar', 'mcp'].map((provider) => [
             expect.objectContaining({
               callback_data: 'view:' + provider,
-              text: expect.stringContaining('Da configurare'),
+              text: expect.stringContaining('Non collegato'),
             }),
           ]),
         });
@@ -123,7 +126,7 @@ describe('compiled Telegram · connection views', () => {
         const menuCard = cards()[0]?.payload;
         expect(menuCard).toMatchObject({
           chat_id: OWNER.id,
-          text: expect.stringContaining('muffin github connect OWNER/REPO'),
+          text: expect.stringContaining('Permessi da concedere: sola lettura, un solo repository'),
         });
         const callbackReply = (id: string) =>
           tg
@@ -152,20 +155,24 @@ describe('compiled Telegram · connection views', () => {
           await until(() => cards().length === i + 2, 10_000);
           const card = cards().at(-1)?.payload;
           const setup = {
-            github: 'muffin github connect OWNER/REPO',
-            gmail: 'muffin gmail select EMAIL',
-            calendar: 'muffin calendar connect',
-            mcp: 'muffin mcp add',
+            github: 'Passo ancora manuale',
+            gmail: 'gmail.metadata',
+            calendar: 'calendar.events.owned.readonly',
+            mcp: 'Nessun collegamento da chat per MCP',
           };
           expect(card?.text).toContain(setup[prompt.provider as keyof typeof setup]);
-          expect(card?.text).toContain('Da configurare');
+          expect(card?.text).toContain('Non collegato');
+          expect(card?.text).not.toMatch(/muffin (secret|github|gmail|calendar|mcp) /);
           if (prompt.provider === 'github') expect(card?.text).toBe(menuCard?.text);
         }
-        expect(
-          cards().every(
-            ({ payload }) => !JSON.stringify(payload.reply_markup ?? '').includes('"url"'),
-          ),
-        ).toBe(true);
+        // Only catalog official links may appear as URL buttons.
+        for (const { payload } of cards()) {
+          const urls = [
+            ...JSON.stringify(payload.reply_markup ?? '').matchAll(/"url":"([^"]+)"/g),
+          ].map((match) => new URL(match[1] ?? '').hostname);
+          for (const host of urls)
+            expect(['github.com', 'console.cloud.google.com']).toContain(host);
+        }
         expect(inst.db((db) => db.prepare('SELECT count(*) AS n FROM approvals').get())).toEqual({
           n: 0,
         });
@@ -295,9 +302,15 @@ describe('compiled Telegram · connection views', () => {
                 String(payload.text).includes('Nessuna verifica online'),
             );
         await until(() => legacyCard() !== undefined, 10_000);
-        expect(legacyCard()?.payload.text).toContain('muffin github connect OWNER/REPO');
+        expect(legacyCard()?.payload.text).toContain('Passo ancora manuale');
         expect(legacyCard()?.payload.reply_markup).toEqual({
           inline_keyboard: [
+            [
+              {
+                text: 'Crea credenziale su GitHub',
+                url: 'https://github.com/settings/personal-access-tokens/new',
+              },
+            ],
             [{ text: 'Aggiorna stato', callback_data: 'view:github' }],
             [{ text: 'Connettori', callback_data: 'view:connections' }],
           ],
@@ -343,7 +356,7 @@ describe('compiled Telegram · connection views', () => {
             );
         await until(() => refreshed() !== undefined, 10_000);
         expect(JSON.stringify(refreshed()?.payload)).toContain('Gmail · Da correggere');
-        expect(JSON.stringify(refreshed()?.payload)).toContain('MCP · Configurato');
+        expect(JSON.stringify(refreshed()?.payload)).toContain('MCP · Collegato (da verificare)');
         tg.deliver(
           callbackQuery(OWNER, 'view:mcp', {
             chatId: OWNER.id,
@@ -352,7 +365,7 @@ describe('compiled Telegram · connection views', () => {
           }),
         );
         await until(
-          () => String(cards().at(-1)?.payload.text).includes('muffin mcp list --verify'),
+          () => String(cards().at(-1)?.payload.text).includes('Server registrati: 1'),
           10_000,
         );
         expect(JSON.stringify(tg.sent().slice(startRefresh))).not.toContain('private_server');
