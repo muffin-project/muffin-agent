@@ -401,6 +401,11 @@ export function baseToolOrder(input: {
     'process_kill',
     'skill_read',
     'http_get',
+    // Interactive browser (#1336), right after the read-only page
+    // fetch it must not be confused with; always registered (it
+    // blocks honestly when no Chromium exists), so always listed.
+    'browser_open',
+    'browser_act',
     ...(input.searchOn ? ['web_search'] : []),
     ...(input.sendFileAvailable ? ['send_file'] : []),
     /**
