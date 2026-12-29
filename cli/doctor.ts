@@ -45,6 +45,7 @@ import {
   readVoiceOutcome,
   readVoiceOutOutcome,
 } from '../core/audio/voice-stats.js';
+import { assessBrowser } from '../core/browser/doctor.js';
 import { calendarAgendaStatus } from '../core/calendar/agenda.js';
 import { SHIPPED_CATALOG } from '../core/capabilities/catalog.js';
 import {
@@ -2082,12 +2083,15 @@ function capabilityFindings(
   const brokenIds = Object.entries(read.state.plugins)
     .filter(([id, installed]) => !verifyInstalledFiles(home, id, installed).ok)
     .map(([id]) => id);
-  return assessCapabilities({
-    catalog,
-    state: read.state,
-    wantedIds: config.audio?.tts !== undefined ? ['piper-voice'] : [],
-    brokenIds,
-  });
+  return [
+    ...assessCapabilities({
+      catalog,
+      state: read.state,
+      wantedIds: config.audio?.tts !== undefined ? ['piper-voice'] : [],
+      brokenIds,
+    }),
+    assessBrowser(),
+  ];
 }
 
 function report(checks: Check[], findings?: DoctorFinding[]): DoctorReport {

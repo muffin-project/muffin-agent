@@ -54,6 +54,8 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   vault_save: 'salvo nel vault della stanza',
   document_read: 'leggo un documento',
   http_get: 'apro una pagina',
+  browser_open: 'apro il browser',
+  browser_act: 'uso il browser',
   github_read: 'leggo su GitHub',
   calendar_agenda: 'leggo l’agenda di oggi',
   web_search: 'cerco sul web',
@@ -110,6 +112,8 @@ const TOOL_SUBJECT: Readonly<Record<string, string | readonly string[]>> = {
   vault_save: 'titolo',
   document_read: 'path',
   http_get: 'url',
+  // `action`, never the typed text or a URL with its query.
+  browser_act: 'action',
   shell_run: 'command',
   shell_run_write: 'command',
   skill_read: 'name',

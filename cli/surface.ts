@@ -2019,6 +2019,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
           connectionStatus: (provider) => localConnectionStatus(home, provider),
         }
       : {}),
+    browserControl: {
+      status: () => runtime.browser.status().plain,
+      control: async (command) => (await runtime.browser.control(command)).plain,
+    },
     serviceConnections: createConnectionController(
       [githubConnectionProvider(home)],
       (id) => prepareConnectionCheck(home, id),
@@ -2092,6 +2096,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // #1315: fixed-destination move-private DM, same wiring condition
     // as the other journaled Telegram ports.
     runtime.deps.sendOwnerPrivateMove = connector.sendOwnerPrivateMove;
+    // #1336: real-time browser status to the owner DM.
+    runtime.browser.onStatus = (status) => {
+      void connector.sendBrowserStatus(status.plain);
+    };
   }
 
   // Same process, background. A crash of the surface is reported and does not

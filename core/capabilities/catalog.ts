@@ -75,6 +75,35 @@ const SHIPPED: unknown = [
     },
     smoke: { kind: 'files' },
   },
+  {
+    // Interactive browser (#1336): the engine ships in core and drives a
+    // Chromium the owner already has. A downloadable browser is a large
+    // pinned artifact per platform with its own license/redistribution
+    // question, so this entry is blocked rather than invented: doctor
+    // reports ready when a system Chromium exists, needs-owner when it
+    // does not, and nothing is ever downloaded without consent.
+    schemaVersion: 1,
+    id: 'interactive-browser',
+    version: 'unreleased',
+    title: 'Browser interattivo',
+    summary: 'Muffin usa i siti per te in una finestra Chromium visibile, con profilo isolato.',
+    status: 'blocked',
+    blockedReason:
+      'Per scaricare io un browser serve prima un pacchetto verificato per il tuo computer e il tuo sì esplicito: ' +
+      'finché non c’è, uso Chrome o Chromium se già installati e non scarico niente da solo.',
+    platform: { os: 'any', arch: 'any' },
+    license: {
+      name: 'Chromium BSD-3-Clause e componenti; pacchetto da verificare',
+      redistribution: 'owner-decision',
+    },
+    artifacts: [],
+    permissions: {
+      networkHosts: [],
+      diskBytes: 0,
+      authority: ['exec-local-binary', 'network-runtime', 'send-owner-content-outward'],
+    },
+    smoke: { kind: 'files' },
+  },
 ];
 
 const parsed = parseCatalog(SHIPPED);

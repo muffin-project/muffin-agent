@@ -7,6 +7,7 @@ Start here when you do not already know Muffin:
 - [Providers](user/PROVIDERS.md) — connect providers and select main/light models.
 - [Service connections](user/CONNECTIONS.md) — check a connection, repair it or disconnect.
 - [Calendar agenda](user/CALENDAR.md) — read today from one selected Google calendar.
+- [Interactive browser](user/BROWSER.md) — Muffin uses websites in a visible Chromium, owner in control.
 - [Workspace](user/WORKSPACE.md) — declare the project a turn may read and write.
 - [Routines and recent events](user/ROUTINES-AND-RECENT-EVENTS.md) — what a routine knows about what happened lately, its size and the opt-in typed signals.
 - [Architecture](architecture/ARCHITECTURE.md) — present semantic shape.
