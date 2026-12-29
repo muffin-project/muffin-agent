@@ -177,7 +177,7 @@ env -i \
   TERM="${TERM:-dumb}" \
   MUFFIN_PREFIX="$MUFFIN_PREFIX" \
   MUFFIN_REPO="$ORIGIN" \
-  MUFFIN_CHANNEL=main \
+  MUFFIN_CHANNEL=dev \
   MUFFIN_API_KEY_FILE="$KEYFILE" \
   sh "$LAB/install.sh" </dev/null >"$INSTALL_LOG" 2>&1
 INSTALL_RC=$?
@@ -394,9 +394,9 @@ if [ -d "$BUMP/.git" ]; then
   git -C "$BUMP" -c user.email=eval@muffin.invalid -c user.name='install eval' add .install-eval-bump
   git -C "$BUMP" -c user.email=eval@muffin.invalid -c user.name='install eval' \
     commit --quiet -m 'install eval: a commit to update to' || bad "could not create the bump commit"
-  git -C "$BUMP" push --quiet origin HEAD:main || bad "could not push the bump commit to the origin"
+  git -C "$BUMP" push --quiet origin HEAD:dev || bad "could not push the bump commit to the origin"
   NEWSHA=$(git -C "$BUMP" rev-parse --short HEAD)
-  echo "  origin/main moved to $NEWSHA"
+  echo "  origin/dev moved to $NEWSHA"
 fi
 
 set +e
@@ -479,7 +479,7 @@ else
   # The single newline is the default-Enter answer IF the old prompt ever
   # fires (no `</dev/null` here: it would override the pipe and feed EOF —
   # which also defaults to yes, but the Enter is the honest trigger).
-  printf '\n' | script -qec "env -i HOME=\"$HOME\" XDG_CONFIG_HOME=\"$XDG_CONFIG_HOME\" PATH=\"$CLEAN_PATH\" TERM=\"${TERM:-dumb}\" MUFFIN_PREFIX=\"$MUFFIN_PREFIX\" MUFFIN_REPO=\"$ORIGIN\" MUFFIN_CHANNEL=main sh \"$LAB/install.sh\"" /dev/null >"$RERUN_LOG" 2>&1
+  printf '\n' | script -qec "env -i HOME=\"$HOME\" XDG_CONFIG_HOME=\"$XDG_CONFIG_HOME\" PATH=\"$CLEAN_PATH\" TERM=\"${TERM:-dumb}\" MUFFIN_PREFIX=\"$MUFFIN_PREFIX\" MUFFIN_REPO=\"$ORIGIN\" MUFFIN_CHANNEL=dev sh \"$LAB/install.sh\"" /dev/null >"$RERUN_LOG" 2>&1
   RERUN_RC=$?
   set -e
   tail -12 "$RERUN_LOG" | sed 's/^/  | /'
@@ -533,7 +533,7 @@ env -i \
   TERM="${TERM:-dumb}" \
   MUFFIN_PREFIX="$MUFFIN_PREFIX" \
   MUFFIN_REPO="$ORIGIN" \
-  MUFFIN_CHANNEL=main \
+  MUFFIN_CHANNEL=dev \
   MUFFIN_API_KEY_FILE="$KEYFILE" \
   sh "$LAB/install.sh" </dev/null >"$REACHABLE_LOG" 2>&1
 REACHABLE_RC=$?

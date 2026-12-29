@@ -20,8 +20,8 @@ while authority stays explicit and under your control.
 
 <sub><strong>SOURCE-PUBLIC · PRE-ALPHA</strong> — the code is open for inspection and contributions; the product is still being hardened for real daily use.</sub>
 
-<p><strong>PLEASE DO NOT INSTALL OR RELY ON MUFFIN FOR REAL WORK YET.</strong><br>
-This repository is public for inspection, agent-assisted analysis, and contributions. The installer and runtime are still being hardened; we will post a separate call when installation testing is ready.</p>
+<p><strong>PRE-ALPHA: install only if you want to test the active channel.</strong><br>
+The active channel is <code>dev</code>: that is where slices land and what the installer and <code>muffin update</code> follow by default. <code>main</code> is promoted by the owner only and is not the daily line. Do not rely on Muffin for real work yet; the current gate is 14 days of real daily use by the owner.</p>
 
 [![GitHub Actions](https://github.com/muffin-project/muffin-agent/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/muffin-project/muffin-agent/actions/workflows/ci.yml)
 [![Code license](https://img.shields.io/github/license/muffin-project/muffin-agent?label=code%20license&style=for-the-badge)](LICENSE)
@@ -172,7 +172,7 @@ loaded manually in the VM. Details and limits are in
 [`docs/evidence/root-vps-bootstrap-2026-09-24.md`](docs/evidence/root-vps-bootstrap-2026-09-24.md).
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/main/bootstrap.sh | sh
+curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/dev/bootstrap.sh | sh
 ```
 
 One command, from a normal user account into first-run setup: the tiny bootstrap

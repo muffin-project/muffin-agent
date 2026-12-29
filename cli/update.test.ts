@@ -120,9 +120,9 @@ function makeMuffinModuleDir(root: string): string {
  */
 function makeFixture(): Fixture {
   const remote = dir('muffin-update-remote-');
-  sh('git', ['init', '-q', '-b', 'main', '--bare', remote], remote);
+  sh('git', ['init', '-q', '-b', 'dev', '--bare', remote], remote);
   const seed = dir('muffin-update-seed-');
-  sh('git', ['init', '-q', '-b', 'main'], seed);
+  sh('git', ['init', '-q', '-b', 'dev'], seed);
   sh('git', ['config', 'user.email', 't@t'], seed);
   sh('git', ['config', 'user.name', 't'], seed);
   makeMuffinModuleDir(seed);
@@ -130,7 +130,7 @@ function makeFixture(): Fixture {
   sh('git', ['add', '.'], seed);
   sh('git', ['commit', '-qm', 'v1'], seed);
   sh('git', ['remote', 'add', 'origin', remote], seed);
-  sh('git', ['push', '-q', '-u', 'origin', 'main'], seed);
+  sh('git', ['push', '-q', '-u', 'origin', 'dev'], seed);
 
   const installed = dir('muffin-update-installed-');
   sh('git', ['clone', '-q', remote, installed], tmpdir());
@@ -140,7 +140,7 @@ function makeFixture(): Fixture {
 function pushNewVersion(f: Fixture, label: string): void {
   writeFileSync(join(f.seed, 'version.txt'), `${label}\n`);
   sh('git', ['commit', '-qam', label], f.seed);
-  sh('git', ['push', '-q', 'origin', 'main'], f.seed);
+  sh('git', ['push', '-q', 'origin', 'dev'], f.seed);
 }
 
 /** A bootstrap launcher pointed straight at the main checkout's own build — exactly what `install.sh` leaves behind before any `muffin update` has ever run. */
@@ -281,7 +281,7 @@ describe('runUpdate — happy path (bootstrap: no prior release recorded)', () =
     expect(receipt).toEqual({
       previous,
       current,
-      channel: 'main',
+      channel: 'dev',
       count: 1,
       subjects: ['Make startup simpler'],
     });
@@ -616,7 +616,7 @@ describe('runUpdate — dry-run and already-updated', () => {
       const result = runUpdate({ ...deps, dryRun: true });
       expect(result.code).toBe(0);
       expect(result.steps.find((s) => s.name === 'target')?.detail).toContain(
-        `muffin update --channel main --expect-sha ${sha}`,
+        `muffin update --channel dev --expect-sha ${sha}`,
       );
       return sha;
     };
@@ -639,7 +639,7 @@ describe('runUpdate — dry-run and already-updated', () => {
     expect(rejected).toMatchObject({ code: 1 });
     expect(rejected.steps.at(-1)).toMatchObject({ name: 'target', done: false });
     expect(rejected.steps.at(-1)?.detail).toContain(observed);
-    expect(sh('git', ['rev-parse', 'origin/main'], f.installed).trim()).toBe(observed);
+    expect(sh('git', ['rev-parse', 'origin/dev'], f.installed).trim()).toBe(observed);
     expect(npmCi).toHaveBeenCalledTimes(1);
     expect(['current', 'previous'].map((name) => readFileSync(join(releases, name)))).toEqual(
       before.markers,
@@ -649,7 +649,7 @@ describe('runUpdate — dry-run and already-updated', () => {
     expect(readdirSync(home)).toEqual(before.home);
   });
 
-  it('reports already-updated and does nothing when there is nothing new on origin/main', () => {
+  it('reports already-updated and does nothing when there is nothing new on origin/dev', () => {
     const f = makeFixture(); // never pushed a second commit
     const home = dir('muffin-update-home-');
     const { entry0 } = seedLauncher(f.installed);
@@ -684,10 +684,11 @@ describe('runUpdate — dry-run and already-updated', () => {
   it('reports an older channel without downgrading or requesting a restart', () => {
     const f = makeFixture();
     const { bindir } = seedLauncher(f.installed);
-    sh('git', ['checkout', '-b', 'dev'], f.seed);
+    sh('git', ['checkout', '-b', 'dev-build'], f.seed);
     writeFileSync(join(f.seed, 'version.txt'), 'dev build\n');
     sh('git', ['commit', '-qam', 'dev build'], f.seed);
-    sh('git', ['push', '-q', 'origin', 'dev'], f.seed);
+    sh('git', ['push', '-q', 'origin', 'dev-build:dev'], f.seed);
+    sh('git', ['push', '-q', 'origin', 'dev:main'], f.seed);
     const deps = {
       moduleDir: join(f.installed, 'cli'),
       home: dir('muffin-update-home-'),
@@ -1790,6 +1791,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
     const result = runUpdate({
       moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
+      channel: 'main',
       git: settePronti(root),
     });
 
@@ -1811,6 +1813,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
     runUpdate({
       moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
+      channel: 'main',
       git: settePronti(root),
       onStep: (s) => void vivi.push(s.name),
     });
@@ -1822,6 +1825,7 @@ describe("il canale dice sempre cosa c'è sull'altro ramo", () => {
     const result = runUpdate({
       moduleDir: join(root, 'cli'),
       home: dir('muffin-canale-home-'),
+      channel: 'main',
       git: canaleRunner(
         {
           'fetch origin +refs/heads/main:refs/remotes/origin/main': { status: 0, stdout: '' },

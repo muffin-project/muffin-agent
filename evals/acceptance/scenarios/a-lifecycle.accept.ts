@@ -816,8 +816,8 @@ describe('acceptance · A6 · update: backup before swap', () => {
         // `master` on CI's git — a branch nobody pushed, so the clone's HEAD is
         // unborn and `rev-parse HEAD` exits 128. Green on a laptop whose git
         // defaults to `main`, red on Linux: the class `lessons.md` already names.
-        git(['init', '-q', '--bare', '--initial-branch=main', originDir], root);
-        git(['init', '-q', '--initial-branch=main', seedDir], root);
+        git(['init', '-q', '--bare', '--initial-branch=dev', originDir], root);
+        git(['init', '-q', '--initial-branch=dev', seedDir], root);
         writeFileSync(
           join(seedDir, 'package.json'),
           JSON.stringify({ name: 'muffin-agent', version: '1.0.0', type: 'module' }),
@@ -836,7 +836,7 @@ describe('acceptance · A6 · update: backup before swap', () => {
         git(['add', '-A'], seedDir);
         commit('v1');
         git(['remote', 'add', 'origin', originDir], seedDir);
-        git(['push', '-q', 'origin', 'HEAD:refs/heads/main'], seedDir);
+        git(['push', '-q', 'origin', 'HEAD:refs/heads/dev'], seedDir);
 
         git(['clone', '-q', originDir, checkoutRoot], root);
         const oldSha = gitOut(['rev-parse', 'HEAD'], checkoutRoot);
@@ -845,7 +845,7 @@ describe('acceptance · A6 · update: backup before swap', () => {
         writeSeedRelease('scratch v2 --help\n', 3);
         git(['add', '-A'], seedDir);
         commit('v2 — schema v3');
-        git(['push', '-q', 'origin', 'HEAD:refs/heads/main'], seedDir);
+        git(['push', '-q', 'origin', 'HEAD:refs/heads/dev'], seedDir);
         const newSha = gitOut(['rev-parse', 'HEAD'], seedDir);
         if (newSha === oldSha)
           throw new Error('fixture rotta: origin non è avanzato oltre il checkout');

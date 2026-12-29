@@ -5,7 +5,7 @@
 > installation path:
 >
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/main/bootstrap.sh | sh
+> curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/dev/bootstrap.sh | sh
 > ```
 >
 > `bootstrap.sh` is intentionally tiny: it stages the canonical `install.sh`
@@ -37,7 +37,7 @@
 > down so the build checks out that same commit (`MUFFIN_REF` overrides it for
 > pinned runs; anything that is not a 40-hex commit is refused).
 > Signing/attestation is later hardening, not a prerequisite. The *public
-> unauthenticated* bootstrap (`curl …/main/bootstrap.sh | sh`) cannot be
+> unauthenticated* bootstrap (`curl …/dev/bootstrap.sh | sh`) cannot be
 > truthfully verified while the repository is private: it is the one check
 > deferred to publication, with no simulated evidence standing in for it.
 >
@@ -197,8 +197,8 @@ only then swings the launcher symlink over. A rollback is the inverse flip.
 Both are one command:
 
 ```bash
-muffin update                 # to the promoted line (main)
-muffin update --channel dev   # to the line where work lands first
+muffin update                 # to dev, the active pre-alpha channel (default)
+muffin update --channel main  # to the owner-promoted line
 muffin update --rollback      # back to the previous release
 ```
 
@@ -291,7 +291,7 @@ mirrors:
 
 | Variable | Default | What it changes |
 |---|---|---|
-| `MUFFIN_INSTALL_URL` | raw `main/install.sh` | canonical installer staged by `bootstrap.sh` |
+| `MUFFIN_INSTALL_URL` | raw `dev/install.sh` (channel SHA) | canonical installer staged by `bootstrap.sh` |
 
 The canonical installer keeps the existing operational overrides:
 
@@ -301,7 +301,7 @@ The canonical installer keeps the existing operational overrides:
 | `MUFFIN_BINDIR` | `~/.local/bin` | where the launcher symlink goes |
 | `MUFFIN_CMD` | `muffin` | the command name (see below) |
 | `MUFFIN_REPO` | the GitHub URL | where to clone from |
-| `MUFFIN_CHANNEL` | `main` | which branch to install |
+| `MUFFIN_CHANNEL` | `dev` | which branch to install |
 | `MUFFIN_API_KEY_FILE` | — | unattended setup: the file holding the key |
 | `MUFFIN_NO_APT` | — | `1` never calls `apt-get` |
 | `MUFFIN_NO_GATEWAY` | — | `1` installs the command but not the service |
@@ -349,7 +349,7 @@ locked service account and its data (see the root evals for the exact
 guarantees):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/main/bootstrap.sh | sudo sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/dev/bootstrap.sh | sudo sh -s -- --uninstall
 ```
 
 New values entered through an owner-facing capability setup are stored in the

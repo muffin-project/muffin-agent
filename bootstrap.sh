@@ -30,9 +30,9 @@ if [ -z "${MUFFIN_INSTALL_URL:-}" ]; then
   if [ -z "$REF" ]; then
     REPO_SLUG=${REPO_URL#https://github.com/}
     REF=$(curl -fsSL -H 'Accept: application/vnd.github.sha' \
-      "https://api.github.com/repos/$REPO_SLUG/commits/${MUFFIN_CHANNEL:-main}") || REF=
+      "https://api.github.com/repos/$REPO_SLUG/commits/${MUFFIN_CHANNEL:-dev}") || REF=
     case "$REF" in
-      "") echo "bootstrap: could not resolve an immutable commit for ${MUFFIN_CHANNEL:-main}; refusing to execute mutable branch code as root" >&2; exit 1 ;;
+      "") echo "bootstrap: could not resolve an immutable commit for ${MUFFIN_CHANNEL:-dev}; refusing to execute mutable branch code as root" >&2; exit 1 ;;
     esac
   fi
   if [ "${#REF}" -ne 40 ]; then

@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 # muffin installer — one command from a user or root login to a supervised agent.
 #
-#   curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/main/bootstrap.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/muffin-project/muffin-agent/dev/bootstrap.sh | sh
 #   bash install.sh          # from a clone or an unpacked tarball
 #
 # ## What this script owns, and why it grew
@@ -49,7 +49,7 @@
 #   MUFFIN_BINDIR=~/.local/bin            where the launcher symlink goes
 #   MUFFIN_CMD=muffin                     force the command name (see the Mint note)
 #   MUFFIN_REPO=<git url>                 where to clone from
-#   MUFFIN_CHANNEL=main                   which branch to install
+#   MUFFIN_CHANNEL=dev                    which branch to install (default: dev, the active pre-alpha channel)
 #   MUFFIN_REF=<commit sha>               install exactly this commit (the
 #                                         bootstrap resolves one so the code
 #                                         executed as root is immutable)
@@ -723,7 +723,7 @@ USAGE
       DBUS_SESSION_BUS_ADDRESS="unix:path=$SERVICE_RUNTIME/bus" MUFFIN_PREFIX="$SERVICE_PREFIX" MUFFIN_BINDIR="$SERVICE_BINDIR" \
       MUFFIN_TOOL_BIN="$SERVICE_PREFIX/tool-bin" \
       MUFFIN_CMD="$ROOT_CMD" MUFFIN_NO_APT=1 MUFFIN_REPO="${MUFFIN_REPO:-https://github.com/muffin-project/muffin-agent.git}" \
-      MUFFIN_CHANNEL="${MUFFIN_CHANNEL:-main}" MUFFIN_REF="${MUFFIN_REF:-}" MUFFIN_NODE_DIST_BASE="${MUFFIN_NODE_DIST_BASE:-}" \
+      MUFFIN_CHANNEL="${MUFFIN_CHANNEL:-dev}" MUFFIN_REF="${MUFFIN_REF:-}" MUFFIN_NODE_DIST_BASE="${MUFFIN_NODE_DIST_BASE:-}" \
       MUFFIN_NO_GATEWAY="${MUFFIN_NO_GATEWAY:-}" MUFFIN_SANDBOX_REPORT=0 MUFFIN_API_KEY_FILE="$KEY_COPY" sh -c 'cd "$1" && shift && exec sh "$@"' _ "$SERVICE_HOME" "$ROOT_STAGE/install.sh" "$@" <&0
   else
     runuser -u muffin -- env -i HOME="$SERVICE_HOME" USER=muffin LOGNAME=muffin SHELL=/bin/sh \
@@ -731,7 +731,7 @@ USAGE
       DBUS_SESSION_BUS_ADDRESS="unix:path=$SERVICE_RUNTIME/bus" MUFFIN_PREFIX="$SERVICE_PREFIX" MUFFIN_BINDIR="$SERVICE_BINDIR" \
       MUFFIN_TOOL_BIN="$SERVICE_PREFIX/tool-bin" \
       MUFFIN_CMD="$ROOT_CMD" MUFFIN_NO_APT=1 MUFFIN_REPO="${MUFFIN_REPO:-https://github.com/muffin-project/muffin-agent.git}" \
-      MUFFIN_CHANNEL="${MUFFIN_CHANNEL:-main}" MUFFIN_REF="${MUFFIN_REF:-}" MUFFIN_NODE_DIST_BASE="${MUFFIN_NODE_DIST_BASE:-}" \
+      MUFFIN_CHANNEL="${MUFFIN_CHANNEL:-dev}" MUFFIN_REF="${MUFFIN_REF:-}" MUFFIN_NODE_DIST_BASE="${MUFFIN_NODE_DIST_BASE:-}" \
       MUFFIN_NO_GATEWAY="${MUFFIN_NO_GATEWAY:-}" MUFFIN_SANDBOX_REPORT=0 sh -c 'cd "$1" && shift && exec sh "$@"' _ "$SERVICE_HOME" "$ROOT_STAGE/install.sh" "$@" <&0
   fi
   ROOT_INSTALL_RC=$?
@@ -785,7 +785,7 @@ INVOKING_PATH="$PATH"
 
 MUFFIN_PREFIX=${MUFFIN_PREFIX:-$HOME/.local/share/muffin}
 MUFFIN_REPO=${MUFFIN_REPO:-https://github.com/muffin-project/muffin-agent.git}
-MUFFIN_CHANNEL=${MUFFIN_CHANNEL:-main}
+MUFFIN_CHANNEL=${MUFFIN_CHANNEL:-dev}
 NODE_MAJOR_REQUIRED=22
 EXIT_GATEWAY_NOT_ACTIVE=3
 
