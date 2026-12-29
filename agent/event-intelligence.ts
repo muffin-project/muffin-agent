@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   createEmbeddedRuntimeIntegration,
@@ -12,7 +13,10 @@ import type { CapabilityDecl, Principal } from '../core/policy/types.js';
 import type { SessionRef } from '../core/session/store.js';
 import type { TurnRecord } from '../core/turns/store.js';
 import { dispatchRuntimeEvent, type RuntimeEvent } from './automation.js';
-import { EventIntelligenceLegacyStartupRefused } from './event-intelligence-startup.js';
+import {
+  EventIntelligenceLegacyStartupRefused,
+  isEventIntelligenceLegacyStartupRefusal,
+} from './event-intelligence-startup.js';
 import {
   enqueueTurn,
   type LoopDeps,
@@ -347,6 +351,7 @@ export async function createMuffinEventIntelligence(
   wakePort: EventWakePort,
   observability?: EventIntelligenceObservabilitySink,
 ) {
+  await assertEventIntelligenceStoreSafeToOpen(home);
   const wakeOwners = new WakeOwnerBindings();
   const embedded = await createEmbeddedRuntimeIntegration<ToolContext>({
     dataDir: join(home, 'event-intelligence'),
@@ -388,13 +393,30 @@ function signatureIncompatible(error: unknown): boolean {
   );
 }
 
+const PATTERN_V2_SIGNATURE_FILE = 'pattern-v2-signature-contract.json';
+
 /**
- * Read-only diagnosis after the real store open has already refused.
+ * A missing directory is a fresh 1.1.0 Home. A directory that already carries
+ * the v1 signature marker is a compatible restart. Any other existing
+ * directory is treated as declared 0.11.0 JSONL and diagnosed read-only
+ * *before* the store is opened: cursor-only and empty-watch leftovers do not
+ * trip the Pattern signature guard, and opening them writes the v1 marker.
+ */
+export async function assertEventIntelligenceStoreSafeToOpen(home: string): Promise<void> {
+  const dataDir = join(home, 'event-intelligence');
+  if (!existsSync(dataDir)) return;
+  if (existsSync(join(dataDir, PATTERN_V2_SIGNATURE_FILE))) return;
+  await refuseLegacyEventIntelligenceStartup(home);
+}
+
+/**
+ * Read-only diagnosis for a markerless Event Intelligence directory.
  * Does not stage a replacement directory, pause a watch, or authorize resume.
+ * Called before store open, and again if a later signature refusal still occurs.
  */
 export async function refuseLegacyEventIntelligenceStartup(
   home: string,
-  cause: unknown,
+  cause?: unknown,
 ): Promise<never> {
   const dataDir = join(home, 'event-intelligence');
   let sourceMutatedByDiagnosis = false;
@@ -411,7 +433,7 @@ export async function refuseLegacyEventIntelligenceStartup(
         ? disposition.summary
         : 'Legacy diagnosis did not confirm a safe refusal. Startup stays refused.';
   } catch {
-    // The observed store-open error remains authoritative if diagnosis fails.
+    // Fail closed: a diagnosis error is still a refusal, never a store open.
   }
   throw new EventIntelligenceLegacyStartupRefused(
     `Event Intelligence startup refused (${summary}) Action ABORT_AND_KEEP_OLD_RUNTIME. ` +
@@ -427,10 +449,12 @@ export async function attachEventIntelligence(
   connections: readonly McpEventConnection[],
   home: string,
 ): Promise<string[]> {
+  await assertEventIntelligenceStoreSafeToOpen(home);
   let embedded: AttachedEventIntelligence;
   try {
     embedded = await createMuffinEventIntelligence(connections, home, runtimeWakePort(runtime));
   } catch (error) {
+    if (isEventIntelligenceLegacyStartupRefusal(error)) throw error;
     if (!signatureIncompatible(error)) throw error;
     return refuseLegacyEventIntelligenceStartup(home, error);
   }
