@@ -23,9 +23,14 @@ const base = (
 });
 
 describe('interimDestination', () => {
-  it('allows Telegram DM, groups and topics when the turn is interactive', () => {
+  it('allows Telegram DM when the turn is interactive, never a group room (#1315)', () => {
     expect(interimDestination({ surface: 'telegram', hasLiveSink: true })).toBe('telegram');
     expect(interimDestination({ surface: 'telegram', hasLiveSink: false })).toBe('telegram');
+    // A durable preamble would speak in the room before the
+    // intervention verdict (silence/move-private) exists.
+    expect(
+      interimDestination({ surface: 'telegram', hasLiveSink: true, roomAudience: 'group' }),
+    ).toBe('none');
   });
 
   it('allows the interactive REPL and rejects headless CLI, jobs and minimal prompts', () => {

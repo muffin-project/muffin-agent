@@ -15,10 +15,10 @@ import { readDocument } from '../../../agent/tools/document.js';
 import { vaultPathPer } from '../../../agent/tools/vault-save.js';
 import { paths } from '../../../core/config/config.js';
 import { seal } from '../../../core/rot/verify.js';
-import { install, until } from '../harness.js';
+import { type Install, install, until } from '../harness.js';
 import { shellNonDisponibileQui } from '../sandbox-host.js';
 import { scenario } from '../scenario.js';
-import { startFakeTelegram } from '../telegram.js';
+import { type FakeTelegram, privateMessage, startFakeTelegram } from '../telegram.js';
 
 /**
  * F · Gruppi — cinque righe DAY-1, tutte READY sulla forza di test unitari e
@@ -1346,5 +1346,162 @@ describe('acceptance · F7 · una stanza ha le sue capacità, e dentro il suo va
     },
     300_000,
     shellNonDisponibileQui,
+  );
+});
+
+describe('acceptance · F8 · judge di intervento: silenzio, move-private, comando mai taciuto', () => {
+  /**
+   * #1315 (4a-4c, ADR-0122) sul gateway vero: menzione incidentale
+   * taciuta con verdetto registrato, tema privato spostato in DM owner
+   * con citazione fenced e sola deviazione leggera in gruppo (canary
+   * del dettaglio mai in stanza, nessuno annuncio dello spostamento),
+   * comando mai silenziato anche se il modello dichiara silence.
+   */
+  scenario(
+    'F8',
+    async () => {
+      const tg: FakeTelegram = await startFakeTelegram();
+      const GROUP = -100_770;
+      const SOMEONE = 7701;
+      const OWNER = 7700;
+      const inst: Install = await install({
+        main: [
+          { text: 'GROUP_DECISION: silence incidental_mention' },
+          {
+            text: 'GROUP_DECISION: move_private private_topic\nCANARY-DETAIL da non dire in gruppo',
+          },
+          { text: 'GROUP_DECISION: silence incidental_mention\nEccomi, comando ricevuto.' },
+        ],
+        env: { MUFFIN_GATEWAY_TICK_MS: '200' },
+      });
+      try {
+        const tok = await inst.muffin(['secret', 'set', 'telegram_token'], '123456:fake-f8-judge');
+        if (tok.code !== 0) throw new Error(`secret set telegram_token: exit ${tok.code}`);
+        const enable = await inst.muffin(['surface', 'enable', 'telegram', '--api-base', tg.url]);
+        if (enable.code !== 0)
+          throw new Error(`surface enable telegram: exit ${enable.code}\n${enable.err}`);
+        const code = /\n\s{6}([A-Z0-9-]{4,})\n/.exec(enable.err)?.[1];
+        if (!code) throw new Error(`nessun codice di pairing stampato:\n${enable.err}`);
+        const gw = await inst.gateway();
+        await gw.waitFor(/muffin gateway/, 20_000);
+        try {
+          tg.deliver(privateMessage({ id: OWNER, name: 'Owner' }, code));
+          await until(
+            () =>
+              inst.db(
+                (db) =>
+                  db
+                    .prepare(
+                      `SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name='group_interventions'`,
+                    )
+                    .get() as { n: number },
+              ).n === 1,
+            20_000,
+          );
+          const base = {
+            date: Math.floor(Date.now() / 1000),
+            chat: { id: GROUP, type: 'supergroup', title: 'gruppo f8' },
+            from: { id: SOMEONE, is_bot: false, first_name: 'Un tizio' },
+          };
+          const verdicts = () =>
+            inst.db(
+              (db) =>
+                db
+                  .prepare(
+                    `SELECT verdict, reason, dm_status FROM group_interventions ORDER BY decided_at, rowid`,
+                  )
+                  .all() as Array<{ verdict: string; reason: string; dm_status: string }>,
+            );
+          // Non indirizzato: nessun turno, solo il contatore aggregato.
+          tg.deliver({ message: { ...base, message_id: 7701, text: 'ragazzi che si fa stasera' } });
+          // Menzione incidentale: il modello dichiara silence, il gruppo tace.
+          tg.deliver({
+            message: {
+              ...base,
+              message_id: 7702,
+              text: `ne parlavamo con ${BOT_MENTION} ieri, poi abbiamo deciso noi`,
+            },
+          });
+          await until(() => verdicts().length === 1, 30_000);
+          if (tg.messages().some((m) => m.chatId === GROUP)) {
+            throw new Error(
+              `silenzio violato in gruppo: ${JSON.stringify(tg.messages().filter((m) => m.chatId === GROUP))}`,
+            );
+          }
+          // Tema privato: deviazione in gruppo, DM fenced all'owner.
+          tg.deliver({
+            message: {
+              ...base,
+              message_id: 7703,
+              text: `${BOT_MENTION} come sta con CANARY-TOPIC?`,
+            },
+          });
+          await until(
+            () =>
+              verdicts().length === 2 &&
+              tg.messages().some((m) => m.chatId === OWNER && m.text.includes('CANARY-TOPIC')),
+            30_000,
+          );
+          // Comando: mai silenzio, anche con dichiarazione silence.
+          tg.deliver({ message: { ...base, message_id: 7704, text: '/ciao' } });
+          await until(
+            () =>
+              verdicts().length === 3 &&
+              tg.messages().some((m) => m.chatId === GROUP && m.text.includes('comando ricevuto')),
+            30_000,
+          );
+          const groupTexts = tg
+            .messages()
+            .filter((m) => m.chatId === GROUP)
+            .map((m) => m.text);
+          if (groupTexts.some((t) => t.includes('CANARY') || t.includes('GROUP_DECISION'))) {
+            throw new Error(`canary o machinery in gruppo: ${JSON.stringify(groupTexts)}`);
+          }
+          if (
+            !groupTexts.some(
+              (t) => t.includes('quella è roba sua') || t.includes('Quella è roba sua'),
+            )
+          ) {
+            throw new Error(`deviazione leggera assente in gruppo: ${JSON.stringify(groupTexts)}`);
+          }
+          const dm = tg
+            .messages()
+            .filter((m) => m.chatId === OWNER && m.text.includes('CANARY-TOPIC'))
+            .map((m) => m.text)
+            .join('\n');
+          if (!/(?:<<<|&lt;&lt;&lt;)gruppo_[a-f0-9]+/.test(dm) || dm.includes('CANARY-DETAIL')) {
+            throw new Error(`DM move-private senza fence o con dettaglio modello: ${dm}`);
+          }
+          const rows = verdicts();
+          const expected = [
+            ['silence', 'incidental_mention', 'none'],
+            ['move_private', 'private_topic', 'sent'],
+            ['speak', 'addressed', 'none'],
+          ];
+          if (
+            JSON.stringify(rows.map((r) => [r.verdict, r.reason, r.dm_status])) !==
+            JSON.stringify(expected)
+          ) {
+            throw new Error(`verdetti inattesi: ${JSON.stringify(rows)}`);
+          }
+          const counts = inst.db(
+            (db) =>
+              db
+                .prepare(`SELECT kind, SUM(n) AS n FROM group_ingress_counts GROUP BY kind`)
+                .all() as Array<{ kind: string; n: number }>,
+          );
+          const byKind = Object.fromEntries(counts.map((c) => [c.kind, c.n]));
+          if (byKind['ignored'] !== 1 || byKind['mention'] !== 2 || byKind['command'] !== 1) {
+            throw new Error(`denominatore inatteso: ${JSON.stringify(counts)}`);
+          }
+        } finally {
+          await gw.stop();
+        }
+      } finally {
+        await inst.cleanup();
+        await tg.close();
+      }
+    },
+    240_000,
   );
 });

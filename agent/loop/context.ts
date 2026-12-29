@@ -417,6 +417,17 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     ...(firstEncounter ? { firstEncounter } : {}),
     ...(input.room === undefined ? {} : { room: input.room }),
     ...(args.ownerClock === true ? { ownerClock: true } : {}),
+    // #1315: the declaration contract rides only an addressed,
+    // non-job group turn — the same facts `isAddressedGroupTurn`
+    // checks on the record at settle time. A routine delivered to a
+    // group and a system wake in a group room never declare.
+    ...(input.jobId === undefined &&
+    input.surface === 'telegram' &&
+    input.tenant.startsWith('group:telegram:') &&
+    input.room?.audience.kind === 'group' &&
+    (input.principal.kind === 'member' || input.principal.kind === 'owner')
+      ? { groupIntervention: true }
+      : {}),
   });
 
   // Recalled memory rides in the same turn as the message it is context for, not

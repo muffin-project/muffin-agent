@@ -20,6 +20,7 @@ import type {
   JobOutcome,
   RunJob,
 } from '../core/scheduler/scheduler.js';
+import { stripGroupDecision } from '../core/surface/group-intervention.js';
 import { resolveRoutineRoom } from '../core/surface/room.js';
 import {
   CAPPED_MODEL,
@@ -481,6 +482,18 @@ function settleDeviation(
   text: string,
   final: FinalOutcome,
 ): string {
+  // A job never declares to the group judge either: both machineries
+  // strip on every scheduler path, ledger or not.
+  return stripGroupDecision(settleDeviationInner(deps, job, turnId, text, final));
+}
+
+function settleDeviationInner(
+  deps: LoopDeps,
+  job: Job,
+  turnId: string,
+  text: string,
+  final: FinalOutcome,
+): string {
   if (job.kind !== 'goal' || job.deviationPolicy === 'never') {
     return stripRoutineDecision(text);
   }
@@ -697,7 +710,7 @@ async function runGoal(
     // occurrence is still open. Strip the machinery
     // line from what is shown now, settle nothing — the final outcome
     // settles against the persisted gate when it truly lands.
-    outcome.text = stripRoutineDecision(outcome.text);
+    outcome.text = stripGroupDecision(stripRoutineDecision(outcome.text));
   }
   return outcome;
 }
@@ -785,7 +798,7 @@ async function resolveBound(
     // outcome: strip only, no ledger row, no delivered mark.
     text:
       job.kind !== 'goal' || stopped === 'ask' || stopped === 'aborted'
-        ? stripRoutineDecision(recovered)
+        ? stripGroupDecision(stripRoutineDecision(recovered))
         : settleDeviation(
             deps,
             job,

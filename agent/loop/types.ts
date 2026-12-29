@@ -17,6 +17,7 @@ import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { RoutineJudgmentStore } from '../../core/scheduler/routine-judgment.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { StateStore } from '../../core/state/store.js';
+import type { GroupInterventionStore } from '../../core/surface/group-intervention.js';
 import type { Room } from '../../core/surface/room.js';
 import type { Tracer } from '../../core/tracing/types.js';
 import type { TurnRecord, TurnStopped, TurnStore } from '../../core/turns/store.js';
@@ -57,6 +58,22 @@ import type {
  * served the owner's memory. A handler cannot read the tenant of the turn if
  * nobody hands it one — the comment claiming it did was aspirational.
  */
+/**
+ * Outcome of one journaled group move-private DM attempt (#1315).
+ * `deferred` is a provable non-send that may succeed later; when it
+ * carries `retryAfterSeconds` (Telegram's 429 window) the journal
+ * persists the next-attempt instant and no drain retries before it.
+ * The bare `'deferred'` string stays accepted for ports that cannot
+ * name a window — the journal then applies its own backoff.
+ */
+export type OwnerPrivateMoveOutcome =
+  | 'sent'
+  | 'possibly_sent'
+  | 'refused'
+  | 'failed'
+  | 'deferred'
+  | { status: 'deferred'; retryAfterSeconds?: number | undefined };
+
 export type ToolContext = {
   /** Runtime cancellation, never model-controlled tool arguments. */
   signal?: AbortSignal | undefined;
@@ -621,6 +638,29 @@ export type LoopDeps = {
         text: string,
       ) => Promise<'sent' | 'possibly_sent' | 'deferred'>)
     | undefined;
+  /**
+   * Journaled delivery of a group move-private DM (#1315): fixed
+   * destination — the currently paired owner DM, re-verified at send
+   * time by the connector — never a channel the model names. The turn
+   * id identifies the group turn the verdict was recorded on;
+   * `messageId` is the idempotency key from the move journal.
+   * `refused` means the destination could not be proven (pairing
+   * changed since the journal snapshot, no owner): terminal, no
+   * retry, nothing sent. `deferred` is a provable non-send that may
+   * succeed later (429, stopping); `failed` a deterministic refusal
+   * that provably sent nothing and would refuse again — both kept
+   * distinct from `possibly_sent`, the only ambiguous outcome.
+   */
+  sendOwnerPrivateMove?:
+    | ((
+        turnId: string,
+        messageId: string,
+        text: string,
+        /** Owner DM chat snapshotted in the journal at verdict time;
+         * null = no snapshot, destination unprovable. */
+        ownerChatId: number | null,
+      ) => Promise<OwnerPrivateMoveOutcome>)
+    | undefined;
   /** Read the effective owner binding on demand, including a newly paired owner. */
   workMessageOwner?: (() => { userId?: number; chatId?: number }) | undefined;
   /** Public ID of the paired account at the opening of a daily Work. */
@@ -780,6 +820,15 @@ export type LoopDeps = {
    * policy routine without it executes unmodified (no unrecorded skip).
    */
   routineJudgment?: RoutineJudgmentStore | undefined;
+  /**
+   * Group intervention ledger (#1315): speak/silence/move-private
+   * verdicts on addressed group turns, the journaled private-move
+   * outbox, ingress denominator counts, owner feedback, metrics.
+   * Wired in production on the shared connection; without it a group
+   * turn speaks unmodified except the declaration strip — no
+   * unrecorded silence, no unjournaled DM.
+   */
+  groupIntervention?: GroupInterventionStore | undefined;
   /**
    * Pre-collected morning-brief sources (#1311): deterministic reads
    * (calendar, mail metadata, commitments) done by code before the brief

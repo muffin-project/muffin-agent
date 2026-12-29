@@ -1786,6 +1786,9 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     runtime.deps.reactionToolFor = connector.reactionToolFor;
     runtime.deps.sendWorkMessage = connector.sendWorkMessage;
     runtime.deps.sendInterimMessage = connector.sendInterimMessage;
+    // #1315: fixed-destination move-private DM, same wiring condition
+    // as the other journaled Telegram ports.
+    runtime.deps.sendOwnerPrivateMove = connector.sendOwnerPrivateMove;
   }
 
   // Same process, background. A crash of the surface is reported and does not

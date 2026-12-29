@@ -1,5 +1,6 @@
 import { paths } from '../../core/config/config.js';
 import type { CapabilityDecl, CapabilityId, Principal, TenantId } from '../../core/policy/types.js';
+import { groupInterventionContract } from '../../core/surface/group-intervention.js';
 import { type Room, roomContextLine } from '../../core/surface/room.js';
 import { renderTodos, type TodoItem } from '../../core/turns/todo.js';
 import type { SearchStartupBlocker } from '../tools/search.js';
@@ -355,6 +356,12 @@ export function ambienteSection(a: {
    * section stays gated by `classe`/room.
    */
   ownerClock?: boolean;
+  /** True only for an addressed, non-job group turn (#1315): the
+   * intervention declaration contract. A job landing in a group, a
+   * system wake, a direct-unverified chat — none of them is judged,
+   * none of them declares. Computed by the caller from turn facts;
+   * absent = no contract. */
+  groupIntervention?: boolean;
 }): string {
   const timeZone =
     a.ownerClock === true
@@ -389,6 +396,12 @@ export function ambienteSection(a: {
     `- Superficie: ${dove}, ${conChi}.`,
     `- Ti sta eseguendo: ${a.model} (profilo ${a.profilo}).`,
     ...(a.room === undefined ? [] : [roomContextLine(a.room)]),
+    // #1315: the intervention judge's declaration contract, only on
+    // an addressed non-job group turn. Volatile section, not the
+    // cached persona: the contract is per-turn machinery.
+    ...(a.groupIntervention === true && a.room?.audience.kind === 'group'
+      ? ['', groupInterventionContract()]
+      : []),
   ];
   if (a.istanza && a.classe === 'owner') {
     righe.push(...istanzaRighe(a.istanza));

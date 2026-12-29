@@ -11,6 +11,7 @@ import type {
 } from '@grammyjs/types';
 import { tipoAudio } from '../../agent/audio.js';
 import { COMANDI } from '../../agent/comandi.js';
+import { drainPendingMoves, settleGroupText } from '../../agent/group-intervention-settle.js';
 import { isContinuationAsk } from '../../agent/loop/continuation.js';
 import {
   openingPrivateHistoryAdmission,
@@ -46,6 +47,7 @@ import { replyCapability } from '../../core/policy/doors.js';
 import type { TrustTier } from '../../core/policy/types.js';
 import { ProjectIdSchema, projectSelectionNotice } from '../../core/projects/registry.js';
 import type { SessionStore } from '../../core/session/store.js';
+import { type GroupAddressKind, groupLiveText } from '../../core/surface/group-intervention.js';
 import {
   type IncomingIdentity,
   identify,
@@ -1221,6 +1223,18 @@ export class TelegramConnector {
   /** Lo svuotamento in corso, se c'è: uno solo alla volta, e chi arriva dopo lo rimette in coda. */
   private draining: Promise<void> | null = null;
   private drainAgain = false;
+  /** Wake timer for the earliest deferred group move-private DM
+   * (#1315): armed from the journal's persisted next-attempt
+   * instant so a 429-deferred DM retries at its deadline even when
+   * no update arrives to trigger a drain pass. */
+  private moveWakeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Signature (turn, attempts, next-attempt) of the due move head
+   * the last immediate wake already scheduled a drain for. The same
+   * head reading due again with no attempt recorded means the drain
+   * could not move it (journal write failed): scheduling again
+   * would spin drain passes against a 429 window, so it waits for
+   * the next ordinary trigger instead. */
+  private moveWakeDueScheduled: string | null = null;
   /** Serialize live overview replies without holding the next poll (including /stop). */
   private statusReplies: Promise<void> = Promise.resolve();
   /** Gli update già serviti dal poller (i comandi di controllo): il drain li salta. */
@@ -1754,6 +1768,128 @@ export class TelegramConnector {
   };
 
   /**
+   * Journaled move-private DM (#1315): fixed destination, never chosen
+   * by the model. The turn must be an addressed group turn (group
+   * tenant, group room snapshot, reply address in that same group);
+   * the destination is the owner chat snapshotted in the journal at
+   * verdict time, re-verified here and again inside the delivery
+   * guard — a pairing that changed before the first attempt (or a
+   * journal row with no snapshot) refuses terminally instead of
+   * delivering a fenced group quote to whoever is owner now. The
+   * delivery journal id is the move journal's idempotency key, so a
+   * crash/replay cannot send the DM twice. Separate outbox identity
+   * from the final group delivery, like `sendWorkMessage`.
+   *
+   * Outcomes stay distinct: 429 is `deferred` (provably unsent, the
+   * drain retries), a deterministic 4xx refusal is `failed`
+   * (provably unsent, retrying refuses again), only ambiguity is
+   * `possibly_sent`.
+   */
+  sendOwnerPrivateMove = async (
+    turnId: string,
+    id: string,
+    text: string,
+    ownerChatSnapshot: number | null,
+  ): Promise<
+    | 'sent'
+    | 'possibly_sent'
+    | 'refused'
+    | 'failed'
+    | { status: 'deferred'; retryAfterSeconds: number }
+  > => {
+    if (this.stopping) return { status: 'deferred', retryAfterSeconds: 0 };
+    if (!/^[a-f0-9]{64}$/.test(id)) return 'refused';
+    const turn = this.deps.loop.turns.get(turnId);
+    if (turn === null) return 'refused';
+    const groupChatId = turn.replyTo?.chatId;
+    const threadId = turn.replyTo?.threadId;
+    if (
+      turn.surface !== 'telegram' ||
+      turn.jobId !== null ||
+      typeof groupChatId !== 'number' ||
+      !Number.isSafeInteger(groupChatId) ||
+      isDirectChat(groupChatId) ||
+      turn.tenant !== `group:telegram:${groupChatId}` ||
+      turn.counters.room?.audience.kind !== 'group' ||
+      (turn.principal.kind !== 'member' && turn.principal.kind !== 'owner') ||
+      turn.replyTo?.channel !==
+        (threadId === undefined
+          ? `telegram:${groupChatId}`
+          : `telegram:${groupChatId}#${String(threadId)}`)
+    )
+      return 'refused';
+    const ownerChat = this.currentOwnerChat();
+    if (
+      ownerChat === null ||
+      ownerChatSnapshot === null ||
+      !Number.isSafeInteger(ownerChatSnapshot) ||
+      ownerChat !== ownerChatSnapshot
+    )
+      return 'refused';
+    // A plan frozen for a previous pairing must never be re-aimed: if
+    // the journal already holds parts for another chat, refuse.
+    const journalId = `group-private:${id}`;
+    if (this.deps.delivery.parts(journalId, 0).some((part) => part.chatId !== ownerChat))
+      return 'refused';
+    const canSend = (current: TurnRecord): boolean =>
+      !this.stopping &&
+      this.currentOwnerChat() === ownerChat &&
+      current.tenant === turn.tenant &&
+      current.replyTo?.chatId === groupChatId &&
+      this.deps.loop.decide({
+        principal: current.principal,
+        tenant: current.tenant,
+        capability: replyCapability.id,
+        resource: { kind: 'none' },
+        args: {},
+        taint: current.taint,
+      }).effect === 'allow';
+    if (!canSend(turn)) return 'refused';
+    const html = escapeHtml(redactText(text));
+    if (html === '' || html.length > 4096) return 'refused';
+    try {
+      const outcome = await deliverTelegram(
+        this.deps.delivery,
+        this.deps.api,
+        journalId,
+        [
+          {
+            operation: 'send',
+            chatId: ownerChat,
+            threadId: null,
+            replyTo: null,
+            editMessageId: null,
+            html,
+          },
+        ],
+        () => this.now(),
+        0,
+        (part) => {
+          const current = this.deps.loop.turns.get(turnId);
+          return part.chatId === ownerChat && current !== null && canSend(current);
+        },
+        this.quiet(),
+      );
+      // A guard-deferred delivery (stopping / pairing moved mid-send)
+      // names no window: short backoff, then the re-verification
+      // above refuses terminally if the pairing really changed.
+      return outcome === 'deferred' ? { status: 'deferred', retryAfterSeconds: 5 } : outcome;
+    } catch (error) {
+      // deliverTelegram throws only on a deterministic TelegramError
+      // (the journal row is already `rejected`, re-claimable): 429
+      // provably sent nothing and may succeed later; any other 4xx
+      // provably sent nothing and would refuse again. Neither is
+      // `possibly_sent` — that stays reserved for ambiguity, which
+      // deliverTelegram returns instead of throwing.
+      if (error instanceof TelegramError && error.status === 429)
+        return { status: 'deferred', retryAfterSeconds: error.retryAfter ?? 30 };
+      if (error instanceof TelegramError && error.status >= 400 && error.status < 500)
+        return 'failed';
+      throw error;
+    }
+  };
+
+  /**
    * `important` (default) sends what is not the answer itself without sound;
    * `all` keeps the platform default for every message.
    */
@@ -2144,6 +2280,10 @@ export class TelegramConnector {
     const log = this.deps.log ?? (() => {});
     this.running = false;
     this.stopping = true;
+    if (this.moveWakeTimer !== null) {
+      clearTimeout(this.moveWakeTimer);
+      this.moveWakeTimer = null;
+    }
     this.abortController.abort();
     const checks = this.connectionChecks.drain();
     const deadline = Date.now() + budgetMs;
@@ -2316,6 +2456,12 @@ export class TelegramConnector {
     text: string,
     api: TelegramApiLike = this.deps.api,
   ): Promise<TelegramDeliveryOutcome> {
+    // #1315: this is also the turn lane's door — a lane-settled
+    // move-private DM that deferred never passes the connector's
+    // settle callbacks, so the wake is armed here, where every
+    // lane delivery lands: due moves drain now, a deferred move
+    // wakes at its persisted deadline.
+    this.armMoveWake();
     const chatId = replyTo['chatId'];
     if (typeof chatId !== 'number') {
       throw new Error(`replyTo senza chatId numerico: ${JSON.stringify(replyTo)}`);
@@ -2615,8 +2761,10 @@ export class TelegramConnector {
       deltaText += delta.text;
       // B11, durably: the growing text lands in the same real message the
       // tool trail already owns (`transcript.ts#live()`), not in a second,
-      // expiring preview — see that file's docstring.
-      transcript.live(deltaText);
+      // expiring preview — see that file's docstring. #1315: in a group
+      // the forming text must not show the GROUP_DECISION machinery
+      // before the verdict settles.
+      transcript.live(isPrivate ? deltaText : groupLiveText(deltaText));
     };
     let activityIds: readonly string[] = [];
     const onProgress = (event: TurnEvent): void | Promise<void> => {
@@ -2829,6 +2977,47 @@ export class TelegramConnector {
    * update — ma lo fa ripartire appena finisce, così ciò che è arrivato nel
    * frattempo non aspetta il prossimo batch.
    */
+  /**
+   * Wake the private-move drain for whatever the journal holds.
+   * A move already DUE schedules a drain pass immediately — the
+   * backlog a capped pass left behind, a window that opened while
+   * a send was in flight, a deferral the turn lane settled — none
+   * of it waits for the next update to happen to arrive. A move
+   * still inside its persisted retry-after window arms the timer
+   * for its deadline instead; the drain's due-only read is what
+   * keeps every earlier pass from retrying inside the window.
+   * Both can hold at once (due backlog + deferred tail): schedule
+   * now and arm for the tail.
+   */
+  private armMoveWake(): void {
+    if (this.moveWakeTimer !== null) {
+      clearTimeout(this.moveWakeTimer);
+      this.moveWakeTimer = null;
+    }
+    if (this.stopping || this.deps.loop.sendOwnerPrivateMove !== this.sendOwnerPrivateMove) return;
+    const store = this.deps.loop.groupIntervention;
+    if (store === undefined) return;
+    const now = new Date(this.now());
+    const due = store.pendingMoves(1, now)[0];
+    if (due === undefined) {
+      this.moveWakeDueScheduled = null;
+    } else {
+      const signature = `${due.turnId}:${due.attempts}:${due.nextAttemptAt ?? ''}`;
+      if (signature !== this.moveWakeDueScheduled) {
+        this.moveWakeDueScheduled = signature;
+        this.scheduleDrain();
+      }
+    }
+    const next = store.nextPendingAttemptAt(now);
+    if (next === null) return;
+    const delay = Math.min(Math.max(0, Date.parse(next) - now.getTime()), 2_147_483_647);
+    this.moveWakeTimer = setTimeout(() => {
+      this.moveWakeTimer = null;
+      if (!this.stopping) this.scheduleDrain();
+    }, delay);
+    this.moveWakeTimer.unref?.();
+  }
+
   private scheduleDrain(): void {
     if (this.draining !== null) {
       this.drainAgain = true;
@@ -3177,6 +3366,18 @@ export class TelegramConnector {
   /** Everything not yet answered, oldest first. Also the crash-recovery path. */
   private async drain(): Promise<void> {
     const log = this.deps.log ?? (() => {});
+    // #1315: journaled private moves a crash left pending. Idempotent
+    // keys + the delivery journal make the drain safe to run on every
+    // pass; a refused destination settles terminally in the ledger.
+    if (this.deps.loop.sendOwnerPrivateMove === this.sendOwnerPrivateMove) {
+      const drained = await drainPendingMoves(this.deps.loop).catch(() => null);
+      this.armMoveWake();
+      if (drained !== null && drained.remaining > 0) {
+        log(
+          `telegram: ${drained.remaining} spostamenti privati in attesa dopo il drain (tentati ${drained.attempted})`,
+        );
+      }
+    }
     await this.publishQuestions();
     for (const stored of this.pendingUpdates()) {
       if (this.gestiti.has(stored.updateId)) continue;
@@ -3452,7 +3653,9 @@ export class TelegramConnector {
     // first. No turn to run here — the id `claim` minted was never written
     // anywhere — so resolve the winner's id exactly as if it had been found
     // already bound at the top of this call.
+    let bindLost = false;
     if (esito.kind === 'deferred' && esito.why === 'bind-lost' && esito.workId !== undefined) {
+      bindLost = true;
       esito = await recover(this.port, riga, esito.workId, evento, ganci);
     }
 
@@ -3466,6 +3669,8 @@ export class TelegramConnector {
       } else {
         this.deps.inbox.markProcessed(stored.updateId, this.now());
       }
+      // #1315 denominator AFTER the marking above (see below).
+      if (!bindLost) this.countGroupIngress(incoming, false);
       return;
     }
     // Il gate di gruppo (ADR-0063). Marcato elaborato, non lasciato pendente:
@@ -3484,9 +3689,65 @@ export class TelegramConnector {
         this.sealIgnoredQuietly(stored.updateId, log);
       }
     }
+    // #1315 denominator, counted only AFTER the update's marking:
+    // answered/recovered/suspended were finished+marked inside the
+    // router before returning, ignored was sealed just above,
+    // paired/commanded counted at their marking. Counting before the
+    // marking would recount on a crash re-entry; counting after can
+    // only undercount by the one update a crash lands between
+    // marking and counting — declared, and no per-message marker is
+    // retained for ignored content. Queued/deferred resolve again
+    // later and count then; the bind-lost loser never counts (the
+    // winner's pass owns the count), while a crash-after-bind
+    // recovery DOES count here, once its marking lands.
+    if (!bindLost && esito.kind !== 'queued' && esito.kind !== 'deferred') {
+      this.countGroupIngress(incoming, esito.kind === 'ignored');
+    }
     // `queued` (in pausa) non scrive niente e non fa settle, ed è esattamente
     // ciò che lo fa ri-drenare al `/resume`. Ogni altro esito ha già scritto
     // quello che doveva, dentro il router.
+  }
+
+  /** How a group message addressed Muffin (#1315), from wire facts only. */
+  private groupAddressKind(incoming: Incoming): GroupAddressKind {
+    const testo = incoming.text !== '' ? incoming.text : incoming.caption;
+    if (testo !== undefined && comandoPerNoi(testo, this.meUsername) !== '') return 'command';
+    if (incoming.citato?.da === 'muffin') return 'reply';
+    return 'mention';
+  }
+
+  /**
+   * #1315 denominator: aggregate addressed/ignored counts per room/day.
+   * No content, no sender — counting the sealed rows must not become
+   * retaining them. Called exactly once per update, after its marking
+   * (see `resolve`): the marking is what stops a re-entry, so a
+   * recovery after bind counts here instead of being lost, and the
+   * bind-lost loser is excluded by the caller.
+   */
+  private countGroupIngress(incoming: Incoming, ignored: boolean): void {
+    if (incoming.isPrivate) return;
+    const store = this.deps.loop.groupIntervention;
+    if (store === undefined) return;
+    const addressed =
+      !ignored &&
+      apreUnTurno({
+        isPrivate: false,
+        testo: incoming.text !== '' ? incoming.text : incoming.caption,
+        entities: incoming.entities,
+        citato: incoming.citato,
+        haAllegato: 'attachment' in incoming || 'posizione' in incoming,
+        meUsername: this.meUsername,
+      });
+    try {
+      store.recordIngress({
+        roomId: canaleDi(incoming),
+        tenantId: `group:telegram:${incoming.chatId}`,
+        kind: addressed ? this.groupAddressKind(incoming) : 'ignored',
+        at: new Date(this.now()),
+      });
+    } catch {
+      /* a metrics write must not block ingress */
+    }
   }
 
   /**
@@ -3513,6 +3774,10 @@ export class TelegramConnector {
         replyTo: String(incoming.messageId),
         record: {
           ...indirizzoDi(incoming),
+          // #1315: how this group message addressed Muffin, durable on
+          // the turn row so the intervention judge's rails (command /
+          // reply never silenced) survive enqueue and crash recovery.
+          ...(incoming.isPrivate ? {} : { groupAddress: this.groupAddressKind(incoming) }),
           ...(incoming.originalDirectMessage === true && this.currentOwnerChat() === incoming.chatId
             ? { reactionOrigin: { chatId: incoming.chatId, messageId: incoming.messageId } }
             : {}),
@@ -3699,7 +3964,38 @@ export class TelegramConnector {
         // Fault point 5, made observable: a real crash here lands after the
         // turn reaches `done` and before any delivery is ever attempted.
         await testStall('MUFFIN_TELEGRAM_INBOUND_STALL_AFTER_DONE_MS');
-        return this.deliverTo(turnId, indirizzoDi(incoming), text);
+        // #1315: settle the intervention verdict before anything reaches
+        // the room; silence short-circuits the send entirely (the DM
+        // move, when journaled, was already attempted inside settle).
+        const record = this.deps.loop.turns.get(turnId);
+        const settled =
+          record === null
+            ? text
+            : await settleGroupText(
+                this.deps.loop,
+                record,
+                text,
+                record.outcome ?? 'error',
+                incoming.text !== '' ? incoming.text : (incoming.caption ?? ''),
+              );
+        this.armMoveWake();
+        if (settled === '' && record !== null && !incoming.isPrivate) {
+          try {
+            this.deps.loop.groupIntervention?.markGroupDelivered(turnId, false);
+          } catch {
+            /* bookkeeping may not undo a chosen silence */
+          }
+          return 'sent';
+        }
+        const outcome = await this.deliverTo(turnId, indirizzoDi(incoming), settled);
+        if (outcome === 'sent') {
+          try {
+            this.deps.loop.groupIntervention?.markGroupDelivered(turnId, true);
+          } catch {
+            /* bookkeeping may not undo a delivery that already happened */
+          }
+        }
+        return outcome;
       },
       recordDelivery: (turnId, delivery) => this.recordDelivery(turnId, delivery),
       finish: () => this.finish(stored.updateId, this.now()),
@@ -3735,7 +4031,31 @@ export class TelegramConnector {
           )
             return 'undeliverable';
         }
-        return this.deliverTo(id, replyTo, text);
+        // #1315 recovery: re-settle idempotently — same verdict, same
+        // room text, same pending DM under the same key; silence sends
+        // nothing to the room again.
+        const settled =
+          record === null
+            ? text
+            : await settleGroupText(this.deps.loop, record, text, record.outcome ?? 'error');
+        this.armMoveWake();
+        if (settled === '' && record !== null && record.tenant.startsWith('group:')) {
+          try {
+            this.deps.loop.groupIntervention?.markGroupDelivered(id, false);
+          } catch {
+            /* bookkeeping may not undo a chosen silence */
+          }
+          return 'sent';
+        }
+        const outcome = await this.deliverTo(id, replyTo, settled);
+        if (outcome === 'sent') {
+          try {
+            this.deps.loop.groupIntervention?.markGroupDelivered(id, true);
+          } catch {
+            /* bookkeeping may not undo a delivery that already happened */
+          }
+        }
+        return outcome;
       },
     };
   }
@@ -3875,7 +4195,9 @@ export class TelegramConnector {
           return;
         }
         deltaText += delta.text;
-        transcript.live(deltaText);
+        // #1315: same live guard as resumeStream — no declaration
+        // machinery in the room while the verdict is still forming.
+        transcript.live(incoming.isPrivate ? deltaText : groupLiveText(deltaText));
       },
       // DAY-1 requirement B13: the sibling sink, same shape — this closure
       // only forwards, `transcript.ts`'s own `report` owns the rate limit, the

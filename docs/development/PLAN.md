@@ -433,6 +433,18 @@ owner); nessuna calibrazione soglie finché i verdetti veri non esistono;
 consolidamento notturno = passaggio bounded esistente, niente dreaming
 generativo. La riga passa a `su dev` solo col merge.
 
+| Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
+|---|---|---|---|---|---|
+| S4 | Judge di intervento gruppi su soli indirizzati (4a–4c, ADR-0122): verdetto speak/silence/move-private dichiarato dal modello nel turno e applicato da rail deterministici (comando/reply mai silenzio, silenzio solo menzione incidentale/già risposta, cooldown + tetti), registro verdetti senza contenuto, move-private a DM owner fissa e riverificata, journaled/idempotente con citazione fenced tier-2 e deviazione leggera senza annuncio in gruppo, denominatore indirizzati/ignorati aggregato, metriche + feedback owner (`group_feedback`, `muffin observe --metrics/--group-feedback`); 4d spontaneo non indirizzato fuori scope, opt-in/shadow separata | S2 | `core/surface/group-intervention.test.ts` + `agent/group-intervention-settle.test.ts`: rail, silenzio registrato senza corpo, move con canary assente dal gruppo e citazione fenced in DM, replay idempotente, destinazione rifiutata terminale, drain post-crash, feedback compatibile/immutabile, metriche dai registri; acceptance F8 in `evals/acceptance/scenarios/f-gruppi.accept.ts` sul gateway vero | proposta | #1315 |
+
+Stato onesto S4: L1 come sopra. L3 **NOT_RUN**: servono merge su
+`dev`, installazione sul bot di test e uso vero in gruppo (menzione
+incidentale taciuta, tema privato spostato senza annuncio, feedback
+owner sui verdetti). Residui dichiarati: soglie cooldown/tetti da
+calibrare sui verdetti veri; un messaggio di approvazione già aperto
+in stanza resta visibile anche con verdetto silence; 4d non decisa.
+La riga passa a `su dev` solo col merge.
+
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,

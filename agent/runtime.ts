@@ -61,6 +61,7 @@ import { SessionStore } from '../core/session/store.js';
 import { promptNonce } from '../core/skills/nonce.js';
 import { discoverSkills, skillsPromptSection } from '../core/skills/skills.js';
 import { produceCircadianAssertion } from '../core/state/circadian.js';
+import { GroupInterventionStore } from '../core/surface/group-intervention.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import { describeInterrupted, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
@@ -107,6 +108,7 @@ import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
 import { githubReadCapability, makeGithubReadTool } from './tools/github-read.js';
 import { gmailMetadataCapability, makeGmailMetadataTool } from './tools/gmail-metadata.js';
+import { groupFeedbackCapability, makeGroupFeedbackTool } from './tools/group-feedback.js';
 import { httpCapability, makeHttpTool } from './tools/http.js';
 import { inspectCapability, makeInspectTool } from './tools/inspect.js';
 import { buildMcpTools, type McpDeps } from './tools/mcp.js';
@@ -413,6 +415,7 @@ export function baseToolOrder(input: {
     'calendar_agenda',
     'gmail_metadata',
     'routine_feedback',
+    'group_feedback',
   ];
 }
 
@@ -575,6 +578,8 @@ export function buildRuntime(
   const jobFires = jobs.fires;
   // #1311 routine judgment ledger on the shared connection.
   const routineJudgment = new RoutineJudgmentStore(db);
+  // #1315 group intervention ledger on the shared connection.
+  const groupIntervention = new GroupInterventionStore(db);
   // The plan, on the same connection as everything else (ADR-0022). Built here
   // rather than inside the loop because two things read it — the tool that
   // writes rows and `buildContext`, which shows them back on every turn — and a
@@ -1158,6 +1163,7 @@ export function buildRuntime(
     makeScheduleTool(scheduleToolDeps),
     makeScheduleTool(scheduleToolDeps, 'once'),
     makeRoutineFeedbackTool(routineJudgment),
+    makeGroupFeedbackTool(groupIntervention),
   );
 
   const capabilities = new Map<string, CapabilityDecl>(
@@ -1192,6 +1198,7 @@ export function buildRuntime(
       todoCapability,
       scheduleCapability,
       routineFeedbackCapability,
+      groupFeedbackCapability,
       effectsCapability,
       vaultWriteCapability,
       // Declared only when the tool exists. A capability the kernel knows about
@@ -1761,6 +1768,7 @@ export function buildRuntime(
       // and the circadian producer write, read by the loop every turn.
       state: memoryStore.state,
       routineJudgment,
+      groupIntervention,
       // #1311 morning brief: sources pre-collected by code before the
       // fire; a disconnected/failed source is a declared line, never
       // filled in by the model. Commitments are today's due todos.

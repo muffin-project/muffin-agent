@@ -14,6 +14,7 @@ import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
 import type { EffectDecision, EffectMetadata } from '../../core/turns/effects.js';
 import type { WaitSpec } from '../../core/turns/wait.js';
+import { isAddressedGroupTurn } from '../group-intervention-settle.js';
 import { reserveActivityAttempt } from '../providers/activity-allowance.js';
 import type { ContentBlock } from '../providers/types.js';
 import { memoryProposeCapability } from '../tools/memory-propose.js';
@@ -297,6 +298,30 @@ export async function runTool(
     );
   }
   const isWorkMessage = call.name === WORK_MESSAGE_TOOL_NAME;
+  // #1315 round 2: pre-verdict, an addressed group turn's tool detail
+  // must not become durable anywhere — not the checkpoint (the
+  // projection in durability.ts), not the effect registry's resource
+  // summary, not an approval row, not an undo snapshot path. Allow
+  // still executes (its registry row keeps only tool/capability/
+  // decision); ask, whose machinery persists the detail to show it,
+  // is refused here instead. Draft splits by row: a `host` draft's
+  // undo manifest names an owner-workspace path the verdict has not
+  // cleared yet, so it is refused too — but the `vault` row is the
+  // tenant-contained write ADR-0073 designed for exactly this room
+  // (sealed grant, member saves, no ask), and its manifest path sits
+  // inside that tenant's own slug while the authorized effect itself
+  // already writes the full text and index there. Refusing it would
+  // not protect any detail the grant does not already place in the
+  // tenant; it would only break the room's one deliberate write
+  // (acceptance F7).
+  const addressedGroup = (() => {
+    try {
+      const record = deps.turns.get(ctx.turnId);
+      return record !== null && isAddressedGroupTurn(record);
+    } catch {
+      return false;
+    }
+  })();
   const capability = tool.capability;
   const applyTaint = (tier: TrustTier, origin: string): void => {
     if (hooks?.captureTaint) hooks.captureTaint(tier, origin);
@@ -411,6 +436,19 @@ export async function runTool(
         isError: true,
       };
     case 'draft': {
+      if (addressedGroup && deps.capabilities?.get(capability)?.effect !== 'vault') {
+        span.end({ status: 'error', error: 'group_pre_verdict_draft' });
+        emitToolEnd(true);
+        return {
+          type: 'tool_result',
+          toolCallId: call.id,
+          content:
+            `"${capability}" richiede una bozza revocabile con il dettaglio dell'operazione ` +
+            `conservato, e in un turno di gruppo prima del verdetto quel dettaglio non si conserva. ` +
+            `Non eseguito: dillo in privato all'owner invece di riprovare qui.`,
+          isError: true,
+        };
+      }
       /**
        * `draft` significa «fallo, ma in modo reversibile, e dillo all'owner».
        * Per anni qui c'era un rifiuto, perché il registro di undo non esisteva:
@@ -510,6 +548,19 @@ export async function runTool(
       break; // fotografato: si esegue, come 'allow'
     }
     case 'ask': {
+      if (addressedGroup) {
+        span.end({ status: 'error', error: 'group_pre_verdict_ask' });
+        emitToolEnd(true);
+        return {
+          type: 'tool_result',
+          toolCallId: call.id,
+          content:
+            `"${capability}" richiede un'approvazione con il dettaglio dell'operazione ` +
+            `conservato, e in un turno di gruppo prima del verdetto quel dettaglio non si conserva. ` +
+            `Non eseguito: dillo in privato all'owner invece di riprovare qui.`,
+          isError: true,
+        };
+      }
       let invocation: ApprovalInvocation | undefined;
       let preparedScope: PreparedApprovalScope | undefined;
       let preparedInvocation: ApprovalInvocation | undefined;
@@ -893,9 +944,10 @@ export async function runTool(
   const effect: EffectMetadata = {
     row: decl?.effect ?? null,
     reversible: decl?.reversible ?? null,
-    resource: isWorkMessage
-      ? null
-      : effectResource(risolto ?? risoltiMolti?.join(', '), resource, call.args),
+    resource:
+      isWorkMessage || addressedGroup
+        ? null
+        : effectResource(risolto ?? risoltiMolti?.join(', '), resource, call.args),
     decision: decision.effect as EffectDecision,
   };
   const invocation = {

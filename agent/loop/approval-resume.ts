@@ -62,6 +62,12 @@ export async function resumeApprovedInvocations(
       result = errorResult(
         "Non posso verificare se la chiamata approvata abbia avuto effetto. Non l'ho ripetuta.",
       );
+    } else if (original.groupRedacted === true) {
+      // #1315: pre-verdict checkpoint withheld the args; consent was
+      // given for a call nobody kept. Never execute {} in its name.
+      result = errorResult(
+        'Gli argomenti della chiamata approvata non sono stati conservati nel checkpoint di un turno di gruppo prima del verdetto. Non è stata eseguita; va riformulata.',
+      );
     } else if (approval.decidedBy !== 'owner' || approval.withdrawnAt !== null) {
       result = errorResult(
         "Manca una decisione valida dell'owner. Non ho eseguito la chiamata alla ripresa.",

@@ -1,6 +1,7 @@
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
 import { EMPTY_BODY_FALLBACK, stripRoutineDecision } from '../core/scheduler/routine-judgment.js';
 import type { RoutineReceipt } from '../core/scheduler/scheduler.js';
+import { stripGroupDecision } from '../core/surface/group-intervention.js';
 import { isOwnerActivityAutonomous } from '../core/turns/activity-allowance.js';
 import type { LaneEvent, LaneRun } from '../core/turns/lane.js';
 import {
@@ -8,6 +9,7 @@ import {
   MAX_AUTONOMOUS_LEASES,
   type TurnRecord,
 } from '../core/turns/store.js';
+import { settleGroupText } from './group-intervention-settle.js';
 import { harnessMessage } from './loop/message-origin.js';
 import { continueTurn, type LoopDeps, type ResumeStream, resumeTurn } from './loop.js';
 import type { Message } from './providers/types.js';
@@ -148,21 +150,27 @@ function isSilentResume(
  * even with no ledger wired a policy routine never goes silent here.
  * Non-job turns are untouched.
  */
-function settleLaneText(
+async function settleLaneText(
   deps: LoopDeps,
   record: TurnRecord,
   text: string,
   stopped: string,
   deliverable = true,
-): string {
-  if (record.jobId === null) return text;
+): Promise<string> {
+  // #1315: an addressed group turn settles through the intervention
+  // judge here too — enqueued/resumed group turns reach delivery only
+  // through this lane, and the verdict/DM journal must not depend on
+  // which path happened to finish the turn.
+  if (record.jobId === null) return settleGroupText(deps, record, text, stopped);
+  // A job is never judged by the group intervention judge and never
+  // declares — but both machineries strip, wherever the job lands.
   if (
     stopped === 'ask' ||
     stopped === 'aborted' ||
     stopped === 'suspended' ||
     stopped === 'continuable'
   ) {
-    return stripRoutineDecision(text);
+    return stripGroupDecision(stripRoutineDecision(text));
   }
   const settled = deps.routineJudgment?.settleByTurn({
     jobId: record.jobId,
@@ -175,8 +183,8 @@ function settleLaneText(
       ? {}
       : { ownerPrivate: record.counters.room.audience.kind === 'owner-private' }),
   });
-  if (settled !== undefined && settled !== null) return settled;
-  const body = stripRoutineDecision(text);
+  if (settled !== undefined && settled !== null) return stripGroupDecision(settled);
+  const body = stripGroupDecision(stripRoutineDecision(text));
   if (body !== '') return body;
   // Empty after stripping and nothing settled it: a policy routine
   // speaks the fallback instead of vanishing; a never/script job
@@ -244,7 +252,7 @@ export function makeLaneRunner(
           // transcript is unreadable. Give it the chance to reconcile it.
           text = 'Il turno è concluso, ma non ho potuto recuperare il testo della risposta.';
         }
-        text = settleLaneText(
+        text = await settleLaneText(
           deps,
           before,
           text,
@@ -303,9 +311,9 @@ export function makeLaneRunner(
       if (record?.replyTo != null) {
         const detail =
           record.status === 'done'
-            ? settleLaneText(deps, record, outcome.detail, record.outcome ?? 'error')
+            ? await settleLaneText(deps, record, outcome.detail, record.outcome ?? 'error')
             : record.jobId !== null
-              ? stripRoutineDecision(outcome.detail)
+              ? stripGroupDecision(stripRoutineDecision(outcome.detail))
               : outcome.detail;
         await sendAndRecord(
           deps,
@@ -327,7 +335,7 @@ export function makeLaneRunner(
     const finalText =
       record === null
         ? outcome.text
-        : settleLaneText(
+        : await settleLaneText(
             deps,
             record,
             outcome.text,
@@ -348,6 +356,23 @@ export function makeLaneRunner(
     }
     if (record?.replyTo != null && finalText !== '') {
       await sendAndRecord(deps, record, finalText, undefined, isFinalStop(outcome.stopped));
+      return { stopped: outcome.stopped };
+    }
+    // #1315 silence verdict: nothing goes to the room, and that is a
+    // completed delivery decision, not a pending one — close the row
+    // (null = no separate reply to send) and record group_delivered=0.
+    if (
+      record !== null &&
+      finalText === '' &&
+      outcome.stopped === 'answered' &&
+      deps.groupIntervention?.get(record.id)?.verdict === 'silence'
+    ) {
+      try {
+        deps.groupIntervention.markGroupDelivered(record.id, false);
+      } catch {
+        /* bookkeeping may not undo a chosen silence */
+      }
+      mark(deps, turnId, null);
       return { stopped: outcome.stopped };
     }
     /**
@@ -419,6 +444,15 @@ export function makeLaneRunner(
         /* bookkeeping may not undo a delivery that already happened */
       }
     };
+    // #1315: the group ledger's delivery fact, same discipline — only
+    // after the real attempt resolves; a no-op for non-group turns.
+    const markGroup = (delivered: boolean): void => {
+      try {
+        d.groupIntervention?.markGroupDelivered(record.id, delivered);
+      } catch {
+        /* bookkeeping may not undo a delivery that already happened */
+      }
+    };
     try {
       const outcome = await deliver(record, text, recovered);
       if (typeof outcome === 'object') {
@@ -434,13 +468,18 @@ export function makeLaneRunner(
       if (outcome === 'deferred') return; // unresolved: delivered stays null
       if (outcome === 'silent' || outcome === 'failure_recorded') {
         markRoutine(false);
+        markGroup(false);
         return;
       }
       mark(d, record.id, outcome === 'possibly_sent' ? 'possibly_sent' : 'sent');
-      if (outcome !== 'possibly_sent') markRoutine(true);
+      if (outcome !== 'possibly_sent') {
+        markRoutine(true);
+        markGroup(true);
+      }
     } catch (error) {
       mark(d, record.id, `failed:${error instanceof Error ? error.message : String(error)}`);
       markRoutine(false);
+      markGroup(false);
     }
   }
 
@@ -588,7 +627,7 @@ async function runAutonomous(
   const finalText =
     current === null
       ? outcome.text
-      : settleLaneText(
+      : await settleLaneText(
           deps,
           current,
           outcome.text,
