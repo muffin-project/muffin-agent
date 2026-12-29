@@ -1,8 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { civilDay } from '../core/calendar/civil-day.js';
+import { stripDecisionMachinery } from '../core/decision-declaration.js';
 import { fence } from '../core/memory/spotlight.js';
 import type { TrustTier } from '../core/policy/types.js';
 import type { ExecResult } from '../core/sandbox/executor.js';
+import { settleInitiativeText } from '../core/scheduler/initiative.js';
 import type { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, jobPayload } from '../core/scheduler/jobs.js';
 import {
@@ -20,7 +22,6 @@ import type {
   JobOutcome,
   RunJob,
 } from '../core/scheduler/scheduler.js';
-import { stripGroupDecision } from '../core/surface/group-intervention.js';
 import { resolveRoutineRoom } from '../core/surface/room.js';
 import {
   CAPPED_MODEL,
@@ -379,8 +380,21 @@ function deviationGate(
   ) {
     return { candidate: null, ownerPrivate };
   }
+  return { candidate: deviationCandidate(deps, job.deviationPolicy), ownerPrivate };
+}
+
+/**
+ * The one sensor read behind every state-deviation judgment (#1311
+ * routine gate, #1329 initiative preparation): charged facts and
+ * active state assertions through `detectCandidate`. A broken read is
+ * no candidate, never a crash and never an invented signal.
+ */
+export function deviationCandidate(
+  deps: LoopDeps,
+  policy: Extract<Job, { kind: 'goal' }>['deviationPolicy'],
+  now: Date = deps.now?.() ?? new Date(),
+): Candidate | null {
   try {
-    const now = deps.now?.() ?? new Date();
     // The detector's dedicated query, eligibility before any cap —
     // never the prompt section's charged five, which newer ineligible
     // rows can starve (see MemoryStore.routineDeviationFacts).
@@ -406,14 +420,14 @@ function deviationGate(
       subject: a.subject,
     }));
     const candidate = detectCandidate({
-      policy: job.deviationPolicy,
+      policy,
       facts,
       assertions,
       now,
     });
-    return { candidate, ownerPrivate };
+    return candidate;
   } catch {
-    return { candidate: null, ownerPrivate };
+    return null;
   }
 }
 
@@ -484,7 +498,7 @@ function settleDeviation(
 ): string {
   // A job never declares to the group judge either: both machineries
   // strip on every scheduler path, ledger or not.
-  return stripGroupDecision(settleDeviationInner(deps, job, turnId, text, final));
+  return stripDecisionMachinery(settleDeviationInner(deps, job, turnId, text, final));
 }
 
 function settleDeviationInner(
@@ -494,6 +508,12 @@ function settleDeviationInner(
   text: string,
   final: FinalOutcome,
 ): string {
+  // #1329: an initiative preparation job settles its share/silence
+  // verdict here; empty deliverText is the recorded silence.
+  if (job.kind === 'goal' && deps.initiative !== undefined) {
+    const settled = settleInitiativeText(deps.initiative, job.id, text, final);
+    if (settled !== null) return settled;
+  }
   if (job.kind !== 'goal' || job.deviationPolicy === 'never') {
     return stripRoutineDecision(text);
   }
@@ -581,6 +601,23 @@ async function runGoal(
   signal: AbortSignal | undefined,
   admit: (() => boolean) | undefined,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
+  // #1329 prepare/cancel: a prepared initiative whose concrete signal
+  // resolved before the fire (commitment done/removed) cancels in
+  // silence — speculation on the work, never on the interruption. No
+  // model call, diary closed as cancelled.
+  if (deps.initiative !== undefined) {
+    const prepared = deps.initiative.getByJobId(job.id);
+    const signalId = prepared?.signalIds.find((id) => id.startsWith('commitment:'));
+    if (prepared?.verdict === 'prepare' && signalId !== undefined) {
+      const stillOpen = deps.todos
+        .dueCommitments('host', new Date(Date.now() + 366 * 24 * 60 * 60 * 1000))
+        .some((c) => `commitment:${c.sessionId}:${c.seq}` === signalId);
+      if (!stillOpen) {
+        deps.initiative.settleVerdict(job.id, 'silence', 'cancelled');
+        return { stopped: 'answered', text: '', turnId };
+      }
+    }
+  }
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   // Persist the gate decision before anything model-shaped happens:
   // this occurrence's candidate is now a durable fact, reused by every
@@ -710,7 +747,7 @@ async function runGoal(
     // occurrence is still open. Strip the machinery
     // line from what is shown now, settle nothing — the final outcome
     // settles against the persisted gate when it truly lands.
-    outcome.text = stripGroupDecision(stripRoutineDecision(outcome.text));
+    outcome.text = stripDecisionMachinery(outcome.text);
   }
   return outcome;
 }
@@ -798,7 +835,7 @@ async function resolveBound(
     // outcome: strip only, no ledger row, no delivered mark.
     text:
       job.kind !== 'goal' || stopped === 'ask' || stopped === 'aborted'
-        ? stripGroupDecision(stripRoutineDecision(recovered))
+        ? stripDecisionMachinery(recovered)
         : settleDeviation(
             deps,
             job,

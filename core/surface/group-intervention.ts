@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
+import { FEEDBACK_WINDOW_MS, parseDecision, stripDecision } from '../decision-declaration.js';
 import { ensureColumn } from '../lock/durable.js';
 import { fence } from '../memory/spotlight.js';
 import { redactText } from '../tracing/redact.js';
@@ -96,7 +97,7 @@ export const MOVE_CAP_PER_DAY = 10;
 /** Minimal quote carried to the DM, in characters. */
 export const MOVE_QUOTE_MAX_CHARS = 500;
 /** Feedback must judge a recent verdict, never reach back indefinitely. */
-export const GROUP_FEEDBACK_WINDOW_MS = 48 * 60 * 60 * 1000;
+export const GROUP_FEEDBACK_WINDOW_MS = FEEDBACK_WINDOW_MS;
 
 /**
  * The structured contract injected into an addressed group turn. The
@@ -113,6 +114,7 @@ export function groupInterventionContract(): string {
     'speak = answer briefly here (1-3 sentences, one message), then write the answer after the line.',
     'silence = the mention was incidental or the question is already answered; write nothing after the line. Silence is never honoured on a command or a reply to you.',
     'move_private = the topic is the owner’s private business (plans, health, money, anything not shared with this room); write nothing after the line. Code deflects lightly here and notifies the owner privately with a fenced quote — never announce the move, never write the private detail here.',
+    'Weigh waiting: relevance is not enough to speak now — if the room is likely to answer itself or the moment improves by waiting one turn, silence is the measured choice, not a missed one.',
     'When in doubt, speak briefly: being addressed is consent to answer.',
   ].join('\n');
 }
@@ -126,21 +128,7 @@ export function groupInterventionContract(): string {
  * Same shape as `stripRoutineDecision` (#1311).
  */
 export function stripGroupDecision(text: string): string {
-  const token =
-    /(?<![A-Za-z0-9]_*)GROUP[_-]DECISION[\s*_~`]*(?::|：|\s+(?:speak|silence|move_private)\b)/i;
-  return text
-    .split('\n')
-    .flatMap((line) => {
-      const match = token.exec(line);
-      if (match === null) return [line];
-      const prefix = line
-        .slice(0, match.index)
-        .trimEnd()
-        .replace(/\s*[*_~`]+$/, '');
-      return /[^\s*_~`>#+\-[\]()]/.test(prefix) ? [prefix] : [];
-    })
-    .join('\n')
-    .trim();
+  return stripDecision(text, 'GROUP_DECISION', ['speak', 'silence', 'move_private']);
 }
 
 /**
@@ -159,14 +147,15 @@ export function groupLiveText(_text: string): string {
 export function parseGroupDeclaration(
   text: string,
 ): { declaration: GroupDeclaration; rest: string } | null {
-  const match = /^\s*GROUP_DECISION:\s*(speak|silence|move_private)\s+([a-z_]+)\s*\n?/.exec(text);
-  if (match === null) return null;
-  const reason = match[2] as InterventionReason;
-  if (!(INTERVENTION_REASONS as readonly string[]).includes(reason)) return null;
-  return {
-    declaration: { verdict: match[1] as InterventionVerdict, reason },
-    rest: stripGroupDecision(text.slice(match[0].length)),
-  };
+  const parsed = parseDecision(
+    text,
+    'GROUP_DECISION',
+    ['speak', 'silence', 'move_private'],
+    INTERVENTION_REASONS,
+  );
+  return parsed === null
+    ? null
+    : { declaration: { verdict: parsed.action, reason: parsed.reason }, rest: parsed.rest };
 }
 
 export type InterventionDecision = {

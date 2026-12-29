@@ -475,6 +475,28 @@ si legge sul testo composto del turno (solo dentro owner-private può
 allargare la modalità, mai il pubblico). La riga passa a `su dev` solo
 col merge.
 
+| S6 | Proattività da ancora (System1/2, research 2026-12-29): sensori deterministici esistenti (ancore risveglio/sera, impegni datati, candidato stato S3), niente polling LLM; deterministico solo rail (budget, quiet — risveglio osservato le batte — tier>1 mai arma, owner-private, dedup diario); giudizio SHARE/SILENZIO del modello nel turno con costi asimmetrici nel contratto; risveglio+brief armato = occorrenza reale anticipata all'ancora + ack deterministico immediato (deviazione S3 resta il giudizio, nessun secondo gate); sera/non armato = prepare privato reversibile, cancel in silenzio se il segnale si risolve prima del fire; diario `initiative_decisions` claim-first per giorno; unificazione dichiarazione routine/gruppi/iniziativa (`core/decision-declaration.ts`) e finestra feedback unica; promozione shadow System One misurata: 14 giorni di evidenza e costo atteso sotto la soglia fissa «chiedi sempre» (un falso-sicuro = rimuovi), verdetto nel report, mai auto-consumo | S3 | `core/scheduler/initiative.test.ts` + `agent/initiative-run.test.ts`: rail, dichiarazione, diario idempotente, pull CAS, ack una volta, prepare sera con segnale fenced, silenzio senza evento/tainted, defer budget; `core/judgment/report.test.ts`: promozione/finestra/falso-sicuro/no-saving | proposta | #1329 |
+
+Stato onesto S6: L1 come sopra. L3 **NOT_RUN**: servono merge su `dev`,
+installazione sul bot di test e uso vero (brief anticipato al risveglio
+reale, sera con/senza segnale, feedback owner sui verdetti). Ordine
+System1/2 residuo dichiarato, non in questa PR: unificazione
+ledger/confidenza/sensibilità/label oltre dichiarazione+feedback;
+attesa misurata gruppi oltre la riga di contratto (prematurità da
+feedback); routing tier/effort per compito e tool deferred;
+calibrazione recettività p_accept per contesto dai ledger — soglie
+dinamiche solo dopo calibrazione, altrimenti resta la fissa.
+Calibrazione System 1 dai ledger storici locali (audit Mac 2026-12-29,
+sola lettura): `~/.muffin/muffin.db` attivo (lane main openrouter/free,
+cooldown auth grok/chatgpt) e DB muffin.ai `~/dev/Muffin` con
+proactive/group/agreement/voice ledger — prima export aggregato senza
+testi (conteggi/date/esiti per contesto), import a strati con
+provenienza `muffin.ai:<tabella>:<id>` e audience per record, ambiguo =
+privato owner mai gruppo, segreti mai importati. Gateway test sul Mac:
+giorni di test vecchio/nuovo con latenza reale e eval dai fallimenti
+veri prima di promuovere soglie o dichiarare L3. La riga passa a
+`su dev` solo col merge.
+
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,

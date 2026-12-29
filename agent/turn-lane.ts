@@ -1,7 +1,8 @@
+import { stripDecisionMachinery } from '../core/decision-declaration.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
-import { EMPTY_BODY_FALLBACK, stripRoutineDecision } from '../core/scheduler/routine-judgment.js';
+import { settleInitiativeText } from '../core/scheduler/initiative.js';
+import { EMPTY_BODY_FALLBACK } from '../core/scheduler/routine-judgment.js';
 import type { RoutineReceipt } from '../core/scheduler/scheduler.js';
-import { stripGroupDecision } from '../core/surface/group-intervention.js';
 import { isOwnerActivityAutonomous } from '../core/turns/activity-allowance.js';
 import type { LaneEvent, LaneRun } from '../core/turns/lane.js';
 import {
@@ -170,7 +171,16 @@ async function settleLaneText(
     stopped === 'suspended' ||
     stopped === 'continuable'
   ) {
-    return stripGroupDecision(stripRoutineDecision(text));
+    return stripDecisionMachinery(text);
+  }
+  if (deps.initiative !== undefined) {
+    const initiativeText = settleInitiativeText(
+      deps.initiative,
+      record.jobId,
+      text,
+      stopped === 'answered' ? 'answered' : stopped === 'budget' ? 'budget' : 'non_answer',
+    );
+    if (initiativeText !== null) return initiativeText;
   }
   const settled = deps.routineJudgment?.settleByTurn({
     jobId: record.jobId,
@@ -183,8 +193,8 @@ async function settleLaneText(
       ? {}
       : { ownerPrivate: record.counters.room.audience.kind === 'owner-private' }),
   });
-  if (settled !== undefined && settled !== null) return stripGroupDecision(settled);
-  const body = stripGroupDecision(stripRoutineDecision(text));
+  if (settled !== undefined && settled !== null) return stripDecisionMachinery(settled);
+  const body = stripDecisionMachinery(text);
   if (body !== '') return body;
   // Empty after stripping and nothing settled it: a policy routine
   // speaks the fallback instead of vanishing; a never/script job
@@ -313,7 +323,7 @@ export function makeLaneRunner(
           record.status === 'done'
             ? await settleLaneText(deps, record, outcome.detail, record.outcome ?? 'error')
             : record.jobId !== null
-              ? stripGroupDecision(stripRoutineDecision(outcome.detail))
+              ? stripDecisionMachinery(outcome.detail)
               : outcome.detail;
         await sendAndRecord(
           deps,

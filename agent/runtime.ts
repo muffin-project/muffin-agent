@@ -53,6 +53,7 @@ import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
 import { type HardeningCheck, hardeningHolds, verify } from '../core/rot/verify.js';
 import { SandboxExecutor } from '../core/sandbox/executor.js';
 import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
+import { InitiativeStore } from '../core/scheduler/initiative.js';
 import type { JobFireStore } from '../core/scheduler/job-fires.js';
 import { JobStore } from '../core/scheduler/jobs.js';
 import type { QuietHours } from '../core/scheduler/proactivity.js';
@@ -579,6 +580,7 @@ export function buildRuntime(
   const jobFires = jobs.fires;
   // #1311 routine judgment ledger on the shared connection.
   const routineJudgment = new RoutineJudgmentStore(db);
+  const initiative = new InitiativeStore(db);
   // #1315 group intervention ledger on the shared connection.
   const groupIntervention = new GroupInterventionStore(db);
   // The plan, on the same connection as everything else (ADR-0022). Built here
@@ -1771,6 +1773,7 @@ export function buildRuntime(
       // and the circadian producer write, read by the loop every turn.
       state: memoryStore.state,
       routineJudgment,
+      initiative,
       groupIntervention,
       // #1311 morning brief: sources pre-collected by code before the
       // fire; a disconnected/failed source is a declared line, never

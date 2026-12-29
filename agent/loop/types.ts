@@ -13,6 +13,7 @@ import type {
   TrustTier,
 } from '../../core/policy/types.js';
 import type { ProjectSelection } from '../../core/projects/registry.js';
+import type { InitiativeStore } from '../../core/scheduler/initiative.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { RoutineJudgmentStore } from '../../core/scheduler/routine-judgment.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
@@ -821,6 +822,11 @@ export type LoopDeps = {
    * policy routine without it executes unmodified (no unrecorded skip).
    */
   routineJudgment?: RoutineJudgmentStore | undefined;
+  /**
+   * Anchor initiative diary (#1329): preparation jobs settle their
+   * share/silence verdict here, on whichever path finishes the turn.
+   */
+  initiative?: InitiativeStore | undefined;
   /**
    * Group intervention ledger (#1315): speak/silence/move-private
    * verdicts on addressed group turns, the journaled private-move

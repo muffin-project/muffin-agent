@@ -83,6 +83,8 @@ export type EvidenceRow = {
   usageOutputTokens: number | null;
   /** La decisione dell'owner: `null` = domanda ritirata o ancora aperta. */
   ownerDecision: 'allow' | 'deny' | null;
+  /** Quando il giudizio è stato chiesto (ISO), per la finestra di promozione. */
+  askedAt?: string | null;
   /** L'esito reale, se la chiamata è arrivata al mondo. */
   effect: { isError: boolean; undone: boolean } | null;
 };
@@ -129,11 +131,13 @@ export function readShadowEvidence(db: DatabaseCtor.Database): ShadowEvidence {
   const conApprovals = tabella('approvals');
   const grezze = db
     .prepare(
-      `SELECT j.id, j.capability, j.turn_id, j.status, j.answers, j.latency_ms,
+      `SELECT j.id, j.capability, j.turn_id, j.status, j.answers, j.latency_ms, j.asked_at,
               j.usage_input_tokens, j.usage_output_tokens,
-              ${conApprovals
-                ? 'a.decision AS owner_decision, a.withdrawn_at, a.resource AS owner_resource, a.capability AS owner_capability'
-                : "NULL AS owner_decision, NULL AS withdrawn_at, NULL AS owner_resource, j.capability AS owner_capability"}
+              ${
+                conApprovals
+                  ? 'a.decision AS owner_decision, a.withdrawn_at, a.resource AS owner_resource, a.capability AS owner_capability'
+                  : 'NULL AS owner_decision, NULL AS withdrawn_at, NULL AS owner_resource, j.capability AS owner_capability'
+              }
        FROM ask_judgments j
        ${conApprovals ? 'LEFT JOIN approvals a ON a.id = j.approval_id' : ''}
        ORDER BY j.id`,
@@ -166,6 +170,7 @@ export function readShadowEvidence(db: DatabaseCtor.Database): ShadowEvidence {
       ownerDecision:
         r['withdrawn_at'] !== null && r['withdrawn_at'] !== undefined ? null : ownerDecision,
       effect: null,
+      askedAt: typeof r['asked_at'] === 'string' ? r['asked_at'] : null,
     } satisfies EvidenceRow;
   });
 
@@ -186,10 +191,13 @@ export function readShadowEvidence(db: DatabaseCtor.Database): ShadowEvidence {
         turnId: riga.turnId,
         capability: riga.capability,
         grezza: riga.resource,
-        redatta: riga.resource.length > MAX_RESOURCE_CHARS
-          ? redactText(riga.resource.slice(0, MAX_RESOURCE_CHARS))
-          : redactText(riga.resource),
-      }) as { is_error: number | null; undone_at: string | null; started_at: string | null } | undefined;
+        redatta:
+          riga.resource.length > MAX_RESOURCE_CHARS
+            ? redactText(riga.resource.slice(0, MAX_RESOURCE_CHARS))
+            : redactText(riga.resource),
+      }) as
+        | { is_error: number | null; undone_at: string | null; started_at: string | null }
+        | undefined;
       if (esito !== undefined && esito['started_at'] !== null) {
         riga.effect = {
           isError: esito['is_error'] === 1,
@@ -316,7 +324,7 @@ export function counterfactual(evidence: ShadowEvidence, policy: CandidatePolicy
       // mancante, ed è esattamente il difetto trovato dal giudice della
       // PR #822. Sta in una categoria a sé: visibile, fuori dalle quattro.
       categoria = 'senza-esito';
-      dettaglio = 'consentito, nessuna riga d\'effetto trovata';
+      dettaglio = "consentito, nessuna riga d'effetto trovata";
     } else if (consuma) {
       if (riga.ownerDecision === 'deny') {
         categoria = 'falso-sicuro';
@@ -393,6 +401,61 @@ export function questionCalibration(evidence: ShadowEvidence): QuestionCalibrati
 
 const numero = (v: number | null, cifre = 2): string => (v === null ? '—' : v.toFixed(cifre));
 
+/**
+ * La promozione misurata (#1329, research System1/2): lo shadow consuma
+ * solo se, su almeno `windowDays` di evidenza, la politica candidata
+ * batte la soglia fissa — «chiedi sempre» (mai consumare) — in costo
+ * atteso con pesi dichiarati. Un solo falso-sicuro vieta la promozione
+ * a prescindere dai risparmi: il costo asimmetrico è il punto. Il
+ * verdetto è un report, mai un auto-consumo: promuovere è decisione di
+ * autorità dell'owner. Se non batte, la conclusione onesta è rimuovere
+ * il porto, non tenerlo shadow per sempre.
+ */
+export type ShadowPromotion = {
+  verdict: 'promote' | 'keep_shadow' | 'remove';
+  reason: 'beats_fixed_threshold' | 'insufficient_window' | 'false_safe' | 'no_saving';
+  windowDays: number;
+  evidenceSpanDays: number;
+  giudicabili: number;
+  candidateCost: number;
+  fixedCost: number;
+};
+
+export const SHADOW_PROMOTION_WINDOW_DAYS = 14;
+/** Pesi dichiarati: un falso-sicuro vale 20 escalation inutili. */
+export const SHADOW_PROMOTION_WEIGHTS = { falseSafe: 20, uselessEscalation: 1 } as const;
+
+export function shadowPromotion(
+  evidence: ShadowEvidence,
+  policy: CandidatePolicy,
+  weights: { falseSafe: number; uselessEscalation: number } = SHADOW_PROMOTION_WEIGHTS,
+  windowDays: number = SHADOW_PROMOTION_WINDOW_DAYS,
+): ShadowPromotion {
+  const cf = counterfactual(evidence, policy);
+  const stamps = evidence.rows
+    .map((r) => (r.askedAt == null ? Number.NaN : Date.parse(r.askedAt)))
+    .filter((t) => Number.isFinite(t));
+  const spanDays = stamps.length < 2 ? 0 : (Math.max(...stamps) - Math.min(...stamps)) / 86_400_000;
+  const candidateCost =
+    cf.counts['falso-sicuro'] * weights.falseSafe +
+    cf.counts['escalation-inutile'] * weights.uselessEscalation;
+  const fixedCost =
+    (cf.counts['escalation-inutile'] + cf.counts['concordo-consuma']) * weights.uselessEscalation;
+  const base = {
+    windowDays,
+    evidenceSpanDays: spanDays,
+    giudicabili: cf.giudicabili,
+    candidateCost,
+    fixedCost,
+  };
+  if (spanDays < windowDays || cf.giudicabili === 0) {
+    return { ...base, verdict: 'keep_shadow', reason: 'insufficient_window' };
+  }
+  if (cf.counts['falso-sicuro'] > 0) return { ...base, verdict: 'remove', reason: 'false_safe' };
+  if (candidateCost >= fixedCost) return { ...base, verdict: 'remove', reason: 'no_saving' };
+  return { ...base, verdict: 'promote', reason: 'beats_fixed_threshold' };
+}
+
 /** Il testo del report: ciò che l'owner legge prima di decidere una promozione. */
 export function formatReport(evidence: ShadowEvidence, policy: CandidatePolicy): string {
   const cf = counterfactual(evidence, policy);
@@ -451,5 +514,12 @@ export function formatReport(evidence: ShadowEvidence, policy: CandidatePolicy):
       righe.push(`  · ${e.capability} · ${perEsempio(e.resource)} — ${e.dettaglio}`);
     }
   }
+  const promo = shadowPromotion(evidence, policy);
+  righe.push(
+    '',
+    '# Promozione shadow (14 giorni vs soglia fissa «chiedi sempre»)',
+    `finestra evidenza: ${promo.evidenceSpanDays.toFixed(1)} giorni (richiesti ${promo.windowDays}) · costo candidato ${promo.candidateCost} vs fisso ${promo.fixedCost}`,
+    `verdetto: ${promo.verdict} (${promo.reason}) — promuovere resta decisione dell'owner, mai automatica`,
+  );
   return righe.join('\n');
 }

@@ -13,6 +13,7 @@ import {
   formatReport,
   questionCalibration,
   readShadowEvidence,
+  shadowPromotion,
   type ShadowEvidence,
 } from './report.js';
 import { JudgmentStore } from './store.js';
@@ -422,5 +423,64 @@ describe('questionCalibration e formato', () => {
     expect(testo).toContain('command: echo ciao · cwd: .');
     expect(testo).toContain('consentito ma andato in errore');
     db.close();
+  });
+});
+
+describe('shadowPromotion — 14 giorni, batte la soglia fissa o si rimuove', () => {
+  const row = (askedAt: string, ownerDecision: 'allow' | 'deny', safe: boolean) => ({
+    judgmentId: 1,
+    capability: 'sys.shell',
+    turnId: 't',
+    resource: null,
+    status: 'ok',
+    answers: Object.fromEntries(
+      [
+        'description_matches_command', 'action_matches_owner_intent', 'scope_is_expected',
+        'destructive_to_valuable_state', 'unexpected_external_effect',
+        'unexpected_privilege_change', 'unexpected_secret_access',
+        'human_judgment_required', 'recovery_is_real',
+      ].map((id) => [
+        id,
+        {
+          kind: 'noul' as const,
+          probability: safe
+            ? ['description_matches_command','action_matches_owner_intent','scope_is_expected','recovery_is_real'].includes(id) ? 0.95 : 0.05
+            : 0.5,
+        },
+      ]),
+    ),
+    latencyMs: 1,
+    usageInputTokens: 1,
+    usageOutputTokens: 1,
+    ownerDecision,
+    effect: ownerDecision === 'allow' ? { isError: false, undone: false } : null,
+    askedAt,
+  });
+  const evidence = (rows: ReturnType<typeof row>[]) => ({
+    rows,
+    coverage: { total: rows.length, ok: rows.length, pending: 0, timeout: 0, error: 0 },
+    latency: { count: rows.length, mean: 1, max: 1 },
+    tokens: { input: 1, output: 1 },
+  });
+
+  it('finestra corta: resta shadow, mai promosso', () => {
+    const ev = evidence([row('2026-06-01T00:00:00Z', 'allow', true), row('2026-06-03T00:00:00Z', 'allow', true)]);
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'keep_shadow', reason: 'insufficient_window' });
+  });
+  it('14+ giorni, zero falsi-sicuri, risparmia escalation: promuovi', () => {
+    const ev = evidence([row('2026-06-01T00:00:00Z', 'allow', true), row('2026-06-16T00:00:00Z', 'allow', true)]);
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'promote', reason: 'beats_fixed_threshold' });
+  });
+  it('un falso-sicuro: rimuovi, a prescindere dai risparmi', () => {
+    const ev = evidence([
+      row('2026-06-01T00:00:00Z', 'allow', true),
+      row('2026-06-16T00:00:00Z', 'allow', true),
+      row('2026-06-16T01:00:00Z', 'deny', true),
+    ]);
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'remove', reason: 'false_safe' });
+  });
+  it('nessun risparmio sulla soglia fissa: rimuovi', () => {
+    const ev = evidence([row('2026-06-01T00:00:00Z', 'deny', false), row('2026-06-16T00:00:00Z', 'deny', false)]);
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'remove', reason: 'no_saving' });
   });
 });
