@@ -1,65 +1,59 @@
-# Independent review criteria
+# Independent review
 
 This file lives on the base branch (`dev`). A pull request cannot change the
-rules it is judged by: changes to this file are reviewed against the version
-already on `dev`, and take effect for later PRs.
+rules it is judged by: changes here are reviewed against the version already
+on `dev` and take effect for later PRs.
 
-## Who reviews
+It does not replace the authoritative homes; it routes to them:
+[`WORKING-METHOD.md`](docs/development/WORKING-METHOD.md) (merging, done,
+test ladder), [`ORCHESTRATION.md`](docs/development/ORCHESTRATION.md)
+(FAST/STANDARD/CRITICAL profiles), [`JUDGE.md`](docs/development/JUDGE.md)
+(fresh review for CRITICAL claims), [`BRANCHING.md`](docs/development/BRANCHING.md)
+(merge queue), [`STANDING-RULES.md`](docs/development/STANDING-RULES.md).
 
-- The reviewer is never the author. Fresh context, read-only on the PR.
-- One merge owner merges to `dev`, one PR at a time, through the merge queue.
-  Authors never merge their own PR, docs included.
-- Maximum 3 review rounds. After that the coordinator or the owner decides;
-  review does not loop forever.
+## Scope, aligned with the homes
 
-## What APPROVE requires
+- **CRITICAL**: fresh independent judge per `JUDGE.md`; verdict vocabulary is
+  `JUDGE.md`'s (`MERGE / ADJUST / SPLIT / REJECT / BLOCKED`). `APPROVE` in a
+  coordinator report means the judge verdict was `MERGE` on that head.
+- **STANDARD**: orchestrator integrates under `ORCHESTRATION.md`; independent
+  review when the claim or blast radius warrants it.
+- **FAST / docs-only**: required checks; no verdict required.
+- Reviewer is never the author when a verdict is required. Read-only on code;
+  verdict comment and merge-queue enqueue are the allowed writes. One merge
+  owner merges to `dev` through the queue; authors never merge their own PR.
+- **Maximum 3 review rounds.** After that the coordinator or owner decides.
 
-1. **Claim restated and falsifiable.** The PR states one claim, its profile
-   (FAST / STANDARD / CRITICAL), the evidence required, and what is out of
-   scope. "It compiles" is not evidence. "Inconclusive" is a valid verdict.
-2. **Wiring proven, not just mechanism.** Producer → consumer → failure path
-   traced in code. For load-bearing claims, evidence must fail if the wiring
-   is removed (mutation/falsification check named in the PR).
-3. **Evidence at the declared level.** L0 unit/CI, L1 acceptance on the real
-   binary with fake provider/Bot API, L2 real-model eval on synthetic
-   fixtures, L3 live on the test bot, L4 release check on the serious bot.
-   Fixture results are never presented as live results. `NOT_RUN` is stated
-   plainly when a level was not run.
-4. **CI green on the exact head SHA**, required checks, no skipped required
-   job unexplained. Flakes are re-run and noted, not "fixed" in code.
-5. **PLAN updated in the same PR** when a slice closes or changes order,
-   scope, or dependencies. If docs and Git/GitHub diverge, Git wins and the
-   row is corrected in the same PR.
-6. **No personal data, owner state, tokens, or secrets** in diff, fixtures,
-   or PR body. Fixtures are synthetic.
-7. **Authority and privacy boundaries** (CRITICAL): no widened permissions,
-   no silent egress, taint/provenance preserved, fail-closed defaults.
-   Security-critical changes get a separate rigorous review, never CI alone.
+## Merge evidence vs done evidence
 
-## Verdict format
+A verdict judges merge evidence at the declared level. L3 (test bot) happens
+after merge to `dev` and L4 is the owner's; `NOT_RUN` L3 does not block merge
+but blocks closing the slice. Fixture results are never live results.
+"Inconclusive" is a valid outcome, recorded as `BLOCKED <sha>` with what
+evidence is missing. Taste without evidence is a comment, not a blocker.
 
-Recorded as a PR comment, bound to the exact head:
+## Checklist (only what the homes do not already enforce)
 
-```
-Verdict: APPROVE <sha>
-```
+- Claim falsifiable, profile named, out of scope explicit, evidence required
+  vs observed separated, `NOT_RUN` explicit — in the single PR template
+  (`.github/pull_request_template.md`), including Risk and How to revert.
+- Wiring falsification named for load-bearing claims: which check goes red
+  if the seam is removed.
+- CI green on the exact head SHA; a skipped required check never allows
+  approval, explained or not.
+- PLAN row updated in the PR that lands the slice; Git wins over docs.
+- No personal data, owner state, tokens, or secrets in diff or PR body.
 
-or `Verdict: REQUEST_CHANGES <sha>` with numbered, evidence-backed findings.
-Each finding cites file/line or a reproduced command result. Taste without
-evidence is a comment, not a blocker.
+## Rule → enforcement
 
-## PR body template
+| Rule | Enforcement |
+|---|---|
+| Required CI on exact head | branch protection / merge queue |
+| Verdict bound to head SHA | comment format `Verdict: <word> <sha>` |
+| Reviewer ≠ author, cap 3 rounds | coordinator process; guardrail metrics below |
+| Template completeness | `.github/pull_request_template.md` |
+| No secrets/personal data | secret scanning + review checklist |
 
-- **Claim** — one falsifiable sentence.
-- **Profile / level** — FAST|STANDARD|CRITICAL, L0–L3 evidence declared.
-- **Evidence** — commands/scenarios, results, falsification check.
-- **Risk** — blast radius, schema/authority/privacy impact, residuals.
-- **How to revert** — exact revert path and what state it leaves behind.
-- **Handoff note** (stacked PRs) — what it is stacked on, next step.
-
-## Guardrails
-
-Track revert rate, review rounds, and human time spent. Volume of PRs is not
-a metric. A rule in `AGENTS.md` that matters has deterministic enforcement
-(type, lint, CI, test, hook) or it is deleted; agent-facing prose must pass
-ablation: removing it must make outcomes worse, or it was slop.
+Guardrails: track revert rate, review rounds, human time spent. PR volume is
+not a metric. Agent-facing prose must pass ablation: removing it must make
+outcomes worse, or it is deleted.
