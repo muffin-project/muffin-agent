@@ -125,7 +125,10 @@ export type ProactiveDecision =
   | { effect: 'defer'; until: Date; reason: 'quiet_hours' | 'budget' }
   | { effect: 'deny'; reason: 'tainted_source' | 'untrusted_lineage' };
 
-export function decideProactive(trigger: ProactiveTrigger, ctx: ProactiveContext): ProactiveDecision {
+export function decideProactive(
+  trigger: ProactiveTrigger,
+  ctx: ProactiveContext,
+): ProactiveDecision {
   if (trigger.tier > 1) {
     return { effect: 'deny', reason: 'tainted_source' };
   }
@@ -159,7 +162,7 @@ function localMinutes(date: Date, tz: string): number {
   const h = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
   const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   // Intl can render midnight as "24" in en-GB; fold it back to 0.
-  return ((h % 24) * 60 + m);
+  return (h % 24) * 60 + m;
 }
 
 function hhmmToMinutes(hhmm: string): number {
@@ -179,6 +182,9 @@ export function inQuietHours(now: Date, q: QuietHours): boolean {
 /** The next occurrence of HH:MM in `tz` strictly after `after`. */
 export function nextTimeOfDay(hhmm: string, tz: string, after: Date): Date {
   const [h, m] = hhmm.split(':').map(Number);
-  const interval = CronExpressionParser.parse(`${m ?? 0} ${h ?? 0} * * *`, { tz, currentDate: after });
+  const interval = CronExpressionParser.parse(`${m ?? 0} ${h ?? 0} * * *`, {
+    tz,
+    currentDate: after,
+  });
   return interval.next().toDate();
 }

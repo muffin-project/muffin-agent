@@ -6,10 +6,7 @@ import {
   settleInitiativeText,
 } from '../core/scheduler/initiative.js';
 import { decideProactive } from '../core/scheduler/proactivity.js';
-import {
-  type Candidate,
-  detectCandidate,
-} from '../core/scheduler/routine-judgment.js';
+import { type Candidate, detectCandidate } from '../core/scheduler/routine-judgment.js';
 import { resolveRoutineRoom } from '../core/surface/room.js';
 import type { LoopDeps } from './loop/types.js';
 
@@ -88,15 +85,15 @@ export function revalidateInitiative(
   const row = store.getByJobId(jobId);
   if (row === null || row.role !== 'prepare') return { state: 'not_prepare' };
   if (row.verdict !== 'prepare') return { state: 'blocked', row, reason: 'stale' };
-  const blocked = (
-    reason: Exclude<InitiativeFinal, 'answered'>,
-  ): InitiativeRevalidation => ({ state: 'blocked', row, reason });
+  const blocked = (reason: Exclude<InitiativeFinal, 'answered'>): InitiativeRevalidation => ({
+    state: 'blocked',
+    row,
+    reason,
+  });
 
   const quietHours = deps.quietHours;
   if (quietHours === undefined) return blocked('stale');
-  const localDate = DateTime.fromJSDate(now, { zone: quietHours.timezone }).toFormat(
-    'yyyy-MM-dd',
-  );
+  const localDate = DateTime.fromJSDate(now, { zone: quietHours.timezone }).toFormat('yyyy-MM-dd');
   if (localDate !== row.localDate) return blocked('stale');
 
   const job = deps.jobs?.get(jobId) ?? null;
