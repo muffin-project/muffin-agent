@@ -1,11 +1,16 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
+  readSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -43,8 +48,16 @@ const esegui = promisify(execFile);
  * byte dell'audio non diventano mai un argomento: viaggiano su disco.
  */
 
+/** Stage timings in milliseconds. Never carries audio or transcript content. */
+export type VoiceStageTimings = {
+  probeMs?: number;
+  ffmpegMs?: number;
+  whisperMs?: number;
+  totalMs?: number;
+};
+
 export type Trascrizione =
-  | { ok: true; testo: string }
+  | { ok: true; testo: string; timings?: VoiceStageTimings }
   /**
    * Un comando **vero** da mostrare all'owner, quando ce n'è uno.
    *
@@ -55,7 +68,7 @@ export type Trascrizione =
    * non esiste è il difetto riparato in #223 e #224: non se ne aggiunge un
    * terzo.
    */
-  | { ok: false; why: string; rimedio?: string };
+  | { ok: false; why: string; rimedio?: string; timings?: VoiceStageTimings };
 
 export type TrascriviDeps = {
   /** Il binario di whisper.cpp. Default: `whisper-cli`, cercato nel PATH. */
@@ -73,6 +86,13 @@ export type TrascriviDeps = {
    * nota di dieci minuti su una macchina lenta è lecita, un processo appeso no.
    */
   timeoutMs?: number;
+  /**
+   * Declared note duration (Telegram `voice.duration`), when the port knows
+   * it. Derives the per-process deadline via `voiceTimeoutMs` instead of the
+   * flat ten minutes: a 20-second note must not hold ingest hostage for
+   * 600s+600s. Absent (document audio, unknown) keeps the flat ceiling.
+   */
+  durationSeconds?: number;
   /** Solo per i test. */
   run?: (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string }>;
   /**
@@ -85,6 +105,55 @@ export type TrascriviDeps = {
 };
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * Per-process deadline from the declared duration: `max(30s, 4×duration)`,
+ * capped at the old flat ceiling. 4× leaves room for a slow machine running
+ * `base` well under realtime; the 30s floor covers process start and model
+ * load on a short note. To be retuned from the recorded stage timings
+ * (`voice-last.json`), not from impressions.
+ */
+export function voiceTimeoutMs(durationSeconds: number | undefined): number {
+  if (durationSeconds === undefined || !Number.isFinite(durationSeconds) || durationSeconds <= 0)
+    return DEFAULT_TIMEOUT_MS;
+  return Math.min(DEFAULT_TIMEOUT_MS, Math.max(30_000, Math.ceil(durationSeconds * 4_000)));
+}
+
+/**
+ * Plausible means ggml-shaped, not merely present or big.
+ *
+ * A whisper ggml file starts with the little-endian magic `0x67676d6c`
+ * ("ggml") and the smallest real model (quantized `tiny`) is tens of MiB.
+ * Size alone let a >1 MiB file of zeros — or a truncated download with the
+ * right head — count as "present": `doctor` green, first voice note red,
+ * and `existsSync` blocking every re-download forever. 16 MiB sits safely
+ * below the smallest quantized model and far above an HTML error page, a
+ * placeholder or a download that stopped early. It is a plausibility gate,
+ * not proof: the smoke transcription is the proof, and with recorded
+ * consent a smoke failure at the whisper stage replaces the file.
+ */
+export const MODELLO_MIN_BYTE = 16 * 1024 * 1024;
+export const MODELLO_MAGIC_GGML = 0x67676d6c;
+
+function bytePlausibili(byte: Buffer): boolean {
+  return byte.byteLength >= MODELLO_MIN_BYTE && byte.readUInt32LE(0) === MODELLO_MAGIC_GGML;
+}
+
+function modelloPlausibile(percorso: string): boolean {
+  try {
+    const stat = statSync(percorso);
+    if (!stat.isFile() || stat.size < MODELLO_MIN_BYTE) return false;
+    const fd = openSync(percorso, 'r');
+    try {
+      const testa = Buffer.alloc(4);
+      return readSync(fd, testa, 0, 4, 0) === 4 && testa.readUInt32LE(0) === MODELLO_MAGIC_GGML;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
 
 /**
  * 142 MiB, e li scarica l'owner.
@@ -185,14 +254,21 @@ export function prerequisitiTrascrizione(
           why: 'nessun modello whisper configurato',
           rimedio: MODELLO_MANCANTE,
         }
-      : existsSync(modello)
-        ? { cosa: 'modello whisper', ok: true, dove: modello }
-        : {
+      : !existsSync(modello)
+        ? {
             cosa: 'modello whisper',
             ok: false,
             why: `il modello whisper configurato non c'è: ${modello}`,
             rimedio: MODELLO_MANCANTE,
-          },
+          }
+        : modelloPlausibile(modello)
+          ? { cosa: 'modello whisper', ok: true, dove: modello }
+          : {
+              cosa: 'modello whisper',
+              ok: false,
+              why: `il modello whisper sembra corrotto o incompleto (${modello}): non ha magic ggml e dimensione da modello`,
+              rimedio: `rm ${modello}\n${MODELLO_MANCANTE}`,
+            },
   ];
 }
 
@@ -211,7 +287,8 @@ export async function trascrivi(
 ): Promise<Trascrizione> {
   const whisperBin = deps.whisperBin ?? 'whisper-cli';
   const ffmpegBin = deps.ffmpegBin ?? 'ffmpeg';
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = deps.timeoutMs ?? voiceTimeoutMs(deps.durationSeconds);
+  const timings: VoiceStageTimings = {};
   const run =
     deps.run ??
     (async (bin, args, ms) => {
@@ -225,6 +302,24 @@ export async function trascrivi(
       why: 'nessun modello whisper configurato per la trascrizione in casa',
       rimedio: MODELLO_MANCANTE,
     };
+  }
+  // An implausible file at the model path (HTML error page, zeros, truncated
+  // download) is named corrupt instead of handed to whisper to fail obscurely.
+  // With recorded consent it is replaced; without, the remedy says how.
+  if (existsSync(deps.whisperModel) && !modelloPlausibile(deps.whisperModel)) {
+    if (deps.provisiona !== true) {
+      return {
+        ok: false,
+        why: `il modello whisper sembra corrotto o incompleto (${deps.whisperModel}): non ha magic ggml e dimensione da modello`,
+        rimedio: `rm ${deps.whisperModel}\n${MODELLO_MANCANTE}`,
+      };
+    }
+    try {
+      rmSync(deps.whisperModel, { force: true });
+    } catch {
+      // A directory or undeletable file at the path: the download below
+      // fails honestly and the corrupt-file refusal after it stands.
+    }
   }
   if (!existsSync(deps.whisperModel)) {
     // Checking again handles a failed explicit download without losing the remedy.
@@ -241,6 +336,13 @@ export async function trascrivi(
       };
     }
   }
+  if (!modelloPlausibile(deps.whisperModel)) {
+    return {
+      ok: false,
+      why: `il modello whisper sembra corrotto o incompleto (${deps.whisperModel}): non ha magic ggml e dimensione da modello`,
+      rimedio: `rm ${deps.whisperModel}\n${MODELLO_MANCANTE}`,
+    };
+  }
 
   // Una cartella per chiamata, cancellata comunque vada. Il WAV convertito è
   // la voce dell'owner in chiaro e non deve restare in giro: `finally` la
@@ -248,31 +350,39 @@ export async function trascrivi(
   // qualcuno sarebbe tentato di lasciarla lì «per guardarci».
   const lavoro = mkdtempSync(join(tmpdir(), 'muffin-audio-'));
   const wav = join(lavoro, 'audio.wav');
+  const timed = async (
+    stage: 'ffmpegMs' | 'whisperMs',
+    bin: string,
+    args: string[],
+  ): Promise<{ stdout: string }> => {
+    const start = Date.now();
+    try {
+      return await run(bin, args, timeoutMs);
+    } finally {
+      timings[stage] = Date.now() - start;
+    }
+  };
   try {
     try {
       // 16 kHz, mono, PCM 16 bit: è la forma che `whisper-cli` sa leggere, ed è
       // scritta così nel README di whisper.cpp.
-      await run(
-        ffmpegBin,
-        [
-          '-nostdin',
-          '-loglevel',
-          'error',
-          '-i',
-          percorsoAudio,
-          '-ar',
-          '16000',
-          '-ac',
-          '1',
-          '-c:a',
-          'pcm_s16le',
-          '-y',
-          wav,
-        ],
-        timeoutMs,
-      );
+      await timed('ffmpegMs', ffmpegBin, [
+        '-nostdin',
+        '-loglevel',
+        'error',
+        '-i',
+        percorsoAudio,
+        '-ar',
+        '16000',
+        '-ac',
+        '1',
+        '-c:a',
+        'pcm_s16le',
+        '-y',
+        wav,
+      ]);
     } catch (error) {
-      return manca(ffmpegBin, error, 'ffmpeg', RIMEDIO_FFMPEG);
+      return { ...manca(ffmpegBin, error, 'ffmpeg', RIMEDIO_FFMPEG), timings };
     }
 
     let stdout: string;
@@ -280,25 +390,21 @@ export async function trascrivi(
       // `-nt`: niente marcatori temporali, che qui sarebbero rumore dentro una
       // frase. `-l auto`: la lingua la riconosce lui — l'owner parla italiano,
       // ma inchiodarla vorrebbe dire trascrivere male ogni nota in un'altra.
-      const res = await run(
-        whisperBin,
-        [
-          '-m',
-          deps.whisperModel,
-          '-f',
-          wav,
-          '-nt',
-          '-l',
-          'auto',
-          '--output-txt',
-          '-of',
-          join(lavoro, 'out'),
-        ],
-        timeoutMs,
-      );
+      const res = await timed('whisperMs', whisperBin, [
+        '-m',
+        deps.whisperModel,
+        '-f',
+        wav,
+        '-nt',
+        '-l',
+        'auto',
+        '--output-txt',
+        '-of',
+        join(lavoro, 'out'),
+      ]);
       stdout = res.stdout;
     } catch (error) {
-      return manca(whisperBin, error, 'whisper.cpp', RIMEDIO_WHISPER);
+      return { ...manca(whisperBin, error, 'whisper.cpp', RIMEDIO_WHISPER), timings };
     }
 
     // Il file, quando c'è: `--output-txt` scrive la trascrizione pulita, mentre
@@ -307,8 +413,12 @@ export async function trascrivi(
     const file = `${join(lavoro, 'out')}.txt`;
     const testo = (existsSync(file) ? readFileSync(file, 'utf8') : stdout).trim();
     if (testo === '')
-      return { ok: false, why: 'whisper non ha prodotto testo: forse la nota è silenziosa' };
-    return { ok: true, testo };
+      return {
+        ok: false,
+        why: 'whisper non ha prodotto testo: forse la nota è silenziosa',
+        timings,
+      };
+    return { ok: true, testo, timings };
   } finally {
     rmSync(lavoro, { recursive: true, force: true });
   }
@@ -322,7 +432,12 @@ export async function trascrivi(
  * un errore del comando stesso manderebbe l'owner a cercare un guasto in
  * whisper invece che a installarlo.
  */
-function manca(bin: string, error: unknown, nome: string, rimedio: string): Trascrizione {
+function manca(
+  bin: string,
+  error: unknown,
+  nome: string,
+  rimedio: string,
+): Extract<Trascrizione, { ok: false }> {
   const codice = (error as { code?: unknown } | null)?.code;
   if (codice === 'ENOENT') {
     return { ok: false, why: nonInstallato(nome, bin), rimedio };
@@ -342,6 +457,14 @@ export type ModelloAssicurato =
 export type AssicuraModelloDeps = {
   fetch?: typeof globalThis.fetch;
   timeoutMs?: number;
+  /**
+   * Replace even a plausible-looking file. Only for recorded consent after
+   * the smoke transcription failed at the whisper stage: magic and size
+   * passed, whisper still cannot load it, so it is corrupt in a way the
+   * plausibility gate cannot see. The old file stays until the new one is
+   * validated and renamed over it.
+   */
+  sostituisci?: boolean;
 };
 
 /**
@@ -350,15 +473,30 @@ export type AssicuraModelloDeps = {
  * Whisper remains the automatic fallback for attachments that require
  * local transcription. Setup does not need the model to connect the surface.
  *
- * Non lancia mai, non sovrascrive mai un file esistente, e su fallimento non
- * lascia pezzi (`.part` rimosso): la casa resta esattamente com'era, e il
- * chiamante dice il `why` invece di fingere.
+ * Non lancia mai e su fallimento non lascia pezzi: la casa resta esattamente
+ * com'era, e il chiamante dice il `why` invece di fingere. Un file plausibile
+ * non si tocca, salvo `sostituisci` con consenso registrato.
  */
+const downloadInCorso = new Map<string, Promise<ModelloAssicurato>>();
+
 export async function assicuraModello(
   percorso: string,
   deps: AssicuraModelloDeps = {},
 ): Promise<ModelloAssicurato> {
-  if (existsSync(percorso)) return { esito: 'presente' };
+  if (deps.sostituisci !== true && existsSync(percorso) && modelloPlausibile(percorso))
+    return { esito: 'presente' };
+  // Single-flight: two voice notes at once share one 142 MiB download.
+  const inCorso = downloadInCorso.get(percorso);
+  if (inCorso) return inCorso;
+  const lavoro = scaricaModello(percorso, deps).finally(() => downloadInCorso.delete(percorso));
+  downloadInCorso.set(percorso, lavoro);
+  return lavoro;
+}
+
+async function scaricaModello(
+  percorso: string,
+  deps: AssicuraModelloDeps,
+): Promise<ModelloAssicurato> {
   const fetchFn = deps.fetch ?? globalThis.fetch;
   const timeoutMs = deps.timeoutMs ?? 10 * 60_000;
   let risposta: Response;
@@ -376,21 +514,173 @@ export async function assicuraModello(
   const byte = Buffer.from(await risposta.arrayBuffer());
   if (byte.byteLength === 0)
     return { esito: 'fallito', why: 'modello whisper non scaricato: risposta vuota' };
+  // A 200 that is not a model (HTML error page, zeros, truncated body) must
+  // not be saved as one: existence used to make the corruption permanent.
+  // Same gate as an existing file: ggml magic and a model's dimension.
+  if (!bytePlausibili(byte))
+    return {
+      esito: 'fallito',
+      why: `modello whisper non scaricato: risposta non plausibile (${byte.byteLength} byte, atteso un modello ggml)`,
+    };
+  // Unique per process (and per attempt): the gateway and a `surface enable`
+  // CLI can provision at once, and a shared `.part` would interleave two
+  // 142 MiB writes into one corrupt file renamed over the model.
+  const parte = `${percorso}.${process.pid}.${randomUUID()}.part`;
   try {
     mkdirSync(dirname(percorso), { recursive: true });
-    const parte = `${percorso}.part`;
-    writeFileSync(parte, byte);
-    try {
-      renameSync(parte, percorso);
-    } catch {
-      rmSync(parte, { force: true });
-      throw new Error('rinomina fallita');
-    }
+    writeFileSync(parte, byte, { flag: 'wx' });
+    renameSync(parte, percorso);
   } catch (error) {
+    rmSync(parte, { force: true });
     return {
       esito: 'fallito',
       why: `modello whisper non scaricato: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
   return { esito: 'scaricato', byte: byte.byteLength };
+}
+
+export type SmokeTrascrizione =
+  | { ok: true; timings: VoiceStageTimings }
+  | {
+      ok: false;
+      why: string;
+      rimedio?: string;
+      timings: VoiceStageTimings;
+      /** Which process failed, when one ran: a whisper-stage failure on a
+       * known-good silent WAV implicates the model (or the binary), and with
+       * recorded consent the caller replaces the model and smokes again. */
+      stage?: 'ffmpeg' | 'whisper';
+    };
+
+/** One second of 16 kHz mono PCM16 silence as a WAV file, built in memory. */
+function wavSilenzio(): Buffer {
+  const samples = 16_000;
+  const buffer = Buffer.alloc(44 + samples * 2);
+  buffer.write('RIFF', 0);
+  buffer.writeUInt32LE(36 + samples * 2, 4);
+  buffer.write('WAVEfmt ', 8);
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20); // PCM
+  buffer.writeUInt16LE(1, 22); // mono
+  buffer.writeUInt32LE(16_000, 24);
+  buffer.writeUInt32LE(32_000, 28);
+  buffer.writeUInt16LE(2, 32);
+  buffer.writeUInt16LE(16, 34);
+  buffer.write('data', 36);
+  buffer.writeUInt32LE(samples * 2, 40);
+  return buffer;
+}
+
+/**
+ * Green means it transcribed, not that files exist.
+ *
+ * Runs the real chain — ffmpeg converts a generated silent WAV, whisper-cli
+ * loads the configured model and transcribes it — with a short deadline.
+ * Silence may legitimately produce no text, so success is both processes
+ * exiting cleanly, not non-empty output. A binary that is present but not
+ * executable, or a corrupt model, fails here with the process error instead
+ * of failing on the owner's first voice note.
+ */
+export async function smokeTrascrizione(
+  deps: Pick<TrascriviDeps, 'whisperBin' | 'whisperModel' | 'ffmpegBin' | 'run'> & {
+    timeoutMs?: number;
+  } = {},
+): Promise<SmokeTrascrizione> {
+  const timings: VoiceStageTimings = {};
+  const mancanti = prerequisitiTrascrizione(deps).filter(
+    (x): x is Extract<Prerequisito, { ok: false }> => !x.ok,
+  );
+  if (mancanti.length > 0)
+    return {
+      ok: false,
+      why: mancanti.map((x) => x.why).join(' · '),
+      rimedio: mancanti.map((x) => x.rimedio).join('\n'),
+      timings,
+    };
+  const ffmpegBin = deps.ffmpegBin ?? 'ffmpeg';
+  const whisperBin = deps.whisperBin ?? 'whisper-cli';
+  const timeoutMs = deps.timeoutMs ?? 60_000;
+  const run =
+    deps.run ??
+    (async (bin: string, args: string[], ms: number) => {
+      const { stdout } = await esegui(bin, args, { timeout: ms, maxBuffer: 32 * 1024 * 1024 });
+      return { stdout: String(stdout) };
+    });
+  const lavoro = mkdtempSync(join(tmpdir(), 'muffin-audio-smoke-'));
+  try {
+    const sorgente = join(lavoro, 'silenzio.wav');
+    const wav = join(lavoro, 'audio.wav');
+    writeFileSync(sorgente, wavSilenzio());
+    let start = Date.now();
+    try {
+      await run(
+        ffmpegBin,
+        [
+          '-nostdin',
+          '-loglevel',
+          'error',
+          '-i',
+          sorgente,
+          '-ar',
+          '16000',
+          '-ac',
+          '1',
+          '-c:a',
+          'pcm_s16le',
+          '-y',
+          wav,
+        ],
+        timeoutMs,
+      );
+    } catch (error) {
+      timings.ffmpegMs = Date.now() - start;
+      const esito = manca(ffmpegBin, error, 'ffmpeg', RIMEDIO_FFMPEG);
+      return {
+        ...esito,
+        rimedio: esito.rimedio ?? RIMEDIO_FFMPEG,
+        stage: 'ffmpeg' as const,
+        timings,
+      };
+    }
+    timings.ffmpegMs = Date.now() - start;
+    start = Date.now();
+    try {
+      await run(
+        whisperBin,
+        [
+          '-m',
+          deps.whisperModel ?? '',
+          '-f',
+          wav,
+          '-nt',
+          '-l',
+          'auto',
+          '--output-txt',
+          '-of',
+          join(lavoro, 'out'),
+        ],
+        timeoutMs,
+      );
+    } catch (error) {
+      timings.whisperMs = Date.now() - start;
+      const esito = manca(whisperBin, error, 'whisper.cpp', RIMEDIO_WHISPER);
+      // The WAV is known-good and ffmpeg already passed, so a whisper-stage
+      // failure means the binary or the model file. The remedy names both:
+      // reinstall whisper, or replace a model that only looked plausible.
+      const modello = deps.whisperModel ?? '';
+      return {
+        ...esito,
+        rimedio:
+          esito.rimedio ??
+          `${RIMEDIO_WHISPER}\noppure il modello è corrotto: rm ${modello}\n${MODELLO_MANCANTE}`,
+        stage: 'whisper' as const,
+        timings,
+      };
+    }
+    timings.whisperMs = Date.now() - start;
+    return { ok: true, timings };
+  } finally {
+    rmSync(lavoro, { recursive: true, force: true });
+  }
 }

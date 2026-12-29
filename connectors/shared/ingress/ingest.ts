@@ -97,6 +97,16 @@ export type IngestDeps = {
   voce?: VoiceReader;
   /** Verified admission for a private excerpt. */
   voiceHistoryScope?: string;
+  /** Declared note duration; derives the transcription deadline. */
+  durationSeconds?: number;
+  /**
+   * One honest sentence back to the sender when voice processing runs long,
+   * instead of only a typing indicator that cannot distinguish transcribing
+   * from hung. The port decides whether/when (private chat); absent = silent.
+   */
+  ack?: (text: string) => Promise<void>;
+  /** Test seam for the ack delay. */
+  ackAfterMs?: number;
   /**
    * Cosa fare di un'immagine (`core/vista/vista.ts`). Assente vuol dire la
    * strada di sempre: byte che sembrano un'immagine vanno al modello, senza
@@ -207,8 +217,13 @@ export async function ingestAttachment(
       // succedendo, e non deve.
       if (deps.voce && tipoAudio(assoluto) !== null) {
         const scope = deps.voiceHistoryScope;
-        const esito =
-          scope === undefined ? await deps.voce(assoluto) : await deps.voce(assoluto, true);
+        const opts =
+          deps.durationSeconds === undefined
+            ? undefined
+            : { durationSeconds: deps.durationSeconds };
+        const reading =
+          scope === undefined ? deps.voce(assoluto, false, opts) : deps.voce(assoluto, true, opts);
+        const esito = await withVoiceAck(reading, deps);
         const quanto = `\`${saved.vaultPath}\` (${Math.round(saved.bytes / 1024)}KB)`;
         if (esito.modo === 'ascolta') {
           const privateVoiceEvidence =
@@ -278,5 +293,24 @@ export async function ingestAttachment(
     const why = error instanceof Error ? error.message : String(error);
     (deps.log ?? (() => {}))(`allegato non scaricato — ${why}`);
     return { line: `[allegato NON ricevuto: ${why}. Dillo, non fingere di averlo.]` };
+  }
+}
+
+/** Race the voice reading against one delayed ack; the ack never blocks it. */
+async function withVoiceAck<T>(reading: Promise<T>, deps: IngestDeps): Promise<T> {
+  if (deps.ack === undefined) return reading;
+  const ack = deps.ack;
+  let timer: NodeJS.Timeout | undefined;
+  const delayed = new Promise<void>((resolve) => {
+    timer = setTimeout(() => {
+      void ack('Vocale ricevuto: lo sto elaborando, ci vuole ancora un po\u2019.').catch(() => {});
+      resolve();
+    }, deps.ackAfterMs ?? 8_000);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([reading, delayed.then(() => reading)]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }

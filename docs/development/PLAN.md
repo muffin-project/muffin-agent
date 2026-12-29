@@ -453,8 +453,14 @@ default `dev` (canale attivo pre-alpha), `main` solo promozione owner, mai
 installare la linea sbagliata in silenzio (su dev, PR #1310). C2:
 `/riavvia`/`/aggiorna` solo DM owner, deterministici pre-modello,
 anteprima canale+SHA, conferma legata allo SHA con scadenza, esecuzione
-fuori dal gateway (#1312, L3 NOT_RUN). Poi voce in ingresso, browser
-read-only, MCP remoto read, spike subagente.
+fuori dal gateway (#1312, L3 NOT_RUN). C3: voce in ingresso affidabile
+(#1316) — provisioning modello solo con consenso registrato
+(`surface enable --download-voice-model`) o dichiarazione onesta a
+enable/doctor, smoke di trascrizione vera in doctor, timing per stadio
+senza contenuto con ultimo vocale in doctor, sonda catalogo autenticata e
+`audio.mode` auto|local|direct, deadline da durata dichiarata e ack onesto
+se l'elaborazione è lunga; L3 NOT_RUN (vocali veri sulla macchina
+dell'owner). Poi browser read-only, MCP remoto read, spike subagente.
 
 ## Il resto del lavoro
 

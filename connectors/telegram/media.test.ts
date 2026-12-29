@@ -76,12 +76,19 @@ describe('reading an attachment', () => {
   });
 
   it('recognises a document, a voice note and a video', () => {
-    expect(attachmentOf(msg({ document: { file_id: 'd', file_unique_id: 'x', file_name: 'contratto.pdf' } })))
-      .toMatchObject({ kind: 'document', originalName: 'contratto.pdf' });
-    expect(attachmentOf(msg({ voice: { file_id: 'v', file_unique_id: 'x', duration: 3 } })))
-      .toMatchObject({ kind: 'voice' });
-    expect(attachmentOf(msg({ video: { file_id: 'z', file_unique_id: 'x', width: 1, height: 1, duration: 1 } })))
-      .toMatchObject({ kind: 'video' });
+    expect(
+      attachmentOf(
+        msg({ document: { file_id: 'd', file_unique_id: 'x', file_name: 'contratto.pdf' } }),
+      ),
+    ).toMatchObject({ kind: 'document', originalName: 'contratto.pdf' });
+    expect(
+      attachmentOf(msg({ voice: { file_id: 'v', file_unique_id: 'x', duration: 3 } })),
+    ).toMatchObject({ kind: 'voice', durationSeconds: 3 });
+    expect(
+      attachmentOf(
+        msg({ video: { file_id: 'z', file_unique_id: 'x', width: 1, height: 1, duration: 1 } }),
+      ),
+    ).toMatchObject({ kind: 'video' });
   });
 
   it('says there is nothing rather than inventing something', () => {
@@ -90,23 +97,49 @@ describe('reading an attachment', () => {
   });
 
   it('copes with a document that has no name', () => {
-    expect(attachmentOf(msg({ document: { file_id: 'd', file_unique_id: 'x' } })))
-      .toMatchObject({ originalName: 'documento' });
+    expect(attachmentOf(msg({ document: { file_id: 'd', file_unique_id: 'x' } }))).toMatchObject({
+      originalName: 'documento',
+    });
   });
 
   it('recognises a sticker, whose format is read from the bytes later', () => {
     // Stickers carry no usable name and no caption: the format (webp, webm,
     // tgs) is sniffed after the download, never trusted from flags.
-    expect(attachmentOf(msg({ sticker: { file_id: 's', file_unique_id: 'x', width: 512, height: 512, is_animated: false, is_video: false } })))
-      .toMatchObject({ fileId: 's', kind: 'sticker', originalName: 'sticker' });
+    expect(
+      attachmentOf(
+        msg({
+          sticker: {
+            file_id: 's',
+            file_unique_id: 'x',
+            width: 512,
+            height: 512,
+            is_animated: false,
+            is_video: false,
+          },
+        }),
+      ),
+    ).toMatchObject({ fileId: 's', kind: 'sticker', originalName: 'sticker' });
   });
 
   it('animation and video notes are videos with their own names', () => {
     // GIF e videomessaggi tondi sono mp4 anche loro: stessa strada, nome suo.
-    expect(attachmentOf(msg({ animation: { file_id: 'g', file_unique_id: 'x', width: 100, height: 100, duration: 2 } })))
-      .toMatchObject({ fileId: 'g', kind: 'video' });
-    expect(attachmentOf(msg({ video_note: { file_id: 'n', file_unique_id: 'x', length: 100, duration: 5 } })))
-      .toMatchObject({ fileId: 'n', kind: 'video', originalName: 'video-nota.mp4' });
+    expect(
+      attachmentOf(
+        msg({
+          animation: { file_id: 'g', file_unique_id: 'x', width: 100, height: 100, duration: 2 },
+        }),
+      ),
+    ).toMatchObject({ fileId: 'g', kind: 'video' });
+    expect(
+      attachmentOf(
+        msg({ video_note: { file_id: 'n', file_unique_id: 'x', length: 100, duration: 5 } }),
+      ),
+    ).toMatchObject({
+      fileId: 'n',
+      kind: 'video',
+      originalName: 'video-nota.mp4',
+      durationSeconds: 5,
+    });
   });
 });
 

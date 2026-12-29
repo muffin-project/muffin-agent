@@ -530,6 +530,20 @@ export const ConfigSchema = z.object({
       whisperModel: z.string().min(1).optional(),
       /** Il convertitore. Assente: `ffmpeg` dal PATH. */
       ffmpegBin: z.string().min(1).optional(),
+      /**
+       * Routing declared by the owner. Absent = `auto` (measured on the
+       * provider catalogue). `local` transcribes at home without asking the
+       * catalogue — the way out for local endpoints that declare no
+       * modalities. `direct` never transcribes locally.
+       */
+      mode: z.enum(['auto', 'local', 'direct']).optional(),
+      /**
+       * Recorded consent to download the default whisper model (142 MiB)
+       * when local transcription first needs it. Written by
+       * `muffin surface enable telegram --download-voice-model`; absent or
+       * false means Muffin never downloads it and says so instead.
+       */
+      provisionModel: z.boolean().optional(),
     })
     .optional(),
   surfaces: z.object({
@@ -691,8 +705,9 @@ export const paths = (home = muffinHome()) => ({
   /**
    * Dove va il modello whisper, quando `config.audio.whisperModel` non lo dice.
    *
-   * Local transcription prepares the model when it first needs it.
-   * If that fails, the audio path reports the manual remedy.
+   * Local transcription prepares the model when it first needs it only with
+   * recorded owner consent (`audio.provisionModel`); otherwise the audio
+   * path reports the manual remedy.
    * Dentro la home e non in `rot/`: non e' una cosa dell'identita', e' un
    * pezzo di macchina rimpiazzabile.
    */

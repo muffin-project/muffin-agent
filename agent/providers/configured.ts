@@ -109,7 +109,10 @@ export function voiceTarget(config: Config, provider?: Provider): FallbackLink |
   return next.model === undefined ? main : fallbacks.find((link) => linkId(link) === next.id);
 }
 
-export async function configuredAudio(target: FallbackLink | undefined): Promise<{
+export async function configuredAudio(
+  target: FallbackLink | undefined,
+  home?: string,
+): Promise<{
   accepted: boolean | undefined;
   destination?: string;
 }> {
@@ -117,10 +120,26 @@ export async function configuredAudio(target: FallbackLink | undefined): Promise
   if (target.provider.kind !== 'openai-compat' || usesXaiResponses(target.provider)) {
     return { accepted: false, destination: audioDestination(target) };
   }
-  const accepted = await audioAccettato(target.provider.baseUrl, target.model);
-  return accepted === undefined
-    ? { accepted }
-    : { accepted, destination: audioDestination(target) };
+  // The catalogue probe carries the configured key when there is one: an
+  // endpoint that requires auth on /models otherwise answers 401 and the
+  // voice note is held as unverified even though the key was right there.
+  // A missing/unreadable secret degrades to the unauthenticated probe.
+  let apiKey: string | undefined;
+  const ref = target.provider.auth === 'none' ? undefined : keyRefOf(target.provider);
+  if (ref !== undefined && home !== undefined) {
+    try {
+      apiKey = readSecret(ref, home);
+    } catch {
+      apiKey = undefined;
+    }
+  }
+  const accepted = await audioAccettato(target.provider.baseUrl, target.model, { apiKey });
+  // The destination is known even when the capability is not: omitting it
+  // made `voceFor` read an unverified capability as a changed destination,
+  // so the note was held with the wrong reason. Binding stays exact — an
+  // undefined capability still refuses in `decidiVoce`, it just refuses as
+  // what it is.
+  return { accepted, destination: audioDestination(target) };
 }
 
 export function audioDestination(link: FallbackLink): string {

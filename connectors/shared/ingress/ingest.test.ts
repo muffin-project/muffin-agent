@@ -2,7 +2,7 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { ingestAttachment, type IngestDeps } from './ingest.js';
+import { type IngestDeps, ingestAttachment } from './ingest.js';
 
 /**
  * Slice 14's `ingest` stage, as its own module.
@@ -35,7 +35,12 @@ const noIndex = (): NonNullable<IngestDeps['vault']> => ({
 
 describe('senza vault, lo dice invece di fingere', () => {
   it('la riga è quella e non un paraphrase', async () => {
-    const arrival = await ingestAttachment({}, async () => ({ vaultPath: 'x', bytes: 1 }), 'host', 0);
+    const arrival = await ingestAttachment(
+      {},
+      async () => ({ vaultPath: 'x', bytes: 1 }),
+      'host',
+      0,
+    );
     expect(arrival.line).toBe('[allegato ricevuto ma il vault non è configurato]');
     expect(arrival.image).toBeUndefined();
   });
@@ -66,7 +71,9 @@ describe('un download che fallisce non fa fallire il turno', () => {
       'host',
       0,
     );
-    expect(arrival.line).toBe('[allegato NON ricevuto: 413 troppo grosso. Dillo, non fingere di averlo.]');
+    expect(arrival.line).toBe(
+      '[allegato NON ricevuto: 413 troppo grosso. Dillo, non fingere di averlo.]',
+    );
     // §4 invariante 11: nessun nome di piattaforma qui dentro — il prefisso lo
     // mette la porta al chiamante.
     expect(righe).toEqual(['allegato non scaricato — 413 troppo grosso']);
@@ -80,7 +87,10 @@ describe('i byte decidono, non il nome del file', () => {
       {
         vault: {
           root: vault.root,
-          reindexPath: async () => ({ skipped: [{ path: 'foto.dat', why: 'nessun estrattore' }], documents: [] }),
+          reindexPath: async () => ({
+            skipped: [{ path: 'foto.dat', why: 'nessun estrattore' }],
+            documents: [],
+          }),
         },
       },
       async () => ({ vaultPath: 'foto.dat', bytes: 2048 }),
@@ -99,14 +109,19 @@ describe('i byte decidono, non il nome del file', () => {
       {
         vault: {
           root: vault.root,
-          reindexPath: async () => ({ skipped: [{ path: 'strano.bin', why: 'nessun estrattore' }], documents: [] }),
+          reindexPath: async () => ({
+            skipped: [{ path: 'strano.bin', why: 'nessun estrattore' }],
+            documents: [],
+          }),
         },
       },
       async () => ({ vaultPath: 'strano.bin', bytes: 1024 }),
       'host',
       0,
     );
-    expect(arrival.line).toBe('[ricevuto `strano.bin` (1KB) ma non indicizzato: nessun estrattore]');
+    expect(arrival.line).toBe(
+      '[ricevuto `strano.bin` (1KB) ma non indicizzato: nessun estrattore]',
+    );
   });
 });
 
@@ -116,7 +131,10 @@ describe('un documento indicizzato consegna la vista compatta, non un riassunto'
       {
         vault: {
           root: vaultWith().root,
-          reindexPath: async () => ({ skipped: [], documents: [{ path: 'affitto.pdf', outline: 'p1\np2' }] }),
+          reindexPath: async () => ({
+            skipped: [],
+            documents: [{ path: 'affitto.pdf', outline: 'p1\np2' }],
+          }),
         },
       },
       async () => ({ vaultPath: 'affitto.pdf', bytes: 5000 }),
@@ -134,7 +152,10 @@ describe('un documento indicizzato consegna la vista compatta, non un riassunto'
   it('e senza né skip né documento la riga dice comunque dove sono finiti i byte', async () => {
     const arrival = await ingestAttachment(
       {
-        vault: { root: vaultWith().root, reindexPath: async () => ({ skipped: [], documents: [] }) },
+        vault: {
+          root: vaultWith().root,
+          reindexPath: async () => ({ skipped: [], documents: [] }),
+        },
       },
       async () => ({ vaultPath: 'nota.txt', bytes: 3072 }),
       'host',
@@ -170,7 +191,10 @@ describe('vista collegata: mostra, descrizione firmata, rifiuto dichiarato', () 
     const vault = vaultWith(files);
     return {
       root: vault.root,
-      reindexPath: async () => ({ skipped: [{ path: 'foto.png', why: 'nessun estrattore' }], documents: [] }),
+      reindexPath: async () => ({
+        skipped: [{ path: 'foto.png', why: 'nessun estrattore' }],
+        documents: [],
+      }),
     };
   };
   const scarica = async () => ({ vaultPath: 'foto.png', bytes: 2048 });
@@ -179,13 +203,18 @@ describe('vista collegata: mostra, descrizione firmata, rifiuto dichiarato', () 
     const arrival = await ingestAttachment(
       {
         vault: vaultSkipped({ 'foto.png': PNG }),
-        vista: async () => ({ modo: 'mostra', blocco: { type: 'image', mediaType: 'image/png', data: 'aGk=' } }),
+        vista: async () => ({
+          modo: 'mostra',
+          blocco: { type: 'image', mediaType: 'image/png', data: 'aGk=' },
+        }),
       },
       scarica,
       'host',
       0,
     );
-    expect(arrival.line).toBe('[immagine ricevuta: `foto.png` (2KB) — te la sto mostrando in questo messaggio]');
+    expect(arrival.line).toBe(
+      '[immagine ricevuta: `foto.png` (2KB) — te la sto mostrando in questo messaggio]',
+    );
     expect(arrival.image).toBeDefined();
   });
 
@@ -210,7 +239,11 @@ describe('vista collegata: mostra, descrizione firmata, rifiuto dichiarato', () 
     const arrival = await ingestAttachment(
       {
         vault: vaultSkipped({ 'foto.png': PNG }),
-        vista: async () => ({ modo: 'no', why: 'il modello non vede le immagini', rimedio: 'passa con /model' }),
+        vista: async () => ({
+          modo: 'no',
+          why: 'il modello non vede le immagini',
+          rimedio: 'passa con /model',
+        }),
       },
       scarica,
       'host',
@@ -220,5 +253,67 @@ describe('vista collegata: mostra, descrizione firmata, rifiuto dichiarato', () 
     expect(arrival.line).toContain('non inventarti cosa mostra');
     expect(arrival.line).toContain('passa con /model');
     expect(arrival.image).toBeUndefined();
+  });
+});
+describe('ack onesto quando la voce ci mette troppo (#1316)', () => {
+  const OGG = Buffer.concat([
+    Buffer.from('OggS', 'latin1'),
+    Buffer.alloc(23),
+    Buffer.from('OpusHead', 'latin1'),
+    Buffer.alloc(32),
+  ]);
+  const vaultSkipped = (root: string): NonNullable<IngestDeps['vault']> => ({
+    root,
+    reindexPath: async (_tenant, vaultPath) => ({
+      skipped: [{ path: vaultPath, why: 'nessun estrattore' }],
+      documents: [],
+    }),
+  });
+
+  it('sends one ack after the delay and passes the declared duration', async () => {
+    const vault = vaultWith({ 'vocale.ogg': OGG });
+    const acks: string[] = [];
+    let seenDuration: number | undefined;
+    const arrival = await ingestAttachment(
+      {
+        vault: vaultSkipped(vault.root),
+        durationSeconds: 42,
+        ackAfterMs: 5,
+        ack: async (text) => {
+          acks.push(text);
+        },
+        voce: async (_path, _retain, opts) => {
+          seenDuration = opts?.durationSeconds;
+          await new Promise((r) => setTimeout(r, 30));
+          return { modo: 'trascritto', testo: 'ciao' };
+        },
+      },
+      async () => ({ vaultPath: 'vocale.ogg', bytes: OGG.length }),
+      'host',
+      0,
+    );
+    expect(seenDuration).toBe(42);
+    expect(acks).toHaveLength(1);
+    expect(acks[0]).toMatch(/Vocale ricevuto/);
+    expect(arrival.line).toContain('nota vocale ricevuta');
+  });
+
+  it('stays silent when the reading is fast', async () => {
+    const vault = vaultWith({ 'vocale.ogg': OGG });
+    const acks: string[] = [];
+    await ingestAttachment(
+      {
+        vault: vaultSkipped(vault.root),
+        ackAfterMs: 50,
+        ack: async (text) => {
+          acks.push(text);
+        },
+        voce: async () => ({ modo: 'trascritto', testo: 'ciao' }),
+      },
+      async () => ({ vaultPath: 'vocale.ogg', bytes: OGG.length }),
+      'host',
+      0,
+    );
+    expect(acks).toEqual([]);
   });
 });

@@ -27,7 +27,13 @@ import {
 import { type VerificationResult, verifyInferenceRoute } from '../agent/providers/verify.js';
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
-import { type Prerequisito, prerequisitiTrascrizione } from '../core/audio/trascrivi.js';
+import {
+  type Prerequisito,
+  prerequisitiTrascrizione,
+  type SmokeTrascrizione,
+  smokeTrascrizione,
+} from '../core/audio/trascrivi.js';
+import { describeVoiceOutcome, readVoiceOutcome } from '../core/audio/voice-stats.js';
 import { calendarAgendaStatus } from '../core/calendar/agenda.js';
 import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
@@ -164,7 +170,12 @@ export type DoctorOptions = {
    * are looked up in. A test that let the real PATH answer would be proving
    * the developer's machine, not the product.
    */
-  voce?: { accettaAudio?: () => Promise<boolean | undefined>; path?: string };
+  voce?: {
+    accettaAudio?: () => Promise<boolean | undefined>;
+    path?: string;
+    /** Test-only: replaces the real transcription smoke. */
+    smoke?: () => Promise<SmokeTrascrizione>;
+  };
   /**
    * Come `voce.accettaAudio`: tri-stato (`true` vede, `false` non vede,
    * `undefined` non misurabile), con lo stesso tetto di `probeAudio`, perché
@@ -1758,9 +1769,9 @@ export async function runDoctor(
 
   // Report the same route and local prerequisites as the voice reader, only
   // when a surface that can carry voice notes is enabled.
-  const superficiVocali = config.surfaces.enabled.filter(
-    (id) => id === 'telegram' || id === 'discord',
-  );
+  // Only Telegram ingest is wired to the voice reader; Discord attachments
+  // never reach it, so a Discord-only home has no voice route to check.
+  const superficiVocali = config.surfaces.enabled.filter((id) => id === 'telegram');
   // Multi-link construction is lazy. A diagnostic can read pauses without opening an account.
   const chained = (config.fallbacks?.main?.length ?? 0) > 0;
   const target = voiceTarget(
@@ -1771,28 +1782,40 @@ export async function runDoctor(
   );
   const modello = target?.model ?? config.models.main;
   const ascolta =
-    superficiVocali.length === 0 ? false : await probeAudio(options.voce?.accettaAudio, target);
+    superficiVocali.length === 0 || config.audio?.mode === 'local'
+      ? false
+      : await probeAudio(options.voce?.accettaAudio, target, home);
   if (superficiVocali.length === 0) {
-    ok(
-      'note vocali',
-      'nessuna superficie vocale abilitata (telegram, discord): niente da preparare',
-    );
-  } else if (ascolta) {
+    ok('note vocali', 'nessuna superficie vocale abilitata (telegram): niente da preparare');
+  } else if (ascolta && (config.audio?.mode === 'direct' || chained)) {
     ok('note vocali', `${modello} accetta audio: le note vocali vanno al modello`);
   } else if (ascolta === undefined) {
     warn(
       'note vocali',
       `${modello}: capacità audio non verificata. Il vocale resta senza invio né trascrizione.`,
-      'Verifica la destinazione e le modalità di ingresso dichiarate dal modello.',
+      'Verifica la destinazione e le modalità di ingresso dichiarate dal modello, oppure dichiara audio.mode: "local" in config.json per trascrivere sempre in casa.',
+    );
+  } else if (config.audio?.mode === 'direct') {
+    warn(
+      'note vocali',
+      `${modello} non accetta audio e audio.mode è "direct": il vocale resta senza invio né trascrizione.`,
+      'Dichiara audio.mode: "auto" o "local" in config.json per la trascrizione in casa.',
     );
   } else if (chained) {
     warn(
       'note vocali',
-      `${modello} non accetta audio. Con più destinazioni la trascrizione automatica è sospesa.`,
+      config.audio?.mode === 'local'
+        ? 'audio.mode è "local" ma con più destinazioni la trascrizione in casa è sospesa: il vocale resta senza invio né trascrizione.'
+        : `${modello} non accetta audio. Con più destinazioni la trascrizione automatica è sospesa.`,
       'Usa un modello che accetta audio o una sola destinazione per la trascrizione locale.',
     );
   } else {
-    const capability = `${modello} non accetta audio`;
+    const capability =
+      config.audio?.mode === 'local'
+        ? 'audio.mode è "local"'
+        : ascolta
+          ? `${modello} accetta audio; un file non inviabile ricade sulla trascrizione in casa`
+          : `${modello} non accetta audio`;
     const audio = config.audio;
     const prerequisiti = prerequisitiTrascrizione(
       {
@@ -1804,19 +1827,57 @@ export async function runDoctor(
     );
     const mancanti = prerequisiti.filter((x): x is Extract<Prerequisito, { ok: false }> => !x.ok);
     if (mancanti.length === 0) {
-      ok(
-        'note vocali',
-        `${capability}. Si trascrive in casa — ` +
-          prerequisiti.map((x) => (x.ok ? `${x.cosa} ${x.dove}` : x.cosa)).join(' · '),
-      );
+      // Green means it transcribed, not that files exist: run the real chain
+      // on a generated silent WAV (no owner audio involved).
+      const smoke = await (
+        options.voce?.smoke ??
+        (() =>
+          smokeTrascrizione({
+            whisperModel: audio?.whisperModel ?? p.whisperModel,
+            ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
+            ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
+          }))
+      )();
+      if (smoke.ok) {
+        ok(
+          'note vocali',
+          `${capability}. Si trascrive in casa (prova di trascrizione riuscita: ` +
+            `ffmpeg ${Math.round(smoke.timings.ffmpegMs ?? 0)}ms · whisper ${Math.round(smoke.timings.whisperMs ?? 0)}ms) — ` +
+            prerequisiti.map((x) => (x.ok ? `${x.cosa} ${x.dove}` : x.cosa)).join(' · '),
+        );
+      } else {
+        warn(
+          'note vocali',
+          `${capability}. I pezzi ci sono ma la prova di trascrizione fallisce: ${smoke.why} — la prima nota vocale fallirebbe`,
+          smoke.rimedio,
+        );
+      }
     } else {
+      const consenso =
+        audio?.provisionModel === true
+          ? ' Il consenso al download del modello è registrato: verrà scaricato al primo vocale che ne ha bisogno.'
+          : '';
       warn(
         'note vocali',
         `${capability}. La trascrizione in casa non è pronta: ` +
-          `${mancanti.map((x) => x.why).join(' · ')} — la prima nota vocale fallirebbe`,
-        mancanti.map((x) => x.rimedio).join('\n  → '),
+          `${mancanti.map((x) => x.why).join(' · ')} — la prima nota vocale fallirebbe.${consenso}`,
+        [
+          ...mancanti.map((x) => x.rimedio),
+          ...(audio?.provisionModel === true
+            ? []
+            : [
+                'oppure: muffin surface enable telegram --download-voice-model (consenso registrato, scarica il modello ~142 MiB)',
+              ]),
+        ].join('\n  → '),
       );
     }
+  }
+
+  const ultimoVocale = superficiVocali.length === 0 ? null : readVoiceOutcome(home);
+  if (ultimoVocale !== null) {
+    if (ultimoVocale.outcome === 'failed')
+      warn('ultimo vocale', describeVoiceOutcome(ultimoVocale));
+    else ok('ultimo vocale', describeVoiceOutcome(ultimoVocale));
   }
 
   // Le foto arrivano solo da Telegram: è l'unica superficie che collega
@@ -2292,8 +2353,9 @@ export const AUDIO_PROBE_MS = 5_000;
 async function probeAudio(
   override: (() => Promise<boolean | undefined>) | undefined,
   target: ReturnType<typeof voiceTarget>,
+  home?: string,
 ): Promise<boolean | undefined> {
-  const run = override ?? (async () => (await configuredAudio(target)).accepted);
+  const run = override ?? (async () => (await configuredAudio(target, home)).accepted);
   let timer: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([

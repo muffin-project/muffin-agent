@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildRuntime } from '../agent/runtime.js';
+import { MODELLO_MAGIC_GGML, MODELLO_MIN_BYTE } from '../core/audio/trascrivi.js';
 import {
   inferenceChain,
   loadConfig,
@@ -53,6 +54,12 @@ import {
   sandboxOkDetail,
 } from './doctor.js';
 import { runInit } from './init.js';
+
+const modelloPlausibileBytes = (): Buffer => {
+  const byte = Buffer.alloc(MODELLO_MIN_BYTE);
+  byte.writeUInt32LE(MODELLO_MAGIC_GGML, 0);
+  return byte;
+};
 
 /**
  * Doctor exists to say which of two indistinguishable states you are in.
@@ -2353,11 +2360,14 @@ describe('doctor says whether a voice note would be understood, before the first
     expect(c?.detail).toMatch(/nessuna superficie vocale/);
   });
 
-  it('is ok, naming the model, when the configured model accepts audio', async () => {
+  it('warns in auto when the model listens but the local fallback is not ready', async () => {
     const dir = conTelegram(home());
-    const c = await checkWith(dir, 'note vocali', { voce: { accettaAudio: async () => true } });
-    expect(c?.level).toBe('ok');
-    expect(c?.detail).toMatch(/accetta audio/);
+    const c = await checkWith(dir, 'note vocali', {
+      voce: { accettaAudio: async () => true, path: join(dir, 'vuota') },
+    });
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toMatch(/accetta audio; un file non inviabile ricade/);
+    expect(c?.detail).toMatch(/trascrizione in casa non è pronta/);
   });
 
   it('names the eligible voice model on a paused chain without promising transferable text', async () => {
@@ -2395,23 +2405,87 @@ describe('doctor says whether a voice note would be understood, before the first
     expect(c?.remedy).toContain('ggml-base.bin');
   });
 
-  it('is ok, naming the local transcription, when the binaries and the model are there', async () => {
+  it('is ok, naming the local transcription, when the smoke transcription passes', async () => {
     const dir = conTelegram(home());
     const bin = join(dir, 'bin');
     mkdirSync(bin);
     writeFileSync(join(bin, 'ffmpeg'), '');
     writeFileSync(join(bin, 'whisper-cli'), '');
     mkdirSync(join(dir, 'models'));
-    writeFileSync(join(dir, 'models', 'ggml-base.bin'), '');
+    writeFileSync(join(dir, 'models', 'ggml-base.bin'), modelloPlausibileBytes());
     const c = await checkWith(dir, 'note vocali', {
-      voce: { accettaAudio: async () => false, path: bin },
+      voce: {
+        accettaAudio: async () => false,
+        path: bin,
+        smoke: async () => ({ ok: true, timings: { ffmpegMs: 12, whisperMs: 340 } }),
+      },
     });
     expect(c?.level).toBe('ok');
     expect(c?.detail).toMatch(/si trascrive in casa/i);
+    expect(c?.detail).toMatch(/prova di trascrizione riuscita/);
     expect(c?.detail).toContain(join(dir, 'models', 'ggml-base.bin'));
   });
 
-  it('reports the missing local model without promising provisioning', async () => {
+  it('warns when the pieces exist but the smoke transcription fails (#1316)', async () => {
+    const dir = conTelegram(home());
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ffmpeg'), '');
+    writeFileSync(join(bin, 'whisper-cli'), '');
+    mkdirSync(join(dir, 'models'));
+    writeFileSync(join(dir, 'models', 'ggml-base.bin'), modelloPlausibileBytes());
+    const c = await checkWith(dir, 'note vocali', {
+      voce: {
+        accettaAudio: async () => false,
+        path: bin,
+        smoke: async () => ({
+          ok: false,
+          why: 'whisper.cpp ha fallito: failed to load model',
+          timings: {},
+        }),
+      },
+    });
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toMatch(/prova di trascrizione fallisce/);
+  });
+
+  it('audio.mode local skips the catalogue question and reports the last voice note', async () => {
+    const dir = conTelegram(home());
+    const config = loadConfig(dir);
+    saveConfig({ ...config, audio: { mode: 'local' } }, dir);
+    writeFileSync(
+      join(dir, 'voice-last.json'),
+      JSON.stringify({
+        at: '2026-12-29T08:00:00.000Z',
+        outcome: 'local',
+        durationSeconds: 20,
+        timings: { ffmpegMs: 100, whisperMs: 2000, totalMs: 2200 },
+      }),
+    );
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ffmpeg'), '');
+    writeFileSync(join(bin, 'whisper-cli'), '');
+    mkdirSync(join(dir, 'models'));
+    writeFileSync(join(dir, 'models', 'ggml-base.bin'), modelloPlausibileBytes());
+    const c = await checkWith(dir, 'note vocali', {
+      voce: {
+        accettaAudio: async () => {
+          throw new Error('catalogue must not be asked in local mode');
+        },
+        path: bin,
+        smoke: async () => ({ ok: true, timings: { ffmpegMs: 1, whisperMs: 2 } }),
+      },
+    });
+    expect(c?.level).toBe('ok');
+    expect(c?.detail).toMatch(/audio\.mode è "local"/);
+    const ultimo = await checkWith(dir, 'ultimo vocale', {});
+    expect(ultimo?.level).toBe('ok');
+    expect(ultimo?.detail).toContain('trascritto in casa');
+    expect(ultimo?.detail).toContain('whisper 2000ms');
+  });
+
+  it('reports the missing local model with the consent flag as remedy', async () => {
     const dir = conTelegram(home());
     const bin = join(dir, 'bin');
     mkdirSync(bin);

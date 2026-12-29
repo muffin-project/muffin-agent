@@ -6,7 +6,12 @@ import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
 import { loadImage } from '../agent/images.js';
 import type { Approver } from '../agent/loop.js';
-import { audioDestination, configuredAudio, voiceTarget } from '../agent/providers/configured.js';
+import {
+  audioDestination,
+  configuredAudio,
+  configuredProvider,
+  voiceTarget,
+} from '../agent/providers/configured.js';
 import { immagineAccettata } from '../agent/providers/modalita.js';
 import type { Runtime } from '../agent/runtime.js';
 import { SCHEDULED_DELIVERY_VERSION, usesRoutineWorkReceipt } from '../agent/scheduler-run.js';
@@ -38,7 +43,13 @@ import {
 } from '../connectors/telegram/surface.js';
 import { UpdateInbox } from '../connectors/telegram/updates.js';
 import { readActivityDetail, readActivityOverview } from '../core/activity/snapshot.js';
+import {
+  assicuraModello,
+  prerequisitiTrascrizione,
+  smokeTrascrizione,
+} from '../core/audio/trascrivi.js';
 import { decidiVoce, type VoiceReader } from '../core/audio/voce.js';
+import { recordVoiceOutcome } from '../core/audio/voice-stats.js';
 import {
   type Config,
   type ConfigError,
@@ -208,8 +219,11 @@ const SUPERFICI_NOTE: readonly string[] = ['cli', ...INGRESS_PORT_IDS];
 
 export const SURFACE_USAGE = `usage:
   muffin surface list                     le superfici e il loro stato
-  muffin surface enable telegram [--owner <chat-id>]
+  muffin surface enable telegram [--owner <chat-id>] [--download-voice-model]
   muffin surface enable discord [--owner <user-id>]
+                                 --download-voice-model: consenso registrato a
+                                 scaricare il modello whisper (~142 MiB) per le
+                                 note vocali trascritte in casa
   muffin surface disable telegram|discord
   muffin surface default <id>             dove Muffin parla quando nessuno ha chiesto
 `;
@@ -340,12 +354,22 @@ export function cmdSurfaceList(home: string): number {
  * missing step; run it again after and it finishes. No environment variable:
  * the owner id is configuration, and configuration lives in the config.
  */
+export type SurfaceEnableDeps = {
+  /** Recorded consent to download the whisper model (~142 MiB). */
+  downloadVoiceModel?: boolean;
+  /** Test seams for the provisioning download, smoke and catalogue probe. */
+  fetch?: typeof globalThis.fetch;
+  run?: (bin: string, args: string[], timeoutMs: number) => Promise<{ stdout: string }>;
+  accettaAudio?: () => Promise<boolean | undefined>;
+};
+
 export async function cmdSurfaceEnable(
   home: string,
   id: string,
   ownerFlag?: string,
   apiBaseFlag?: string,
   promptSecret?: ((question: string) => Promise<string | undefined>) | undefined,
+  deps: SurfaceEnableDeps = {},
 ): Promise<number> {
   if (id === 'cli') {
     process.stderr.write(`la CLI è sempre abilitata\n`);
@@ -362,7 +386,193 @@ export async function cmdSurfaceEnable(
     process.stderr.write(`superficie sconosciuta: ${id}\n${SURFACE_USAGE}`);
     return 78;
   }
+  if (codice === 0) await dichiaraVoce(home, id, deps);
   return codice;
+}
+
+/**
+ * Voice readiness, said at enable time — before the first voice note, not
+ * discovered from it, and conditioned on the route a voice note would
+ * really take (`voceFor`): surface, `audio.mode`, chained destinations and
+ * measured audio capability. Declaring local transcription "not ready" (or
+ * downloading 142 MiB) when notes go straight to the model, are held as
+ * unverified, are refused by `direct`, or cannot bind to one destination
+ * in a chain would be a declaration about a route that never runs.
+ *
+ * Only when the local route is the real one: with `--download-voice-model`
+ * the consent is recorded in config (`audio.provisionModel`), the model is
+ * downloaded now and the real transcription chain is smoked; without it,
+ * nothing is downloaded and the missing pieces are named with the flag that
+ * fixes the model part.
+ */
+async function dichiaraVoce(home: string, id: string, deps: SurfaceEnableDeps): Promise<void> {
+  // Voice notes are wired only into Telegram ingest; Discord attachments
+  // never reach `voceFor`. Say so instead of preparing a model for a
+  // surface that cannot use it.
+  if (id !== 'telegram') {
+    process.stdout.write(
+      `note vocali: su ${id} non sono ancora ascoltate (solo telegram le trascrive o le manda al modello); nessun modello scaricato\n`,
+    );
+    return;
+  }
+  let config = loadConfig(home);
+  const audio = config.audio;
+  const modello = audio?.whisperModel ?? paths(home).whisperModel;
+  const mode = audio?.mode ?? 'auto';
+  const chained = (config.fallbacks?.main?.length ?? 0) > 0;
+  if (deps.downloadVoiceModel === true && audio?.provisionModel !== true) {
+    config = { ...config, audio: { ...audio, provisionModel: true } };
+    saveConfig(config, home);
+  }
+  const consent = config.audio?.provisionModel === true;
+  const consensoNonUsato =
+    deps.downloadVoiceModel === true
+      ? ' Consenso al modello registrato, ma non scaricato: questa rotta non lo usa.'
+      : '';
+  if (mode === 'local') {
+    if (chained) {
+      process.stdout.write(
+        `note vocali: audio.mode è "local" ma con più destinazioni la trascrizione in casa è sospesa ` +
+          `(non si può vincolare al modello selezionato): il vocale resta senza invio né trascrizione.${consensoNonUsato}\n` +
+          `  → una sola destinazione, oppure un modello che accetta audio con audio.mode "auto" o "direct"\n`,
+      );
+      return;
+    }
+  } else {
+    const { accepted, nomeModello } = await capacitaAudio(config, home, chained, deps);
+    if (accepted === true) {
+      if (mode === 'direct' || chained) {
+        process.stdout.write(
+          `note vocali: ${nomeModello} accetta audio, le note vocali vanno al modello` +
+            `${mode === 'direct' ? ' (audio.mode è "direct")' : ''}.${consensoNonUsato}\n`,
+        );
+        return;
+      }
+      // auto, single destination: a voice file the provider cannot load
+      // (format/size) falls back to local transcription, so prepare and
+      // smoke that route too instead of declaring it unused.
+      process.stdout.write(
+        `note vocali: ${nomeModello} accetta audio, le note vocali vanno al modello; ` +
+          `se un file non è inviabile, trascrivo in casa:\n`,
+      );
+    } else if (accepted === undefined) {
+      process.stdout.write(
+        `note vocali: capacità audio di ${nomeModello} non verificata: il vocale resta senza invio né trascrizione.${consensoNonUsato}\n` +
+          `  → verifica la destinazione, oppure dichiara audio.mode: "local" in config.json per trascrivere sempre in casa\n`,
+      );
+      return;
+    }
+    if (mode === 'direct') {
+      process.stdout.write(
+        `note vocali: audio.mode è "direct" ma ${nomeModello} non accetta audio: il vocale resta senza invio né trascrizione.${consensoNonUsato}\n` +
+          `  → dichiara audio.mode: "auto" o "local" in config.json per la trascrizione in casa\n`,
+      );
+      return;
+    }
+    if (chained) {
+      process.stdout.write(
+        `note vocali: ${nomeModello} non accetta audio e con più destinazioni la trascrizione in casa è sospesa ` +
+          `(non si può vincolare al modello selezionato): il vocale resta senza invio né trascrizione.${consensoNonUsato}\n` +
+          `  → usa un modello che accetta audio o una sola destinazione per la trascrizione locale\n`,
+      );
+      return;
+    }
+  }
+  // The local route is the real one from here: provision, prerequisites, smoke.
+  if (consent) {
+    const esito = await assicuraModello(modello, {
+      ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+    });
+    if (esito.esito === 'fallito') {
+      process.stdout.write(
+        `note vocali: consenso al modello registrato, ma il download non è riuscito (${esito.why}); ` +
+          `verrà riprovato al primo vocale che ne ha bisogno\n`,
+      );
+      return;
+    }
+    process.stdout.write(
+      esito.esito === 'scaricato'
+        ? `note vocali: modello whisper scaricato (${Math.round(esito.byte / 1024 / 1024)} MiB) in ${modello}\n`
+        : `note vocali: modello whisper già presente in ${modello}\n`,
+    );
+  }
+  const prerequisiti = prerequisitiTrascrizione({
+    whisperModel: modello,
+    ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
+    ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
+  });
+  const mancanti = prerequisiti.filter((x) => !x.ok);
+  if (mancanti.length > 0) {
+    process.stdout.write(
+      `note vocali: trascrizione in casa non pronta — ${mancanti.map((x) => (x.ok ? '' : x.why)).join(' · ')}\n` +
+        mancanti.map((x) => (x.ok ? '' : `  → ${x.rimedio}\n`)).join('') +
+        (consent
+          ? ''
+          : '  → oppure: muffin surface enable telegram --download-voice-model (scarica il modello ~142 MiB, consenso registrato)\n'),
+    );
+    return;
+  }
+  const smokeDeps = {
+    whisperModel: modello,
+    ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
+    ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
+    ...(deps.run === undefined ? {} : { run: deps.run }),
+  };
+  let smoke = await smokeTrascrizione(smokeDeps);
+  // A plausible-looking model whisper cannot load is corrupt past the gate.
+  // With recorded consent, replace it once and smoke again instead of
+  // declaring failure over a file consent already authorizes replacing.
+  if (!smoke.ok && smoke.stage === 'whisper' && consent) {
+    const sostituito = await assicuraModello(modello, {
+      sostituisci: true,
+      ...(deps.fetch === undefined ? {} : { fetch: deps.fetch }),
+    });
+    if (sostituito.esito === 'scaricato') {
+      process.stdout.write(
+        `note vocali: la prova falliva sul modello presente, sostituito con uno nuovo (${Math.round(sostituito.byte / 1024 / 1024)} MiB)\n`,
+      );
+      smoke = await smokeTrascrizione(smokeDeps);
+    } else if (sostituito.esito === 'fallito') {
+      process.stdout.write(
+        `note vocali: la prova di trascrizione fallisce (${smoke.why}) e la sostituzione del modello non è riuscita (${sostituito.why})\n` +
+          `  → ${smoke.rimedio ?? 'muffin surface enable telegram --download-voice-model'}\n`,
+      );
+      return;
+    }
+  }
+  process.stdout.write(
+    smoke.ok
+      ? `note vocali: trascrizione in casa pronta (prova riuscita: ffmpeg ${Math.round(smoke.timings.ffmpegMs ?? 0)}ms · whisper ${Math.round(smoke.timings.whisperMs ?? 0)}ms)\n`
+      : `note vocali: i pezzi ci sono ma la prova di trascrizione fallisce: ${smoke.why}${smoke.rimedio === undefined ? '' : `\n  → ${smoke.rimedio}`}\n`,
+  );
+}
+
+/**
+ * Measured audio capability of the live destination, for the enable-time
+ * declaration. Chained destinations resolve through the real provider chain
+ * (as `doctor` does); any failure to resolve is `undefined` — unverified,
+ * never guessed.
+ */
+async function capacitaAudio(
+  config: Config,
+  home: string,
+  chained: boolean,
+  deps: SurfaceEnableDeps,
+): Promise<{ accepted: boolean | undefined; nomeModello: string }> {
+  if (deps.accettaAudio !== undefined)
+    return { accepted: await deps.accettaAudio(), nomeModello: config.models.main };
+  try {
+    const target = voiceTarget(
+      config,
+      chained
+        ? configuredProvider(config, home, undefined, 'main', { persistChainState: true })
+        : undefined,
+    );
+    const { accepted } = await configuredAudio(target, home);
+    return { accepted, nomeModello: target?.model ?? config.models.main };
+  } catch {
+    return { accepted: undefined, nomeModello: config.models.main };
+  }
 }
 
 async function enableTelegram(
@@ -642,18 +852,37 @@ export function rigaDatata(line: string): string {
 /** Dove finisce una riga di log di superficie: stderr, o la regione sopra la casella. */
 export type SinkDiLog = (line: string) => void;
 
-/** Probe public model metadata only. An unverified route keeps the note in the vault. */
+/**
+ * The production voice reader. Routing is measured on the provider catalogue
+ * (authenticated probe) unless the owner declared `audio.mode`; the whisper
+ * model downloads on first need only with recorded consent
+ * (`audio.provisionModel`, written by `surface enable --download-voice-model`).
+ * Every outcome is recorded content-free for `doctor` (`voice-last.json`).
+ * An unverified route keeps the note in the vault.
+ */
 export function voceFor(runtime: Runtime, home: string): VoiceReader {
-  const audio = runtime.config.audio;
-  const modello = audio?.whisperModel ?? paths(home).whisperModel;
-  return async (percorso, retainPrivateHistory) => {
+  return async (percorso, retainPrivateHistory, opts) => {
+    const audio = runtime.config.audio;
+    const modello = audio?.whisperModel ?? paths(home).whisperModel;
+    const mode = audio?.mode ?? 'auto';
     // Attachment intake runs before runTurn, including while the execution lane is busy.
     // Use the same live model refresh and chain order as the turn itself.
     const current = () => {
       runtime.deps.prepareTurn?.();
       return voiceTarget(runtime.config, runtime.deps.provider);
     };
-    const capability = await configuredAudio(current());
+    // In local mode there is no catalogue question to ask: the transcript is
+    // bound to the live destination exactly as in auto mode.
+    const capability =
+      mode === 'local'
+        ? (() => {
+            const target = current();
+            return {
+              accepted: false as boolean | undefined,
+              destination: target === undefined ? undefined : audioDestination(target),
+            };
+          })()
+        : await configuredAudio(current(), home);
     // A catalogue request can outlive a model switch. Never start a local reader
     // or load original bytes on the strength of a different destination.
     const live = current();
@@ -662,11 +891,25 @@ export function voceFor(runtime: Runtime, home: string): VoiceReader {
     const result = await decidiVoce(percorso, {
       carica: loadAudio,
       misuraAudio: async () => (verified ? capability.accepted : undefined),
+      // Local mode skips the catalogue, not the destination binding: a switch
+      // between the two reads above refuses instead of transcribing onto a
+      // stale destination.
+      destinationVerified: verified,
+      mode,
       directOnly: chained,
       whisperModel: modello,
+      provisiona: audio?.provisionModel === true,
+      ...(opts?.durationSeconds === undefined ? {} : { durationSeconds: opts.durationSeconds }),
       retainPrivateHistory: retainPrivateHistory === true && audio?.whisperModel !== undefined,
       ...(audio?.whisperBin === undefined ? {} : { whisperBin: audio.whisperBin }),
       ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
+    });
+    recordVoiceOutcome(home, {
+      at: new Date().toISOString(),
+      outcome:
+        result.modo === 'ascolta' ? 'direct' : result.modo === 'trascritto' ? 'local' : 'failed',
+      ...(opts?.durationSeconds === undefined ? {} : { durationSeconds: opts.durationSeconds }),
+      timings: result.timings ?? {},
     });
     if (result.modo === 'no' || capability.destination === undefined) return result;
     if (result.modo === 'trascritto') return { ...result, destination: capability.destination };

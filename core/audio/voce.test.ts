@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AudioLoad } from '../../agent/audio.js';
 import type { AudioBlock } from '../../agent/providers/types.js';
+import { MODELLO_MAGIC_GGML, MODELLO_MIN_BYTE } from './trascrivi.js';
 import { decidiVoce, type MisuraAudio } from './voce.js';
 
 /**
@@ -50,7 +51,9 @@ const conWhisper = (): {
   run: (b: string, a: string[]) => Promise<{ stdout: string }>;
 } => {
   const m = join(dir, 'ggml-base.bin');
-  writeFileSync(m, 'esiste');
+  const byte = Buffer.alloc(MODELLO_MIN_BYTE);
+  byte.writeUInt32LE(MODELLO_MAGIC_GGML, 0);
+  writeFileSync(m, byte);
   return {
     whisperModel: m,
     run: async (bin, args) => {
@@ -103,7 +106,11 @@ describe('chi ascolta, ascolta', () => {
         return { stdout: '' };
       },
     });
-    expect(esito).toEqual({ modo: 'ascolta', blocco: BLOCCO, privateHistoryExcerpt: `${prefix}…` });
+    expect(esito).toMatchObject({
+      modo: 'ascolta',
+      blocco: BLOCCO,
+      privateHistoryExcerpt: `${prefix}…`,
+    });
   });
 
   it('keeps the direct audio path without provisioning when local transcription is unavailable', async () => {
@@ -118,7 +125,7 @@ describe('chi ascolta, ascolta', () => {
       fetch,
       run,
     });
-    expect(esito).toEqual({ modo: 'ascolta', blocco: BLOCCO });
+    expect(esito).toMatchObject({ modo: 'ascolta', blocco: BLOCCO });
     expect(fetch).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
   });
@@ -136,7 +143,7 @@ describe('chi non ascolta, legge', () => {
       misuraAudio: misuraNo,
       ...conWhisper(),
     });
-    expect(esito).toEqual({
+    expect(esito).toMatchObject({
       modo: 'trascritto',
       testo: 'ciao, è una nota vocale',
       fallbackReason: 'il modello non accetta audio',
@@ -210,6 +217,70 @@ describe('e quando non si può fare né l uno né l altro', () => {
     expect(esito).toMatchObject({
       modo: 'trascritto',
       fallbackReason: expect.stringContaining('codec'),
+    });
+  });
+});
+
+describe('audio.mode dichiarato (#1316)', () => {
+  it('local transcribes without probing the catalogue at all', async () => {
+    const misura = vi.fn(async () => undefined);
+    const carica = vi.fn(caricaOk);
+    const esito = await decidiVoce(audio, {
+      carica,
+      misuraAudio: misura,
+      mode: 'local',
+      ...conWhisper(),
+    });
+    expect(esito.modo).toBe('trascritto');
+    expect(misura).not.toHaveBeenCalled();
+    expect(carica).not.toHaveBeenCalled();
+    expect(esito.timings?.probeMs).toBeUndefined();
+    expect(esito.timings?.totalMs).toBeTypeOf('number');
+  });
+
+  it('local still honours an unverified destination, without probing', async () => {
+    const misura = vi.fn(async () => false);
+    const whisper = conWhisper();
+    const run = vi.fn(whisper.run);
+    const esito = await decidiVoce(audio, {
+      carica: caricaOk,
+      misuraAudio: misura,
+      mode: 'local',
+      destinationVerified: false,
+      ...whisper,
+      run,
+    });
+    expect(esito).toMatchObject({
+      modo: 'no',
+      why: expect.stringContaining('destinazione non verificata'),
+    });
+    expect(misura).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('direct refuses local transcription and says so', async () => {
+    const whisper = conWhisper();
+    const run = vi.fn(whisper.run);
+    const esito = await decidiVoce(audio, {
+      carica: caricaOk,
+      misuraAudio: misuraNo,
+      mode: 'direct',
+      ...whisper,
+      run,
+    });
+    expect(esito).toMatchObject({ modo: 'no', why: expect.stringContaining('"direct"') });
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  it('unverified in auto names the local-mode way out', async () => {
+    const esito = await decidiVoce(audio, {
+      carica: caricaOk,
+      misuraAudio: async () => undefined,
+      ...conWhisper(),
+    });
+    expect(esito).toMatchObject({
+      modo: 'no',
+      rimedio: expect.stringContaining('audio.mode'),
     });
   });
 });
