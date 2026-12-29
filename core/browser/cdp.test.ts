@@ -209,7 +209,14 @@ describe('launch honesty (blocker 5)', () => {
   });
 
   it('popup decision closes outside-guard targets, watches blank ones', () => {
-    const guard = (url: string) => url.startsWith('https://example.com');
+    const guard = (url: string) => {
+      try {
+        const parsed = new URL(url);
+        return parsed.protocol === 'https:' && parsed.hostname === 'example.com';
+      } catch {
+        return false;
+      }
+    };
     expect(popupDecision('https://evil.example/', guard)).toBe('close');
     expect(popupDecision('https://example.com/pay', guard)).toBe('allow');
     expect(popupDecision('about:blank', guard)).toBe('watch');
