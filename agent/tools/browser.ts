@@ -198,7 +198,15 @@ export function makeBrowserTools(sessions: BrowserSessions, home: string): Regis
             'URL o lista domini non validi: serve https su dominio pubblico, dentro la lista dichiarata.',
           );
         }
-        return { binding: bound.binding, context: bound.context };
+        // Informed approval: if a session already exists (live, or
+        // saved non-terminal on disk), the owner sees that BEFORE
+        // deciding — the open will be refused and the saved session
+        // left intact until they resume or stop it.
+        const notice = sessions.openNotice();
+        return {
+          binding: bound.binding,
+          context: notice === null ? bound.context : `${bound.context}\n${notice}`,
+        };
       },
       handler: async (args, ctx) => {
         if (!ownerPrivate(ctx)) return refused;

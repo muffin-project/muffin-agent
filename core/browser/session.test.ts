@@ -359,6 +359,89 @@ describe('interactive browser session', () => {
     expect((await manager.act({ kind: 'snapshot' })).ok).toBe(true);
   });
 
+  it('done is refused while a pending action exists, in any state; only owner vai/stop closes it', async () => {
+    const fake = fakeDriver();
+    const { home, manager } = sessions(fake.driver);
+    await manager.open({
+      task: 't',
+      url: 'https://example.com/a',
+      allowedDomains: ['example.com'],
+    });
+    fake.driver.click = async () => {
+      throw new Error('browser morto');
+    };
+    expect((await manager.act({ kind: 'click', ref: 'e1' })).ok).toBe(false);
+    expect(manager.status().state).toBe('failed');
+    const checkpointPath = join(home, 'browser', 'session.json');
+    const before = readFileSync(checkpointPath, 'utf8');
+    expect(before).toContain('"pending"');
+    // failed + pending: the model's done must not erase the uncertainty.
+    const refused = await manager.act({ kind: 'done' });
+    expect(refused.ok).toBe(false);
+    expect(refused.ok === false && refused.state).toBe('failed');
+    expect(refused.ok === false && refused.plain).toContain('potrebbe essere già avvenuta');
+    expect(readFileSync(checkpointPath, 'utf8')).toContain('"pending"');
+    expect(JSON.parse(readFileSync(checkpointPath, 'utf8')).pending).toEqual(
+      JSON.parse(before).pending,
+    );
+    expect(fake.isClosed()).toBe(false);
+    // waiting-owner + pending (after resume): still refused.
+    expect((await manager.control('riprendi')).state).toBe('waiting-owner');
+    expect((await manager.act({ kind: 'done' })).ok).toBe(false);
+    expect(readFileSync(checkpointPath, 'utf8')).toContain('"pending"');
+    // Owner vai after checking is what closes possibly-done.
+    expect((await manager.control('vai')).state).toBe('running');
+    expect(readFileSync(checkpointPath, 'utf8')).not.toContain('"pending"');
+    expect((await manager.act({ kind: 'snapshot' })).ok).toBe(true);
+    expect((await manager.act({ kind: 'done' })).ok).toBe(true);
+  });
+
+  it('open refuses a saved non-terminal checkpoint on disk, file intact, approval notice informed', async () => {
+    const fake = fakeDriver();
+    const home = mkdtempSync(join(tmpdir(), 'muffin-browser-'));
+    writeCheckpoint(home, {
+      ...baseCheckpoint,
+      state: 'failed',
+      pending: { kind: 'click', step: 4, at: '2026-12-29T00:00:00.000Z' },
+    });
+    const checkpointPath = join(home, 'browser', 'session.json');
+    const before = readFileSync(checkpointPath, 'utf8');
+    let launches = 0;
+    const manager = new BrowserSessions({
+      home,
+      launch: async () => {
+        launches += 1;
+        return { driver: fake.driver };
+      },
+    });
+    // The approval context is informed before the owner decides.
+    const notice = manager.openNotice();
+    expect(notice).toContain('già una sessione browser non chiusa');
+    expect(notice).toContain('example.com');
+    expect(notice).toContain('failed');
+    expect(notice).toContain('forse già avvenuta');
+    expect(notice).not.toContain('segreto');
+    const refused = await manager.open({
+      task: 'nuovo task',
+      url: 'https://other.example/',
+      allowedDomains: ['other.example'],
+    });
+    expect(refused.ok).toBe(false);
+    expect(refused.ok === false && refused.state).toBe('failed');
+    expect(refused.ok === false && refused.plain).toContain('checkpoint resta intatto');
+    expect(launches).toBe(0);
+    expect(readFileSync(checkpointPath, 'utf8')).toBe(before);
+    // Owner stop is the way out; then a fresh open works.
+    expect((await manager.control('stop')).state).toBe('stopped');
+    expect(manager.openNotice()).toBeNull();
+    const opened = await manager.open({
+      task: 'nuovo task',
+      url: 'https://example.com/',
+      allowedDomains: ['example.com'],
+    });
+    expect(opened.ok).toBe(true);
+  });
+
   it('resume respects the saved state and re-sanitizes the profile', async () => {
     const fake = fakeDriver();
     const home = mkdtempSync(join(tmpdir(), 'muffin-browser-'));

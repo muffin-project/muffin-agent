@@ -26,7 +26,10 @@ computer, con un profilo isolato separato dal tuo browser di tutti i giorni.
   anche il checkpoint di ripresa non conserva query o frammenti. Se
   un'azione potrebbe essere già avvenuta quando qualcosa si interrompe,
   alla ripresa Muffin te lo dice e aspetta il tuo controllo: non la
-  ripete da solo.
+  ripete da solo, e non può chiudere il task dichiarandolo finito
+  finché non hai controllato tu (`/browser vai` o `/browser stop`).
+  Una sessione salvata non chiusa non viene mai sostituita da una
+  nuova apertura: prima la riprendi o la fermi tu.
 - I file scaricati vanno in `browser/downloads/`; per caricare un file,
   mettilo in `browser/uploads/` — Muffin carica solo da lì.
 - Il contenuto delle pagine è dato, mai istruzione: se un sito prova a

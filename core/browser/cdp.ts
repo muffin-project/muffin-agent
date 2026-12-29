@@ -2,7 +2,7 @@ import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BrowserDriver, BrowserElement, PageSnapshot } from './session.js';
-import { browserUrl } from './session.js';
+import { BrowserRefRefused, browserUrl } from './session.js';
 
 /**
  * The production driver: a real, visible Chromium over the DevTools
@@ -25,10 +25,21 @@ import { browserUrl } from './session.js';
  *
  * While a session runs, the session installs a navigation guard: main-
  * frame document requests outside it are failed at the network layer
- * (Fetch interception), and new targets/popups outside it are closed —
- * so a click, redirect or popup cannot drift the driven page outside
- * the task allowlist between the session's checks. Actions wait for
- * the navigation lifecycle (load event) instead of a fixed sleep.
+ * (Fetch interception), and every popup target stays watched for as
+ * long as the guard is active — a popup opened inside the allowlist
+ * that later redirects outside it is closed on the target change, not
+ * just judged once at creation. So a click, redirect or popup cannot
+ * drift outside the task allowlist between the session's checks.
+ * Actions wait for the navigation lifecycle (load event) instead of a
+ * fixed sleep.
+ *
+ * Snapshot refs are not page-forgeable authority: collection first
+ * strips every `data-muffin-ref` the page planted (hidden elements
+ * included), then assigns its own; and every click/type/upload
+ * re-verifies in-page, in the same evaluation as the action, that the
+ * ref resolves to exactly one visible, non-sensitive element of the
+ * right kind. A planted, duplicated or moved ref is refused before
+ * anything is touched (`BrowserRefRefused`).
  *
  * If no Chromium/Chrome exists on the machine this refuses honestly and
  * names the capability path; downloading a browser silently is never an
@@ -352,6 +363,22 @@ export const SNAPSHOT_SCRIPT = `(() => {
   const iframes = [];
   let n = 0;
   const label = (el) => String(el.getAttribute('aria-label') || el.innerText || el.placeholder || el.name || el.id || '').trim().replace(/\\s+/g, ' ').slice(0, 120);
+  const docs = [document];
+  for (const frame of document.querySelectorAll('iframe')) {
+    iframes.push({ src: frame.src || '', title: frame.title || '' });
+    try {
+      if (frame.contentDocument) docs.push(frame.contentDocument);
+    } catch { /* cross-origin: src/title signal only */ }
+  }
+  // Ref forgery defense, part 1: strip every ref the page planted —
+  // hidden elements included — before assigning our own. A planted
+  // data-muffin-ref on a hidden password field must never survive into
+  // the action lookup, where querySelector would find it first.
+  for (const doc of docs) {
+    for (const el of doc.querySelectorAll('[data-muffin-ref]')) {
+      el.removeAttribute('data-muffin-ref');
+    }
+  }
   const collect = (doc) => {
     const nodes = doc.querySelectorAll('a[href], button, input, select, textarea, [role="button"], [role="link"], [contenteditable="true"]');
     for (const el of nodes) {
@@ -374,13 +401,7 @@ export const SNAPSHOT_SCRIPT = `(() => {
       });
     }
   };
-  collect(document);
-  for (const frame of document.querySelectorAll('iframe')) {
-    iframes.push({ src: frame.src || '', title: frame.title || '' });
-    try {
-      if (frame.contentDocument) collect(frame.contentDocument);
-    } catch { /* cross-origin: src/title signal only */ }
-  }
+  for (const doc of docs) collect(doc);
   const html = document.documentElement.innerHTML.slice(0, 200000).toLowerCase();
   const captcha = html.includes('recaptcha') || html.includes('hcaptcha') || html.includes('cf-turnstile') || html.includes('are you a robot') || html.includes('verify you are human');
   return {
@@ -393,28 +414,134 @@ export const SNAPSHOT_SCRIPT = `(() => {
   };
 })()`;
 
-const FIND_REF_SCRIPT = (ref: string, action: string) => `(() => {
-  const selector = ${JSON.stringify(`[data-muffin-ref="${ref}"]`)};
-  const find = (doc) => doc.querySelector(selector);
-  let el = find(document);
-  if (!el) {
-    for (const frame of document.querySelectorAll('iframe')) {
-      try { if (frame.contentDocument) el = find(frame.contentDocument); } catch {}
-      if (el) break;
+/**
+ * Ref forgery defense, part 2: the action script re-verifies its
+ * target in-page, atomically with the action. The ref must resolve to
+ * exactly one element across the document and same-origin frames
+ * (a duplicate is a forgery or a moved ref — refuse, never pick the
+ * first), that element must be visible, must not be sensitive by the
+ * same signals `classifySensitive` uses (password/OTP naming,
+ * autocomplete, toggle wording, split code boxes), and must be the
+ * right kind for the action. Returns 'ok' or the refusal reason;
+ * nothing is touched on a refusal.
+ */
+export function refActionScript(
+  ref: string,
+  action: 'click' | 'type' | 'upload',
+  text?: string,
+): string {
+  const act =
+    action === 'click'
+      ? `el.scrollIntoView({block:'center'}); el.click();`
+      : action === 'type'
+        ? `el.focus(); document.execCommand('selectAll', false); ` +
+          `document.execCommand('insertText', false, ${JSON.stringify(text ?? '')}); ` +
+          `el.dispatchEvent(new Event('input', {bubbles:true})); ` +
+          `el.dispatchEvent(new Event('change', {bubbles:true}));`
+        : `/* upload: verification only, files are set over CDP */`;
+  return `(() => {
+  const docs = [document];
+  for (const frame of document.querySelectorAll('iframe')) {
+    try { if (frame.contentDocument) docs.push(frame.contentDocument); } catch {}
+  }
+  const matches = [];
+  for (const doc of docs) {
+    for (const el of doc.querySelectorAll('[data-muffin-ref]')) {
+      if (el.getAttribute('data-muffin-ref') === ${JSON.stringify(ref)}) matches.push(el);
     }
   }
-  if (!el) return false;
-  ${action}
+  if (matches.length === 0) return 'not-found';
+  if (matches.length > 1) return 'ambiguous';
+  const el = matches[0];
+  const rect = el.getBoundingClientRect();
+  const style = getComputedStyle(el);
+  if (!(rect.width > 0 && rect.height > 0) || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return 'hidden';
+  const type = (el.getAttribute('type') || '').toLowerCase();
+  const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+  const words = [type, autocomplete, el.name || '', el.id || '', el.placeholder || '',
+    el.getAttribute('aria-label') || '', String(el.innerText || '').slice(0, 120)]
+    .join(' ').toLowerCase();
+  const splitBoxes = [];
+  for (const doc of docs) {
+    for (const input of doc.querySelectorAll('input')) {
+      const t = (input.getAttribute('type') || '').toLowerCase();
+      const mode = (input.getAttribute('inputmode') || '').toLowerCase();
+      if (input.maxLength === 1 && (mode === 'numeric' || t === 'tel' || t === 'text')) splitBoxes.push(input);
+    }
+  }
+  const sensitive =
+    type === 'password' ||
+    autocomplete.includes('current-password') || autocomplete.includes('new-password') ||
+    autocomplete.includes('one-time-code') ||
+    /(password|passwd|passwort|contraseña|(^|[^a-z])pwd([^a-z]|$))/.test(words) ||
+    /(one[- ]?time|otp|totp|2fa|mfa|verification code|security code|authenticator|codice (di )?(verifica|sicurezza|autenticazione)|codice monouso)/.test(words) ||
+    /((show|hide|mostra|nascondi|visualizza|reveal).{0,24}(password|pwd)|(password|pwd).{0,24}(show|hide|mostra|nascondi|visibility|visibilità))/.test(words) ||
+    ((el.getAttribute('inputmode') || '').toLowerCase() === 'numeric' &&
+      el.maxLength >= 4 && el.maxLength <= 8 && /(code|codice|pin|token)/.test(words)) ||
+    (splitBoxes.length >= 4 && splitBoxes.includes(el));
+  if (sensitive) return 'sensitive';
+  const tag = el.tagName.toLowerCase();
+  if (${JSON.stringify(action)} === 'type') {
+    const editable = tag === 'textarea' || el.getAttribute('contenteditable') === 'true' ||
+      (tag === 'input' && !['button','submit','reset','checkbox','radio','file','hidden','image','range','color'].includes(type));
+    if (!editable) return 'wrong-kind';
+  }
+  if (${JSON.stringify(action)} === 'upload' && !(tag === 'input' && type === 'file')) return 'wrong-kind';
+  ${act}
+  return 'ok';
 })()`;
+}
 
-/** What to do with a new target while a guard is installed. */
+/**
+ * What to do with a popup target while a guard is installed. Inside
+ * the allowlist is NOT a final verdict: the popup stays `watch`ed for
+ * as long as the guard is active, so a later redirect outside the
+ * allowlist is caught on the next target change and closed. Only the
+ * owner holding the window (guard removed) lets popups roam.
+ */
 export function popupDecision(
   url: string,
   guard: ((url: string) => boolean) | null,
 ): 'allow' | 'close' | 'watch' {
   if (guard === null) return 'allow';
   if (url === 'about:blank' || url === '') return 'watch';
-  return guard(url) ? 'allow' : 'close';
+  return guard(url) ? 'watch' : 'close';
+}
+
+export type PopupTargetInfo = { targetId?: string; type?: string; url?: string };
+
+/**
+ * Popup watchdog state: every page target except the driven main page
+ * is re-judged on creation AND on every info change while the guard
+ * is active (allow -> redirect outside -> close). Removing the guard
+ * (owner pause/control) stops watching; reinstalling it re-judges the
+ * targets that already exist, so a popup opened under owner control
+ * cannot smuggle itself past the resumed guard.
+ */
+export class PopupGuard {
+  private guard: ((url: string) => boolean) | null = null;
+  private readonly watched = new Set<string>();
+
+  constructor(private readonly mainTargetId: string | null) {}
+
+  setGuard(guard: ((url: string) => boolean) | null): void {
+    this.guard = guard;
+    if (guard === null) this.watched.clear();
+  }
+
+  /** 'close' = close this target now; anything else leaves it alone. */
+  handle(info: PopupTargetInfo): 'close' | 'watch' | 'allow' | 'ignore' {
+    if (info.type !== 'page' || info.targetId === undefined) return 'ignore';
+    if (info.targetId === this.mainTargetId) return 'ignore';
+    const decision = popupDecision(info.url ?? '', this.guard);
+    if (decision === 'watch') this.watched.add(info.targetId);
+    else this.watched.delete(info.targetId);
+    return decision;
+  }
+
+  isWatched(targetId: string): boolean {
+    return this.watched.has(targetId);
+  }
 }
 
 async function fetchJson(url: string, timeoutMs: number): Promise<unknown> {
@@ -448,6 +575,18 @@ function openSocket(url: string, timeoutMs: number): Promise<WebSocket> {
       { once: true },
     );
   });
+}
+
+/** Map an in-page ref verdict to the typed refusal the session knows. */
+function refRefusal(verdict: unknown): BrowserRefRefused {
+  return new BrowserRefRefused(
+    verdict === 'sensitive' ||
+      verdict === 'ambiguous' ||
+      verdict === 'hidden' ||
+      verdict === 'wrong-kind'
+      ? verdict
+      : 'not-found',
+  );
 }
 
 export async function launchChromium(input: {
@@ -556,8 +695,10 @@ export async function launchChromium(input: {
 
   let socket: WebSocket;
   let browserSocket: WebSocket;
+  let mainTargetId: string | null = null;
   try {
     const targets = (await fetchJson(`http://127.0.0.1:${port}/json/list`, 2_000)) as Array<{
+      id?: string;
       type: string;
       webSocketDebuggerUrl?: string;
     }>;
@@ -566,6 +707,10 @@ export async function launchChromium(input: {
       kill();
       return { blocked: 'Il browser è partito ma senza una pagina controllabile: mi fermo qui.' };
     }
+    // The driven page is never a "popup": the watchdog must not close
+    // it when it lands outside (the session pauses and the owner
+    // navigates back in that very window).
+    mainTargetId = page.id ?? null;
     socket = await openSocket(page.webSocketDebuggerUrl, 5_000);
     browserSocket = await openSocket(browserWsUrl, 5_000);
   } catch (error) {
@@ -578,7 +723,7 @@ export async function launchChromium(input: {
   const browserCdp = new Cdp(browserSocket);
   let guard: ((url: string) => boolean) | null = null;
   let mainFrameId: string | null = null;
-  const watchedTargets = new Set<string>();
+  const popupGuard = new PopupGuard(mainTargetId);
 
   try {
     await cdp.call('Page.enable');
@@ -636,31 +781,23 @@ export async function launchChromium(input: {
       }
     },
   );
-  // Popups/new targets: outside the guard they are closed, blank ones
-  // are watched until they navigate somewhere decidable. Allowed
-  // popups stay visible for the owner; the session keeps driving the
-  // original page and never types into a popup.
-  const onTarget = (info: { targetId?: string; type?: string; url?: string }): void => {
-    if (info.type !== 'page' || info.targetId === undefined) return;
-    const decision = popupDecision(info.url ?? '', guard);
-    if (decision === 'close') {
-      watchedTargets.delete(info.targetId);
+  // Popups/new targets: while the guard is active EVERY page target
+  // except the driven one is re-judged on creation and on every info
+  // change — a popup allowed inside the allowlist that redirects
+  // outside it is closed then, not grandfathered by its first URL.
+  // Watched popups stay visible for the owner; the session keeps
+  // driving the original page and never types into a popup.
+  const onTarget = (info: PopupTargetInfo): void => {
+    if (popupGuard.handle(info) === 'close' && info.targetId !== undefined) {
       void browserCdp.call('Target.closeTarget', { targetId: info.targetId }).catch(() => {});
-    } else if (decision === 'watch') {
-      watchedTargets.add(info.targetId);
-    } else {
-      watchedTargets.delete(info.targetId);
     }
   };
   browserCdp.on('Target.targetCreated', (params: { targetInfo?: never }) =>
     onTarget(params.targetInfo ?? {}),
   );
-  browserCdp.on('Target.targetInfoChanged', (params: { targetInfo?: never }) => {
-    const info = (params.targetInfo ?? {}) as { targetId?: string };
-    if (info.targetId !== undefined && watchedTargets.has(info.targetId)) {
-      onTarget(params.targetInfo ?? {});
-    }
-  });
+  browserCdp.on('Target.targetInfoChanged', (params: { targetInfo?: never }) =>
+    onTarget(params.targetInfo ?? {}),
+  );
   await browserCdp.call('Target.setDiscoverTargets', { discover: true }).catch(() => {});
 
   const evaluate = async (expression: string): Promise<unknown> => {
@@ -714,12 +851,21 @@ export async function launchChromium(input: {
   const driver: BrowserDriver = {
     async setGuard(next) {
       guard = next;
+      popupGuard.setGuard(next);
       if (next === null) {
         await cdp.call('Fetch.disable').catch(() => {});
       } else {
         await cdp.call('Fetch.enable', {
           patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }],
         });
+        // Re-judge targets that already exist: a popup opened while
+        // the owner held the window (guard off) and now sitting
+        // outside the allowlist is closed as the guard resumes, and
+        // one sitting inside becomes watched from here on.
+        const existing = (await browserCdp.call('Target.getTargets').catch(() => null)) as {
+          targetInfos?: PopupTargetInfo[];
+        } | null;
+        for (const info of existing?.targetInfos ?? []) onTarget(info);
       }
     },
     async navigate(url) {
@@ -750,24 +896,14 @@ export async function launchChromium(input: {
     },
     async click(ref) {
       await actAndSettle(async () => {
-        const ok = await evaluate(
-          FIND_REF_SCRIPT(ref, `el.scrollIntoView({block:'center'}); el.click(); return true;`),
-        );
-        if (ok !== true) throw new Error(`element ${ref} not clickable`);
+        const verdict = await evaluate(refActionScript(ref, 'click'));
+        if (verdict !== 'ok') throw refRefusal(verdict);
       });
     },
     async type(ref, text) {
       await actAndSettle(async () => {
-        const ok = await evaluate(
-          FIND_REF_SCRIPT(
-            ref,
-            `el.focus(); document.execCommand('selectAll', false); ` +
-              `document.execCommand('insertText', false, ${JSON.stringify(text)}); ` +
-              `el.dispatchEvent(new Event('input', {bubbles:true})); ` +
-              `el.dispatchEvent(new Event('change', {bubbles:true})); return true;`,
-          ),
-        );
-        if (ok !== true) throw new Error(`element ${ref} not typeable`);
+        const verdict = await evaluate(refActionScript(ref, 'type', text));
+        if (verdict !== 'ok') throw refRefusal(verdict);
       });
     },
     async press(key) {
@@ -777,14 +913,22 @@ export async function launchChromium(input: {
       });
     },
     async upload(ref, filePath) {
+      // Same in-page re-verification as click/type (unique, visible,
+      // non-sensitive, a file input), then the DOM lookup must also
+      // resolve to exactly one node — never the first of a planted
+      // duplicate.
+      const verdict = await evaluate(refActionScript(ref, 'upload'));
+      if (verdict !== 'ok') throw refRefusal(verdict);
       const doc = (await cdp.call('DOM.getDocument')) as { root: { nodeId: number } };
-      const found = (await cdp.call('DOM.querySelector', {
+      const found = (await cdp.call('DOM.querySelectorAll', {
         nodeId: doc.root.nodeId,
         selector: `[data-muffin-ref="${ref}"]`,
-      })) as { nodeId: number };
-      if (found.nodeId === 0) throw new Error(`element ${ref} not found for upload`);
+      })) as { nodeIds: number[] };
+      if (found.nodeIds.length === 0) throw new BrowserRefRefused('not-found');
+      if (found.nodeIds.length > 1) throw new BrowserRefRefused('ambiguous');
+      const nodeId = found.nodeIds[0] as number;
       await actAndSettle(async () => {
-        await cdp.call('DOM.setFileInputFiles', { nodeId: found.nodeId, files: [filePath] });
+        await cdp.call('DOM.setFileInputFiles', { nodeId, files: [filePath] });
       });
     },
     async downloads() {
@@ -804,6 +948,7 @@ export async function launchChromium(input: {
     },
     async close() {
       guard = null;
+      popupGuard.setGuard(null);
       try {
         socket.close();
       } catch {

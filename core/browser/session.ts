@@ -52,7 +52,15 @@ import { hostAllowed as egressHostAllowed } from '../net/egress.js';
  *    "possibly done" and resume waits for the owner to check before
  *    anything is redone;
  *  - open/act/control/resume are serialized: an owner pause can never
- *    interleave with a model action halfway through its checks.
+ *    interleave with a model action halfway through its checks;
+ *  - a possibly-done action is closed only by the owner (`/browser vai`
+ *    after checking, or `/browser stop`): the model's `done` is refused
+ *    while a pending action exists, in any state, so it can never erase
+ *    the uncertainty by declaring the task finished;
+ *  - a saved non-terminal checkpoint on disk is a live session even
+ *    after a restart: `open` refuses to replace it (the file is left
+ *    untouched) and the approval context tells the owner it exists
+ *    before they decide (`openNotice`).
  *
  * The driver is an interface: production is the CDP driver in `cdp.ts`
  * (headed Chromium, no new dependency), tests drive a fake. When no
@@ -149,6 +157,20 @@ type Checkpoint = {
 export type ActResult =
   | { ok: true; snapshot: PageSnapshot; downloads: Array<{ name: string; bytes: number }> }
   | { ok: false; state: SessionState; plain: string };
+
+/**
+ * The driver refused a ref BEFORE touching anything (planted/duplicate
+ * ref, hidden element, sensitive field re-verified in-page): the action
+ * provably did not happen, so the session clears the pending intent
+ * instead of leaving a possibly-done behind. Any other driver error
+ * keeps the pending intent — it may have happened.
+ */
+export class BrowserRefRefused extends Error {
+  constructor(readonly reason: 'sensitive' | 'ambiguous' | 'hidden' | 'not-found' | 'wrong-kind') {
+    super(`ref refused: ${reason}`);
+    this.name = 'BrowserRefRefused';
+  }
+}
 
 const MAX_TEXT = 12_000;
 const MAX_ELEMENTS = 120;
@@ -543,6 +565,37 @@ export class BrowserSessions {
   }
 
   /**
+   * What the owner must know before approving a new open: a session
+   * already exists (live in memory, or saved non-terminal on disk after
+   * a restart) and the open will be refused until they resume or stop
+   * it. Wired into the tool's approval context, so the approval is
+   * informed — never a silent replacement the owner learns about after.
+   * Host/state/step/pending-kind only, like every other surface.
+   */
+  openNotice(): string | null {
+    const existing =
+      this.checkpoint !== null &&
+      this.checkpoint.state !== 'done' &&
+      this.checkpoint.state !== 'stopped'
+        ? this.checkpoint
+        : null;
+    const saved = existing === null && this.checkpoint === null ? this.readCheckpoint() : null;
+    if (saved === 'invalid') {
+      return 'Attenzione: il checkpoint della sessione browser precedente è illeggibile e verrà sostituito da questa apertura.';
+    }
+    const c =
+      existing ??
+      (saved !== null && saved.state !== 'done' && saved.state !== 'stopped' ? saved : null);
+    if (c === null) return null;
+    const host = navigableHost(c.lastUrl) ?? 'host sconosciuto';
+    return (
+      `Attenzione: c’è già una sessione browser non chiusa su ${host} (stato ${c.state}, passo ${c.step}` +
+      `${c.pending === undefined ? '' : `, azione ${c.pending.kind} forse già avvenuta`}). ` +
+      'Questa apertura verrà rifiutata e la sessione salvata resta intatta: prima /browser riprendi o /browser stop.'
+    );
+  }
+
+  /**
    * Open a task session. The allowlist is declared here, once, and the
    * opening URL must already be inside it — widening mid-task is a new
    * session and a new owner decision, never a model improvisation. A
@@ -583,6 +636,29 @@ export class BrowserSessions {
           `C’è già una sessione browser (${existing.state}): non la sostituisco. ` +
           'Chiudila con /browser stop, poi apri la nuova.',
       };
+    }
+    if (existing === null) {
+      // After a restart the session lives only in the checkpoint file:
+      // a saved non-terminal session (possibly-done included) is still
+      // the owner's to resume or stop. Refuse without touching the
+      // file, launching anything, or writing a receipt over it.
+      const saved = this.readCheckpoint();
+      if (
+        saved !== null &&
+        saved !== 'invalid' &&
+        saved.state !== 'done' &&
+        saved.state !== 'stopped'
+      ) {
+        const host = navigableHost(saved.lastUrl) ?? 'host sconosciuto';
+        return {
+          ok: false,
+          state: saved.state,
+          plain:
+            `C’è già una sessione browser salvata su ${host} (stato ${saved.state}, passo ${saved.step}` +
+            `${saved.pending === undefined ? '' : `, azione ${saved.pending.kind} forse già avvenuta`}): ` +
+            'non la sostituisco e il checkpoint resta intatto. Riprendila con /browser riprendi o chiudila con /browser stop, poi apri la nuova.',
+        };
+      }
     }
     if (this.driver !== null) {
       // Terminal session with a lingering driver: close it before launch,
@@ -846,6 +922,21 @@ export class BrowserSessions {
     }
     const driver = this.driver;
     if (action.kind === 'done') {
+      // A pending action may already have happened: only the owner
+      // closes that uncertainty — /browser vai after checking the page,
+      // or /browser stop. The model's done is refused in ANY state
+      // (failed included) and the pending intent stays exactly as saved.
+      if (c.pending !== undefined) {
+        this.receipt('done', navigableHost(c.lastUrl) ?? '-', 'refused-possibly-done');
+        return {
+          ok: false,
+          state: c.state,
+          plain:
+            `Non chiudo: l’azione ${c.pending.kind} al passo ${c.pending.step} potrebbe essere già avvenuta ` +
+            'e la verifica è dell’owner — controlla nella finestra, poi /browser vai (non la ripeto) o /browser stop. ' +
+            'Il done del modello non cancella un’azione incerta.',
+        };
+      }
       // Done is a model claim, subject to the owner's pause/control:
       // while the owner holds the window, only the owner ends it.
       if (c.state === 'paused' || c.state === 'owner-control' || c.state === 'waiting-owner') {
@@ -1064,6 +1155,25 @@ export class BrowserSessions {
         downloads,
       };
     } catch (error) {
+      if (error instanceof BrowserRefRefused) {
+        // Refused in-page before any effect (forged/duplicate/hidden/
+        // sensitive ref): nothing happened, so no possibly-done. A
+        // sensitive target is an owner handoff, like the pre-check.
+        delete c.pending;
+        const host = navigableHost(c.lastUrl) ?? '-';
+        if (error.reason === 'sensitive') {
+          return this.handoff(action.kind, { passwordField: true, captcha: false }, host);
+        }
+        this.persist();
+        this.receipt(action.kind, host, `refused-ref-${error.reason}`);
+        return {
+          ok: false,
+          state: c.state,
+          plain:
+            'Elemento non più affidabile sulla pagina (riferimento duplicato, nascosto o sparito): ' +
+            'non ho toccato niente. Rifai uno snapshot.',
+        };
+      }
       return this.failAction(action.kind, error);
     }
   }

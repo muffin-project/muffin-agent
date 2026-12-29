@@ -1,5 +1,12 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
@@ -153,6 +160,34 @@ describe('browser tools', () => {
       store.take({ turnId: 't1', capability: 'sys.browser.open', resource: args.url }, new Date()),
     ).toBeNull();
     expect(store.get(id)?.consumedAt).toBeNull();
+  });
+
+  it('approval context is informed about a saved session; open refuses and leaves it intact', async () => {
+    const { home, open } = setup();
+    mkdirSync(join(home, 'browser'), { recursive: true });
+    const checkpoint = JSON.stringify({
+      sessionId: 's1',
+      task: 'vecchio task',
+      allowedDomains: ['example.com', '*.example.com'],
+      profile: 'default',
+      state: 'waiting-owner',
+      lastUrl: 'https://example.com/login',
+      step: 5,
+      updatedAt: '2026-12-29T00:00:00.000Z',
+      pending: { kind: 'click', step: 6, at: '2026-12-29T00:00:00.000Z' },
+    });
+    writeFileSync(join(home, 'browser', 'session.json'), checkpoint);
+    const args = { task: 'x', url: 'https://other.example/', allowed_domains: ['other.example'] };
+    const scope = open.approvalScope?.(args);
+    expect(scope?.context).toContain('other.example');
+    expect(scope?.context).toContain('già una sessione browser non chiusa');
+    expect(scope?.context).toContain('example.com');
+    expect(scope?.context).toContain('waiting-owner');
+    expect(scope?.context).toContain('forse già avvenuta');
+    const result = await open.handler(args, ctx({ approvedScope: scope?.binding }));
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain('checkpoint resta intatto');
+    expect(readFileSync(join(home, 'browser', 'session.json'), 'utf8')).toBe(checkpoint);
   });
 
   it('handler refuses when the approved scope does not match the list', async () => {
