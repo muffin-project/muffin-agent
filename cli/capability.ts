@@ -56,16 +56,34 @@ export async function cmdCapability(
   }
   const state = read.state;
 
+  // One assessment for list and status: the same findings doctor renders,
+  // so `list` can never call a plugin ready while `status` puts it under
+  // «Serve te» (blocked/invalid manifest, broken files, missing consent).
+  const assess = () =>
+    assessCapabilities({
+      catalog,
+      state,
+      wantedIds: catalog.map((m) => m.id),
+      brokenIds: Object.entries(state.plugins)
+        .filter(([pluginId, installed]) => !verifyInstalledFiles(home, pluginId, installed).ok)
+        .map(([pluginId]) => pluginId),
+      ...(deps.platform === undefined ? {} : { platform: deps.platform }),
+    });
+
   switch (sub) {
     case 'list': {
+      const findings = assess();
       for (const manifest of catalog) {
         const installed = state.plugins[manifest.id];
         const block = installBlock(manifest, deps.platform);
+        const finding = findings.find((f) => f.id === `capability:${manifest.id}`);
         const how =
           installed !== undefined
-            ? installed.enabled
+            ? finding?.state === 'ready'
               ? `pronta (versione ${installed.version})`
-              : `installata ma spenta (versione ${installed.version})`
+              : finding?.state === 'needs-owner'
+                ? `installata${installed.enabled ? ' e accesa' : ' ma spenta'} (versione ${installed.version}), ma non è pronta: serve te (dettagli con muffin capability status)`
+                : `installata${installed.enabled ? ' e accesa' : ' ma spenta'} (versione ${installed.version}), ma non è pronta: posso sistemarla io (dettagli con muffin capability status)`
             : block?.code === 'blocked'
               ? 'non ancora installabile: serve una tua decisione'
               : block !== null
@@ -77,16 +95,7 @@ export async function cmdCapability(
       return 0;
     }
     case 'status': {
-      const brokenIds = Object.entries(state.plugins)
-        .filter(([pluginId, installed]) => !verifyInstalledFiles(home, pluginId, installed).ok)
-        .map(([pluginId]) => pluginId);
-      const findings = assessCapabilities({
-        catalog,
-        state,
-        wantedIds: catalog.map((m) => m.id),
-        brokenIds,
-        ...(deps.platform === undefined ? {} : { platform: deps.platform }),
-      });
+      const findings = assess();
       deps.out(renderFindingsPlain(findings));
       return findings.some((f) => f.state === 'needs-owner') ? 1 : 0;
     }

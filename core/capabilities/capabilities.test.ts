@@ -530,21 +530,27 @@ describe('doctor assessment', () => {
 describe('exec authority must be declared', () => {
   it('rejects run smoke and executable artifacts without exec-local-binary', () => {
     const base = fixtureManifest();
-    const noAuthority = {
+    const permissionsWithoutExecDeclaration = {
       ...base.permissions,
       authority: [] as Manifest['permissions']['authority'],
     };
     // Smoke runs downloaded code, no authority declared.
-    expect(parseManifest({ ...base, permissions: noAuthority }).ok).toBe(false);
-    // Executable artifact, files-only smoke, still no authority.
-    expect(parseManifest({ ...base, permissions: noAuthority, smoke: { kind: 'files' } }).ok).toBe(
+    expect(parseManifest({ ...base, permissions: permissionsWithoutExecDeclaration }).ok).toBe(
       false,
     );
+    // Executable artifact, files-only smoke, still no authority.
+    expect(
+      parseManifest({
+        ...base,
+        permissions: permissionsWithoutExecDeclaration,
+        smoke: { kind: 'files' },
+      }).ok,
+    ).toBe(false);
     // Data-only plugin: no executable, files smoke, no authority is honest.
     const dataOnly = {
       ...base,
       artifacts: base.artifacts.map((a) => ({ ...a, executable: false })),
-      permissions: noAuthority,
+      permissions: permissionsWithoutExecDeclaration,
       smoke: { kind: 'files' } as const,
     };
     expect(parseManifest(dataOnly).ok).toBe(true);
@@ -961,6 +967,51 @@ describe('doctor classification matches the installer', () => {
       expect(findings[0]?.action?.kind).toBe('update');
       expect(findings[0]?.action?.requiresConsent).toBe(true);
     }
+  });
+
+  it('invalid manifest is never ready, and install/enable refuse it as manifest-invalid', async () => {
+    const dir = home();
+    const base = fixtureManifest();
+    // Hand-built, bypassing parseCatalog: installable while redistribution
+    // still needs an owner decision.
+    const invalid: Manifest = {
+      ...base,
+      license: { name: 'GPL-3.0', redistribution: 'owner-decision' },
+    };
+    expect(parseManifest(invalid).ok).toBe(false);
+
+    // Installed + enabled + current fingerprint: still needs-owner.
+    const findings = assessCapabilities({
+      catalog: [invalid],
+      state: stateFor(invalid, { enabled: true }),
+      wantedIds: ['fixture-voice'],
+    });
+    expect(findings[0]?.state).toBe('needs-owner');
+    expect(findings[0]?.action).toBeUndefined();
+    expect(findings[0]?.plain).toMatch(/dichiarazione che non torna/);
+    expect(findings[0]?.technical).toMatch(/manifest-invalid/);
+
+    const { fetchArtifact, calls } = fixtureFetcher();
+    const install = await installCapability(
+      dir,
+      [invalid],
+      'fixture-voice',
+      consentFor(proposalFor(invalid), 'test'),
+      { fetchArtifact },
+    );
+    expect(install.ok).toBe(false);
+    if (!install.ok) expect(install.code).toBe('manifest-invalid');
+    expect(calls).toEqual([]);
+
+    // Enable refuses the same way; disable/remove stay allowed.
+    await installCapability(dir, [base], 'fixture-voice', consentFor(proposalFor(base), 'test'), {
+      fetchArtifact,
+    });
+    expect(disableCapability(dir, [base], 'fixture-voice')).toEqual({ ok: true });
+    const enable = enableCapability(dir, [invalid], 'fixture-voice');
+    expect(enable.ok).toBe(false);
+    if (!enable.ok) expect(enable.code).toBe('manifest-invalid');
+    expect(removeCapability(dir, [invalid], 'fixture-voice')).toEqual({ ok: true });
   });
 
   it('enable refuses blocked/platform/broken; disable and remove still work', async () => {

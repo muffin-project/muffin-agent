@@ -89,7 +89,7 @@ export function assessCapabilities(input: {
         state: 'needs-owner',
         plain: `${brokenNote}${block.plain}`,
         ...(block.code === 'blocked' ? { action: actionFor('owner-decision', manifest) } : {}),
-        technical: `installer would refuse ${id}: ${block.code}`,
+        technical: `installer would refuse ${id}: ${block.code}${block.technical === undefined ? '' : ` (${block.technical})`}`,
       });
       continue;
     }

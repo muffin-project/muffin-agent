@@ -79,6 +79,44 @@ describe('muffin capability', () => {
     expect(lines.join('\n')).not.toMatch(/sha256|https?:\/\//);
   });
 
+  it('installed and enabled but manifest blocked/invalid: list never says ready, status says Serve te', async () => {
+    const dir = home();
+    const lines: string[] = [];
+    const healthy = { out: (l: string) => lines.push(l), catalog: [manifest], fetchArtifact };
+    expect(await cmdCapability(dir, ['install', 'fixture-voice', '--yes'], healthy)).toBe(0);
+
+    // Control: with the healthy manifest, list honestly says ready.
+    lines.length = 0;
+    expect(await cmdCapability(dir, ['list'], healthy)).toBe(0);
+    expect(lines.join('\n')).toMatch(/pronta \(versione 1\.0\.0\)/);
+
+    // The declaration then stops being installable — blocked, invalid, or
+    // under-declaring exec — while state still says installed + enabled.
+    // List must agree with status/doctor (Serve te), never «pronta».
+    const variants: Manifest[] = [
+      { ...manifest, status: 'blocked', blockedReason: 'Serve una tua decisione sulla licenza.' },
+      { ...manifest, license: { name: 'GPL-3.0', redistribution: 'owner-decision' } },
+      {
+        ...manifest,
+        artifacts: manifest.artifacts.map((a) => ({ ...a, executable: true })),
+      },
+    ];
+    for (const variant of variants) {
+      const deps = { out: (l: string) => lines.push(l), catalog: [variant], fetchArtifact };
+      lines.length = 0;
+      expect(await cmdCapability(dir, ['list'], deps)).toBe(0);
+      const listed = lines.join('\n');
+      expect(listed).not.toMatch(/pronta \(versione/);
+      expect(listed).toMatch(/non è pronta: serve te/);
+
+      lines.length = 0;
+      expect(await cmdCapability(dir, ['status'], deps)).toBe(1);
+      const status = lines.join('\n');
+      expect(status).toContain('Serve te:');
+      expect(status).not.toContain('Pronto:');
+    }
+  });
+
   it('shipped catalog: list names the Piper decision, install refuses plainly', async () => {
     const dir = home();
     const lines: string[] = [];

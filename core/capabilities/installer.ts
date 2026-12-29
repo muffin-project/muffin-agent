@@ -83,6 +83,7 @@ export type InstallFailureCode =
   | 'blocked'
   | 'platform-unsupported'
   | 'authority-undeclared'
+  | 'manifest-invalid'
   | 'consent-required'
   | 'consent-mismatch'
   | 'state-corrupt'
@@ -462,6 +463,7 @@ export type ToggleResult =
         | 'blocked'
         | 'platform-unsupported'
         | 'authority-undeclared'
+        | 'manifest-invalid'
         | 'consent-required'
         | 'broken-files'
         | 'unsafe-path';

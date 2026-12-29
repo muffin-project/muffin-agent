@@ -289,19 +289,47 @@ export function effectiveAuthority(manifest: Manifest): Authority[] {
   return AUTHORITIES.filter((a) => all.has(a));
 }
 
-export type InstallBlockCode = 'blocked' | 'platform-unsupported' | 'authority-undeclared';
-export type InstallBlock = { code: InstallBlockCode; plain: string };
+export type InstallBlockCode =
+  | 'blocked'
+  | 'platform-unsupported'
+  | 'authority-undeclared'
+  | 'manifest-invalid';
+export type InstallBlock = { code: InstallBlockCode; plain: string; technical?: string };
 
 /**
  * Why the installer would refuse this manifest right now, or `null` when it
  * would proceed (consent aside). One predicate shared by installer, doctor
- * and CLI, so doctor can never call something ready/can-fix — or propose
- * enabling it — while the installer would refuse the same manifest.
+ * and CLI, so no surface can call something ready — or propose enabling
+ * it — while the installer would refuse the same manifest. That includes a
+ * hand-built manifest that bypassed parsing and no longer validates
+ * (undeclared host, http artifact, missing license decision, …): an
+ * installed, enabled plugin whose declaration stopped being valid is
+ * needs-owner, never ready.
  */
 export function installBlock(
   manifest: Manifest,
   platform: { os: string; arch: string } = { os: process.platform, arch: process.arch },
 ): InstallBlock | null {
+  const parsed = parseManifest(manifest);
+  if (!parsed.ok) {
+    // The one invalid shape with its own plain story and consent proposal:
+    // downloaded code would run without the exec permission declared.
+    const onlyUndeclaredExec = parsed.issues.every((issue) =>
+      issue.startsWith(
+        'permissions.authority: executable artifact or run smoke requires exec-local-binary',
+      ),
+    );
+    if (onlyUndeclaredExec)
+      return {
+        code: 'authority-undeclared',
+        plain: `${manifest.title} chiede di far girare un programma senza dichiararlo tra i permessi: non la installo finché la dichiarazione non torna.`,
+      };
+    return {
+      code: 'manifest-invalid',
+      plain: `${manifest.title} ha una dichiarazione che non torna: non la installo e non la tengo come pronta finché non la sistemiamo.`,
+      technical: `invalid manifest ${manifest.id}: ${parsed.issues.join('; ')}`,
+    };
+  }
   if (manifest.status === 'blocked')
     return {
       code: 'blocked',
@@ -311,14 +339,6 @@ export function installBlock(
     return {
       code: 'platform-unsupported',
       plain: `${manifest.title} non è disponibile per questo computer (${platform.os}/${platform.arch}).`,
-    };
-  const undeclared = impliedAuthority(manifest).filter(
-    (a) => !manifest.permissions.authority.includes(a),
-  );
-  if (undeclared.length > 0)
-    return {
-      code: 'authority-undeclared',
-      plain: `${manifest.title} chiede di far girare un programma senza dichiararlo tra i permessi: non la installo finché la dichiarazione non torna.`,
     };
   return null;
 }
@@ -333,8 +353,42 @@ function canonical(value: unknown): string {
   return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonical(v)}`).join(',')}}`;
 }
 
-export function manifestHash(manifest: Manifest): string {
-  return createHash('sha256').update(canonical(manifest)).digest('hex');
+/**
+ * Fingerprint of the public proposal the owner consents to. The hashed
+ * record is an explicit allowlist of the manifest's public declaration —
+ * identity, artifacts (pinned URLs are credential-free by schema), hosts,
+ * disk budget, declared permissions, license, smoke. No credential, token
+ * or owner content ever enters a manifest, so this is a content
+ * fingerprint for consent binding, not a credential digest: a fast hash
+ * is the right tool, and any field added to the manifest later joins the
+ * consent only by being named here on purpose.
+ */
+export function manifestFingerprint(manifest: Manifest): string {
+  const publicProposal = {
+    schemaVersion: manifest.schemaVersion,
+    id: manifest.id,
+    version: manifest.version,
+    title: manifest.title,
+    summary: manifest.summary,
+    status: manifest.status,
+    blockedReason: manifest.blockedReason,
+    platform: manifest.platform,
+    license: manifest.license,
+    artifacts: manifest.artifacts.map((artifact) => ({
+      path: artifact.path,
+      url: artifact.url,
+      sha256: artifact.sha256,
+      bytes: artifact.bytes,
+      executable: artifact.executable,
+    })),
+    permissions: {
+      networkHosts: manifest.permissions.networkHosts,
+      diskBytes: manifest.permissions.diskBytes,
+      authority: manifest.permissions.authority,
+    },
+    smoke: manifest.smoke,
+  };
+  return createHash('sha256').update(canonical(publicProposal)).digest('hex');
 }
 
 export function formatBytes(bytes: number): string {
@@ -412,7 +466,7 @@ export function proposalFor(
   manifest: Manifest,
   opts: { consentedAuthority?: readonly Authority[]; updating?: boolean } = {},
 ): InstallProposal {
-  const proposalHash = manifestHash(manifest);
+  const proposalHash = manifestFingerprint(manifest);
   const totalBytes = manifest.artifacts.reduce((sum, a) => sum + a.bytes, 0);
   const consented = new Set(opts.consentedAuthority ?? []);
   // Effective, not merely declared: an executable artifact or a run smoke
