@@ -3,12 +3,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
-  existsSync,
   lstatSync,
   openSync,
-  readFileSync,
   renameSync,
   rmSync,
+  unlinkSync,
   writeSync,
 } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -16,16 +15,21 @@ import { promisify } from 'node:util';
 import { ensurePrivateDir } from '../config/private-fs.js';
 import {
   type Consent,
+  effectiveAuthority,
   type InstallProposal,
+  installBlock,
   type Manifest,
-  platformSupported,
   proposalFor,
 } from './manifest.js';
 import {
   appendReceipt,
+  capabilityChainSafe,
   capabilityPaths,
   type InstalledPlugin,
+  isRealDirectory,
+  readFileNoFollow,
   readState,
+  storeWritable,
   writeState,
 } from './store.js';
 
@@ -48,7 +52,13 @@ const execFileAsync = promisify(execFile);
  *
  * Network: https only, and every redirect hop must land on a host the
  * manifest declared. There is no shell anywhere in this file: the smoke
- * `run` kind execs one installed artifact with fixed manifest arguments.
+ * `run` kind execs one installed artifact with fixed manifest arguments,
+ * and only when `exec-local-binary` was declared — hence shown in the
+ * consented proposal. Every filesystem component below the home that
+ * this file reads, writes or deletes must be a real directory/file, never
+ * a pre-planted symlink (see `store.ts`): a link at `capabilities/`,
+ * `plugins/`, the plugin or version directory, an artifact's parent, or
+ * the state/receipts leaves refuses or is unlinked itself, never followed.
  */
 
 export type FetchArtifact = (
@@ -72,6 +82,7 @@ export type InstallFailureCode =
   | 'unknown-plugin'
   | 'blocked'
   | 'platform-unsupported'
+  | 'authority-undeclared'
   | 'consent-required'
   | 'consent-mismatch'
   | 'state-corrupt'
@@ -116,20 +127,37 @@ function fail(code: InstallFailureCode, plain: string, proposal?: InstallProposa
   return { ok: false, code, plain, ...(proposal === undefined ? {} : { proposal }) };
 }
 
-/** Every existing component from `root` down to `dir` must be a real directory, never a symlink. */
-function noSymlinkComponents(root: string, dir: string): boolean {
-  const rel = resolve(dir).slice(resolve(root).length);
-  let current = resolve(root);
-  for (const segment of rel.split(sep).filter((s) => s !== '')) {
+/**
+ * Every intermediate directory of `artifactPath` inside `baseDir` is a real
+ * directory. A symlinked intermediate (e.g. `data -> /elsewhere`) must not
+ * let an artifact file outside the plugin tree pass as installed.
+ */
+function artifactParentsSafe(baseDir: string, artifactPath: string): boolean {
+  const segments = artifactPath.split('/').slice(0, -1);
+  let current = baseDir;
+  for (const segment of segments) {
     current = join(current, segment);
-    try {
-      const stat = lstatSync(current);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
-    } catch {
-      return true; // does not exist yet; ensurePrivateDir will create it under a verified parent
-    }
+    if (!isRealDirectory(current)) return false;
   }
   return true;
+}
+
+/**
+ * Delete a path inside the plugin tree without ever following a link:
+ * a symlink (or other non-directory) is unlinked itself, its target is
+ * untouched; a real directory is removed recursively — Node's recursive
+ * rm unlinks symlinked entries inside instead of descending into them.
+ * The caller must already have verified the parent chain is real.
+ */
+function removeTreeNoFollow(path: string): void {
+  let stat: ReturnType<typeof lstatSync>;
+  try {
+    stat = lstatSync(path);
+  } catch {
+    return;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) unlinkSync(path);
+  else rmSync(path, { recursive: true, force: true });
 }
 
 async function downloadArtifact(
@@ -181,12 +209,18 @@ export function verifyInstalledFiles(
   installed: InstalledPlugin,
 ): { ok: true } | { ok: false; detail: string } {
   const dir = capabilityPaths(home).versionDir(id, installed.version, installed.proposalHash);
+  // The whole chain — capabilities/, plugins/, <id>/, the version dir
+  // itself — must be real directories. Correct bytes behind a symlinked
+  // component are bytes outside the home, not an installed plugin.
+  if (!capabilityChainSafe(home, dir) || !isRealDirectory(dir))
+    return { ok: false, detail: 'version-dir' };
   for (const artifact of installed.artifacts) {
     const file = join(dir, artifact.path);
     try {
+      if (!artifactParentsSafe(dir, artifact.path)) return { ok: false, detail: artifact.path };
       const stat = lstatSync(file);
       if (stat.isSymbolicLink() || !stat.isFile()) return { ok: false, detail: artifact.path };
-      const bytes = readFileSync(file);
+      const bytes = readFileNoFollow(file);
       if (bytes.byteLength !== artifact.bytes) return { ok: false, detail: artifact.path };
       if (createHash('sha256').update(bytes).digest('hex') !== artifact.sha256)
         return { ok: false, detail: artifact.path };
@@ -201,7 +235,10 @@ async function runSmoke(manifest: Manifest, dir: string, deps: InstallerDeps): P
   for (const artifact of manifest.artifacts) {
     const file = join(dir, artifact.path);
     try {
-      const bytes = readFileSync(file);
+      if (!artifactParentsSafe(dir, artifact.path)) return false;
+      const stat = lstatSync(file);
+      if (stat.isSymbolicLink() || !stat.isFile()) return false;
+      const bytes = readFileNoFollow(file);
       if (bytes.byteLength !== artifact.bytes) return false;
       if (createHash('sha256').update(bytes).digest('hex') !== artifact.sha256) return false;
     } catch {
@@ -209,7 +246,18 @@ async function runSmoke(manifest: Manifest, dir: string, deps: InstallerDeps): P
     }
   }
   if (manifest.smoke.kind === 'files') return true;
+  // Last line of defence, independent of manifest parsing: downloaded code
+  // runs only when exec-local-binary was declared (and therefore shown in
+  // the proposal the owner consented to).
+  if (!manifest.permissions.authority.includes('exec-local-binary')) return false;
   const bin = join(dir, manifest.smoke.path);
+  try {
+    if (!artifactParentsSafe(dir, manifest.smoke.path)) return false;
+    const stat = lstatSync(bin);
+    if (stat.isSymbolicLink() || !stat.isFile()) return false;
+  } catch {
+    return false;
+  }
   const run =
     deps.runSmoke ??
     (async (b: string, args: string[], cwd: string) => {
@@ -238,12 +286,14 @@ export async function installCapability(
   const manifest = catalog.find((m) => m.id === id);
   if (manifest === undefined)
     return fail('unknown-plugin', `Non conosco nessuna capacità chiamata «${id}».`);
-  if (manifest.status === 'blocked')
-    return fail('blocked', manifest.blockedReason ?? 'Questa capacità non è ancora installabile.');
-  if (!platformSupported(manifest, deps.platform))
+  // Blocked / wrong platform / undeclared exec authority: refuse before
+  // any write, with the same predicate doctor classifies by.
+  const block = installBlock(manifest, deps.platform);
+  if (block !== null)
     return fail(
-      'platform-unsupported',
-      `${manifest.title} non è disponibile per questo computer (${deps.platform?.os ?? process.platform}/${deps.platform?.arch ?? process.arch}).`,
+      block.code,
+      block.plain,
+      block.code === 'authority-undeclared' ? proposalFor(manifest) : undefined,
     );
 
   const read = readState(home);
@@ -260,9 +310,13 @@ export async function installCapability(
 
   if (installed !== undefined && installed.proposalHash === proposal.proposalHash) {
     const integrity = verifyInstalledFiles(home, id, installed);
-    if (integrity.ok) return { ok: true, action: 'already', proposal };
-    // Same proposal, broken files: fall through and reinstall over it,
-    // with consent — repairing is still a download.
+    // "Already" only when the recorded consent actually covers the
+    // effective authority; a state entry that never consented to running
+    // this code falls through to the consent gate like a fresh install.
+    if (integrity.ok && proposal.expandedAuthority.length === 0)
+      return { ok: true, action: 'already', proposal };
+    // Same proposal, broken files or uncovered authority: fall through and
+    // reinstall over it, with consent — repairing is still a download.
   }
 
   // Consent gate: before this line nothing was written, after it the owner
@@ -293,11 +347,25 @@ export async function installCapability(
     hosts: proposal.hosts,
   };
   const refuse = (code: InstallFailureCode, plain: string): InstallResult => {
-    appendReceipt(home, { ...receiptBase, result: 'failed', code });
+    try {
+      appendReceipt(home, { ...receiptBase, result: 'failed', code });
+    } catch {
+      // The receipt leaf itself is unsafe: refusing truthfully matters
+      // more than recording the refusal through a diverted path.
+    }
     return fail(code, plain, proposal);
   };
 
-  if (!noSymlinkComponents(paths.root, pluginDir) || !ensurePrivateDir(pluginDir))
+  // Store leaves and the full component chain (capabilities/ and plugins/
+  // included, not just the plugin dir) must be real before any download:
+  // a symlinked component would divert staging, state or receipts outside.
+  if (!storeWritable(home))
+    return fail(
+      'unsafe-path',
+      'La cartella delle capacità non è sicura: non installo niente.',
+      proposal,
+    );
+  if (!capabilityChainSafe(home, pluginDir) || !ensurePrivateDir(pluginDir))
     return refuse('unsafe-path', 'La cartella delle capacità non è sicura: non installo niente.');
 
   const staging = join(pluginDir, `.staging-${randomUUID()}`);
@@ -312,7 +380,7 @@ export async function installCapability(
           'unsafe-path',
           'Un file della capacità punta fuori dalla sua cartella: rifiuto.',
         );
-      if (!ensurePrivateDir(dirname(destination)))
+      if (!ensurePrivateDir(dirname(destination)) || !artifactParentsSafe(staging, artifact.path))
         return refuse('unsafe-path', 'Non riesco a preparare l’installazione in sicurezza.');
       const downloaded = await downloadArtifact(fetchArtifact, manifest, artifact, destination);
       if (!downloaded.ok) {
@@ -331,7 +399,18 @@ export async function installCapability(
         'Ho scaricato tutto ma la prova non è passata: non attivo niente e resto com’ero.',
       );
 
-    if (existsSync(versionDir)) {
+    // lstat, not existsSync: a pre-planted (even broken) symlink at the
+    // version dir is present and must be handled, never followed or
+    // silently renamed over. verifyInstalledFiles already refuses any
+    // symlinked chain, so a planted link lands in the repair branch:
+    // unlink the link itself, leave its target untouched, move staging in.
+    let versionPresent = true;
+    try {
+      lstatSync(versionDir);
+    } catch {
+      versionPresent = false;
+    }
+    if (versionPresent) {
       // Same version+hash already on disk (reinstall/repair): keep the
       // verified staging copy only if the existing one is broken.
       const existing: InstalledPlugin = {
@@ -339,7 +418,7 @@ export async function installCapability(
         proposalHash: proposal.proposalHash,
         enabled: installed?.enabled ?? true,
         installedAt: now().toISOString(),
-        consentedAuthority: [...manifest.permissions.authority],
+        consentedAuthority: effectiveAuthority(manifest),
         artifacts: manifest.artifacts.map((a) => ({
           path: a.path,
           sha256: a.sha256,
@@ -347,16 +426,16 @@ export async function installCapability(
         })),
       };
       if (verifyInstalledFiles(home, id, existing).ok) {
-        rmSync(staging, { recursive: true, force: true });
+        removeTreeNoFollow(staging);
       } else {
-        rmSync(versionDir, { recursive: true, force: true });
+        removeTreeNoFollow(versionDir);
         renameSync(staging, versionDir);
       }
     } else {
       renameSync(staging, versionDir);
     }
   } finally {
-    rmSync(staging, { recursive: true, force: true });
+    removeTreeNoFollow(staging);
   }
 
   const next: InstalledPlugin = {
@@ -364,7 +443,7 @@ export async function installCapability(
     proposalHash: proposal.proposalHash,
     enabled: installed?.enabled ?? true,
     installedAt: now().toISOString(),
-    consentedAuthority: [...manifest.permissions.authority],
+    consentedAuthority: effectiveAuthority(manifest),
     artifacts: manifest.artifacts.map((a) => ({ path: a.path, sha256: a.sha256, bytes: a.bytes })),
   };
   writeState(home, { ...read.state, plugins: { ...read.state.plugins, [id]: next } });
@@ -374,15 +453,29 @@ export async function installCapability(
 
 export type ToggleResult =
   | { ok: true }
-  | { ok: false; code: 'unknown-plugin' | 'not-installed' | 'state-corrupt'; plain: string };
+  | {
+      ok: false;
+      code:
+        | 'unknown-plugin'
+        | 'not-installed'
+        | 'state-corrupt'
+        | 'blocked'
+        | 'platform-unsupported'
+        | 'authority-undeclared'
+        | 'consent-required'
+        | 'broken-files'
+        | 'unsafe-path';
+      plain: string;
+    };
 
 function toggle(
   home: string,
   catalog: readonly Manifest[],
   id: string,
   action: 'enable' | 'disable' | 'remove',
-  now: () => Date,
+  deps: InstallerDeps,
 ): ToggleResult {
+  const now = deps.now ?? (() => new Date());
   const manifest = catalog.find((m) => m.id === id);
   if (manifest === undefined)
     return {
@@ -402,21 +495,53 @@ function toggle(
   if (installed === undefined)
     return { ok: false, code: 'not-installed', plain: `${manifest.title} non è installata.` };
 
+  // Turning something on is held to the same bar as installing it: a
+  // manifest that became blocked, does not support this platform, or
+  // under-declares its exec authority must not be enabled — doctor
+  // classifies by this same predicate and will not propose it. Turning
+  // off and removing stay always allowed: they only reduce authority.
+  if (action === 'enable') {
+    const block = installBlock(manifest, deps.platform);
+    if (block !== null) return { ok: false, code: block.code, plain: block.plain };
+    const proposal = proposalFor(manifest, { consentedAuthority: installed.consentedAuthority });
+    if (installed.proposalHash === proposal.proposalHash && proposal.expandedAuthority.length > 0)
+      return {
+        ok: false,
+        code: 'consent-required',
+        plain: `Prima di accendere ${manifest.title.toLowerCase()} mi serve il tuo sì ai suoi permessi: te li mostro e decidi tu.`,
+      };
+    if (!verifyInstalledFiles(home, id, installed).ok)
+      return {
+        ok: false,
+        code: 'broken-files',
+        plain: `${manifest.title} è installata ma un file non torna: posso riscaricarla e rimetterla a posto, con il tuo sì.`,
+      };
+  }
+
+  // No mutation at all when the store leaves are unsafe: state and
+  // receipts move together or not at all.
+  if (!storeWritable(home))
+    return {
+      ok: false,
+      code: 'unsafe-path',
+      plain: 'La cartella delle capacità non è sicura: non tocco niente.',
+    };
+
   const plugins = { ...read.state.plugins };
   if (action === 'remove') {
     const paths = capabilityPaths(home);
     const dir = paths.pluginDir(id);
-    // The id came from the catalog and the dir is built by us; still, never
-    // recursively delete through a symlink or outside the plugins root.
-    if (resolve(dir).startsWith(`${resolve(paths.plugins)}${sep}`) && existsSync(dir)) {
-      if (lstatSync(dir).isSymbolicLink())
-        return {
-          ok: false,
-          code: 'state-corrupt',
-          plain: 'La cartella della capacità non è sicura: non rimuovo niente.',
-        };
-      rmSync(dir, { recursive: true, force: true });
-    }
+    // Every component from capabilities/ down to the plugin dir must be a
+    // real directory before anything is deleted: with `plugins/` itself a
+    // symlink, a lexical inside-the-root check would still recursively
+    // delete outside the home. Refuse, leave state and target untouched.
+    if (!capabilityChainSafe(home, dir))
+      return {
+        ok: false,
+        code: 'unsafe-path',
+        plain: 'La cartella della capacità non è sicura: non rimuovo niente.',
+      };
+    if (isRealDirectory(dir)) removeTreeNoFollow(dir);
     delete plugins[id];
   } else {
     plugins[id] = { ...installed, enabled: action === 'enable' };
@@ -439,7 +564,7 @@ export function enableCapability(
   id: string,
   deps: InstallerDeps = {},
 ): ToggleResult {
-  return toggle(home, catalog, id, 'enable', deps.now ?? (() => new Date()));
+  return toggle(home, catalog, id, 'enable', deps);
 }
 
 export function disableCapability(
@@ -448,7 +573,7 @@ export function disableCapability(
   id: string,
   deps: InstallerDeps = {},
 ): ToggleResult {
-  return toggle(home, catalog, id, 'disable', deps.now ?? (() => new Date()));
+  return toggle(home, catalog, id, 'disable', deps);
 }
 
 export function removeCapability(
@@ -457,5 +582,5 @@ export function removeCapability(
   id: string,
   deps: InstallerDeps = {},
 ): ToggleResult {
-  return toggle(home, catalog, id, 'remove', deps.now ?? (() => new Date()));
+  return toggle(home, catalog, id, 'remove', deps);
 }

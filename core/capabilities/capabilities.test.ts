@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -22,7 +24,7 @@ import {
   verifyInstalledFiles,
 } from './installer.js';
 import { consentFor, type Manifest, parseCatalog, parseManifest, proposalFor } from './manifest.js';
-import { capabilityPaths, readReceipts, readState } from './store.js';
+import { appendReceipt, capabilityPaths, readReceipts, readState, writeState } from './store.js';
 
 /**
  * L1 (#1323 slice 1): fake catalog, local fixture artifacts served by an
@@ -517,5 +519,497 @@ describe('doctor assessment', () => {
     });
     expect(findings).toEqual([]);
     expect(renderFindingsPlain(findings)).toMatch(/tutto a posto/);
+  });
+});
+
+/**
+ * Fix round (#1324 judge, ADJUST): adversarial cases for the three
+ * blockers — undeclared exec authority, symlink asymmetry, and doctor
+ * classifying against what the installer would refuse.
+ */
+describe('exec authority must be declared', () => {
+  it('rejects run smoke and executable artifacts without exec-local-binary', () => {
+    const base = fixtureManifest();
+    const noAuthority = {
+      ...base.permissions,
+      authority: [] as Manifest['permissions']['authority'],
+    };
+    // Smoke runs downloaded code, no authority declared.
+    expect(parseManifest({ ...base, permissions: noAuthority }).ok).toBe(false);
+    // Executable artifact, files-only smoke, still no authority.
+    expect(parseManifest({ ...base, permissions: noAuthority, smoke: { kind: 'files' } }).ok).toBe(
+      false,
+    );
+    // Data-only plugin: no executable, files smoke, no authority is honest.
+    const dataOnly = {
+      ...base,
+      artifacts: base.artifacts.map((a) => ({ ...a, executable: false })),
+      permissions: noAuthority,
+      smoke: { kind: 'files' } as const,
+    };
+    expect(parseManifest(dataOnly).ok).toBe(true);
+    expect(
+      proposalFor(
+        parseManifest(dataOnly).ok
+          ? (parseManifest(dataOnly) as { manifest: Manifest }).manifest
+          : base,
+      ).plainLines.join('\n'),
+    ).toMatch(/nessun permesso speciale/);
+  });
+
+  it('proposal and installer never understate a hand-built manifest that bypassed parsing', async () => {
+    const dir = home();
+    const base = fixtureManifest();
+    const sneaky: Manifest = {
+      ...base,
+      permissions: { ...base.permissions, authority: [] },
+    };
+    const proposal = proposalFor(sneaky);
+    expect(proposal.authority).toContain('exec-local-binary');
+    expect(proposal.plainLines.join('\n')).toMatch(/far girare un programma/);
+    expect(proposal.plainLines.join('\n')).not.toMatch(/nessun permesso speciale/);
+
+    const { fetchArtifact, calls } = fixtureFetcher();
+    let smokeRuns = 0;
+    const result = await installCapability(
+      dir,
+      [sneaky],
+      'fixture-voice',
+      consentFor(proposal, 'test'),
+      {
+        fetchArtifact,
+        runSmoke: async () => {
+          smokeRuns++;
+        },
+      },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('authority-undeclared');
+    expect(calls).toEqual([]);
+    expect(smokeRuns).toBe(0);
+    expect(existsSync(capabilityPaths(dir).root)).toBe(false);
+  });
+});
+
+describe('symlink defences', () => {
+  function outsideDir(): string {
+    const dir = mkdtempSync(join(tmpdir(), 'muffin-cap-outside-'));
+    homes.push(dir);
+    return dir;
+  }
+
+  function writeInstalledState(dir: string, manifest: Manifest): void {
+    const paths = capabilityPaths(dir);
+    mkdirSync(paths.root, { recursive: true });
+    writeFileSync(
+      paths.state,
+      JSON.stringify({
+        schemaVersion: 1,
+        plugins: {
+          [manifest.id]: {
+            version: manifest.version,
+            proposalHash: proposalFor(manifest).proposalHash,
+            enabled: true,
+            installedAt: '2026-12-29T00:00:00.000Z',
+            consentedAuthority: ['exec-local-binary'],
+            artifacts: manifest.artifacts.map((a) => ({
+              path: a.path,
+              sha256: a.sha256,
+              bytes: a.bytes,
+            })),
+          },
+        },
+      }),
+    );
+  }
+
+  it('remove refuses when plugins/ is a symlink and deletes nothing outside', () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    writeInstalledState(dir, manifest);
+    mkdirSync(join(outside, 'fixture-voice'), { recursive: true });
+    writeFileSync(join(outside, 'fixture-voice', 'sentinel'), 'keep');
+    symlinkSync(outside, capabilityPaths(dir).plugins);
+    const result = removeCapability(dir, [manifest], 'fixture-voice');
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('unsafe-path');
+    expect(readFileSync(join(outside, 'fixture-voice', 'sentinel'), 'utf8')).toBe('keep');
+    const read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']).toBeDefined();
+  });
+
+  it('remove refuses when capabilities/ itself is a symlink', () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    mkdirSync(join(outside, 'plugins', 'fixture-voice'), { recursive: true });
+    writeFileSync(join(outside, 'plugins', 'fixture-voice', 'sentinel'), 'keep');
+    symlinkSync(outside, capabilityPaths(dir).root);
+    const result = removeCapability(dir, [manifest], 'fixture-voice');
+    expect(result.ok).toBe(false);
+    expect(readFileSync(join(outside, 'plugins', 'fixture-voice', 'sentinel'), 'utf8')).toBe(
+      'keep',
+    );
+  });
+
+  it('remove of a real plugin dir unlinks inner symlinks without touching their targets', async () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    const { fetchArtifact } = fixtureFetcher();
+    await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposalFor(manifest), 'test'),
+      { fetchArtifact },
+    );
+    writeFileSync(join(outside, 'sentinel'), 'keep');
+    symlinkSync(outside, join(capabilityPaths(dir).pluginDir('fixture-voice'), 'planted-link'));
+    expect(removeCapability(dir, [manifest], 'fixture-voice')).toEqual({ ok: true });
+    expect(readFileSync(join(outside, 'sentinel'), 'utf8')).toBe('keep');
+    expect(existsSync(capabilityPaths(dir).pluginDir('fixture-voice'))).toBe(false);
+  });
+
+  it('install refuses a symlinked plugins/ before downloading', async () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    mkdirSync(capabilityPaths(dir).root, { recursive: true });
+    mkdirSync(join(outside, 'fixture-voice'), { recursive: true });
+    writeFileSync(join(outside, 'fixture-voice', 'sentinel'), 'keep');
+    symlinkSync(outside, capabilityPaths(dir).plugins);
+    const { fetchArtifact, calls } = fixtureFetcher();
+    const result = await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposalFor(manifest), 'test'),
+      { fetchArtifact },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('unsafe-path');
+    expect(calls).toEqual([]);
+    expect(readFileSync(join(outside, 'fixture-voice', 'sentinel'), 'utf8')).toBe('keep');
+    expect(readdirSync(join(outside, 'fixture-voice'))).toEqual(['sentinel']);
+  });
+
+  it('pre-planted versionDir symlink is not accepted as installed and is repaired by unlinking the link', async () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    const proposal = proposalFor(manifest);
+    const paths = capabilityPaths(dir);
+    const versionDir = paths.versionDir('fixture-voice', manifest.version, proposal.proposalHash);
+    mkdirSync(paths.pluginDir('fixture-voice'), { recursive: true });
+    // Correct bytes behind the link, plus a sentinel that must survive.
+    mkdirSync(join(outside, 'bin'), { recursive: true });
+    mkdirSync(join(outside, 'data'), { recursive: true });
+    writeFileSync(join(outside, 'bin', 'fixture-voice'), BIN_BYTES);
+    writeFileSync(join(outside, 'data', 'voice.bin'), DATA_BYTES);
+    writeFileSync(join(outside, 'sentinel'), 'keep');
+    symlinkSync(outside, versionDir);
+
+    const installedEntry = {
+      version: manifest.version,
+      proposalHash: proposal.proposalHash,
+      enabled: true,
+      installedAt: '2026-12-29T00:00:00.000Z',
+      consentedAuthority: ['exec-local-binary'] as Manifest['permissions']['authority'],
+      artifacts: manifest.artifacts.map((a) => ({
+        path: a.path,
+        sha256: a.sha256,
+        bytes: a.bytes,
+      })),
+    };
+    expect(verifyInstalledFiles(dir, 'fixture-voice', installedEntry).ok).toBe(false);
+
+    const { fetchArtifact } = fixtureFetcher();
+    const result = await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposal, 'test'),
+      {
+        fetchArtifact,
+      },
+    );
+    expect(result).toMatchObject({ ok: true, action: 'installed' });
+    expect(lstatSync(versionDir).isSymbolicLink()).toBe(false);
+    expect(lstatSync(versionDir).isDirectory()).toBe(true);
+    expect(readFileSync(join(outside, 'sentinel'), 'utf8')).toBe('keep');
+    expect(readFileSync(join(outside, 'data', 'voice.bin'))).toEqual(DATA_BYTES);
+    const read = readState(dir);
+    if (!read.ok) throw new Error('state');
+    const installed = read.state.plugins['fixture-voice'];
+    expect(installed && verifyInstalledFiles(dir, 'fixture-voice', installed)).toEqual({
+      ok: true,
+    });
+  });
+
+  it('broken versionDir symlink and symlinked artifact parent do not pass verification', async () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    const proposal = proposalFor(manifest);
+    const paths = capabilityPaths(dir);
+    mkdirSync(paths.pluginDir('fixture-voice'), { recursive: true });
+    symlinkSync(
+      join(outside, 'gone'),
+      paths.versionDir('fixture-voice', manifest.version, proposal.proposalHash),
+    );
+    const { fetchArtifact } = fixtureFetcher();
+    const result = await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposal, 'test'),
+      {
+        fetchArtifact,
+      },
+    );
+    expect(result.ok).toBe(true);
+    const versionDir = paths.versionDir('fixture-voice', manifest.version, proposal.proposalHash);
+    expect(lstatSync(versionDir).isDirectory()).toBe(true);
+    expect(lstatSync(versionDir).isSymbolicLink()).toBe(false);
+
+    // Swap an artifact's parent directory for a link to correct bytes outside.
+    const read = readState(dir);
+    if (!read.ok) throw new Error('state');
+    const installed = read.state.plugins['fixture-voice'];
+    if (installed === undefined) throw new Error('installed');
+    rmSync(join(versionDir, 'data'), { recursive: true, force: true });
+    mkdirSync(join(outside, 'data'), { recursive: true });
+    writeFileSync(join(outside, 'data', 'voice.bin'), DATA_BYTES);
+    symlinkSync(join(outside, 'data'), join(versionDir, 'data'));
+    expect(verifyInstalledFiles(dir, 'fixture-voice', installed).ok).toBe(false);
+  });
+
+  it('receipts symlink is never followed: append, install and toggle all refuse', async () => {
+    const dir = home();
+    const outside = outsideDir();
+    const manifest = fixtureManifest();
+    const paths = capabilityPaths(dir);
+    mkdirSync(paths.root, { recursive: true });
+    const target = join(outside, 'receipts-target');
+    writeFileSync(target, 'keep\n');
+    symlinkSync(target, paths.receipts);
+    expect(() =>
+      appendReceipt(dir, {
+        at: '2026-12-29T00:00:00.000Z',
+        action: 'install',
+        pluginId: 'fixture-voice',
+        result: 'ok',
+      }),
+    ).toThrow();
+    expect(() => readReceipts(dir)).toThrow();
+    expect(readFileSync(target, 'utf8')).toBe('keep\n');
+
+    const { fetchArtifact, calls } = fixtureFetcher();
+    const result = await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposalFor(manifest), 'test'),
+      { fetchArtifact },
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.code).toBe('unsafe-path');
+    expect(calls).toEqual([]);
+    expect(readFileSync(target, 'utf8')).toBe('keep\n');
+
+    // Toggle after a real install: state must not move when receipts are diverted.
+    const dir2 = home();
+    const { fetchArtifact: fetch2 } = fixtureFetcher();
+    await installCapability(
+      dir2,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposalFor(manifest), 'test'),
+      {
+        fetchArtifact: fetch2,
+      },
+    );
+    const paths2 = capabilityPaths(dir2);
+    rmSync(paths2.receipts, { force: true });
+    symlinkSync(target, paths2.receipts);
+    const toggled = disableCapability(dir2, [manifest], 'fixture-voice');
+    expect(toggled.ok).toBe(false);
+    if (!toggled.ok) expect(toggled.code).toBe('unsafe-path');
+    const read = readState(dir2);
+    expect(read.ok && read.state.plugins['fixture-voice']?.enabled).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('keep\n');
+  });
+
+  it('state tmp symlink at the predictable path is never followed; state symlink reads corrupt', () => {
+    const dir = home();
+    const outside = outsideDir();
+    const paths = capabilityPaths(dir);
+    mkdirSync(paths.root, { recursive: true });
+    const target = join(outside, 'state-target');
+    writeFileSync(target, 'keep');
+    symlinkSync(target, `${paths.state}.${process.pid}.tmp`);
+    writeState(dir, { schemaVersion: 1, plugins: {} });
+    expect(readFileSync(target, 'utf8')).toBe('keep');
+    expect(lstatSync(paths.state).isSymbolicLink()).toBe(false);
+    expect(readState(dir)).toMatchObject({ ok: true, state: { plugins: {} } });
+
+    const dir2 = home();
+    const paths2 = capabilityPaths(dir2);
+    mkdirSync(paths2.root, { recursive: true });
+    writeFileSync(target, JSON.stringify({ schemaVersion: 1, plugins: {} }));
+    symlinkSync(target, paths2.state);
+    expect(readState(dir2)).toMatchObject({ ok: false, code: 'state-corrupt' });
+  });
+});
+
+describe('doctor classification matches the installer', () => {
+  function stateFor(
+    manifest: Manifest,
+    opts: {
+      enabled?: boolean;
+      hash?: string;
+      consented?: Manifest['permissions']['authority'];
+    } = {},
+  ) {
+    return {
+      schemaVersion: 1 as const,
+      plugins: {
+        [manifest.id]: {
+          version: manifest.version,
+          proposalHash: opts.hash ?? proposalFor(manifest).proposalHash,
+          enabled: opts.enabled ?? true,
+          installedAt: '2026-12-29T00:00:00.000Z',
+          consentedAuthority: opts.consented ?? ['exec-local-binary' as const],
+          artifacts: manifest.artifacts.map((a) => ({
+            path: a.path,
+            sha256: a.sha256,
+            bytes: a.bytes,
+          })),
+        },
+      },
+    };
+  }
+
+  it('blocked manifest is never ready/can-fix/enable, in any installed state', () => {
+    const blocked = fixtureManifest({
+      status: 'blocked',
+      blockedReason: 'Serve una tua decisione sulla licenza.',
+    });
+    for (const state of [
+      stateFor(blocked, { enabled: true }),
+      stateFor(blocked, { enabled: false }),
+      stateFor(blocked, { hash: 'a'.repeat(64) }),
+    ]) {
+      for (const brokenIds of [[], ['fixture-voice']]) {
+        const findings = assessCapabilities({
+          catalog: [blocked],
+          state,
+          wantedIds: ['fixture-voice'],
+          brokenIds,
+        });
+        expect(findings[0]?.state).toBe('needs-owner');
+        expect(findings[0]?.action?.kind).toBe('owner-decision');
+      }
+    }
+  });
+
+  it('platform-unsupported manifest is never ready/can-fix/enable, in any installed state', () => {
+    const darwinOnly = fixtureManifest({ platform: { os: ['darwin'], arch: 'any' } });
+    const platform = { os: 'linux', arch: 'x64' };
+    const cases = [
+      { state: { schemaVersion: 1 as const, plugins: {} }, brokenIds: [] as string[] },
+      { state: stateFor(darwinOnly, { enabled: true }), brokenIds: [] as string[] },
+      { state: stateFor(darwinOnly, { enabled: false }), brokenIds: [] as string[] },
+      { state: stateFor(darwinOnly, { hash: 'a'.repeat(64) }), brokenIds: [] as string[] },
+      { state: stateFor(darwinOnly), brokenIds: ['fixture-voice'] },
+    ];
+    for (const { state, brokenIds } of cases) {
+      const findings = assessCapabilities({
+        catalog: [darwinOnly],
+        state,
+        wantedIds: ['fixture-voice'],
+        brokenIds,
+        platform,
+      });
+      expect(findings[0]?.state).toBe('needs-owner');
+      expect(findings[0]?.action).toBeUndefined();
+    }
+  });
+
+  it('authority-undeclared and unconsented authority are never ready or enable', () => {
+    const base = fixtureManifest();
+    const sneaky: Manifest = { ...base, permissions: { ...base.permissions, authority: [] } };
+    let findings = assessCapabilities({
+      catalog: [sneaky],
+      state: { schemaVersion: 1, plugins: {} },
+      wantedIds: ['fixture-voice'],
+    });
+    expect(findings[0]?.state).toBe('needs-owner');
+    expect(findings[0]?.action).toBeUndefined();
+
+    // Installed, current hash, but consent never covered exec: not ready,
+    // not enable — a consent proposal instead, enabled or not.
+    for (const enabled of [true, false]) {
+      findings = assessCapabilities({
+        catalog: [base],
+        state: stateFor(base, { enabled, consented: [] }),
+        wantedIds: ['fixture-voice'],
+      });
+      expect(findings[0]?.state).toBe('can-fix');
+      expect(findings[0]?.action?.kind).toBe('update');
+      expect(findings[0]?.action?.requiresConsent).toBe(true);
+    }
+  });
+
+  it('enable refuses blocked/platform/broken; disable and remove still work', async () => {
+    const dir = home();
+    const manifest = fixtureManifest();
+    const { fetchArtifact } = fixtureFetcher();
+    await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposalFor(manifest), 'test'),
+      {
+        fetchArtifact,
+      },
+    );
+    expect(disableCapability(dir, [manifest], 'fixture-voice')).toEqual({ ok: true });
+
+    const blocked = fixtureManifest({
+      status: 'blocked',
+      blockedReason: 'Serve una tua decisione sulla licenza.',
+    });
+    const blockedEnable = enableCapability(dir, [blocked], 'fixture-voice');
+    expect(blockedEnable.ok).toBe(false);
+    if (!blockedEnable.ok) expect(blockedEnable.code).toBe('blocked');
+
+    const darwinOnly = fixtureManifest({ platform: { os: ['darwin'], arch: 'any' } });
+    const platformEnable = enableCapability(dir, [darwinOnly], 'fixture-voice', {
+      platform: { os: 'linux', arch: 'x64' },
+    });
+    expect(platformEnable.ok).toBe(false);
+    if (!platformEnable.ok) expect(platformEnable.code).toBe('platform-unsupported');
+
+    const read = readState(dir);
+    if (!read.ok) throw new Error('state');
+    const installed = read.state.plugins['fixture-voice'];
+    if (installed === undefined) throw new Error('installed');
+    const versionDir = capabilityPaths(dir).versionDir(
+      'fixture-voice',
+      installed.version,
+      installed.proposalHash,
+    );
+    writeFileSync(join(versionDir, 'data/voice.bin'), 'tampered');
+    const brokenEnable = enableCapability(dir, [manifest], 'fixture-voice');
+    expect(brokenEnable.ok).toBe(false);
+    if (!brokenEnable.ok) expect(brokenEnable.code).toBe('broken-files');
+
+    // Reducing authority is always allowed, even for a blocked manifest.
+    expect(disableCapability(dir, [blocked], 'fixture-voice')).toEqual({ ok: true });
+    expect(removeCapability(dir, [blocked], 'fixture-voice')).toEqual({ ok: true });
+    expect(existsSync(capabilityPaths(dir).pluginDir('fixture-voice'))).toBe(false);
   });
 });

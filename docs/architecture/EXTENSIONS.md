@@ -354,11 +354,24 @@ Modello (`core/capabilities/`):
   budget disco, autorità richiesta da un vocabolario chiuso. Il manifest è
   dato, mai istruzioni: niente shell, niente script di installazione,
   niente codice inventato dal modello. La proposta mostrata all'owner è
-  hashata per intero; il consenso vale solo per quell'hash.
+  hashata per intero; il consenso vale solo per quell'hash. Un artefatto
+  eseguibile o uno smoke `run` **esige** l'autorità `exec-local-binary`
+  dichiarata: la validazione rifiuta il manifest che la omette, la
+  proposta deriva comunque l'autorità effettiva (mai «nessun permesso
+  speciale» mentre si esegue codice scaricato) e l'installer rifiuta un
+  manifest costruito a mano che la sottodichiara.
 - **Stato nella home** (`store.ts`): `<home>/capabilities/state.json`
-  (scrittura atomica), ricevute append-only senza contenuti
+  (scrittura atomica con tmp imprevedibile creato in esclusiva),
+  ricevute append-only senza contenuti
   (`receipts.jsonl`: id, versione, hash, host, esito — mai URL completi,
   mai testo dell'owner), file sotto `plugins/<id>/<versione>-<hash>/`.
+  Sotto la home ogni componente posseduta da Muffin (`capabilities/`,
+  `plugins/`, cartella plugin e versione, genitori degli artefatti,
+  foglie state/receipts) deve essere directory/file reale, mai symlink:
+  controlli componente per componente via `lstat` e aperture
+  `O_NOFOLLOW`, così un link pre-piantato non devia letture, scritture,
+  ricevute o cancellazioni ricorsive fuori dalla home; una version dir
+  symlink viene riparata scollegando il link, senza toccare il target.
 - **Installer** (`installer.ts`): senza consenso non scrive niente e non
   scarica niente. Con consenso: download in staging dentro la cartella del
   plugin, tetto di dimensione dichiarato applicato in streaming, verifica
@@ -366,7 +379,10 @@ Modello (`core/capabilities/`):
   fissi da manifest, mai shell), rename atomico, flip atomico dello stato.
   Un fallimento lascia la versione precedente intatta; la cartella della
   vecchia versione resta per il rollback. Enable/disable/remove sono
-  azioni esplicite con ricevuta. Un update che allarga l'autorità è una
+  azioni esplicite con ricevuta; enable è tenuto alla stessa barra
+  dell'install (manifest bloccato, piattaforma non supportata, autorità
+  non dichiarata o non consentita, file rotti: rifiuto), mentre disable
+  e remove restano sempre permessi perché riducono l'autorità. Un update che allarga l'autorità è una
   nuova proposta e richiede un nuovo sì, con il permesso nuovo nominato in
   parole semplici (§5).
 - **Doctor come conversazione** (`doctor.ts`): ogni finding è `ready` /
@@ -376,7 +392,11 @@ Modello (`core/capabilities/`):
   dettaglio tecnico resta disponibile per log e `--json`, mai come titolo
   né come rimedio da eseguire a mano. `muffin doctor` chiude con la sezione
   «In parole semplici»; `muffin capability list|status|install|enable|
-  disable|remove` è la superficie CLI dello stesso contratto.
+  disable|remove` è la superficie CLI dello stesso contratto. La
+  classificazione usa lo stesso predicato dell'installer
+  (`installBlock`): ciò che l'installer rifiuterebbe non è mai `ready`
+  né `can-fix`, e enable non viene mai proposto per un manifest
+  bloccato o per un'altra piattaforma.
 
 Confini onesti di questa fetta:
 
@@ -394,7 +414,16 @@ Confini onesti di questa fetta:
   al kernel/policy è una fetta successiva.
 - Le azioni tappabili in chat Telegram sono il contratto già pronto
   (`CapabilityAction`), ma la superficie pulsante è una fetta separata:
-  oggi il sì passa da `muffin capability install <id> --yes`.
+  oggi il sì passa da `muffin capability install <id> --yes`. Scadenza e
+  uso singolo del consenso appartengono a quella fetta chat.
+- Niente lock di concorrenza tra install/toggle simultanei e niente
+  rollback transazionale oltre staging+rename+flip atomico: due azioni
+  concorrenti sulla stessa home restano un residuo dichiarato.
+- `exec-local-binary` è autorità larga: il binario consentito gira come
+  l'owner, senza sandbox in questa fetta. Le difese symlink chiudono i
+  link pre-piantati e le foglie; lo scambio di una directory intermedia
+  a metà operazione da parte di un attore stesso-utente resta un TOCTOU
+  best-effort, come in `private-fs.ts`.
 
 Fette successive proposte, in ordine: (1) superficie chat tappabile
 Telegram sulle azioni doctor, con consenso legato all'hash e scadenza;

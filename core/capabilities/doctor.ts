@@ -1,8 +1,8 @@
 import {
   actionFor,
   type CapabilityAction,
+  installBlock,
   type Manifest,
-  platformSupported,
   proposalFor,
 } from './manifest.js';
 import type { CapabilityState } from './store.js';
@@ -70,55 +70,71 @@ export function assessCapabilities(input: {
       continue;
     }
     const base = { id: `capability:${id}`, title: manifest.title };
+    // One predicate with the installer: a manifest the installer would
+    // refuse — blocked, wrong platform, under-declared exec authority —
+    // is never ready, never can-fix, and never proposed for enabling,
+    // whatever the installed state says. It needs the owner (a decision,
+    // a different machine, a fixed declaration), full stop.
+    const block = installBlock(manifest, input.platform);
+    if (block !== null) {
+      if (installed === undefined && !wanted.has(id)) continue;
+      const brokenNote =
+        installed !== undefined && broken.has(id)
+          ? `${manifest.title} è installata ma un file non torna, e non posso reinstallarla da solo. `
+          : installed !== undefined
+            ? `${manifest.title} è installata${installed.enabled ? ' e accesa' : ' ma spenta'}, ma non posso ${installed.enabled ? 'tenerla come pronta' : 'accenderla'}: `
+            : '';
+      findings.push({
+        ...base,
+        state: 'needs-owner',
+        plain: `${brokenNote}${block.plain}`,
+        ...(block.code === 'blocked' ? { action: actionFor('owner-decision', manifest) } : {}),
+        technical: `installer would refuse ${id}: ${block.code}`,
+      });
+      continue;
+    }
     if (installed !== undefined && broken.has(id)) {
-      if (manifest.status === 'installable') {
-        const proposal = proposalFor(manifest, {
-          consentedAuthority: installed.consentedAuthority,
-          updating: true,
-        });
-        findings.push({
-          ...base,
-          state: 'can-fix',
-          plain: `${manifest.title} è installata ma un file non torna: posso riscaricarla e rimetterla a posto, con il tuo sì.`,
-          action: proposal.action,
-          technical: `integrity check failed for ${id}@${installed.version}`,
-        });
-      } else {
-        findings.push({
-          ...base,
-          state: 'needs-owner',
-          plain:
-            `${manifest.title} è installata ma un file non torna, e non posso reinstallarla da solo. ${manifest.blockedReason ?? ''}`.trim(),
-          action: actionFor('owner-decision', manifest),
-        });
-      }
+      const proposal = proposalFor(manifest, {
+        consentedAuthority: installed.consentedAuthority,
+        updating: true,
+      });
+      findings.push({
+        ...base,
+        state: 'can-fix',
+        plain: `${manifest.title} è installata ma un file non torna: posso riscaricarla e rimetterla a posto, con il tuo sì.`,
+        action: proposal.action,
+        technical: `integrity check failed for ${id}@${installed.version}`,
+      });
       continue;
     }
     if (installed === undefined) {
       if (!wanted.has(id)) continue;
-      if (manifest.status === 'blocked') {
-        findings.push({
-          ...base,
-          state: 'needs-owner',
-          plain: manifest.blockedReason ?? `${manifest.title} non è ancora installabile.`,
-          action: actionFor('owner-decision', manifest),
-        });
-      } else if (!platformSupported(manifest, input.platform)) {
-        findings.push({
-          ...base,
-          state: 'needs-owner',
-          plain: `${manifest.title} non è disponibile per questo computer.`,
-          technical: `platform ${input.platform?.os ?? process.platform}/${input.platform?.arch ?? process.arch} not in manifest`,
-        });
-      } else {
-        const proposal = proposalFor(manifest);
-        findings.push({
-          ...base,
-          state: 'can-fix',
-          plain: `Posso installare ${manifest.title.toLowerCase()} io: ${manifest.summary} Ti chiedo solo un sì prima di scaricare.`,
-          action: proposal.action,
-        });
-      }
+      const proposal = proposalFor(manifest);
+      findings.push({
+        ...base,
+        state: 'can-fix',
+        plain: `Posso installare ${manifest.title.toLowerCase()} io: ${manifest.summary} Ti chiedo solo un sì prima di scaricare.`,
+        action: proposal.action,
+      });
+      continue;
+    }
+    const proposal = proposalFor(manifest, {
+      consentedAuthority: installed.consentedAuthority,
+      updating: true,
+    });
+    if (installed.proposalHash !== proposal.proposalHash || proposal.expandedAuthority.length > 0) {
+      findings.push({
+        ...base,
+        state: 'can-fix',
+        plain:
+          installed.proposalHash === proposal.proposalHash
+            ? `Per ${manifest.title.toLowerCase()} mi manca il tuo sì ai suoi permessi: te li mostro e decidi tu, prima di accenderla.`
+            : proposal.expandedAuthority.length > 0
+              ? `C’è una versione nuova di ${manifest.title.toLowerCase()}, ma chiede un permesso in più: te lo mostro e decidi tu.`
+              : `C’è una versione nuova di ${manifest.title.toLowerCase()}: posso aggiornarla io, con il tuo sì.`,
+        action: proposal.action,
+        technical: `installed ${installed.version} (${installed.proposalHash.slice(0, 8)}), catalog ${manifest.version} (${proposal.proposalHash.slice(0, 8)})`,
+      });
       continue;
     }
     if (!installed.enabled) {
@@ -127,23 +143,6 @@ export function assessCapabilities(input: {
         state: 'can-fix',
         plain: `${manifest.title} è installata ma spenta. Posso accenderla io.`,
         action: actionFor('enable', manifest),
-      });
-      continue;
-    }
-    const proposal = proposalFor(manifest, {
-      consentedAuthority: installed.consentedAuthority,
-      updating: true,
-    });
-    if (manifest.status === 'installable' && installed.proposalHash !== proposal.proposalHash) {
-      findings.push({
-        ...base,
-        state: 'can-fix',
-        plain:
-          proposal.expandedAuthority.length > 0
-            ? `C’è una versione nuova di ${manifest.title.toLowerCase()}, ma chiede un permesso in più: te lo mostro e decidi tu.`
-            : `C’è una versione nuova di ${manifest.title.toLowerCase()}: posso aggiornarla io, con il tuo sì.`,
-        action: proposal.action,
-        technical: `installed ${installed.version} (${installed.proposalHash.slice(0, 8)}), catalog ${manifest.version} (${proposal.proposalHash.slice(0, 8)})`,
       });
       continue;
     }

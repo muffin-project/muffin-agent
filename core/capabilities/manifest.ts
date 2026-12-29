@@ -208,6 +208,20 @@ export const ManifestSchema = z
         path: ['smoke', 'path'],
         message: 'smoke must run an artifact of this manifest',
       });
+    // Executing downloaded code is authority, whether it happens in the
+    // install smoke or later at runtime: a manifest that ships an
+    // executable artifact or a `run` smoke must declare
+    // `exec-local-binary`, so the proposal can never tell the owner
+    // "no special permission" while the installer runs what it fetched.
+    if (
+      (m.smoke.kind === 'run' || m.artifacts.some((a) => a.executable === true)) &&
+      !m.permissions.authority.includes('exec-local-binary')
+    )
+      ctx.addIssue({
+        code: 'custom',
+        path: ['permissions', 'authority'],
+        message: 'executable artifact or run smoke requires exec-local-binary authority',
+      });
   });
 export type Manifest = z.infer<typeof ManifestSchema>;
 
@@ -252,6 +266,61 @@ export function platformSupported(
     (os === 'any' || (os as string[]).includes(platform.os)) &&
     (arch === 'any' || arch.includes(platform.arch))
   );
+}
+
+/**
+ * Authority the manifest's own shape implies, declared or not. Validation
+ * refuses a manifest that omits it; the proposal and the installer still
+ * derive it, so a hand-built manifest that bypassed parsing can neither
+ * understate its permissions to the owner nor get its code executed.
+ */
+export function impliedAuthority(manifest: Manifest): Authority[] {
+  return manifest.smoke.kind === 'run' || manifest.artifacts.some((a) => a.executable === true)
+    ? ['exec-local-binary']
+    : [];
+}
+
+/** Declared ∪ implied authority, in vocabulary order. This is what consent covers. */
+export function effectiveAuthority(manifest: Manifest): Authority[] {
+  const all = new Set<Authority>([
+    ...manifest.permissions.authority,
+    ...impliedAuthority(manifest),
+  ]);
+  return AUTHORITIES.filter((a) => all.has(a));
+}
+
+export type InstallBlockCode = 'blocked' | 'platform-unsupported' | 'authority-undeclared';
+export type InstallBlock = { code: InstallBlockCode; plain: string };
+
+/**
+ * Why the installer would refuse this manifest right now, or `null` when it
+ * would proceed (consent aside). One predicate shared by installer, doctor
+ * and CLI, so doctor can never call something ready/can-fix — or propose
+ * enabling it — while the installer would refuse the same manifest.
+ */
+export function installBlock(
+  manifest: Manifest,
+  platform: { os: string; arch: string } = { os: process.platform, arch: process.arch },
+): InstallBlock | null {
+  if (manifest.status === 'blocked')
+    return {
+      code: 'blocked',
+      plain: manifest.blockedReason ?? 'Questa capacità non è ancora installabile.',
+    };
+  if (!platformSupported(manifest, platform))
+    return {
+      code: 'platform-unsupported',
+      plain: `${manifest.title} non è disponibile per questo computer (${platform.os}/${platform.arch}).`,
+    };
+  const undeclared = impliedAuthority(manifest).filter(
+    (a) => !manifest.permissions.authority.includes(a),
+  );
+  if (undeclared.length > 0)
+    return {
+      code: 'authority-undeclared',
+      plain: `${manifest.title} chiede di far girare un programma senza dichiararlo tra i permessi: non la installo finché la dichiarazione non torna.`,
+    };
+  return null;
 }
 
 /** Stable stringify: object keys sorted at every depth, so the hash is about content, not key order. */
@@ -346,13 +415,17 @@ export function proposalFor(
   const proposalHash = manifestHash(manifest);
   const totalBytes = manifest.artifacts.reduce((sum, a) => sum + a.bytes, 0);
   const consented = new Set(opts.consentedAuthority ?? []);
-  const expandedAuthority = manifest.permissions.authority.filter((a) => !consented.has(a));
+  // Effective, not merely declared: an executable artifact or a run smoke
+  // means downloaded code will execute, and the owner must read that here
+  // even if a hand-built manifest forgot to declare it.
+  const authority = effectiveAuthority(manifest);
+  const expandedAuthority = authority.filter((a) => !consented.has(a));
   const plainLines = [
     `${opts.updating ? 'Aggiorno' : 'Installo'}: ${manifest.title} — ${manifest.summary}`,
     `Scarico ${formatBytes(totalBytes)} da ${manifest.permissions.networkHosts.join(', ') || 'nessun sito'}, nella cartella di Muffin. Niente altro viene toccato.`,
-    manifest.permissions.authority.length === 0
+    authority.length === 0
       ? 'Non gli serve nessun permesso speciale.'
-      : `Per funzionare potrà: ${manifest.permissions.authority.map(authorityPlain).join('; ')}.`,
+      : `Per funzionare potrà: ${authority.map(authorityPlain).join('; ')}.`,
     ...(opts.updating && expandedAuthority.length > 0
       ? [
           `Attenzione: rispetto a ora potrà anche ${expandedAuthority.map(authorityPlain).join('; ')}. È un permesso nuovo, per questo te lo chiedo.`,
@@ -366,7 +439,7 @@ export function proposalFor(
     proposalHash,
     totalBytes,
     hosts: [...manifest.permissions.networkHosts],
-    authority: [...manifest.permissions.authority],
+    authority,
     expandedAuthority,
     plainLines,
     action: actionFor(opts.updating ? 'update' : 'install', manifest, proposalHash),

@@ -8,7 +8,12 @@ import {
   removeCapability,
   verifyInstalledFiles,
 } from '../core/capabilities/installer.js';
-import { consentFor, type Manifest, proposalFor } from '../core/capabilities/manifest.js';
+import {
+  consentFor,
+  installBlock,
+  type Manifest,
+  proposalFor,
+} from '../core/capabilities/manifest.js';
 import { readState } from '../core/capabilities/store.js';
 
 /**
@@ -55,14 +60,17 @@ export async function cmdCapability(
     case 'list': {
       for (const manifest of catalog) {
         const installed = state.plugins[manifest.id];
+        const block = installBlock(manifest, deps.platform);
         const how =
           installed !== undefined
             ? installed.enabled
               ? `pronta (versione ${installed.version})`
               : `installata ma spenta (versione ${installed.version})`
-            : manifest.status === 'blocked'
+            : block?.code === 'blocked'
               ? 'non ancora installabile: serve una tua decisione'
-              : 'non installata: posso installarla io, con il tuo sì';
+              : block !== null
+                ? 'non installabile ora su questo computer (dettagli con muffin capability status)'
+                : 'non installata: posso installarla io, con il tuo sì';
         deps.out(`${manifest.title} — ${manifest.summary}`);
         deps.out(`  ${how}  [${manifest.id}]`);
       }
@@ -92,8 +100,9 @@ export async function cmdCapability(
         deps.out(`Non conosco nessuna capacità chiamata «${id}».`);
         return 1;
       }
-      if (manifest.status === 'blocked') {
-        deps.out(manifest.blockedReason ?? 'Questa capacità non è ancora installabile.');
+      const block = installBlock(manifest, deps.platform);
+      if (block !== null) {
+        deps.out(block.plain);
         return 1;
       }
       const installed = state.plugins[id];
