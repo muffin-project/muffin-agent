@@ -369,6 +369,34 @@ e indicatori per i contenuti ricchi, nello stesso recinto di provenienza. La
 prova usa un server locale sintetico. Il collegamento ai Work Artifact segue
 la slice F9 ([#1104](https://github.com/muffin-project/muffin-agent/issues/1104)).
 
+## Workstream S — Stato owner/sé e contesto dinamico (direzione 2026-12-29)
+
+Ogni turno owner parte da una realtà compilata, non solo dalla cronologia:
+asserzioni di stato strette per dimensione (`state_assertions`, migrazione
+v15) con `source_kind` detto/letto/osservato/intuito/derivato, provenienza
+obbligatoria, confidenza calcolata e mai renderizzata come numero, revisione
+pesata per autorità (una fonte debole non ritira una forte: conflitto
+visibile), proiezione pura con audience fail-closed e compilatore con budget
+nella sezione semantica `state` tra memoria e runtime. Il tier peggiore
+proiettato alza il soffitto di taint del turno — anche per le voci omesse
+per budget dal blocco renderizzato: conservativo, mai sotto il tier di
+ciò che la proiezione ha considerato. `availability` è derivata in
+proiezione, mai scritta; il circadiano scrive la finestra di sonno stimata
+come `intuited`, marcata ipotesi. Produttori: estrazione dimensionata e
+`memory_propose` dimensionato attraverso l'unico writer semantico, più il
+produttore circadiano deterministico nel consolidamento.
+
+| Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
+|---|---|---|---|---|---|
+| S1 | Stato owner/sé + dynamic context, fette 0–4: schema/store/proiezione, compilatore e iniezione nel turno, writer detto + gate autorità + correzione, intuito circadiano e propose dimensionato | — | `evals/acceptance/scenarios/c-state.accept.ts`: (a) impegno detto in sessione A modula un turno fresco con query non correlata, (b) intuito marcato ipotesi, (e) conflitto debole-vs-forte visibile e non sovrascritto; (c) correzione con storia in `core/memory/state-ingest.test.ts`; feature map dimensioni×stanze in `core/state/state.test.ts` | proposta | #1304 |
+
+Stato onesto: L1 come sopra; (d) finestra verbatim ridotta e budget totale
+sono la fetta 5, non in questa PR — la finestra resta 40 messaggi finché lo
+stato non porta la continuità in uso reale. L3 **NOT_RUN**: servono merge su
+`dev`, installazione sul bot di test e tre giorni d'uso (brief mattutino che
+usa lo stato reale, deviazione da routine motivata dallo stato registrata).
+La riga passa a `su dev` solo col merge, come ogni altra riga di questo piano.
+
 ## Il resto del lavoro
 
 Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.

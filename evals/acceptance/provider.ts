@@ -118,6 +118,9 @@ export type ExtractedFactLiteral = {
   confidence: number;
   matters?: boolean;
   charged?: boolean;
+  dimension?: string | null;
+  stateLabel?: string | null;
+  stateDetail?: string | null;
 };
 
 /** Convenience for `light`: the JSON body `extractFacts` parses. */

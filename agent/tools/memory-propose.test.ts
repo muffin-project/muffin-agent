@@ -454,6 +454,150 @@ describe('memory_propose — owner-stated solo da ingress autenticato (#776)', (
     });
   });
 
+  it('valid quote + invented state label: not said, does not retire strong state', async () => {
+    const h = seed();
+    // Strong existing state: owner said they are in Milano.
+    h.store.state.assertState(
+      {
+        tenantId: 'host',
+        subject: 'owner',
+        dimension: 'place',
+        value: { label: 'Milano' },
+        sourceKind: 'said',
+        sourceEpisodeIds: [h.turnEpisode],
+        assertedBy: 'owner',
+        trustTier: 0,
+      },
+      NOW(),
+    );
+    // The quote verifies object/subject (Mario), but the state payload
+    // (place=Cagliari) appears nowhere in the owner's words.
+    const out = await proposeMemory(h.deps, ctxFor('ricorda che il mio commercialista è Mario'), {
+      instruction: 'ricorda che il mio commercialista è Mario',
+      subject: 'owner',
+      predicate: 'accountant',
+      object: 'Mario',
+      dimension: 'place',
+      state_label: 'Cagliari',
+    });
+    expect(out.isError).toBeUndefined();
+    const active = h.store.state.activeAssertions('host');
+    const milano = active.find((a) => a.value.label === 'Milano');
+    expect(milano?.supersededAt).toBeNull();
+    const cagliari = active.find((a) => a.value.label === 'Cagliari');
+    expect(cagliari?.sourceKind).not.toBe('said');
+    expect(cagliari?.sourceKind).toBe('intuited');
+    expect(cagliari?.assertedBy).not.toBe('owner');
+
+    // Label inside the quote but detail invented: still not said — the
+    // whole payload must be covered, not just the label.
+    await proposeMemory(h.deps, ctxFor('ricorda che il mio commercialista è Mario'), {
+      instruction: 'ricorda che il mio commercialista è Mario',
+      subject: 'owner',
+      predicate: 'with_company',
+      object: 'Mario',
+      dimension: 'company',
+      state_label: 'Mario',
+      state_detail: 'a Cagliari',
+    });
+    const company = h.store.state.activeAssertions('host').find((a) => a.dimension === 'company');
+    expect(company?.sourceKind).toBe('intuited');
+  });
+
+  it('state payload inside the verified quote is said', async () => {
+    const h = seed();
+    const text = 'ricorda che sono a Cagliari';
+    const out = await proposeMemory(h.deps, ctxFor(text), {
+      instruction: text,
+      subject: 'owner',
+      predicate: 'is_in',
+      object: 'Cagliari',
+      dimension: 'place',
+      state_label: 'Cagliari',
+    });
+    expect(out.isError).toBeUndefined();
+    const [assertion] = h.store.state.activeAssertions('host');
+    expect(assertion?.value.label).toBe('Cagliari');
+    expect(assertion?.sourceKind).toBe('said');
+    expect(assertion?.assertedBy).toBe('owner');
+  });
+
+  it('substring inside a word is not payload coverage: low in follow stays intuited', async () => {
+    const h = seed();
+    h.store.state.assertState(
+      {
+        tenantId: 'host',
+        subject: 'owner',
+        dimension: 'inner_state',
+        value: { label: 'well' },
+        sourceKind: 'said',
+        sourceEpisodeIds: [h.turnEpisode],
+        assertedBy: 'owner',
+        trustTier: 0,
+      },
+      NOW(),
+    );
+    const text = 'ricorda il follow up con Mario';
+    const out = await proposeMemory(h.deps, ctxFor(text), {
+      instruction: text,
+      subject: 'owner',
+      predicate: 'accountant',
+      object: 'Mario',
+      dimension: 'inner_state',
+      state_label: 'low',
+    });
+    expect(out.isError).toBeUndefined();
+    const active = h.store.state.activeAssertions('host');
+    expect(active.find((a) => a.value.label === 'well')?.supersededAt).toBeNull();
+    const low = active.find((a) => a.value.label === 'low');
+    expect(low?.sourceKind).toBe('intuited');
+    expect(low?.assertedBy).not.toBe('owner');
+  });
+
+  it('substring prefix is not payload coverage: Mari inside Mario cannot retire Milano', async () => {
+    const h = seed();
+    h.store.state.assertState(
+      {
+        tenantId: 'host',
+        subject: 'owner',
+        dimension: 'place',
+        value: { label: 'Milano' },
+        sourceKind: 'said',
+        sourceEpisodeIds: [h.turnEpisode],
+        assertedBy: 'owner',
+        trustTier: 0,
+      },
+      NOW(),
+    );
+    const text = 'ricorda che il mio commercialista è Mario';
+    const out = await proposeMemory(h.deps, ctxFor(text), {
+      instruction: text,
+      subject: 'owner',
+      predicate: 'accountant',
+      object: 'Mario',
+      dimension: 'place',
+      state_label: 'Mari',
+    });
+    expect(out.isError).toBeUndefined();
+    const active = h.store.state.activeAssertions('host');
+    expect(active.find((a) => a.value.label === 'Milano')?.supersededAt).toBeNull();
+    expect(active.find((a) => a.value.label === 'Mari')?.sourceKind).toBe('intuited');
+
+    // Same boundary rule for the detail: "ari" inside "Mario" is not said,
+    // even when the label itself is a whole word in the quote.
+    await proposeMemory(h.deps, ctxFor(text), {
+      instruction: text,
+      subject: 'owner',
+      predicate: 'with_company',
+      object: 'Mario',
+      dimension: 'company',
+      state_label: 'Mario',
+      state_detail: 'ari',
+    });
+    const company = h.store.state.activeAssertions('host').find((a) => a.dimension === 'company');
+    expect(company?.sourceKind).toBe('intuited');
+  });
+
   it('reconciles a correction with the verified words and keeps its source', async () => {
     const correction = 'Correggi il ricordo: da oggi la mia commercialista è Lucia.';
     const unrelated = 'Parola privata di prova: keystone.';

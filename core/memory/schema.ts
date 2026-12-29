@@ -238,6 +238,11 @@ CREATE TABLE IF NOT EXISTS memory_proposals (
   resulting_fact_ids TEXT,
   -- The judge's reasoning, or why the proposal was rejected. Human-readable.
   detail            TEXT,
+  -- Optional current-state routing (#1304): a dimension from the closed
+  -- registry in core/state/dimensions.ts plus its typed value as JSON.
+  -- NULL on ordinary proposals and on every row written before slice 1.
+  state_dimension   TEXT,
+  state_value_json  TEXT,
   proposed_at       TEXT    NOT NULL,
   decided_at        TEXT,
   UNIQUE(tenant_id, identity_key)

@@ -1,6 +1,8 @@
 import type Database from 'better-sqlite3';
-import { OPEN_CONTRADICTION_FROM } from './store.js';
+import { DIMENSION_REGISTRY, sameStateValue, VOLATILITY_TTL_MS } from '../state/dimensions.js';
+import { proposalStateRouting } from './proposals.js';
 import type { Fact, MemoryStore } from './store.js';
+import { OPEN_CONTRADICTION_FROM } from './store.js';
 
 /**
  * Periodic maintenance — the second of the two mechanisms M5-bis row 1 asks for.
@@ -154,7 +156,8 @@ function sweepDuplicatesLocked(store: MemoryStore, tenantId: string, now: Date):
       // two entities can share a name (`upsertEntity` resolves by name, so in
       // practice they do not, but the key must not depend on that holding), and
       // a rename must not merge two beliefs that were never the same one.
-      const key = fact.objectId !== null ? `#${fact.objectId}` : normaliseObject(fact.objectValue ?? '');
+      const key =
+        fact.objectId !== null ? `#${fact.objectId}` : normaliseObject(fact.objectValue ?? '');
       const bucket = byObject.get(key);
       if (bucket) bucket.push(fact);
       else byObject.set(key, [fact]);
@@ -223,7 +226,11 @@ export type OpenContradiction = {
  * lane now running unattended, that count grows and never falls, which is the
  * fastest way to make a number stop being read.
  */
-export function openContradictions(store: MemoryStore, tenantId: string, limit = 50): OpenContradiction[] {
+export function openContradictions(
+  store: MemoryStore,
+  tenantId: string,
+  limit = 50,
+): OpenContradiction[] {
   const open: OpenContradiction[] = [];
   // The join has already discarded the settled ones, so the two lookups below
   // are paid per *open* item — a set that is small by definition, because every
@@ -324,6 +331,23 @@ export class MemoryLaneBusyError extends Error {
  * Returns the review rows it answered. Zero means the id was not one of the two
  * facts in any open contradiction — which is a caller error worth reporting, not
  * a silent no-op.
+ *
+ * Compiled state follows the decision in the same transaction. A `review`
+ * verdict held the incoming candidate's state routing — undecided state
+ * must not retire a value — so resolving for that fact is what applies
+ * it: from the persisted proposal payload when there is one (apply, then
+ * retire differing values of the dimension, however strong: the owner
+ * just decided against them), and by retiring the dropped fact's
+ * episode-sourced state when there is not (extraction payloads are not
+ * persisted, so the kept value cannot be reconstructed). Either way the
+ * dropped value stops projecting; where the kept value is unknowable,
+ * the dimension reads unknown — honest, where leaving the dropped
+ * value compiled into every owner turn would be wrong. One resolution
+ * can answer several contradictions at once, across dimensions: every
+ * dropped fact's state follows the decision, not only the held
+ * dimension's, and a set-valued dropped value whose routing persisted
+ * retires by value identity, since its projecting row may rest on a
+ * different episode than the dropped fact.
  */
 export function resolveContradiction(
   store: MemoryStore,
@@ -336,19 +360,241 @@ export function resolveContradiction(
     throw new MemoryLaneBusyError(`memoria occupata (${claim.held}): ${claim.remedy}`);
   }
   try {
-    const answered: OpenContradiction[] = [];
-    for (const open of openContradictions(store, tenantId, 500)) {
-      const drop =
-        open.existing.id === keepFactId
-          ? open.incoming
-          : open.incoming.id === keepFactId
-            ? open.existing
-            : null;
-      if (!drop) continue;
-      store.supersede(tenantId, drop.id, keepFactId, now.toISOString());
-      answered.push(open);
-    }
-    return answered;
+    return store.transact(() => {
+      const answered: OpenContradiction[] = [];
+      const drops: Array<{ fact: Fact; keptIncoming: boolean }> = [];
+      for (const open of openContradictions(store, tenantId, 500)) {
+        const drop =
+          open.existing.id === keepFactId
+            ? open.incoming
+            : open.incoming.id === keepFactId
+              ? open.existing
+              : null;
+        if (!drop) continue;
+        store.supersede(tenantId, drop.id, keepFactId, now.toISOString());
+        answered.push(open);
+        drops.push({ fact: drop, keptIncoming: open.incoming.id === keepFactId });
+      }
+      if (answered.length === 0) return answered;
+
+      // The held routing of the kept fact, when a review proposal
+      // persisted one. Derived exactly as reconcile derived it, from the
+      // row — including the word-boundary coverage that decides `said`.
+      const heldProposal = store.reviewProposalByResultingFactId(tenantId, keepFactId);
+      const heldRouting =
+        heldProposal === null
+          ? undefined
+          : proposalStateRouting(heldProposal, heldProposal.sourceEpisodeIds);
+      const withdrawnHeld =
+        heldProposal === null
+          ? []
+          : store.withdrawnEpisodes(tenantId, heldProposal.sourceEpisodeIds);
+      const usableHeldEpisodes =
+        heldProposal === null
+          ? []
+          : heldProposal.sourceEpisodeIds.filter((id) => !withdrawnHeld.includes(id));
+      // Same staleness rule as the writer: evidence already past its
+      // dimension TTL does not become current because a review sat open.
+      // The fact decision stands; its state reads unknown instead.
+      const heldTtl =
+        heldRouting === undefined
+          ? Number.NaN
+          : VOLATILITY_TTL_MS[DIMENSION_REGISTRY[heldRouting.dimension].volatility];
+      const heldAnchor =
+        heldProposal === null || heldRouting === undefined
+          ? Number.NaN
+          : Math.max(
+              heldProposal.validFrom === null
+                ? Number.NEGATIVE_INFINITY
+                : Date.parse(heldProposal.validFrom),
+              Date.parse(heldRouting.evidenceAt),
+            );
+      const heldStale =
+        Number.isFinite(heldTtl) &&
+        Number.isFinite(heldAnchor) &&
+        now.getTime() - heldAnchor > heldTtl;
+
+      // Every drop follows the decision before the held dimension is
+      // settled below. Returning after the held dimension alone left a
+      // second drop — same kept fact, another dimension — still
+      // projecting against the owner's answer. The held dimension
+      // itself is decided by the branches below (apply + retire
+      // differing, or retire to unknown), except a set-valued dropped
+      // value, which retires here by identity.
+      const routedDrops = drops.map(({ fact, keptIncoming }) => {
+        const droppedProposal = store.proposalByResultingFactId(tenantId, fact.id);
+        return {
+          fact,
+          keptIncoming,
+          droppedRouting:
+            droppedProposal === null
+              ? undefined
+              : proposalStateRouting(droppedProposal, droppedProposal.sourceEpisodeIds),
+        };
+      });
+      for (const { fact, keptIncoming, droppedRouting } of routedDrops) {
+        const heldDimension =
+          heldRouting !== undefined &&
+          droppedRouting !== undefined &&
+          droppedRouting.subject === heldRouting.subject &&
+          droppedRouting.dimension === heldRouting.dimension;
+        if (
+          droppedRouting !== undefined &&
+          DIMENSION_REGISTRY[droppedRouting.dimension].setValued === true
+        ) {
+          // Set-valued: retire the dropped value by identity when its
+          // routing persisted. The projecting row may rest on an older
+          // episode than the dropped fact (a re-proposal reads as a
+          // duplicate and keeps the first provenance), so the episode
+          // link alone misses it. Other values of the set are not in
+          // dispute — and neither is the held value itself, when the
+          // dropped side somehow routed the same one.
+          const isHeldValue =
+            heldDimension &&
+            heldRouting !== undefined &&
+            sameStateValue(droppedRouting.dimension, droppedRouting.value, heldRouting.value);
+          if (!isHeldValue) {
+            store.state.retireDimensionValue(
+              tenantId,
+              {
+                subject: droppedRouting.subject,
+                dimension: droppedRouting.dimension,
+                value: droppedRouting.value,
+              },
+              now,
+            );
+          }
+          continue;
+        }
+        if (heldDimension) continue;
+        if (droppedRouting !== undefined) {
+          if (keptIncoming) {
+            // Kept side is the incoming fact with no held payload for
+            // this dimension: its active value contradicts the kept
+            // fact whichever episode sourced it, so the dimension
+            // reads unknown rather than keep projecting the drop.
+            store.state.retireDimensionValues(
+              tenantId,
+              {
+                subject: droppedRouting.subject,
+                dimension: droppedRouting.dimension,
+                keepValue: null,
+              },
+              now,
+            );
+          } else {
+            store.state.retireBySourceEpisodes(tenantId, [fact.episodeId], now, {
+              reason: 'contradiction',
+              subject: droppedRouting.subject,
+              dimension: droppedRouting.dimension,
+            });
+          }
+          continue;
+        }
+        // No persisted routing (extraction): provenance is the only
+        // link, so retire the dropped episode's state — except the
+        // held dimension, which the branches below decide; the dropped
+        // episode may also have sourced it.
+        store.state.retireBySourceEpisodes(tenantId, [fact.episodeId], now, {
+          reason: 'contradiction',
+          ...(heldRouting === undefined
+            ? {}
+            : { except: { subject: heldRouting.subject, dimension: heldRouting.dimension } }),
+        });
+      }
+
+      if (
+        heldProposal !== null &&
+        heldRouting !== undefined &&
+        usableHeldEpisodes.length > 0 &&
+        !heldStale
+      ) {
+        const outcome = store.state.assertState(
+          {
+            tenantId,
+            subject: heldRouting.subject,
+            dimension: heldRouting.dimension,
+            value: heldRouting.value,
+            sourceKind: heldRouting.sourceKind,
+            sourceEpisodeIds: usableHeldEpisodes,
+            assertedBy: heldRouting.assertedBy,
+            trustTier: heldProposal.trustTier,
+            validFrom: heldProposal.validFrom,
+            reason: 'contradiction',
+          },
+          now,
+        );
+        if (DIMENSION_REGISTRY[heldRouting.dimension].setValued === true) {
+          // Set-valued values coexist: other commitments are not in
+          // dispute. Drops with a persisted routing already retired by
+          // value identity above; only a drop with no routing left
+          // needs the episode link, scoped to this dimension — and
+          // never when that episode also sourced the held value just
+          // applied, which the link cannot tell apart from the drop.
+          for (const { fact, droppedRouting } of routedDrops) {
+            if (droppedRouting !== undefined) continue;
+            if (usableHeldEpisodes.includes(fact.episodeId)) continue;
+            store.state.retireBySourceEpisodes(tenantId, [fact.episodeId], now, {
+              reason: 'contradiction',
+              subject: heldRouting.subject,
+              dimension: heldRouting.dimension,
+            });
+          }
+        } else {
+          // Single-valued: a differing active value is the value the
+          // owner just decided against, even when `assertState`'s
+          // authority gate kept it beside a weaker held value, and even
+          // when an older episode than the dropped fact sourced it.
+          store.state.retireDimensionValues(
+            tenantId,
+            {
+              subject: heldRouting.subject,
+              dimension: heldRouting.dimension,
+              keepValue: heldRouting.value,
+              supersededBy: outcome.id,
+            },
+            now,
+          );
+        }
+        return answered;
+      }
+
+      if (
+        heldRouting !== undefined &&
+        DIMENSION_REGISTRY[heldRouting.dimension].setValued !== true
+      ) {
+        // Held payload exists but cannot be applied (stale evidence or
+        // withdrawn provenance): the dimension is known, the kept value
+        // is not current — retire the dimension to unknown rather than
+        // leave a decided-against value projecting.
+        store.state.retireDimensionValues(
+          tenantId,
+          { subject: heldRouting.subject, dimension: heldRouting.dimension, keepValue: null },
+          now,
+        );
+        return answered;
+      }
+
+      if (heldRouting !== undefined) {
+        // Set-valued held value that cannot be applied (stale/withdrawn):
+        // drops with a persisted routing already retired by value
+        // identity above; a drop with no routing retires by episode,
+        // scoped to this dimension — other values of the set are not
+        // in dispute.
+        for (const { fact, droppedRouting } of routedDrops) {
+          if (droppedRouting !== undefined) continue;
+          store.state.retireBySourceEpisodes(tenantId, [fact.episodeId], now, {
+            reason: 'contradiction',
+            subject: heldRouting.subject,
+            dimension: heldRouting.dimension,
+          });
+        }
+        return answered;
+      }
+
+      // No held payload (extraction): every drop already retired above.
+      return answered;
+    });
   } finally {
     claim.release();
   }

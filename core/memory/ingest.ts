@@ -1,11 +1,22 @@
 import { type Provider, ProviderError, ProviderStreamError } from '../../agent/providers/types.js';
 import type { Principal } from '../policy/types.js';
+import {
+  DIMENSION_REGISTRY,
+  isStateDimension,
+  VOLATILITY_TTL_MS,
+  validateStateValue,
+} from '../state/dimensions.js';
 import type { SpanHandle, Tracer } from '../tracing/types.js';
 import { ATTR } from '../tracing/types.js';
 import { speakerAttributedContent } from './authorship.js';
 import { extractFacts } from './extract.js';
 import { describeFailureReason, type JudgeOutcome, judgeContradiction } from './judge.js';
-import { originForProducer, type ProposalStatus } from './proposals.js';
+import {
+  originForProducer,
+  type ProposalStatus,
+  proposalStateRouting,
+  type StateRouting,
+} from './proposals.js';
 import { EXTRACTION_VERSION, type FactOrigin } from './schema.js';
 import type { Fact, MemoryStore } from './store.js';
 import { VECTOR_INDEX_BATCH_SIZE, type VectorIndex } from './vectors.js';
@@ -585,9 +596,84 @@ type IncomingCandidate = {
   /** Provenance travels: a fact can never be more trusted than where it came from. */
   trustTier: 0 | 1 | 2 | 3;
   origin: FactOrigin;
+  /** Which producer staged this candidate — authority gate input, never model-supplied. */
+  producer: 'extraction' | 'owner-stated' | 'agent-inference' | 'import';
   /** The single episode the belief row points at. */
   episodeId: number;
+  /**
+   * Optional current-state routing (#1304): the same candidate also asserts
+   * a dimension value, written through the state store's authority gate in
+   * the same commit as the belief. Absent for ordinary durable facts.
+   */
+  state?: StateRouting | undefined;
 };
+
+/**
+ * Writes the candidate's state assertion, if it carries one. Idempotent
+ * through the store's duplicate rule, so replaying an episode or a proposal
+ * converges instead of stacking rows. A conflict outcome is not an error:
+ * the weak value stands beside the strong one and projection names it.
+ *
+ * Callers on a judged path invoke this only for accepted/superseded
+ * categories — a `review` verdict writes no state.
+ */
+function writeCandidateState(
+  store: MemoryStore,
+  tenantId: string,
+  incoming: IncomingCandidate,
+  now: Date,
+): void {
+  if (incoming.state === undefined) return;
+  // Decay anchors on assertion, not on when this writer happens to run
+  // (projection: max(validFrom, recordedAt)). That anchor is only honest
+  // if the assertion is fresh evidence: an episode from March extracted
+  // in December, or a proposal staged months before the lane drained it,
+  // would otherwise be recorded today and project as current state.
+  // Stale evidence still lands its durable fact; its state is unknown,
+  // not resurrected. A future validFrom (a commitment's event) anchors
+  // in the future and is never stale by this check.
+  const ttl = VOLATILITY_TTL_MS[DIMENSION_REGISTRY[incoming.state.dimension].volatility];
+  if (Number.isFinite(ttl)) {
+    const validFromMs = incoming.validFrom === null ? Number.NaN : Date.parse(incoming.validFrom);
+    const evidenceMs = Date.parse(incoming.state.evidenceAt);
+    const anchor = Math.max(
+      Number.isFinite(validFromMs) ? validFromMs : Number.NEGATIVE_INFINITY,
+      Number.isFinite(evidenceMs) ? evidenceMs : Number.NEGATIVE_INFINITY,
+    );
+    if (Number.isFinite(anchor) && now.getTime() - anchor > ttl) return;
+  }
+  store.state.assertState(
+    {
+      tenantId,
+      subject: incoming.state.subject,
+      dimension: incoming.state.dimension,
+      value: incoming.state.value,
+      sourceKind: incoming.state.sourceKind,
+      sourceEpisodeIds: incoming.state.sourceEpisodeIds,
+      assertedBy: incoming.state.assertedBy,
+      trustTier: incoming.trustTier,
+      validFrom: incoming.validFrom,
+      reason: 'correction',
+    },
+    now,
+  );
+}
+
+/**
+ * Authority of a durable fact, for the weak-vs-strong gate. `origin` is
+ * coarser than state `source_kind` (extraction and agent inference both
+ * arrive `inferred`), so the gate below is deliberately narrower than the
+ * raw score: it fires only on a worse trust tier than the incumbent — a
+ * forwarded/imported/tainted claim against a stronger belief. Tier-0
+ * extraction or agent inference correcting an owner-said fact stays
+ * ordinary: that is the owner correcting themselves, interpreted, inside
+ * a clean owner turn (taint would have raised the tier). Equal tier
+ * supersedes on the judge's verdict.
+ */
+function factAuthority(origin: FactOrigin, trustTier: number): number {
+  const base = origin === 'said' ? 50 : origin === 'imported' ? 40 : 30;
+  return base - trustTier * 8;
+}
 
 /** The one belief-writer call, shared by every producer path. */
 function insertCandidateFact(
@@ -614,6 +700,58 @@ function insertCandidateFact(
   });
 }
 
+/** State routing for an extracted candidate: owner/self subjects only, host tenant only. */
+function extractionState(
+  fact: {
+    subject: string;
+    dimension?: string | null;
+    stateLabel?: string | null;
+    stateDetail?: string | null;
+  },
+  episode: { id: number; trustTier: 0 | 1 | 2 | 3; role?: string; createdAt?: string },
+): IncomingCandidate['state'] {
+  if (
+    fact.dimension == null ||
+    fact.stateLabel == null ||
+    !isStateDimension(fact.dimension) ||
+    DIMENSION_REGISTRY[fact.dimension].derivedOnly === true
+  ) {
+    return undefined;
+  }
+  const subjectName = fact.subject.trim().toLowerCase();
+  const subject =
+    subjectName === 'owner'
+      ? 'owner'
+      : subjectName === 'self' || subjectName === 'muffin'
+        ? 'self'
+        : null;
+  if (subject === null) return undefined;
+  const value = validateStateValue(fact.dimension, {
+    label: fact.stateLabel,
+    ...(fact.stateDetail == null ? {} : { detail: fact.stateDetail }),
+  });
+  if (value === null) return undefined;
+  // `said` is the owner's own words: a tier-0 user episode only. A user-role
+  // episode at a worse tier is forwarded/third-party content the owner did
+  // not author — marking it "detto dall'owner" would launder its provenance
+  // even though the tier penalty keeps its authority low. It is `read`,
+  // asserted by extraction, with its tier intact. A tool/system episode is
+  // likewise something read.
+  const ownerSaid =
+    episode.trustTier === 0 && (episode.role === undefined || episode.role === 'user');
+  return {
+    subject,
+    dimension: fact.dimension,
+    value,
+    sourceKind: ownerSaid ? 'said' : 'read',
+    assertedBy: ownerSaid ? 'owner' : 'extraction',
+    sourceEpisodeIds: [episode.id],
+    // The episode's own time: when the words were asserted, which a
+    // delayed extraction must not freshen into today.
+    evidenceAt: episode.createdAt ?? '',
+  };
+}
+
 async function reconcile(
   deps: IngestDeps,
   tenantId: string,
@@ -626,8 +764,17 @@ async function reconcile(
     confidence: number;
     importance: number;
     pinned: boolean;
+    dimension?: string | null;
+    stateLabel?: string | null;
+    stateDetail?: string | null;
   },
-  episode: { id: number; trustTier: 0 | 1 | 2 | 3; content: string | null },
+  episode: {
+    id: number;
+    trustTier: 0 | 1 | 2 | 3;
+    content: string | null;
+    role?: string;
+    createdAt?: string;
+  },
   now: Date,
   parent: SpanHandle,
   report: IngestReport,
@@ -648,12 +795,15 @@ async function reconcile(
     // Provenance travels: a fact can never be more trusted than where it came from.
     trustTier: episode.trustTier,
     origin: originForProducer('extraction'),
+    producer: 'extraction',
     episodeId: episode.id,
+    state: extractionState(fact, episode),
   };
 
   // Nothing to contradict: no judge, no cost.
   if (existing.length === 0) {
     insertCandidateFact(deps.store, tenantId, subjectId, incoming, now);
+    writeCandidateState(deps.store, tenantId, incoming, now);
     return 'added';
   }
 
@@ -698,6 +848,9 @@ async function reconcile(
     (candidate.objectValue ?? candidate.objectName ?? '').toLowerCase() ===
     incoming.object.toLowerCase()
   ) {
+    // The belief is a duplicate; the state assertion may still be missing
+    // (replay after a crash between the two writes). Idempotent either way.
+    writeCandidateState(deps.store, tenantId, incoming, now);
     return 'skipped';
   }
 
@@ -711,10 +864,27 @@ async function reconcile(
     },
     parent,
   );
-  commitCandidateDecision(deps.store, tenantId, subjectId, incoming, candidate, decision, {
-    now,
-    report,
-  });
+  const committed = commitCandidateDecision(
+    deps.store,
+    tenantId,
+    subjectId,
+    incoming,
+    candidate,
+    decision,
+    {
+      now,
+      report,
+    },
+  );
+  // State follows the judge's verdict, never precedes it: a `review`
+  // outcome (uncertain verdict, unreadable answer, judge-throw, weak-vs-
+  // strong gate) is precisely "not decided", and writing state there would
+  // let an undecided candidate retire the previous value at equal
+  // authority. Accepted/superseded write; review leaves state untouched
+  // until the owner resolves the conflict.
+  if (committed.category !== 'review') {
+    writeCandidateState(deps.store, tenantId, incoming, now);
+  }
   return 'added';
 }
 
@@ -911,6 +1081,47 @@ function commitCandidateDecision(
       store.setPinned(tenantId, newId, true);
     }
   };
+
+  // Authority gate (#1304): the judge decides semantics, code decides
+  // whether a weaker source may retire a stronger belief. A weak incoming
+  // (forwarded or imported at a worse trust tier) against a strong active
+  // fact never supersedes: both stay, the conflict is durable and visible,
+  // and the owner resolves it. Removing this block is the falsifier for
+  // done (e) — a tier-2 forward would retire an owner-said fact on a
+  // confident judge verdict alone. Tier is the discriminator, not the
+  // producer: agent inference inside a clean tier-0 owner turn correcting
+  // a said fact is the ordinary correction path, and taint raises its tier
+  // when the turn was not clean.
+  const weakAgainstStrong = incoming.trustTier > candidate.trustTier;
+  if (
+    (verdict.verdict === 'supersede' || verdict.verdict === 'temporal_scope') &&
+    weakAgainstStrong &&
+    factAuthority(incoming.origin, incoming.trustTier) <
+      factAuthority(candidate.origin, candidate.trustTier)
+  ) {
+    const gateDetail =
+      `fonte più debole (${incoming.origin}, tier ${incoming.trustTier}) contro credenza ` +
+      `più forte (${candidate.origin}, tier ${candidate.trustTier}) su ` +
+      `${incoming.subject}/${incoming.predicate}: tengo entrambi i valori, serve revisione.`;
+    report.needsReview.push({
+      subject: incoming.subject,
+      predicate: incoming.predicate,
+      existing: candidate.objectValue ?? candidate.objectName ?? '',
+      incoming: incoming.object,
+      why: gateDetail,
+    });
+    store.recordReview({
+      tenantId,
+      kind: 'contradiction',
+      subject: incoming.subject,
+      predicate: incoming.predicate,
+      existingFactId: candidate.id,
+      incomingFactId: newId,
+      detail: gateDetail,
+      createdAt: now.toISOString(),
+    });
+    return { factId: newId, category: 'review', detail: gateDetail };
+  }
 
   switch (verdict.verdict) {
     case 'supersede':
@@ -1156,7 +1367,9 @@ export async function reconcileProposalLocked(
     // re-tiered episode wash the proposal's taint after the fact.
     trustTier: proposal.trustTier,
     origin: proposal.origin,
+    producer: proposal.producer as IncomingCandidate['producer'],
     episodeId: ownerIngress ?? usable[0]!,
+    state: proposalStateRouting(proposal, usable),
   };
 
   const existing = deps.store.activeFacts(tenantId, subjectId, proposal.predicate);
@@ -1175,6 +1388,7 @@ export async function reconcileProposalLocked(
     }
     if (existing.length === 0) {
       const factId = insertCandidateFact(deps.store, tenantId, subjectId, incoming, now);
+      writeCandidateState(deps.store, tenantId, incoming, now);
       deps.store.resolveProposal(tenantId, proposalId, {
         status: 'accepted',
         factIds: [factId],
@@ -1190,6 +1404,7 @@ export async function reconcileProposalLocked(
       (candidate.objectValue ?? candidate.objectName ?? '').toLowerCase() ===
       incoming.object.toLowerCase()
     ) {
+      writeCandidateState(deps.store, tenantId, incoming, now);
       deps.store.resolveProposal(tenantId, proposalId, {
         status: 'merged',
         factIds: [candidate.id],
@@ -1257,6 +1472,12 @@ export async function reconcileProposalLocked(
         report: rep,
       },
     );
+    // Same verdict gate as the extraction path: `review` (including
+    // judge-throw) writes no state, so an undecided proposal cannot retire
+    // the previous value at equal authority.
+    if (out.category !== 'review') {
+      writeCandidateState(deps.store, tenantId, finalIncoming, now);
+    }
     const detail =
       out.detail === null ? withdrawalNote.trim() || null : `${out.detail}${withdrawalNote}`;
     deps.store.resolveProposal(tenantId, proposalId, {
@@ -1295,24 +1516,42 @@ export async function reconcileProposalLocked(
  * is how the wrong memory disappears. Only what actually changed is reported,
  * so the confirmation the owner receives is the durable result, not the
  * intention.
+ *
+ * State assertions sourced from the forgotten evidence retire with it
+ * (reason `revocation`, history kept): forgetting the fact/episode that
+ * said "sono a Milano" while compiled state keeps projecting Milano into
+ * every owner turn would make the forget a lie at the exact surface the
+ * owner reads. The intersection is over provenance — the named episodes
+ * plus the source episode of each named fact this tenant owns.
  */
 export function retireBeliefs(
   store: MemoryStore,
   tenantId: string,
   input: { factIds: number[]; episodeIds: number[]; at: Date; reason: string },
-): { facts: number[]; episodes: number[] } {
+): { facts: number[]; episodes: number[]; stateAssertions: number[] } {
   const claim = store.acquireIngestLock(input.at);
   if ('held' in claim) {
     throw new Error(`memoria occupata (${claim.held}): ${claim.remedy}`);
   }
   try {
     const at = input.at.toISOString();
+    // Provenance of the named facts, read before retiring them: a fact's
+    // source episode is what its state assertions cite.
+    const factEpisodeIds = input.factIds.flatMap((id) => {
+      const fact = store.factById(tenantId, id);
+      return fact === null ? [] : [fact.episodeId];
+    });
     const facts = store.retireFacts(tenantId, input.factIds, at, input.reason);
     // Only episodes this tenant owns: `episodeWindow` answers null for a
     // foreign or unknown id, and `supersedeEpisodes` guards the tenant again.
     const episodes = input.episodeIds.filter((id) => store.episodeWindow(tenantId, id) !== null);
     if (episodes.length > 0) store.supersedeEpisodes(tenantId, episodes, at);
-    return { facts, episodes };
+    const stateAssertions = store.state.retireBySourceEpisodes(
+      tenantId,
+      [...episodes, ...factEpisodeIds],
+      input.at,
+    );
+    return { facts, episodes, stateAssertions };
   } finally {
     claim.release();
   }

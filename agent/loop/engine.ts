@@ -6,6 +6,8 @@ import { memoryWriteCapability, replyCapability } from '../../core/policy/doors.
 import type { CapabilityId, Decision, DecisionRequest } from '../../core/policy/types.js';
 import { PROJECT_UNAVAILABLE } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
+import { compileStateBlock } from '../../core/state/compile.js';
+import { projectState } from '../../core/state/project.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
 import type { TurnRecord } from '../../core/turns/store.js';
@@ -67,6 +69,7 @@ import {
   routineCreationBlock,
   routineMayRecallOwnerMemory,
   routineTimeZone,
+  stateAudience,
 } from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
@@ -937,6 +940,34 @@ async function runClaimedTurn(
         : traceIdsInWindow.filter((id) => privateHistory.scopes.get(id) === currentHistoryScope),
     );
 
+    // Compiled current state (#1304): deterministic local query, no model,
+    // audience-filtered before render and fail-closed for routines whose
+    // destination is not provably the owner. Degrades like recall — a state
+    // failure must not stop the turn — and raises the taint ceiling by the
+    // worst tier included, so state is never a provenance laundry. Project
+    // turns never reach here (isolated context above).
+    let stateBlock: string | null = null;
+    if (deps.state !== undefined && mayRecallHistory && routineMayRecallOwnerMemory(deps, input)) {
+      try {
+        const audience = stateAudience(deps, input);
+        if (audience.kind !== 'unknown') {
+          const compiled = compileStateBlock(
+            projectState(deps.state.activeAssertions(audience.tenantId), {
+              now: now(),
+              audience,
+            }),
+            { now: now() },
+          );
+          stateBlock = compiled.text;
+          if (compiled.maxTier > 0) {
+            snapshot.raiseCeiling(compiled.maxTier, 'stato corrente da fonte non fidata');
+          }
+        }
+      } catch {
+        stateBlock = null;
+      }
+    }
+
     run.messages.length = 0;
     const builtContext = buildContext(
       input,
@@ -953,6 +984,7 @@ async function runClaimedTurn(
         !deps.memory.store.hasActiveFacts(input.tenant) &&
         spoken.kept.length === 0,
       { stops: historyStops, scopes: privateHistory.scopes, sourceScope: sourceHistoryScope },
+      stateBlock,
     );
 
     if (initialProjection.pressured) {
