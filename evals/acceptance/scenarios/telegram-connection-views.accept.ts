@@ -121,7 +121,7 @@ describe('compiled Telegram · connection views', () => {
         );
 
         const cards = () =>
-          tg.sent().filter((call) => String(call.payload.text).includes('Nessuna verifica online'));
+          tg.sent().filter((call) => String(call.payload.text).includes('Cosa può fare Muffin:'));
         await until(() => cards().length === 1, 10_000);
         const menuCard = cards()[0]?.payload;
         expect(menuCard).toMatchObject({
