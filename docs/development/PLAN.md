@@ -527,7 +527,17 @@ egress proprio. C5: connettori guidati da DM (#1327) — `/connetti` alias di
 avvio guidato con link ufficiali e passo manuale residuo dichiarato (niente
 segreti in chat, nessuna GitHub App/client Google registrato ancora),
 scollegamento locale a ticket monouso con conferma e ricevuta, canary
-gruppo/non-owner; L3 NOT_RUN. Poi MCP remoto read, spike subagente.
+gruppo/non-owner; L3 NOT_RUN. Poi MCP remoto read, spike subagente. Browser interattivo generale
+(#1336, scelta owner prima di C9 connettori): Chromium dedicato visibile
+con profilo isolato via CDP senza nuove dipendenze, domini del task
+dichiarati all'apertura (kernel chiede il sì owner sul dominio nuovo),
+navigazione/click/form/download/upload, stato tempo reale e
+stop/pausa/controllo da DM owner (`/browser`), login/MFA/CAPTCHA sempre
+owner con handoff deterministico, segreti mai nel modello/ricevute,
+contenuto web fence tier-3, ricevute azioni e checkpoint con ripresa.
+Chromium assente: capability `interactive-browser` bloccata nel catalogo
++ finding doctor needs-owner, niente download silenzioso. L3 NOT_RUN
+(serve Chromium vero sulla macchina owner + bot test).
 
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|

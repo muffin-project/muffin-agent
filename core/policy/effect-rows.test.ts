@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { browserActCapability, browserOpenCapability } from '../../agent/tools/browser.js';
 import { calendarAgendaCapability } from '../../agent/tools/calendar-agenda.js';
 import { capabilityDiscoveryCapability } from '../../agent/tools/capability-search.js';
 import { sendFileCapability } from '../../agent/tools/deliver.js';
@@ -72,6 +73,8 @@ const ALL: readonly CapabilityDecl[] = [
   sendFileCapability,
   capabilityDiscoveryCapability,
   httpCapability,
+  browserOpenCapability,
+  browserActCapability,
   githubReadCapability,
   calendarAgendaCapability,
   gmailMetadataCapability,
@@ -329,6 +332,8 @@ describe('la matrice normativa è eseguibile', () => {
     // aggiunta a `ALL` sopra, e allora questo elenco torna a coincidere.
     expect(esportate.sort()).toEqual(
       [
+        'browser.ts:browserActCapability',
+        'browser.ts:browserOpenCapability',
         'calendar-agenda.ts:calendarAgendaCapability',
         'capability-search.ts:capabilityDiscoveryCapability',
         'deliver.ts:sendFileCapability',

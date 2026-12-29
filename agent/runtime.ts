@@ -4,6 +4,8 @@ import { ApprovalStore } from '../core/approvals/store.js';
 import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
 import { BackgroundTaskStore } from '../core/background/tasks.js';
+import { discoverChromium, launchChromium } from '../core/browser/cdp.js';
+import { BrowserSessions } from '../core/browser/session.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
 import { readCalendarAgenda } from '../core/calendar/agenda.js';
@@ -99,6 +101,7 @@ import { audioDestination, configuredProvider, voiceTarget } from './providers/c
 import { type LightAttemptReport, lightLane } from './providers/light-lane.js';
 import type { Provider } from './providers/types.js';
 import { diagnoseConfiguredSearch } from './search-readiness.js';
+import { browserActCapability, browserOpenCapability, makeBrowserTools } from './tools/browser.js';
 import { calendarAgendaCapability, makeCalendarAgendaTool } from './tools/calendar-agenda.js';
 import {
   capabilityDiscoveryCapability,
@@ -195,6 +198,8 @@ export type Runtime = {
    * `{quietHours:{timezone:1}}` meant.
    */
   quietHours: QuietHours;
+  /** Interactive browser sessions (#1336); surface wires onStatus to the owner DM. */
+  browser: BrowserSessions;
   /**
    * `surfaces.default` — where the owner reads — **read from disk per call**,
    * not the copy in `config` above.
@@ -1113,8 +1118,22 @@ export function buildRuntime(
   } catch {
     egress = { allow: [] };
   }
+  // Interactive browser (#1336): one session manager for the process.
+  // Status goes to the owner DM through the surface wiring
+  // (`runtime.browser.onStatus`); without a surface it stays silent and
+  // the tool results still carry the state.
+  const browserSessions = new BrowserSessions({ home, launch: launchChromium });
+  if (discoverChromium() === null) {
+    capabilityGaps.push({
+      capability: 'browser_open, browser_act',
+      kind: 'disabled',
+      reason: 'nessun Chromium/Chrome su questo computer',
+      remedy: 'installa Chrome/Chromium oppure aspetta la capacità browser verificata (doctor)',
+    });
+  }
   tools.push(
     makeHttpTool(),
+    ...makeBrowserTools(browserSessions, home),
     makeGithubReadTool(home),
     makeCalendarAgendaTool(home),
     makeGmailMetadataTool(home),
@@ -1186,6 +1205,8 @@ export function buildRuntime(
       shellCapability,
       shellWriteCapability,
       httpCapability,
+      browserOpenCapability,
+      browserActCapability,
       githubReadCapability,
       calendarAgendaCapability,
       gmailMetadataCapability,
@@ -1632,6 +1653,7 @@ export function buildRuntime(
     config,
     budget,
     quietHours: budgets.quietHours,
+    browser: browserSessions,
     defaultChannel: () => readDefaultChannel(home, config.surfaces.default),
     jobs,
     background,
