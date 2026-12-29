@@ -100,6 +100,26 @@ describe('createTurnMeter', () => {
     expect(t.modelServed).toBe(true);
   });
 
+  it('an interrupted retry wait attributes only the effective wait (abort)', () => {
+    // Provider: a 60s declared Retry-After, aborted 2s into the wait.
+    // The declared wait is not provider time the owner waited.
+    const provider = createTurnMeter(0);
+    provider.observe({ type: 'model_retry', ms: 300, inMs: 60_000 }, 300);
+    const aborted = provider.finish(2_300, 'openrouter/free', 'aborted', undefined);
+    expect(aborted.modelMs).toBe(2_300);
+    expect(aborted.modelMs).toBeLessThanOrEqual(aborted.totalMs);
+    expect(aborted.providerRetries).toBe(1);
+    expect(aborted.outcome).toBe('aborted');
+
+    // Tool: same shape — declared 60s, aborted after 1s of it.
+    const tool = createTurnMeter(0);
+    tool.observe({ type: 'tool_retry', name: 'a', inMs: 60_000 }, 500);
+    const toolAborted = tool.finish(1_500, 'm', 'aborted', undefined);
+    expect(toolAborted.toolMs).toBe(1_000);
+    expect(toolAborted.toolMs).toBeLessThanOrEqual(toolAborted.totalMs);
+    expect(toolAborted.modelMs).toBeLessThanOrEqual(toolAborted.totalMs);
+  });
+
   it('a turn that only failed reports the requested model, honestly unserved', () => {
     const meter = createTurnMeter(0);
     meter.observe({ type: 'model_failed', ms: 700 }, 700);
@@ -197,6 +217,36 @@ describe('renderDiagnostic / renderDebugReport', () => {
     expect(text).not.toContain('/home/owner');
     expect(text).not.toContain('config.json');
     expect(text).not.toContain('C:\\Users');
+    expect(text).toContain('[url]');
+    expect(text).toContain('[percorso]');
+    expect(text).toContain('embedder');
+  });
+
+  it('doctor redaction covers relative paths and schemeless URLs with tokens', () => {
+    const text = renderDebugReport(
+      {
+        ...facts,
+        doctor: [
+          {
+            name: 'embedder',
+            level: 'fail' as const,
+            detail:
+              'endpoint openrouter.ai/api/v1?token=segreto-relativo, fallback localhost:11434/api?api_key=segreto-locale, config in config/muffin.json, db ./data/muffin.db, log data/logs/gateway.err',
+            remedy: 'controlla ../secrets/key.pem e 127.0.0.1:11434/api',
+          },
+        ],
+      },
+      false,
+    );
+    expect(text).not.toContain('segreto-relativo');
+    expect(text).not.toContain('segreto-locale');
+    expect(text).not.toContain('openrouter.ai');
+    expect(text).not.toContain('localhost');
+    expect(text).not.toContain('127.0.0.1');
+    expect(text).not.toContain('config/muffin.json');
+    expect(text).not.toContain('data/muffin.db');
+    expect(text).not.toContain('data/logs');
+    expect(text).not.toContain('secrets/key.pem');
     expect(text).toContain('[url]');
     expect(text).toContain('[percorso]');
     expect(text).toContain('embedder');

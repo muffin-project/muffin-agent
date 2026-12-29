@@ -20,8 +20,10 @@
 /**
  * One measured turn, split where the seconds actually went. `modelMs`
  * is provider time as the loop itself timed it: completed rounds
- * (`TurnEvent` `model`), failed attempts and the declared waits
- * before a provider retry — never dumped into the remainder.
+ * (`TurnEvent` `model`), failed attempts and the effective waits
+ * before a provider retry (declared `inMs` clamped to the turn, so
+ * an abort inside the wait attributes only what was waited) —
+ * never dumped into the remainder, never past `totalMs`.
  * `toolMs` is the wall-clock union of the tool intervals
  * (`tool_end.ms` anchored at its arrival), so parallel tools are
  * counted once, not summed past the turn's own total. `otherMs` is
@@ -132,6 +134,12 @@ export function createTurnMeter(startedAtMs: number) {
   let outputTokens: number | undefined;
   const toolsCalled: string[] = [];
   const toolIntervals: [number, number][] = [];
+  // Declared provider-retry waits as intervals, not sums: the wait is
+  // announced before it happens (`inMs`), and an abort during it means
+  // only part of it was ever waited. Summing `inMs` at observe time
+  // attributed a 60s Retry-After to a turn the owner stopped after 2s
+  // — `modelMs` past the turn's own total.
+  const providerWaitIntervals: [number, number][] = [];
   return {
     observe(event: MeterEvent, atMs: number): void {
       switch (event.type) {
@@ -143,9 +151,13 @@ export function createTurnMeter(startedAtMs: number) {
           break;
         case 'model_retry':
           // Failed attempt (`ms`, 0 when the `model` event already
-          // counted it) plus the declared wait: provider time.
+          // counted it) is provider time already spent; the declared
+          // wait (`inMs`) is an interval starting now, clamped at
+          // finish to the wait actually waited — an abort inside the
+          // wait cuts it, exactly like a tool-retry wait below.
           providerRetries += 1;
-          modelMs += (event.ms ?? 0) + (event.inMs ?? 0);
+          modelMs += event.ms ?? 0;
+          providerWaitIntervals.push([atMs, atMs + Math.max(0, event.inMs ?? 0)]);
           break;
         case 'model_failed':
           modelMs += event.ms ?? 0;
@@ -175,24 +187,33 @@ export function createTurnMeter(startedAtMs: number) {
     ): TurnTiming {
       const totalMs = Math.max(0, atMs - startedAtMs);
       // Wall union, clamped to the turn: parallel tools overlap, and
-      // a retry wait cut short by the turn ending is not tool time
-      // the owner actually waited past the end.
-      let toolMs = 0;
-      let cursor = Number.NEGATIVE_INFINITY;
-      const sorted = toolIntervals
-        .map(([a, b]): [number, number] => [Math.max(a, startedAtMs), Math.min(b, atMs)])
-        .filter(([a, b]) => b > a)
-        .sort((x, y) => x[0] - y[0]);
-      for (const [a, b] of sorted) {
-        const from = Math.max(a, cursor);
-        if (b > from) toolMs += b - from;
-        cursor = Math.max(cursor, b);
-      }
+      // a retry wait (provider or tool) cut short by the turn ending
+      // — abort included — is not time the owner actually waited
+      // past the end. Only the effective wait is attributed.
+      const wallUnion = (intervals: [number, number][]): number => {
+        let sum = 0;
+        let cursor = Number.NEGATIVE_INFINITY;
+        const sorted = intervals
+          .map(([a, b]): [number, number] => [Math.max(a, startedAtMs), Math.min(b, atMs)])
+          .filter(([a, b]) => b > a)
+          .sort((x, y) => x[0] - y[0]);
+        for (const [a, b] of sorted) {
+          const from = Math.max(a, cursor);
+          if (b > from) sum += b - from;
+          cursor = Math.max(cursor, b);
+        }
+        return sum;
+      };
+      const toolMs = wallUnion(toolIntervals);
+      // Provider attempts plus the effective retry waits. Clamped to
+      // the turn's own wall: a phase split that exceeds the total it
+      // splits is a lie whatever the clocks did.
+      const providerMs = Math.min(totalMs, modelMs + wallUnion(providerWaitIntervals));
       return {
         totalMs,
-        modelMs,
+        modelMs: providerMs,
         toolMs,
-        otherMs: Math.max(0, totalMs - modelMs - toolMs),
+        otherMs: Math.max(0, totalMs - providerMs - toolMs),
         model: servedModel ?? requestedModel,
         modelServed: servedModel !== undefined,
         at: new Date(atMs).toISOString(),
@@ -297,10 +318,37 @@ export type DebugFacts = DiagnosticFacts & {
  * through its own command.
  */
 export function redactDoctorText(text: string): string {
-  return text
-    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
-    .replace(/(?:~|\.{1,2})?\/(?:[\w.@%+=,-]+\/)+[\w.@%+=,-]*/g, '[percorso]')
-    .replace(/\b[A-Za-z]:\\[^\s]+/g, '[percorso]');
+  return (
+    text
+      // Scheme URLs whole, query (and any token in it) included.
+      .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
+      // Schemeless URLs: host with a port, path or query
+      // (`openrouter.ai/api/v1?token=…`, `localhost:11434/api`,
+      // `127.0.0.1:11434/api`), optional userinfo, and bare hosts on a
+      // known TLD. The TLD list is what keeps `config.json` /
+      // `gateway.err` / `Node.js` out of this arm — those are paths or
+      // prose, handled below or left alone.
+      .replace(
+        /\b(?:[^\s/@:]+(?::[^\s/@]*)?@)?(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9-]+\.)+[a-z]{2,})(?::\d+(?:[/?#]\S*)?|[/?#]\S*)/gi,
+        '[url]',
+      )
+      .replace(
+        /\b(?:[a-z0-9-]+\.)+(?:com|net|org|io|ai|dev|app|it|eu|co|me|info|cloud|site|online|tech)\b(?::\d+)?(?:[/?#]\S*)?/gi,
+        '[url]',
+      )
+      // A bare credential assignment the URL arms did not swallow.
+      .replace(/\b(token|api[_-]?key|secret|password)\s*[:=]\s*\S+/gi, '$1=[redacted]')
+      // Windows paths, absolute and relative.
+      .replace(/\b[A-Za-z]:\\[^\s]+/g, '[percorso]')
+      .replace(/(?:[\w.@%+=,-]+\\)+[\w.@%+=,-]*/g, '[percorso]')
+      // Unix paths: absolute, `~/`, `./`, `../` — and relative paths
+      // with at least one slash (`config/muffin.json`,
+      // `data/logs/gateway.err`), which the absolute-only rule leaked.
+      .replace(
+        /(?:(?:~|\.{1,2})?\/|\b[\w.@%+=,-]+\/)(?:[\w.@%+=,-]+\/)*[\w.@%+=,-]*/g,
+        '[percorso]',
+      )
+  );
 }
 
 export function renderDebugReport(facts: DebugFacts, dettaglio: boolean): string {

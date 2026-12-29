@@ -2,17 +2,24 @@ import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { runInit } from '../../../cli/init.js';
-import { buildRuntime } from '../../../agent/runtime.js';
+import { providerMessages } from '../../../agent/loop/provider-checkpoint.js';
 import type { LoopDeps } from '../../../agent/loop.js';
 import type { Provider } from '../../../agent/providers/types.js';
+import { buildRuntime } from '../../../agent/runtime.js';
+import { runInit } from '../../../cli/init.js';
 import type { SessionStore } from '../../../core/session/store.js';
-import type { TurnRecord } from '../../../core/turns/store.js';
 import { LANE_TURNS, ModelLane } from '../../../core/turns/model-lane.js';
+import type { TurnRecord } from '../../../core/turns/store.js';
 import { QueueNotices } from './lane.js';
-import { INGRESS_STAGES, receive, recover, type IngressHooks, type IngressStage, type RecoverHooks } from './router.js';
-import { makeIngressPort, type InboundEvent, type IngressPort } from './types.js';
-import { providerMessages } from '../../../agent/loop/provider-checkpoint.js';
+import {
+  INGRESS_STAGES,
+  type IngressHooks,
+  type IngressStage,
+  type RecoverHooks,
+  receive,
+  recover,
+} from './router.js';
+import { type InboundEvent, type IngressPort, makeIngressPort } from './types.js';
 
 /**
  * Slice 14's router, against a port that is nothing but a recorder.
@@ -33,8 +40,20 @@ const PORT: IngressPort = makeIngressPort(
     places: ['direct'],
     negotiate: (p: string) =>
       p === 'direct'
-        ? ({ stream: ['edit', 'off'] as const, editEveryMs: 1_000, maxEditsPerMinute: 20, draftTtlMs: 0, files: ['say'] as const })
-        : ({ stream: ['off'] as const, editEveryMs: 0, maxEditsPerMinute: 0, draftTtlMs: 0, files: ['say'] as const }),
+        ? {
+            stream: ['edit', 'off'] as const,
+            editEveryMs: 1_000,
+            maxEditsPerMinute: 20,
+            draftTtlMs: 0,
+            files: ['say'] as const,
+          }
+        : {
+            stream: ['off'] as const,
+            editEveryMs: 0,
+            maxEditsPerMinute: 0,
+            draftTtlMs: 0,
+            files: ['say'] as const,
+          },
     handles: () => true,
     deliver: async () => ({ ok: true }) as never,
   } as never,
@@ -84,7 +103,11 @@ function runtimeVero(): { loop: LoopDeps; sessions: SessionStore; lane: ModelLan
         model: 'test-model',
       }) as never,
   };
-  return { loop: { ...runtime.deps, provider }, sessions: runtime.deps.sessions, lane: new ModelLane() };
+  return {
+    loop: { ...runtime.deps, provider },
+    sessions: runtime.deps.sessions,
+    lane: new ModelLane(),
+  };
 }
 
 function ganci(
@@ -154,9 +177,7 @@ describe('gli stadi sono `INGRESS_STAGES`, non una sequenza scritta nel corpo', 
     // condiviso e `ingest` è assente per un evento senza allegato. Restano gli
     // altri, e sono nell'ordine dell'array.
     expect(traccia.stadi).toEqual(['pair', 'gate', 'command', 'busy', 'work']);
-    expect(traccia.stadi).toEqual(
-      INGRESS_STAGES.filter((s) => traccia.stadi.includes(s)),
-    );
+    expect(traccia.stadi).toEqual(INGRESS_STAGES.filter((s) => traccia.stadi.includes(s)));
   });
 
   it('l array è quello che il disegno nomina, in quell ordine', () => {
@@ -258,7 +279,12 @@ describe('consegna e settle', () => {
       ganci(traccia, { claim: async () => ({ kind: 'mine', workId: 'w1' }) }),
     );
     expect(esito).toEqual({ kind: 'answered', workId: 'w1', delivery: 'sent' });
-    expect(traccia.scritture).toEqual(['settle', 'delivery w1 sent', 'markProcessed', 'live chiuso']);
+    expect(traccia.scritture).toEqual([
+      'settle',
+      'delivery w1 sent',
+      'markProcessed',
+      'live chiuso',
+    ]);
   });
 
   it('una consegna che lancia registra `failed:` e ributta fuori l errore', async () => {
@@ -282,22 +308,48 @@ describe('consegna e settle', () => {
   });
 });
 
-describe('`recover` non chiama mai il modello', () => {  const riga = { eventId: '11', settledAt: null };
+describe('`recover` non chiama mai il modello', () => {
+  const riga = { eventId: '11', settledAt: null };
 
   it('un turno ancora in volo rimanda, e non tocca niente', async () => {
     const traccia = nuovaTraccia();
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'running', delivery: 'pending', replyTo: {} }) as unknown as TurnRecord,
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({
+            id: 'w1',
+            status: 'running',
+            delivery: 'pending',
+            replyTo: {},
+          }) as unknown as TurnRecord,
+      }),
+    );
     expect(esito).toEqual({ kind: 'deferred', workId: 'w1', why: 'still-running' });
     expect(traccia.scritture).toEqual([]);
   });
 
   it('un turno continuabile già consegnato chiude: la lease ha ceduto, non è "ancora in volo"', async () => {
     const traccia = nuovaTraccia();
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'continuable', delivery: 'sent', replyTo: {}, updatedAt: '2026-09-19T22:44:43.000Z' }) as unknown as TurnRecord,
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({
+            id: 'w1',
+            status: 'continuable',
+            delivery: 'sent',
+            replyTo: {},
+            updatedAt: '2026-09-19T22:44:43.000Z',
+          }) as unknown as TurnRecord,
+      }),
+    );
     // Misurato il 28/09: update 99666230 legato dal 19/09 a un turno che non
     // sarebbe mai diventato `done` senza un "riprendi" — "rimando" a ogni boot.
     expect(esito).toEqual({ kind: 'recovered', workId: 'w1', delivery: 'already' });
@@ -307,11 +359,24 @@ describe('`recover` non chiama mai il modello', () => {  const riga = { eventId:
   it('un turno continuabile scaduto e mai consegnato chiude come undeliverable, con la ragione nel log', async () => {
     const traccia = nuovaTraccia();
     const righe: string[] = [];
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'continuable', delivery: 'pending', replyTo: { chatId: 7 }, updatedAt: '2026-09-19T00:00:00.000Z' }) as unknown as TurnRecord,
-      nowMs: () => Date.parse('2026-09-28T12:00:00.000Z'),
-      log: (line) => righe.push(line),
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({
+            id: 'w1',
+            status: 'continuable',
+            delivery: 'pending',
+            replyTo: { chatId: 7 },
+            updatedAt: '2026-09-19T00:00:00.000Z',
+          }) as unknown as TurnRecord,
+        nowMs: () => Date.parse('2026-09-28T12:00:00.000Z'),
+        log: (line) => righe.push(line),
+      }),
+    );
     expect(esito).toEqual({ kind: 'recovered', workId: 'w1', delivery: 'undeliverable' });
     expect(traccia.scritture).toEqual(['delivery w1 undeliverable', 'finish']);
     expect(righe.join('\n')).toContain('oltre la finestra di ripresa');
@@ -319,10 +384,23 @@ describe('`recover` non chiama mai il modello', () => {  const riga = { eventId:
 
   it('un turno continuabile fresco ma non consegnato rimanda ancora (finestra di crash)', async () => {
     const traccia = nuovaTraccia();
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'continuable', delivery: 'pending', replyTo: { chatId: 7 }, updatedAt: '2026-09-28T11:30:00.000Z' }) as unknown as TurnRecord,
-      nowMs: () => Date.parse('2026-09-28T12:00:00.000Z'),
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({
+            id: 'w1',
+            status: 'continuable',
+            delivery: 'pending',
+            replyTo: { chatId: 7 },
+            updatedAt: '2026-09-28T11:30:00.000Z',
+          }) as unknown as TurnRecord,
+        nowMs: () => Date.parse('2026-09-28T12:00:00.000Z'),
+      }),
+    );
     expect(esito).toEqual({ kind: 'deferred', workId: 'w1', why: 'still-running' });
     expect(traccia.scritture).toEqual([]);
   });
@@ -330,13 +408,20 @@ describe('`recover` non chiama mai il modello', () => {  const riga = { eventId:
   it('un turno già consegnato chiude senza rimandare niente', async () => {
     const traccia = nuovaTraccia();
     let inviate = 0;
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'done', delivery: 'sent', replyTo: {} }) as unknown as TurnRecord,
-      redeliver: async () => {
-        inviate++;
-        return 'sent';
-      },
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({ id: 'w1', status: 'done', delivery: 'sent', replyTo: {} }) as unknown as TurnRecord,
+        redeliver: async () => {
+          inviate++;
+          return 'sent';
+        },
+      }),
+    );
     expect(esito).toEqual({ kind: 'recovered', workId: 'w1', delivery: 'already' });
     expect(inviate).toBe(0);
     expect(traccia.scritture).toEqual(['finish']);
@@ -345,13 +430,25 @@ describe('`recover` non chiama mai il modello', () => {  const riga = { eventId:
   it('un turno `done` mai consegnato ri-manda il testo recuperato, non il modello', async () => {
     const traccia = nuovaTraccia();
     const inviate: string[] = [];
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'done', delivery: 'pending', replyTo: { chatId: 7 } }) as unknown as TurnRecord,
-      redeliver: async (_id, _replyTo, text) => {
-        inviate.push(text);
-        return 'sent';
-      },
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({
+            id: 'w1',
+            status: 'done',
+            delivery: 'pending',
+            replyTo: { chatId: 7 },
+          }) as unknown as TurnRecord,
+        redeliver: async (_id, _replyTo, text) => {
+          inviate.push(text);
+          return 'sent';
+        },
+      }),
+    );
     expect(esito).toEqual({ kind: 'recovered', workId: 'w1', delivery: 'sent' });
     expect(inviate).toEqual(['recuperato']);
     expect(traccia.scritture).toEqual(['settle', 'delivery w1 sent', 'markProcessed']);
@@ -359,9 +456,21 @@ describe('`recover` non chiama mai il modello', () => {  const riga = { eventId:
 
   it('senza indirizzo la riga diventa `undeliverable`, non un invio a nessuno', async () => {
     const traccia = nuovaTraccia();
-    const esito = await recover(PORT, riga, 'w1', evento(), ganci(traccia, {
-      turn: () => ({ id: 'w1', status: 'done', delivery: 'pending', replyTo: null }) as unknown as TurnRecord,
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w1',
+      evento(),
+      ganci(traccia, {
+        turn: () =>
+          ({
+            id: 'w1',
+            status: 'done',
+            delivery: 'pending',
+            replyTo: null,
+          }) as unknown as TurnRecord,
+      }),
+    );
     expect(esito).toEqual({ kind: 'recovered', workId: 'w1', delivery: 'undeliverable' });
     expect(traccia.scritture).toEqual(['delivery w1 undeliverable', 'finish']);
   });
@@ -369,13 +478,19 @@ describe('`recover` non chiama mai il modello', () => {  const riga = { eventId:
   it('bind atterrato ma riga del turno assente: riparte da `compose`, con LO STESSO id', async () => {
     const traccia = nuovaTraccia();
     let claimato = 0;
-    const esito = await recover(PORT, riga, 'w-committed', evento(), ganci(traccia, {
-      turn: () => null,
-      claim: async () => {
-        claimato++;
-        return { kind: 'mine', workId: 'mai-usato' };
-      },
-    }));
+    const esito = await recover(
+      PORT,
+      riga,
+      'w-committed',
+      evento(),
+      ganci(traccia, {
+        turn: () => null,
+        claim: async () => {
+          claimato++;
+          return { kind: 'mine', workId: 'mai-usato' };
+        },
+      }),
+    );
     // Il gancio `claim` della porta non viene richiamato: l'identità è già
     // impegnata, e mintarne una seconda è esattamente il doppione che il fault
     // point 2 esiste per escludere.
@@ -403,7 +518,13 @@ describe('a port whose declaration and hooks disagree never walks (§2.3)', () =
       limits: { maxMessageChars: 4096, maxUploadBytes: 1, maxDownloadBytes: 1 },
       streaming: { transport: 'off' },
       places: ['direct'],
-      negotiate: () => ({ stream: ['off'] as const, editEveryMs: 0, maxEditsPerMinute: 0, draftTtlMs: 0, files: ['say'] as const }),
+      negotiate: () => ({
+        stream: ['off'] as const,
+        editEveryMs: 0,
+        maxEditsPerMinute: 0,
+        draftTtlMs: 0,
+        files: ['say'] as const,
+      }),
       handles: () => true,
       deliver: async () => ({ ok: true }) as never,
     } as never,
@@ -412,11 +533,14 @@ describe('a port whose declaration and hooks disagree never walks (§2.3)', () =
 
   it('refuses commands: true with no command hook, naming the port', async () => {
     const traccia: Traccia = { stadi: [], scritture: [], detto: [] };
-    const dichiaraECiMente = makeIngressPort(senzaComandi.surface, { ...senzaComandi.ingress, commands: true });
+    const dichiaraECiMente = makeIngressPort(senzaComandi.surface, {
+      ...senzaComandi.ingress,
+      commands: true,
+    });
     const { command: _tolto, ...senzaGancio } = ganci(traccia);
-    await expect(receive(dichiaraECiMente, evento({ port: dichiaraECiMente }), senzaGancio)).rejects.toThrow(
-      /ingress port "muta": ingress\.commands=true but no command hook is wired/,
-    );
+    await expect(
+      receive(dichiaraECiMente, evento({ port: dichiaraECiMente }), senzaGancio),
+    ).rejects.toThrow(/ingress port "muta": ingress\.commands=true but no command hook is wired/);
     // E non a metà strada: niente ha camminato, quindi niente ha scritto.
     expect(traccia.stadi).toEqual([]);
     expect(traccia.scritture).toEqual([]);
@@ -424,9 +548,9 @@ describe('a port whose declaration and hooks disagree never walks (§2.3)', () =
 
   it('refuses a wired command hook on a port that declares commands: false', async () => {
     const traccia: Traccia = { stadi: [], scritture: [], detto: [] };
-    await expect(receive(senzaComandi, evento({ port: senzaComandi }), ganci(traccia))).rejects.toThrow(
-      /a command hook is wired but ingress\.commands=false/,
-    );
+    await expect(
+      receive(senzaComandi, evento({ port: senzaComandi }), ganci(traccia)),
+    ).rejects.toThrow(/a command hook is wired but ingress\.commands=false/);
   });
 
   it('walks normally when the two agree', async () => {

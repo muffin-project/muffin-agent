@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
-import { renderDebugReport } from '../agent/loop/turn-timing.js';
 import { loadImage } from '../agent/images.js';
+import { renderDebugReport } from '../agent/loop/turn-timing.js';
 import type { Approver } from '../agent/loop.js';
 import {
   audioDestination,
