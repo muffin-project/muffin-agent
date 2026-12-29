@@ -69,6 +69,18 @@ describe('evaluateShadow gate', () => {
     expect(verdict.status).toBe('insufficient');
     expect(verdict.excluded).toBe(1);
   });
+
+  it('excludes samples with a negative WER, which cannot be a real measurement', () => {
+    const complete = Array.from({ length: DEFAULT_SHADOW_GATE.minSamples - 1 }, () => sample());
+    const verdict = evaluateShadow([
+      ...complete,
+      sample({ primaryWer: -0.1 }),
+      sample({ shadowWer: -0.1 }),
+    ]);
+    expect(verdict.status).toBe('insufficient');
+    expect(verdict.samples).toBe(DEFAULT_SHADOW_GATE.minSamples - 1);
+    expect(verdict.excluded).toBe(2);
+  });
 });
 
 describe('runShadow', () => {
@@ -92,15 +104,28 @@ describe('runShadow', () => {
     }
   });
 
-  it('a failing shadow is a refusal value, never a throw into the voice path', async () => {
+  it('a failing shadow is a fixed-code refusal, never a throw or arbitrary error text', async () => {
     const result = await runShadow({
       durationSeconds: 12,
       primary: { text: 'testo primario', ms: 900 },
       shadow: async () => {
-        throw new Error('binary missing');
+        throw new Error('binary missing at /home/owner/segreto: testo shadow');
       },
     });
-    expect(result).toEqual({ ok: false, why: 'binary missing' });
+    expect(result).toEqual({ ok: false, why: 'shadow-failed' });
+    expect(JSON.stringify(result)).not.toContain('segreto');
+    expect(JSON.stringify(result)).not.toContain('testo shadow');
+  });
+
+  it('a non-Error throw is the same fixed-code refusal', async () => {
+    const result = await runShadow({
+      durationSeconds: 12,
+      primary: { text: 'testo primario', ms: 900 },
+      shadow: async () => {
+        throw 'testo shadow arbitrario';
+      },
+    });
+    expect(result).toEqual({ ok: false, why: 'shadow-failed' });
   });
 
   it('without a reference the sample carries null WER and cannot pass the gate', async () => {

@@ -117,8 +117,10 @@ function isComplete(sample: AsrSample): boolean {
     sample.shadowMs >= 0 &&
     sample.primaryWer !== null &&
     Number.isFinite(sample.primaryWer) &&
+    sample.primaryWer >= 0 &&
     sample.shadowWer !== null &&
-    Number.isFinite(sample.shadowWer)
+    Number.isFinite(sample.shadowWer) &&
+    sample.shadowWer >= 0
   );
 }
 
@@ -174,7 +176,12 @@ export function evaluateShadow(
   return { ...base, status: latencyOk && werOk ? 'beats-primary' : 'does-not-beat', reasons };
 }
 
-export type ShadowRun = { ok: true; sample: AsrSample } | { ok: false; why: string };
+/**
+ * Failure carries a fixed code only, never the runner's error text: an
+ * arbitrary message could embed transcript fragments or local paths, and
+ * nothing from the shadow side may leave this module except metrics.
+ */
+export type ShadowRun = { ok: true; sample: AsrSample } | { ok: false; why: 'shadow-failed' };
 
 /**
  * Run the shadow engine on one note whose primary transcript is already
@@ -195,8 +202,8 @@ export async function runShadow(input: {
   let shadow: { text: string; ms: number };
   try {
     shadow = await input.shadow();
-  } catch (error) {
-    return { ok: false, why: error instanceof Error ? error.message : 'shadow failed' };
+  } catch {
+    return { ok: false, why: 'shadow-failed' };
   }
   const reference = input.reference;
   return {
