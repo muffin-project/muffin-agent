@@ -1,10 +1,11 @@
 import {
   type ConnectionProvider,
   connectionAuthority,
-  connectionLabels,
+  connectionLabel,
   connectionProviders,
   connectionStateSentence,
   type LocalConnection,
+  mcpConnectionAuthority,
   services,
 } from '../../core/connections/catalog.js';
 import type { InlineButton } from './api.js';
@@ -34,7 +35,7 @@ export function connectionView(
         connectionAuthority,
       keyboard: connectionProviders.map((id) => [
         {
-          text: services[id].name + ' · ' + connectionLabels[status(id).state],
+          text: services[id].name + ' · ' + connectionLabel(status(id)),
           callback_data: CONNECTIONS_CALLBACK + id,
         },
       ]),
@@ -66,16 +67,24 @@ export function connectionView(
 function describeConnection(status: LocalConnection, checkable: boolean): string {
   const service = services[status.provider];
   const lines = [
-    service.name + ' · ' + connectionLabels[status.state],
+    service.name + ' · ' + connectionLabel(status),
     connectionStateSentence(status),
-    'Nessuna verifica online è stata fatta per mostrarti questa scheda.',
+    ...(status.provider === 'mcp'
+      ? ['Questa scheda legge solo la registrazione locale: non avvia nessun server.']
+      : ['Nessuna verifica online è stata fatta per mostrarti questa scheda.']),
     '',
     'Cosa può fare Muffin: ' + service.scope,
     service.permissions,
-    connectionAuthority,
+    status.provider === 'mcp' ? mcpConnectionAuthority : connectionAuthority,
   ];
   if (status.count !== undefined) lines.push('Server registrati: ' + status.count + '.');
-  if (status.state === 'configured') {
+  if (status.provider === 'mcp' && status.state === 'configured') {
+    lines.push(
+      '',
+      'Controllo, aggiunta e rimozione dei server si fanno sul computer di Muffin, non da chat.',
+      'Dopo un cambiamento sul computer, riavvia il gateway: chiude i programmi aperti e ricarica gli strumenti.',
+    );
+  } else if (status.state === 'configured') {
     if (checkable)
       lines.push(
         '',
@@ -86,8 +95,6 @@ function describeConnection(status: LocalConnection, checkable: boolean): string
       'Per scollegare: tocca «Scollega da Muffin» qui sotto. Ti chiederò conferma e ti manderò una ricevuta.',
       'Lo scollegamento rimuove la selezione locale; la revoca della credenziale presso il servizio è separata (pulsante qui sotto).',
     );
-    if (status.provider === 'mcp')
-      lines.push('Dopo una rimozione sul computer, riavvia il gateway per chiudere il programma.');
   } else if (status.provider === 'mcp' && status.reason === 'credential') {
     lines.push(
       '',

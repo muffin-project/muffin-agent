@@ -72,6 +72,8 @@ export function disconnectReceipt(provider: DisconnectableService, at: Date): st
     `Quando: ${at.toISOString()}`,
     'Cosa ho rimosso: la selezione locale di Muffin. Da ora Muffin non legge più questo servizio.',
     'Cosa non ho rimosso: la credenziale presso il servizio resta valida finché non la revochi tu.',
+    'Cosa resta salvato: il segreto locale sul computer di Muffin resta salvato. ' +
+      'Se non ti serve più, rimuovilo tu da quel computer.',
   ];
   if ('revoke' in service.links)
     lines.push(`Revoca presso il servizio: ${service.links.revoke.url}`);

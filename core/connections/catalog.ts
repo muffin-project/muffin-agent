@@ -27,6 +27,11 @@ export const connectionAuthority =
   'Solo tu, da questa chat privata, puoi collegare, verificare o scollegare. ' +
   'Muffin da solo non può farlo, e in gruppo o in altre chat questa scheda non esiste.';
 
+/** MCP card authority: chat only shows the registration, it never acts on it. */
+export const mcpConnectionAuthority =
+  'Solo tu puoi cambiare i server MCP, dal computer di Muffin. ' +
+  'Da questa chat privata li vedi soltanto, e in gruppo o in altre chat questa scheda non esiste.';
+
 export const services = {
   github: {
     name: 'GitHub',
@@ -40,7 +45,8 @@ export const services = {
       '3. Non incollare la credenziale in chat: va salvata sul computer di Muffin (passo sotto).',
     ],
     remaining:
-      'Passo ancora manuale: salvare la credenziale sul computer di Muffin e indicare il repository. ' +
+      'Passo ancora manuale: salvare la credenziale sul computer di Muffin, indicare il repository ' +
+      'e consentire api.github.com nella policy di rete (egress) di questa Home. ' +
       'Finché Muffin non ha una sua GitHub App registrata, questo non può avvenire da chat senza farti incollare un segreto, e non lo facciamo.',
     links: {
       start: {
@@ -74,7 +80,8 @@ export const services = {
       '3. Non incollare token o codici in chat: vanno salvati sul computer di Muffin (passo sotto).',
     ],
     remaining:
-      'Passo ancora manuale: salvare il token sul computer di Muffin e indicare l’indirizzo dell’account. ' +
+      'Passo ancora manuale: salvare il token sul computer di Muffin, indicare l’indirizzo ' +
+      'dell’account e consentire gmail.googleapis.com nella policy di rete (egress) di questa Home. ' +
       'Google non offre un device flow per questo scope e Muffin non ha un suo client OAuth registrato: ' +
       'finché manca, il collegamento completo da chat non è possibile senza segreti in chat, e non lo facciamo.',
     links: {
@@ -109,7 +116,9 @@ export const services = {
       '3. Non incollare codici o file di credenziali in chat.',
     ],
     remaining:
-      'Passo ancora manuale: installare il client OAuth desktop sul computer di Muffin, scegliere calendario e fuso, e approvare il consenso in quel browser. ' +
+      'Passo ancora manuale: installare il client OAuth desktop sul computer di Muffin, scegliere ' +
+      'calendario e fuso, approvare il consenso in quel browser e consentire www.googleapis.com ' +
+      'e oauth2.googleapis.com nella policy di rete (egress) di questa Home. ' +
       'Muffin non ha un suo client OAuth registrato, quindi il consenso non può partire da questa chat.',
     links: {
       start: {
@@ -134,8 +143,7 @@ export const services = {
   },
   mcp: {
     name: 'MCP',
-    scope:
-      'Server locali e strumenti approvati. La verifica avvia i server e confronta le definizioni.',
+    scope: 'Server locali e strumenti approvati.',
     permissions:
       'Permessi: ogni server MCP è un programma sul computer di Muffin. ' +
       'Approva solo programmi e strumenti che hai controllato.',
@@ -163,6 +171,12 @@ export const connectionLabels: Record<LocalConnectionState, string> = {
   failed: 'Da correggere',
 };
 
+/** Card label. MCP is registered locally, never presented as pending a chat check. */
+export function connectionLabel(status: LocalConnection): string {
+  if (status.provider === 'mcp' && status.state === 'configured') return 'Registrato';
+  return connectionLabels[status.state];
+}
+
 /** Plain-words state sentence for chat cards. Local state only, never access. */
 export function connectionStateSentence(status: LocalConnection): string {
   switch (status.state) {
@@ -171,6 +185,7 @@ export function connectionStateSentence(status: LocalConnection): string {
     case 'needs-consent':
       return 'È selezionato, ma manca una credenziale valida o il consenso va rinnovato.';
     case 'configured':
+      if (status.provider === 'mcp') return 'È registrato in locale su questa Home.';
       return status.reason === 'renewal'
         ? 'È collegato in locale; al prossimo accesso Muffin tenterà di rinnovare il token. L’accesso non è ancora verificato.'
         : 'È collegato in locale. L’accesso vero si conferma solo con «Verifica accesso».';

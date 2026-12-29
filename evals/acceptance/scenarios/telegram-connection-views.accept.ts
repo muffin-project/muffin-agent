@@ -356,7 +356,7 @@ describe('compiled Telegram · connection views', () => {
             );
         await until(() => refreshed() !== undefined, 10_000);
         expect(JSON.stringify(refreshed()?.payload)).toContain('Gmail · Da correggere');
-        expect(JSON.stringify(refreshed()?.payload)).toContain('MCP · Collegato (da verificare)');
+        expect(JSON.stringify(refreshed()?.payload)).toContain('MCP · Registrato');
         tg.deliver(
           callbackQuery(OWNER, 'view:mcp', {
             chatId: OWNER.id,

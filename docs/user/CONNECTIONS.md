@@ -54,20 +54,25 @@ A disconnected GitHub, Gmail or Calendar card shows the declared
 permissions, guided steps and a button to the provider's official page
 (GitHub fine-grained tokens, Google Cloud credentials). It also states the
 one step that is still manual: saving the credential on the computer
-running Muffin. Muffin has no registered GitHub App or Google OAuth client
-yet, and Google offers no device flow for the Gmail metadata scope, so a
+running Muffin and allowing the service host in that Home's egress policy
+(`api.github.com` for GitHub, `gmail.googleapis.com` for Gmail,
+`www.googleapis.com` and `oauth2.googleapis.com` for Calendar). Muffin has no
+registered GitHub App or Google OAuth client yet, and Google offers no device flow for the Gmail metadata scope, so a
 full in-chat connection would require pasting a secret into chat. That is
 never asked. Registering those apps is the follow-up that removes the
 manual step; widening the network policy from chat is deliberately not
 offered.
 
-A configured card offers **Scollega da Muffin**: one tap asks, a second
-explicit tap on the confirmation message disconnects the local selection,
-and Muffin sends a receipt stating what was removed and what was not. The
-provider credential stays valid until you revoke it; the card links to the
-official revoke page (GitHub token settings, Google account permissions).
-Disconnect buttons are one-time, bound to that private message, and expire
-after five minutes.
+A configured GitHub, Gmail or Calendar card offers **Scollega da Muffin**:
+one tap asks, a second explicit tap on the confirmation message disconnects
+the local selection, and Muffin sends a receipt stating what was removed and
+what was not. The provider credential stays valid until you revoke it, and
+the local secret stays saved on the computer running Muffin until you remove
+it there; the card links to the official revoke page (GitHub token settings,
+Google account permissions). Disconnect buttons are one-time, bound to that
+private message, and expire after five minutes. A configured MCP card offers
+none of this: it only shows the local registration, and checking, adding or
+removing a server happens on the computer, followed by a gateway restart.
 
 ## Set up and check one service
 

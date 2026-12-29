@@ -41,6 +41,8 @@ describe('chat disconnect preparation and catalog', () => {
     expect(receipt).toContain('Gmail scollegato');
     expect(receipt).toContain('2026-12-29T12:00:00.000Z');
     expect(receipt).toContain('https://myaccount.google.com/permissions');
+    expect(receipt).toContain('il segreto locale sul computer di Muffin resta salvato');
+    expect(disconnectReceipt('calendar', new Date())).toContain('resta salvato');
     expect(receipt).not.toContain('@');
     expect(disconnectReceipt('github', new Date())).toContain(
       'https://github.com/settings/personal-access-tokens',

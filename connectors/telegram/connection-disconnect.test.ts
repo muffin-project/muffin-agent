@@ -118,4 +118,46 @@ describe('private disconnect buttons', () => {
     expect(JSON.stringify(configured.keyboard)).toContain('disc:x');
     expect(JSON.stringify(configured.keyboard)).toContain('myaccount.google.com/permissions');
   });
+
+  it('configured MCP card promises no chat check, disconnect, receipt or revoke', () => {
+    const view = connectionView(
+      () => ({
+        provider: 'mcp' as const,
+        state: 'configured' as const,
+        reason: 'configured' as const,
+        count: 2,
+      }),
+      'mcp',
+      { text: 'Verifica accesso', callback_data: 'check:x' },
+      { text: 'Scollega da Muffin', callback_data: 'disc:x' },
+    );
+    expect(view.text).toContain('MCP · Registrato');
+    expect(view.text).toContain('Server registrati: 2.');
+    expect(view.text).toContain('sul computer di Muffin, non da chat');
+    expect(view.text).toContain('riavvia il gateway');
+    expect(view.text).not.toMatch(/verific|scolleg|ricevuta|revoca/i);
+    expect(JSON.stringify(view.keyboard)).not.toContain('check:x');
+    expect(JSON.stringify(view.keyboard)).not.toContain('disc:x');
+  });
+
+  it('disconnected cards declare the egress hosts in the remaining manual step', () => {
+    const hosts = {
+      github: ['api.github.com'],
+      gmail: ['gmail.googleapis.com'],
+      calendar: ['www.googleapis.com', 'oauth2.googleapis.com'],
+    } as const;
+    for (const [provider, expected] of Object.entries(hosts)) {
+      const view = connectionView(
+        () => ({
+          provider: provider as keyof typeof hosts,
+          state: 'disconnected' as const,
+          reason: 'disconnected' as const,
+        }),
+        provider as keyof typeof hosts,
+      );
+      expect(view.text, provider).toContain('Passo ancora manuale');
+      expect(view.text, provider).toContain('policy di rete (egress)');
+      for (const host of expected) expect(view.text, provider).toContain(host);
+    }
+  });
 });
