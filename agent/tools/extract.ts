@@ -200,6 +200,18 @@ function textRunLength(run: string, cap: number): number {
  */
 const INLINE_EXTRACTION_BUDGET = 300_000;
 /**
+ * Charge per `&` where entities decode (text runs, title/textarea
+ * content, attribute values). Entity decoding is the cost a capped
+ * text-run charge missed: ~380,000 `&amp;` in one paragraph scored as
+ * one cheap run yet extracted synchronously in ≈6.4s (judge round 2).
+ * At 8 units the budget admits ~37,000 entities inline — far past any
+ * real page's `&amp;`/`&nbsp;` count, and, if decode cost is linear in
+ * the count, well under a second. A bare `&` pays too: distinguishing
+ * a real reference from a stray ampersand is the parser's work either
+ * way, and overcharging only routes the page to the worker.
+ */
+const ENTITY_CHARGE = 8;
+/**
  * Nesting deeper than this is never inline, whatever the score: depth is
  * the multiplier the score approximates worst, real pages stay far below
  * it, and the worker still gets its chance at the page.
@@ -237,7 +249,9 @@ const RAW_TEXT_ELEMENTS = new Set(['script', 'style', 'textarea', 'title', 'xmp'
  * every tag (more at depth, more for long attribute lists, extra for
  * `<img>`, whose Markdown conversion measured far costlier per element
  * than a `<div>`), for text runs (capped per run — one 2M-character
- * paragraph is cheap, 4,000 half-kilobyte ones are not), and almost
+ * paragraph of plain text is cheap, 4,000 half-kilobyte ones are not —
+ * plus {@link ENTITY_CHARGE} per `&`, because a paragraph of 380,000
+ * `&amp;` is not plain text to the parser), and almost
  * nothing for script/style/comment content, which the parser skips
  * linearly and which must not let a script full of `"<div>"` strings
  * condemn a cheap page. A tag stack tracks true nesting, so bogus
@@ -256,10 +270,10 @@ export function isCheapExtractionShape(html: string): boolean {
   while (i < html.length) {
     const open = html.indexOf('<', i);
     if (open === -1) {
-      score += textRunCharge(html.length - i);
+      score += textRunCharge(html, i, html.length);
       break;
     }
-    if (open > i) score += textRunCharge(open - i);
+    if (open > i) score += textRunCharge(html, i, open);
     if (score > INLINE_EXTRACTION_BUDGET) return false;
 
     if (html.startsWith('<!--', open)) {
@@ -292,10 +306,20 @@ export function isCheapExtractionShape(html: string): boolean {
     const name = html.slice(nameStart, nameEnd).toLowerCase();
     // Tag end, respecting quoted attribute values (a `>` inside quotes
     // does not end the tag, and counting from it would invent elements).
+    // Attribute values decode entities too, so every `&` in the tag pays
+    // ENTITY_CHARGE on top of the length charge: one attribute holding
+    // 100,000 `&amp;` is the text flood wearing a tag.
     let k = nameEnd;
     let quote = '';
+    let entities = 0;
     while (k < html.length) {
       const ch = html[k] as string;
+      if (ch === '&') {
+        entities++;
+        // Past the whole budget on entities alone: refuse now instead
+        // of scanning the rest of a megabyte-long attribute.
+        if (entities * ENTITY_CHARGE > INLINE_EXTRACTION_BUDGET) return false;
+      }
       if (quote !== '') {
         if (ch === quote) quote = '';
       } else if (ch === '"' || ch === "'") {
@@ -307,9 +331,10 @@ export function isCheapExtractionShape(html: string): boolean {
     }
     const tagEnd = Math.min(k + 1, html.length);
     const tagLength = tagEnd - open;
+    const entityCharge = entities * ENTITY_CHARGE;
 
     if (closing) {
-      score += 16 + tagLength / 4;
+      score += 16 + tagLength / 4 + entityCharge;
       // Pop to the matching open tag; a close with no match pops nothing,
       // exactly as the parser leaves the stack alone for it.
       for (let s = stack.length - 1; s >= 0; s--) {
@@ -320,11 +345,11 @@ export function isCheapExtractionShape(html: string): boolean {
       }
       i = tagEnd;
     } else {
-      score += 64 + stack.length + tagLength / 4 + (name === 'img' ? 128 : 0);
+      score += 64 + stack.length + tagLength / 4 + entityCharge + (name === 'img' ? 128 : 0);
       if (score > INLINE_EXTRACTION_BUDGET) return false;
       if (RAW_TEXT_ELEMENTS.has(name)) {
         if (name === 'plaintext') {
-          score += textRunCharge(html.length - tagEnd);
+          score += textRunCharge(html, tagEnd, html.length);
           i = html.length;
         } else {
           const closeStart = findRawTextClose(html, tagEnd, name);
@@ -332,7 +357,7 @@ export function isCheapExtractionShape(html: string): boolean {
           score +=
             name === 'script' || name === 'style'
               ? (contentEnd - tagEnd) / 64
-              : textRunCharge(contentEnd - tagEnd);
+              : textRunCharge(html, tagEnd, contentEnd);
           // The close tag itself is parsed next iteration; it matches
           // nothing on the stack and is charged as a close.
           i = contentEnd;
@@ -350,9 +375,25 @@ export function isCheapExtractionShape(html: string): boolean {
   return score <= INLINE_EXTRACTION_BUDGET;
 }
 
-/** A text run's charge, capped: length alone is not what costs. */
-function textRunCharge(length: number): number {
-  return Math.min(length, 512) / 2;
+/**
+ * A text run's charge. The per-run part is capped — one 2M-character
+ * paragraph of plain text extracts fast and stays cheap, charged only
+ * length/64 past the cap like script content — but every `&` pays
+ * ENTITY_CHARGE uncapped, because entity decoding is per-reference
+ * parser work the cap used to hide (380,000 `&amp;` ≈ 6.4s inline).
+ * Counting stops once the charge alone crosses the whole budget, so
+ * refusing the flood scans ~37,000 references, not the full run.
+ */
+function textRunCharge(html: string, start: number, end: number): number {
+  const length = end - start;
+  let charge = Math.min(length, 512) / 2 + length / 64;
+  let i = html.indexOf('&', start);
+  while (i !== -1 && i < end) {
+    charge += ENTITY_CHARGE;
+    if (charge > INLINE_EXTRACTION_BUDGET) return charge;
+    i = html.indexOf('&', i + 1);
+  }
+  return charge;
 }
 
 function isAsciiLetter(ch: string): boolean {

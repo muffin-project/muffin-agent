@@ -280,6 +280,37 @@ describe('extraction shape pre-scan and worker bound (C4 fix)', () => {
     ).toBe(false);
   });
 
+  it('refuses an entity flood hiding in one text run (judge round 2)', () => {
+    // ~380,000 `&amp;` at the raw cap scored as one capped text run and
+    // extracted synchronously in ≈6.4s; entity decoding is per-reference
+    // work, so the pre-scan charges every `&`.
+    const entityFlood = `<html><body><p>${'&amp;'.repeat(380_000)}</p></body></html>`;
+    expect(entityFlood.length).toBeGreaterThan(1_900_000);
+    expect(isCheapExtractionShape(entityFlood)).toBe(false);
+    // The same flood wearing an attribute, and in title content where
+    // entities also decode.
+    expect(
+      isCheapExtractionShape(
+        `<html><body><div title="${'&amp;'.repeat(100_000)}">testo</div></body></html>`,
+      ),
+    ).toBe(false);
+    expect(
+      isCheapExtractionShape(
+        `<html><head><title>${'&amp;'.repeat(100_000)}</title></head><body>testo</body></html>`,
+      ),
+    ).toBe(false);
+  });
+
+  it('a long plain-text run stays cheap, and ordinary entities do not condemn a page', () => {
+    const plain = `<html><body><p>${'parola '.repeat(270_000)}</p></body></html>`;
+    expect(plain.length).toBeGreaterThan(1_800_000);
+    expect(isCheapExtractionShape(plain)).toBe(true);
+    const ordinary =
+      `<html><body><main><p>${'pane &amp; vino&nbsp;rosso, caffè &lt;3. '.repeat(1_000)}</p>` +
+      `<a href="/cerca?a=1&amp;b=2">cerca</a></main></body></html>`;
+    expect(isCheapExtractionShape(ordinary)).toBe(true);
+  });
+
   it('script and comment content does not condemn a cheap page', () => {
     const script = `<script>${'var s = "<div><div><div>";'.repeat(5_000)}</script>`;
     const comment = `<!-- ${'<div>'.repeat(5_000)} -->`;

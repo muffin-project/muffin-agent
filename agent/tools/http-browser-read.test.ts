@@ -414,4 +414,56 @@ describe('bound di estrazione e BOM (C4 fix round 1)', () => {
     const out = await tool.handler({ url: 'https://api.example.com/meta-commento' }, ctx);
     expect(out.content).toContain('prezzo € e “virgolette”');
   });
+
+  // Judge round 2, minor: the meta prescan must skip script/title text
+  // and respect a quoted `>`. Each page below is windows-1252 bytes with
+  // no header charset; if the fake utf-8 declaration wins (or the real
+  // one is missed), the body decodes as mojibake and € never appears.
+  async function readWindows1252Page(head: string) {
+    expect(head.length).toBeLessThan(1_024); // inside the prescan window
+    const body = Buffer.concat([
+      Buffer.from(head, 'latin1'),
+      Buffer.from('prezzo \x80 e \x93virgolette\x94', 'latin1'),
+      Buffer.from('</body></html>', 'latin1'),
+    ]);
+    const { fetchFn } = fetchScript([
+      new Response(body, { status: 200, headers: { 'content-type': 'text/html' } }),
+    ]);
+    const tool = makeHttpTool({ fetchFn, lookupFn: publicLookup, extractFn: async () => null });
+    return tool.handler({ url: 'https://api.example.com/meta-prescan' }, ctx);
+  }
+
+  it('a meta charset inside a script string does not win over the real one', async () => {
+    const out = await readWindows1252Page(
+      '<!doctype html><html><head>' +
+        '<script>var s = "<meta charset=\\"utf-8\\">";</script>' +
+        '<meta charset="windows-1252"></head><body>',
+    );
+    expect(out.content).toContain('prezzo € e “virgolette”');
+  });
+
+  it('a meta charset inside the title does not win over the real one', async () => {
+    const out = await readWindows1252Page(
+      '<!doctype html><html><head>' +
+        '<title>guida <meta charset="utf-8"> pratica</title>' +
+        '<meta charset="windows-1252"></head><body>',
+    );
+    expect(out.content).toContain('prezzo € e “virgolette”');
+  });
+
+  it('a quoted > before charset does not hide the real meta declaration', async () => {
+    const out = await readWindows1252Page(
+      '<!doctype html><html><head>' + '<meta name="a>b" charset="windows-1252"></head><body>',
+    );
+    expect(out.content).toContain('prezzo € e “virgolette”');
+  });
+
+  it('a meta inside a quoted attribute does not win over the real one', async () => {
+    const out = await readWindows1252Page(
+      '<!doctype html><html><head>' +
+        '<link data-fake="<meta charset=\'utf-8\'>">' +
+        '<meta charset="windows-1252"></head><body>',
+    );
+    expect(out.content).toContain('prezzo € e “virgolette”');
+  });
 });

@@ -426,18 +426,208 @@ function decoderFromPrescan(
   if (headerDecoder) return headerDecoder;
   // ASCII-compatible scan: every byte maps to itself under latin1, so the
   // tag syntax is findable whatever single-byte encoding the page uses.
-  // Comments are blanked first: a `<meta charset>` inside `<!-- … -->` is
-  // not a declaration and must not win over the real one after it. The
-  // replacement is a space, not empty, so blanking cannot join the text
-  // around a comment into a tag that was never there.
-  const scanned = new TextDecoder('iso-8859-1').decode(head).replace(/<!--[\s\S]*?(?:-->|$)/g, ' ');
-  const match = /<meta[^>]*?charset\s*=\s*["']?\s*([a-zA-Z0-9._:-]+)/i.exec(scanned);
-  const label = match?.[1];
+  const scanned = new TextDecoder('iso-8859-1').decode(head);
+  const label = metaCharsetLabel(scanned);
   if (label && !/^utf-?16/i.test(label)) {
     const decoder = decoderForLabel(label);
     if (decoder) return decoder;
   }
   return new TextDecoder('utf-8');
+}
+
+/** Elements whose content is text: a `<meta>` inside is not a declaration. */
+const PRESCAN_RAW_TEXT_ELEMENTS = new Set([
+  'script',
+  'style',
+  'title',
+  'textarea',
+  'xmp',
+  'iframe',
+  'noembed',
+  'noframes',
+]);
+
+/**
+ * The charset label a real `<meta>` declares in the prescan window, or
+ * null. A tag scanner, not a regex over the window: comments and the
+ * raw-text/RCDATA elements (`<script>`, `<title>`, …) are skipped whole,
+ * so a `<meta charset>` quoted in a script string or a title cannot win
+ * over the real declaration after it; tag ends respect quoted attribute
+ * values, so `<meta name="a>b" charset="windows-1252">` is still found
+ * and a `<meta …>` inside another tag's quoted attribute is not. Only a
+ * `charset` attribute, or `http-equiv="content-type"` with a charset in
+ * its `content`, counts — `charset=…` inside some other attribute's
+ * value is text, not a declaration. Metas without a charset (viewport
+ * and friends) are passed over. Bounded by the 1,024-byte window and
+ * linear in it.
+ */
+function metaCharsetLabel(head: string): string | null {
+  let i = 0;
+  while (i < head.length) {
+    const open = head.indexOf('<', i);
+    if (open === -1) return null;
+    if (head.startsWith('<!--', open)) {
+      const end = head.indexOf('-->', open + 4);
+      if (end === -1) return null;
+      i = end + 3;
+      continue;
+    }
+    const next = head[open + 1];
+    if (next === '!' || next === '?') {
+      // Doctype, bogus comment, processing instruction: ends at the
+      // first `>`, as the parser ends it.
+      const end = head.indexOf('>', open + 2);
+      if (end === -1) return null;
+      i = end + 1;
+      continue;
+    }
+    const closing = next === '/';
+    const nameStart = open + (closing ? 2 : 1);
+    const first = head[nameStart];
+    if (first === undefined || !isAsciiLetter(first)) {
+      i = open + 1;
+      continue;
+    }
+    let nameEnd = nameStart;
+    while (nameEnd < head.length && isTagNameChar(head[nameEnd] as string)) nameEnd++;
+    const name = head.slice(nameStart, nameEnd).toLowerCase();
+    const tag = scanTagEnd(head, nameEnd);
+    if (closing) {
+      i = tag.end;
+      continue;
+    }
+    if (name === 'plaintext') return null;
+    if (PRESCAN_RAW_TEXT_ELEMENTS.has(name)) {
+      const close = findRawTextClose(head, tag.end, name);
+      if (close === -1) return null;
+      i = scanTagEnd(head, close + 2 + name.length).end;
+      continue;
+    }
+    if (name === 'meta') {
+      const label = charsetFromMetaAttributes(parseAttributes(head, nameEnd, tag.innerEnd));
+      if (label) return label;
+    }
+    i = tag.end;
+  }
+  return null;
+}
+
+/**
+ * End of the tag starting before `from`, respecting quoted attribute
+ * values: `end` is just past the closing `>` (or the window's end),
+ * `innerEnd` is the `>` itself (or the window's end).
+ */
+function scanTagEnd(head: string, from: number): { end: number; innerEnd: number } {
+  let quote = '';
+  for (let k = from; k < head.length; k++) {
+    const ch = head[k] as string;
+    if (quote !== '') {
+      if (ch === quote) quote = '';
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return { end: k + 1, innerEnd: k };
+    }
+  }
+  return { end: head.length, innerEnd: head.length };
+}
+
+/**
+ * Attributes in `head[start..innerEnd)`, names lowercased, first
+ * occurrence winning (as the parser keeps it). Quoted values may hold
+ * `>` and `=`; unquoted values end at whitespace.
+ */
+function parseAttributes(head: string, start: number, innerEnd: number): Map<string, string> {
+  const attributes = new Map<string, string>();
+  let i = start;
+  while (i < innerEnd) {
+    while (i < innerEnd && (isHtmlWhitespace(head[i] as string) || head[i] === '/')) i++;
+    if (i >= innerEnd) break;
+    const nameStart = i;
+    while (
+      i < innerEnd &&
+      !isHtmlWhitespace(head[i] as string) &&
+      head[i] !== '=' &&
+      head[i] !== '/' &&
+      head[i] !== '>'
+    ) {
+      i++;
+    }
+    const name = head.slice(nameStart, i).toLowerCase();
+    while (i < innerEnd && isHtmlWhitespace(head[i] as string)) i++;
+    let value = '';
+    if (head[i] === '=') {
+      i++;
+      while (i < innerEnd && isHtmlWhitespace(head[i] as string)) i++;
+      const quote = head[i];
+      if (quote === '"' || quote === "'") {
+        i++;
+        const valueStart = i;
+        while (i < innerEnd && head[i] !== quote) i++;
+        value = head.slice(valueStart, i);
+        if (i < innerEnd) i++;
+      } else {
+        const valueStart = i;
+        while (i < innerEnd && !isHtmlWhitespace(head[i] as string) && head[i] !== '>') i++;
+        value = head.slice(valueStart, i);
+      }
+    }
+    if (name && !attributes.has(name)) attributes.set(name, value);
+    if (i === nameStart) i++;
+  }
+  return attributes;
+}
+
+function charsetFromMetaAttributes(attributes: Map<string, string>): string | null {
+  const direct = attributes.get('charset')?.trim();
+  if (direct) return direct;
+  if (attributes.get('http-equiv')?.trim().toLowerCase() === 'content-type') {
+    const content = attributes.get('content');
+    const match = content ? /charset\s*=\s*["']?\s*([a-zA-Z0-9._:-]+)/i.exec(content) : null;
+    if (match?.[1]) return match[1];
+  }
+  return null;
+}
+
+/**
+ * Index of the `</name` ending a raw-text element, or -1. The name must
+ * be followed by whitespace, `/`, `>` or the window's end, so
+ * `</scriptx>` inside a script is script text, as for the parser.
+ */
+function findRawTextClose(head: string, from: number, name: string): number {
+  let i = from;
+  for (;;) {
+    const candidate = head.indexOf('</', i);
+    if (candidate === -1) return -1;
+    const nameStart = candidate + 2;
+    let matches = true;
+    for (let c = 0; c < name.length; c++) {
+      const ch = head[nameStart + c];
+      if (ch === undefined || ch.toLowerCase() !== name[c]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      const after = head[nameStart + name.length];
+      if (after === undefined || after === '>' || after === '/' || isHtmlWhitespace(after)) {
+        return candidate;
+      }
+    }
+    i = candidate + 2;
+  }
+}
+
+function isAsciiLetter(ch: string): boolean {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
+}
+
+function isTagNameChar(ch: string): boolean {
+  return isAsciiLetter(ch) || (ch >= '0' && ch <= '9') || ch === '-';
+}
+
+function isHtmlWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\f' || ch === '\r';
 }
 
 type BodyStream = {
