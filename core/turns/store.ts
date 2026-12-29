@@ -5,6 +5,7 @@ import { heldBy, type Liveness } from '../lock/durable.js';
 import { holderLiveness, mintHolderId } from '../lock/incarnation.js';
 import type { Principal, TrustTier } from '../policy/types.js';
 import { type ProjectSelection, ProjectSelectionSchema } from '../projects/registry.js';
+import { parseRoomSnapshot, type ReplyMeasure, type Room } from '../surface/room.js';
 import { redactText } from '../tracing/redact.js';
 import {
   type ActivityAllowance,
@@ -185,6 +186,15 @@ export type TurnCounters = {
   contextBuilt: boolean;
   /** Cumulative provider-invocation time spent by this turn's execution budget. */
   activeModelMs?: number;
+  /**
+   * Room snapshot resolved once at ingress (#1308), additive JSON beside
+   * the other counters. A resume reads the audience from here instead
+   * of recomputing it with today's pairing; read defensively through
+   * `parseRoomSnapshot`, which can only narrow, never widen.
+   */
+  room?: Room;
+  /** Anti-wall reply measurement for this turn's final text (#1308). */
+  replyMeasure?: ReplyMeasure;
 };
 
 /**
@@ -366,9 +376,24 @@ type StoredTurnCounters = TurnCounters & { ownerQuestionFinal?: true };
  * to remember.
  */
 function toCounters(raw: string): StoredTurnCounters {
-  const { ownerQuestionFinal, ...parsed } = JSON.parse(raw) as StoredTurnCounters;
+  const {
+    ownerQuestionFinal,
+    room: rawRoom,
+    replyMeasure: rawMeasure,
+    ...parsed
+  } = JSON.parse(raw) as StoredTurnCounters;
+  const room = parseRoomSnapshot(rawRoom);
+  const replyMeasure =
+    typeof rawMeasure === 'object' &&
+    rawMeasure !== null &&
+    typeof rawMeasure.chars === 'number' &&
+    typeof rawMeasure.roomId === 'string'
+      ? rawMeasure
+      : undefined;
   return {
     ...parsed,
+    ...(room === null ? {} : { room }),
+    ...(replyMeasure === undefined ? {} : { replyMeasure }),
     ...(ownerQuestionFinal === true ? { ownerQuestionFinal } : {}),
     ...(parsed.activityAllowance !== undefined
       ? { activityAllowance: checkedAllowance(parsed.activityAllowance) }
@@ -2238,6 +2263,12 @@ export class TurnStore {
     const stored = row === undefined ? undefined : toCounters(row.counters);
     return {
       ...rest,
+      // The room snapshot is ingress truth: execution checkpoints cannot
+      // supply or clear it, exactly like the activity allowance.
+      ...(stored?.room !== undefined ? { room: stored.room } : {}),
+      ...(rest.replyMeasure === undefined && stored?.replyMeasure !== undefined
+        ? { replyMeasure: stored.replyMeasure }
+        : {}),
       ...(stored?.activityAllowance !== undefined
         ? { activityAllowance: stored.activityAllowance }
         : {}),

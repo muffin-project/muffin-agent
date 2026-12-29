@@ -1,3 +1,4 @@
+import { telegramPlace } from '../../core/surface/room.js';
 import { MUTA, type Negotiation, type Place } from '../../core/surface/types.js';
 
 /**
@@ -90,8 +91,9 @@ export function stanzaDi(incoming: {
   readonly isPrivate: boolean;
   readonly threadId?: number | undefined;
 }): Place {
-  if (incoming.isPrivate) return 'direct';
-  return incoming.threadId === undefined ? 'group' : 'topic';
+  // Rendering place derives from the room resolution (#1308): a private
+  // side topic renders direct, a group topic renders topic.
+  return telegramPlace(incoming.isPrivate, incoming.threadId);
 }
 
 /**

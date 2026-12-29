@@ -21,6 +21,7 @@ import { scheduleCapability } from '../../agent/tools/schedule.js';
 import { searchCapability } from '../../agent/tools/search.js';
 import { shellCapability, shellWriteCapability } from '../../agent/tools/shell.js';
 import { skillCapability } from '../../agent/tools/skill.js';
+import { stateShareCapability } from '../../agent/tools/state-share.js';
 import { todoCapability } from '../../agent/tools/todo.js';
 import { vaultWriteCapability } from '../../agent/tools/vault-save.js';
 import { waitCapability } from '../../agent/tools/wait.js';
@@ -78,6 +79,7 @@ const ALL: readonly CapabilityDecl[] = [
   // ADR-0051 slice 1: stages, never commits — same `memory` row as the other
   // two verbs, which is exactly the claim (no privileged truth channel).
   memoryProposeCapability,
+  stateShareCapability,
   skillCapability,
   documentCapability,
   inspectCapability,
@@ -337,6 +339,7 @@ describe('la matrice normativa è eseguibile', () => {
         'memory.ts:memoryCapability',
         'memory-forget.ts:memoryForgetCapability',
         'memory-propose.ts:memoryProposeCapability',
+        'state-share.ts:stateShareCapability',
         'process.ts:processCapabilities',
         'search.ts:searchCapability',
         'shell.ts:shellCapability',

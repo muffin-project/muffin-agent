@@ -735,7 +735,7 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
             toolChoice: 'auto' as const,
           }
         : {}),
-      maxOutputTokens: 4096,
+      maxOutputTokens: input.room?.replyBudget.maxOutputTokens ?? 4096,
       // The profile decides both, and until this slice neither reached the
       // wire: the profile's legacy `thinking` vocabulary is normalized into
       // canonical reasoning above, and `temperature: 0` was hardcoded here — a 400 on every model

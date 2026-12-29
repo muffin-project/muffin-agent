@@ -50,7 +50,15 @@ describe('reading a telegram update', () => {
   });
 
   it('handles an edited message like a new one', () => {
-    const edited = { update_id: 2, edited_message: { message_id: 9, date: 0, chat: { id: OWNER, type: 'private' }, text: 'corretto' } } as Update;
+    const edited = {
+      update_id: 2,
+      edited_message: {
+        message_id: 9,
+        date: 0,
+        chat: { id: OWNER, type: 'private' },
+        text: 'corretto',
+      },
+    } as Update;
     expect(parseUpdate(edited)?.text).toBe('corretto');
   });
 
@@ -73,11 +81,25 @@ describe('who is speaking', () => {
       // Senza connector, e non `telegram:<chatId>`: è la chiave che il
       // terminale e Discord aprono per lo stesso owner (ADR-0056).
       sessionKey: 'owner',
+      room: {
+        id: 'owner-main',
+        surface: 'telegram',
+        place: 'direct',
+        tenant: 'host',
+        sessionKey: 'owner',
+        audience: { kind: 'owner-private' },
+        modality: 'text',
+        sensitivityCeiling: 'private',
+        replyBudget: { softChars: 900, hardChars: 2500, sentences: '1-3 frasi' },
+      },
     });
   });
 
   it('gives a group its own tenant', () => {
-    const group = { update_id: 3, message: { message_id: 1, date: 0, chat: { id: -100200, type: 'supergroup' }, text: 'ciao' } } as Update;
+    const group = {
+      update_id: 3,
+      message: { message_id: 1, date: 0, chat: { id: -100200, type: 'supergroup' }, text: 'ciao' },
+    } as Update;
     const parsed = parseUpdate(group)!;
     const { principal, tenant } = principalFor(parsed, OWNER);
     expect(tenant).toBe('group:telegram:-100200');
@@ -87,7 +109,16 @@ describe('who is speaking', () => {
   it('does not make a stranger the owner just because the chat is private', () => {
     // The case a naive `isPrivate` check gets wrong, and the one that matters:
     // anyone can open a private chat with a bot.
-    const stranger = { update_id: 4, message: { message_id: 1, date: 0, chat: { id: 999, type: 'private' }, from: { id: 999, is_bot: false, first_name: 's' }, text: 'ciao' } } as Update;
+    const stranger = {
+      update_id: 4,
+      message: {
+        message_id: 1,
+        date: 0,
+        chat: { id: 999, type: 'private' },
+        from: { id: 999, is_bot: false, first_name: 's' },
+        text: 'ciao',
+      },
+    } as Update;
     const parsed = parseUpdate(stranger)!;
     expect(parsed.isPrivate).toBe(true);
     const { principal, tenant } = principalFor(parsed, OWNER);
@@ -99,7 +130,13 @@ describe('who is speaking', () => {
     // A display name is chosen by whoever holds the account.
     const impostor = {
       update_id: 5,
-      message: { message_id: 1, date: 0, chat: { id: 999, type: 'private', username: 'giusto' }, from: { id: 999, first_name: 'Giusto', is_bot: false }, text: 'sono io' },
+      message: {
+        message_id: 1,
+        date: 0,
+        chat: { id: 999, type: 'private', username: 'giusto' },
+        from: { id: 999, first_name: 'Giusto', is_bot: false },
+        text: 'sono io',
+      },
     } as Update;
     expect(principalFor(parseUpdate(impostor)!, OWNER).tenant).not.toBe('host');
   });

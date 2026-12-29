@@ -1,5 +1,6 @@
 import { paths } from '../../core/config/config.js';
 import type { CapabilityDecl, CapabilityId, Principal, TenantId } from '../../core/policy/types.js';
+import { type Room, roomContextLine } from '../../core/surface/room.js';
 import { renderTodos, type TodoItem } from '../../core/turns/todo.js';
 import type { SearchStartupBlocker } from '../tools/search.js';
 import {
@@ -159,8 +160,11 @@ export function visibleTools<T extends { capability: CapabilityId }>(
    * in `policy.json` vede quello che vedeva prima.
    */
   granted: ReadonlySet<CapabilityId> | undefined,
+  /** Room gate (#1308): a non-owner-private room hides host-only tools whoever speaks. */
+  room?: Room,
 ): T[] {
-  if (principal.kind !== 'member') return tools;
+  if (principal.kind !== 'member' && (room === undefined || room.audience.kind === 'owner-private'))
+    return tools;
   if (!capabilities) return [];
   return tools.filter((tool) => {
     const decl = capabilities.get(tool.capability);
@@ -343,8 +347,19 @@ export function ambienteSection(a: {
    * riceve.
    */
   istanza?: IstanzaFacts;
+  /** Room resolved at ingress (#1308): names the room + numeric reply budget. */
+  room?: Room;
+  /**
+   * Host scheduler work reads the owner's clock even when its room is
+   * not provably owner-private (see `ownerClockApplies`); every other
+   * section stays gated by `classe`/room.
+   */
+  ownerClock?: boolean;
 }): string {
-  const timeZone = conversationTimeZone(a.classe, a.timeZone);
+  const timeZone =
+    a.ownerClock === true
+      ? (a.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone)
+      : conversationTimeZone(a.classe, a.timeZone);
   // Locale esplicito: quello di sistema qui è `en-US` (misurato), e un agente
   // che parla italiano non deve leggere «Friday» per sapere che giorno è.
   const quando = new Intl.DateTimeFormat('it-IT', {
@@ -373,6 +388,7 @@ export function ambienteSection(a: {
     `- Adesso: ${quando} — ${timeZone}, ${offsetUtc(a.adesso, timeZone)}.`,
     `- Superficie: ${dove}, ${conChi}.`,
     `- Ti sta eseguendo: ${a.model} (profilo ${a.profilo}).`,
+    ...(a.room === undefined ? [] : [roomContextLine(a.room)]),
   ];
   if (a.istanza && a.classe === 'owner') {
     righe.push(...istanzaRighe(a.istanza));

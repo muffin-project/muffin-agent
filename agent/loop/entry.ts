@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto';
 import { APPROVAL_WINDOW_MS } from '../../core/approvals/store.js';
 import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
+import { type Room, resolveTurnRoom } from '../../core/surface/room.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
 import {
@@ -73,9 +74,55 @@ import {
  * keep off the connector's thread. The lane assembles the context on the first
  * step, and `counters.contextBuilt` is how it knows it has not yet.
  */
+/**
+ * Resolve the room once at the entry funnel (#1308). A caller-supplied
+ * room (from `identify`) is trusted only when it agrees with the turn's
+ * tenant/session and does not claim owner-private for a non-owner;
+ * otherwise a conservative room is resolved here. Either way the room
+ * is snapshotted on the record counters, and downstream gates derive
+ * from it instead of recomputing the audience.
+ */
+export function resolveEntryRoom(deps: LoopDeps, input: TurnInput): Room {
+  let owner = null;
+  try {
+    owner = deps.workMessageOwner?.() ?? null;
+  } catch {
+    owner = null;
+  }
+  const fallback = () =>
+    resolveTurnRoom({
+      principal: input.principal,
+      tenant: input.tenant,
+      surface: input.surface,
+      sessionKey: input.session.id,
+      replyTo: input.replyTo,
+      jobId: input.jobId,
+      owner,
+      hasAudio: input.audios !== undefined && input.audios.length > 0,
+    });
+  const supplied = input.room;
+  if (
+    supplied !== undefined &&
+    supplied.tenant === input.tenant &&
+    supplied.sessionKey === input.session.id &&
+    (supplied.audience.kind !== 'owner-private' ||
+      input.principal.kind === 'owner' ||
+      // A system/agent caller cannot mint owner-private by supplying
+      // it: the destination named on this turn must prove owner too.
+      ((input.principal.kind === 'system' || input.principal.kind === 'agent') &&
+        fallback().audience.kind === 'owner-private'))
+  ) {
+    return input.audios !== undefined && input.audios.length > 0 && supplied.modality === 'text'
+      ? { ...supplied, modality: 'voice-note' }
+      : supplied;
+  }
+  return fallback();
+}
+
 export function enqueueTurn(deps: LoopDeps, input: TurnInput): string {
   requireCurrentOwnerProject(deps, input);
   input = safeProjectInput(input);
+  input = { ...input, room: resolveEntryRoom(deps, input) };
   deps.prepareTurn?.();
   const id = input.id ?? randomBytes(16).toString('hex');
   deps.turns.enqueue({
@@ -145,6 +192,7 @@ function freshCounters(deps: LoopDeps, input: TurnInput): TurnCounters {
     resumes: 0,
     contextBuilt: false,
     activeModelMs: 0,
+    ...(input.room === undefined ? {} : { room: input.room }),
   };
 }
 
@@ -222,6 +270,7 @@ export async function runTurn(
 ): Promise<TurnResult | null> {
   requireCurrentOwnerProject(deps, input);
   input = safeProjectInput(input);
+  input = { ...input, room: resolveEntryRoom(deps, input) };
   deps.prepareTurn?.();
   // Provider/model/profile are one per-turn snapshot. Runtime refreshes may
   // replace them for the next turn, but never move a retry or later round.

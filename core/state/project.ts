@@ -30,6 +30,22 @@ export type StateAudience =
   | { kind: 'group'; tenantId: string }
   | { kind: 'unknown' };
 
+/**
+ * An explicit owner grant (#1308): one dimension of the host state may
+ * enter one named group tenant's context until expiry/revocation.
+ * Produced only by the owner-only share action; never inferred.
+ */
+export type StateShare = {
+  subject: 'owner' | 'self';
+  dimension: StateDimension;
+  targetTenantId: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+};
+
+/** Dimensions that never enter a group context, even if marked/shared. */
+const NEVER_GROUP: ReadonlySet<StateDimension> = new Set(['inner_state', 'company']);
+
 export type ProjectedDimension = {
   subject: 'owner' | 'self';
   dimension: StateDimension;
@@ -96,20 +112,62 @@ function bandOf(confidence: number): ProjectedDimension['band'] {
 }
 
 /**
- * Audience gate, fail-closed: an unproven audience sees nothing; a group
- * sees only assertions of its own tenant explicitly marked group-visible,
- * so private owner state cannot enter a group context by construction of
- * the filter, not by the model being told not to repeat it.
+ * Audience gate, fail-closed (#1308): an unproven audience sees nothing;
+ * a group sees only (a) assertions of its own tenant explicitly marked
+ * group-visible, or (b) host assertions whose dimension the owner
+ * explicitly shared to exactly this tenant — and in both cases only
+ * within the sensitivity ceiling: `inner_state`/`company` never enter a
+ * group even when marked or shared, intuited activity never does, and
+ * `place` enters only label-deep (detail stripped in projection).
+ * Private owner state cannot enter a group context by construction of
+ * the filter, not by the model being told not to repeat it. Removing
+ * this gate is what the leakage canary matrix catches.
  */
-function visibleTo(assertion: StateAssertion, audience: StateAudience): boolean {
+function visibleTo(
+  assertion: StateAssertion,
+  audience: StateAudience,
+  shares: readonly StateShare[],
+  now: Date,
+): boolean {
   switch (audience.kind) {
     case 'unknown':
       return false;
     case 'owner-private':
       return assertion.tenantId === audience.tenantId;
-    case 'group':
-      return assertion.tenantId === audience.tenantId && assertion.visibility === 'group';
+    case 'group': {
+      if (NEVER_GROUP.has(assertion.dimension)) return false;
+      if (assertion.dimension === 'activity' && assertion.sourceKind === 'intuited') return false;
+      const ownGroupRow =
+        assertion.tenantId === audience.tenantId && assertion.visibility === 'group';
+      const shared =
+        assertion.tenantId === 'host' &&
+        shares.some(
+          (s) =>
+            s.targetTenantId === audience.tenantId &&
+            s.subject === assertion.subject &&
+            s.dimension === assertion.dimension &&
+            s.revokedAt === null &&
+            (s.expiresAt === null || Date.parse(s.expiresAt) > now.getTime()),
+        );
+      return ownGroupRow || shared;
+    }
   }
+}
+
+function shareActive(
+  shares: readonly StateShare[],
+  dimension: StateDimension,
+  tenantId: string,
+  now: Date,
+): boolean {
+  return shares.some(
+    (s) =>
+      s.targetTenantId === tenantId &&
+      s.subject === 'owner' &&
+      s.dimension === dimension &&
+      s.revokedAt === null &&
+      (s.expiresAt === null || Date.parse(s.expiresAt) > now.getTime()),
+  );
 }
 
 function currentAt(assertion: StateAssertion, now: Date): boolean {
@@ -131,10 +189,15 @@ function currentAt(assertion: StateAssertion, now: Date): boolean {
 
 export function projectState(
   assertions: readonly StateAssertion[],
-  opts: { now: Date; audience: StateAudience },
+  opts: { now: Date; audience: StateAudience; shares?: readonly StateShare[] },
 ): StateProjection {
   const { now, audience } = opts;
-  const live = assertions.filter((a) => visibleTo(a, audience) && currentAt(a, now));
+  const shares = opts.shares ?? [];
+  const live = assertions.filter((a) => visibleTo(a, audience, shares, now) && currentAt(a, now));
+  // In a group, place is label-deep only: the free-text detail never
+  // crosses, winner and conflicts alike.
+  const projectValue = (a: StateAssertion): StateValue =>
+    audience.kind === 'group' && a.dimension === 'place' ? { label: a.value.label } : a.value;
   const byKey = new Map<string, StateAssertion[]>();
   for (const a of live) {
     const key = `${a.subject}:${a.dimension}`;
@@ -163,7 +226,7 @@ export function projectState(
       return {
         subject: assertion.subject,
         dimension: assertion.dimension,
-        value: assertion.value,
+        value: projectValue(assertion),
         sourceKind: assertion.sourceKind,
         trustTier: assertion.trustTier,
         recordedAt: assertion.recordedAt,
@@ -194,7 +257,7 @@ export function projectState(
           // An agreeing row is corroboration, not a conflict.
           .filter((a) => !sameStateValue(a.dimension, a.value, winner.value))
           .map((a) => ({
-            value: a.value,
+            value: projectValue(a),
             sourceKind: a.sourceKind,
             recordedAt: a.recordedAt,
           })),
@@ -206,7 +269,52 @@ export function projectState(
   // when an activity is actually projected — absent activity means unknown,
   // and unknown is not rendered as a claim.
   const activity = dimensions.find((d) => d.subject === 'owner' && d.dimension === 'activity');
-  if (activity !== undefined && audience.kind === 'owner-private') {
+  // Group availability (#1308): coarse busy/available/unavailable only,
+  // and only when the owner shared activity or availability itself to
+  // this tenant. The reason (the activity label) stays out unless
+  // activity was the thing shared.
+  const groupAvailability =
+    audience.kind === 'group' &&
+    activity === undefined &&
+    shareActive(shares, 'availability', audience.tenantId, now)
+      ? assertions
+          .filter(
+            (a) =>
+              a.tenantId === 'host' &&
+              a.subject === 'owner' &&
+              a.dimension === 'activity' &&
+              a.sourceKind !== 'intuited' &&
+              currentAt(a, now),
+          )
+          .sort(
+            (x, y) =>
+              authorityOf(y.sourceKind, y.trustTier) - authorityOf(x.sourceKind, x.trustTier) ||
+              y.recordedAt.localeCompare(x.recordedAt),
+          )[0]
+      : undefined;
+  const groupAvailabilityShared =
+    audience.kind === 'group' &&
+    (shareActive(shares, 'activity', audience.tenantId, now) ||
+      shareActive(shares, 'availability', audience.tenantId, now));
+  const availabilitySource =
+    audience.kind === 'owner-private' || groupAvailabilityShared
+      ? (activity ??
+        (groupAvailability === undefined
+          ? undefined
+          : {
+              value: groupAvailability.value,
+              trustTier: groupAvailability.trustTier,
+              recordedAt: groupAvailability.recordedAt,
+              confidence: computedConfidence(groupAvailability, now),
+            }))
+      : undefined;
+  if (availabilitySource !== undefined && audience.kind !== 'unknown') {
+    const activity = availabilitySource;
+    // The coarse label is still derived from that source row: when
+    // availability is the only thing shared, the source activity never
+    // entered `live`, so without this the projection reported
+    // maxTier 0 for tier>0 content and the turn ceiling never rose.
+    if (activity.trustTier > maxTier) maxTier = activity.trustTier;
     const label =
       activity.value.label === 'sleeping'
         ? 'unavailable'

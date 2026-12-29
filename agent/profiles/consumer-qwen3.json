@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "consumer-qwen3",
   "match": ["*qwen3*"],
-  "maxToolsExposed": 23,
+  "maxToolsExposed": 24,
   "maxToolCallsPerTurn": null,
   "thinking": "xhigh",
   "sampling": "deterministic",
