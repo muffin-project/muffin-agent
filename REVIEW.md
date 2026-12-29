@@ -14,14 +14,17 @@ test ladder), [`ORCHESTRATION.md`](docs/development/ORCHESTRATION.md)
 ## Scope, aligned with the homes
 
 - **CRITICAL**: fresh independent judge per `JUDGE.md`; verdict vocabulary is
-  `JUDGE.md`'s (`MERGE / ADJUST / SPLIT / REJECT / BLOCKED`). `APPROVE` in a
-  coordinator report means the judge verdict was `MERGE` on that head.
-- **STANDARD**: orchestrator integrates under `ORCHESTRATION.md`; independent
-  review when the claim or blast radius warrants it.
-- **FAST / docs-only**: required checks; no verdict required.
-- Reviewer is never the author when a verdict is required. Read-only on code;
-  verdict comment and merge-queue enqueue are the allowed writes. One merge
-  owner merges to `dev` through the queue; authors never merge their own PR.
+  `JUDGE.md`'s (`MERGE / ADJUST / SPLIT / REJECT / BLOCKED`). The judge only
+  verdicts: no commits, pushes, or merges. `APPROVE` in a coordinator report
+  means the judge verdict was `MERGE` on that head.
+- **STANDARD code**: independent reviewer, never the author, records
+  `Verdict: APPROVE <sha>` or `Verdict: REQUEST_CHANGES <sha>`. This is not
+  the fresh CRITICAL judge; the orchestrator may review only if not author.
+- **FAST code**: diff review by a non-author. **Docs-only**: required checks,
+  no verdict required.
+- Roles are separate: judge/reviewer verdicts (read-only on code, verdict
+  comment allowed); merge owner, never the author, enqueues to the merge
+  queue after the required verdict and green CI.
 - **Maximum 3 review rounds.** After that the coordinator or owner decides.
 
 ## Merge evidence vs done evidence
@@ -29,10 +32,10 @@ test ladder), [`ORCHESTRATION.md`](docs/development/ORCHESTRATION.md)
 A verdict judges merge evidence at the declared level. L3 (test bot) happens
 after merge to `dev` and L4 is the owner's; `NOT_RUN` L3 does not block merge
 but blocks closing the slice. Fixture results are never live results.
-"Inconclusive" is a valid outcome, recorded as `BLOCKED <sha>` with what
+"Inconclusive" is a valid outcome, recorded as `Verdict: BLOCKED <sha>` (CRITICAL lane; STANDARD uses REQUEST_CHANGES) with what
 evidence is missing. Taste without evidence is a comment, not a blocker.
 
-## Checklist (only what the homes do not already enforce)
+## Checklist (reminders; homes stay authoritative)
 
 - Claim falsifiable, profile named, out of scope explicit, evidence required
   vs observed separated, `NOT_RUN` explicit — in the single PR template
@@ -51,7 +54,7 @@ evidence is missing. Taste without evidence is a comment, not a blocker.
 | Required CI on exact head | branch protection / merge queue |
 | Verdict bound to head SHA | comment format `Verdict: <word> <sha>` |
 | Reviewer ≠ author, cap 3 rounds | coordinator process; guardrail metrics below |
-| Template completeness | `.github/pull_request_template.md` |
+| Template completeness | `.github/pull_request_template.md` (enables, does not enforce) |
 | No secrets/personal data | secret scanning + review checklist |
 
 Guardrails: track revert rate, review rounds, human time spent. PR volume is
