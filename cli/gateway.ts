@@ -1087,7 +1087,7 @@ export async function cmdGatewayRun(
    * the *lane* the question `stillOwner` exists to answer, independent of
    * when the gateway's heartbeat would ask it (judge, round 2, R1).
    */
-  onAssembled?: (parts: { turnLane: TurnLane; lock: GatewayLock }) => void,
+  onAssembled?: (parts: { turnLane: TurnLane; lock: GatewayLock; modelLane: ModelLane }) => void,
 ): Promise<number> {
   // Il semaforo, prima di qualunque cosa. È la seconda delle due difese: il
   // `PathState` del plist dice a launchd di non riavviare, questo chiude la
@@ -1385,7 +1385,11 @@ export async function cmdGatewayRun(
     stillOwner: () => lock.isCurrentClaim(),
     paused: () => pausa.attiva(),
   });
-  onAssembled?.({ turnLane, lock });
+  // Foreground wins (#1325): when a job (or a turn) frees the model
+  // lane, queued owner work starts immediately instead of waiting for
+  // the next gateway tick.
+  modelLane.onRelease = () => turnLane.tick();
+  onAssembled?.({ turnLane, lock, modelLane });
 
   let stopSurfaces: ((budgetMs: number) => Promise<void>) | null = null;
   let stopNotices: (() => void) | null = null;

@@ -75,6 +75,7 @@ import {
 } from './routine-context.js';
 import { TurnRun } from './run-state.js';
 import { echoContentFor } from './sensitive-echo.js';
+import { trimHistoryToTokenBudget } from './turn-timing.js';
 import {
   assertNever,
   HISTORY_CUT_STEP,
@@ -270,6 +271,7 @@ async function runClaimedTurn(
   /** Ciò che è già uscito dalla porta di steer e non ha trovato una riga (vedi `drive`). */
   recupero: string[],
 ): Promise<TurnResult> {
+  const contextStartedAt = Date.now();
   const now = deps.now ?? (() => new Date());
   const messages = providerMessages(record);
   const persistedInput = messages.find(
@@ -1016,6 +1018,33 @@ async function runClaimedTurn(
       }
     }
 
+    // History token budget (#1325), every turn alike — no special
+    // paths: verbatim history is trimmed oldest-first to a declared
+    // estimated-token ceiling (the 40-turn window had none and could
+    // dominate the request; the recent-messages floor is the one
+    // declared exception). Trimmed here, after taint/stops were
+    // computed over the full window, so provenance ceilings do not
+    // shrink with the prompt; compiled state above stays whole. The
+    // trim updates `dropped` too, so a window that had dropped
+    // nothing still gets buildContext's cut announcement and
+    // first-user alignment when the budget cuts it.
+    const trimmed = trimHistoryToTokenBudget(spoken);
+    spoken.kept = trimmed.kept;
+    spoken.dropped = trimmed.dropped;
+    // Phase timing (#1325): where the pre-model seconds went, on the
+    // turn span beside the model/tool spans that already existed.
+    turn.setAttributes({
+      'muffin.turn.context_ms': Date.now() - contextStartedAt,
+      'muffin.turn.history_messages': spoken.kept.length,
+    });
+    // /debug facts (#1325): counts and booleans only, never content,
+    // bound to this turn and noted only for the interactive owner
+    // turns the meter records — a job must not pollute /debug.
+    if (record.principal.kind === 'owner' && record.jobId === null)
+      deps.turnTiming?.noteContext(record.id, {
+        stateIncluded: stateBlock !== null && stateBlock !== '',
+        toolsExposed: exposed.length,
+      });
     run.messages.length = 0;
     const builtContext = buildContext(
       input,

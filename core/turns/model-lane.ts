@@ -29,6 +29,12 @@
  */
 export class ModelLane {
   private holder: string | null = null;
+  /**
+   * Fired when the lane frees (#1325, foreground wins): a queued owner
+   * DM must start then, not at the next 30 s gateway tick. The gateway
+   * wires this to `turnLane.tick()`; absent, behaviour is unchanged.
+   */
+  onRelease: (() => void) | undefined;
 
   /** Take it, or say who has it. `null` means it was free and is now yours. */
   take(who: string): string | null {
@@ -43,7 +49,15 @@ export class ModelLane {
    * turns a serialiser into a no-op under exactly the load it exists for.
    */
   release(who: string): void {
-    if (this.holder === who) this.holder = null;
+    if (this.holder !== who) return;
+    this.holder = null;
+    // Wake after freeing, never before: the woken lane must find the
+    // token available. A throwing listener must not break the releaser.
+    try {
+      this.onRelease?.();
+    } catch {
+      /* the next tick remains the fallback */
+    }
   }
 
   /** Is anyone using the model right now? */

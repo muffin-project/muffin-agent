@@ -22,6 +22,18 @@ anti-sycophancy, autonomia dentro confini per area, controllo come
 leggibilità e reversibilità. Harness sottile, modelli intercambiabili,
 standard aperti (MCP, SKILL.md), locale a lane quando l'hardware c'è.
 
+Latenza quotidiana (#1325, segnale live 2026-12-29: «hey muffin» ~20 s):
+niente corsia rapida né classificatori di saluti — giudizio e percorso al
+modello, deterministico solo autorità/privacy/sicurezza. La latenza si
+taglia nell'harness sottile per ogni turno uguale: contesto piccolo
+compilato bene, history verbatim con budget token totale, tool discovery
+differita/menu minimo, ack/streaming immediati, foreground fairness (job
+e routine non bloccano la DM in silenzio: ack subito, partenza alla
+liberazione della lane), meter di fase e `/debug` owner-private in parole
+semplici (modello, lane, tempi per fase, doctor/plugin, dettaglio a
+richiesta). Prove prodotto/L3 solo con modelli free veri OpenRouter, mai
+spesa inferenza. Prima di nuova breadth: 14 giorni di uso vero.
+
 Ordine delle slice sotto questa direzione: (1) stato owner/sé e contesto
 dinamico; (2) stanze/pubblico e gate privacy pre-contesto, main+side
 Telegram; (3) routine con giudizio, ancore risveglio/sera/sonno,

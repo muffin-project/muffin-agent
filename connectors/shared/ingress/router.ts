@@ -548,6 +548,16 @@ async function runStage(
         // subito invece al prossimo battito.
         if ('kind' in result) {
           hooks.wake?.();
+          // Immediate ack (#1325): a queued owner message is never
+          // met with silence while a job/turn holds the lane. The
+          // notices ledger keeps it to once per event.
+          if (busyEnqueue) {
+            const testo = hooks.notices.decide(ctx.event.eventId, {
+              inPausa: false,
+              vivo: true,
+            });
+            if (testo !== undefined) await hooks.say(ctx, testo);
+          }
           hooks.finish(ctx);
           return step({ kind: 'suspended', workId: result.workId });
         }

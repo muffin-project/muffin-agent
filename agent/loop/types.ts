@@ -37,6 +37,7 @@ import type {
   Provider,
   ToolSpec,
 } from '../providers/types.js';
+import type { TurnTimingRegistry } from './turn-timing.js';
 
 /**
  * Types and constants for the agent loop, moved out of `agent/loop.ts` in pure
@@ -919,6 +920,13 @@ export type LoopDeps = {
   onTurnEnd?:
     | ((info: { tenant: TenantId; principal: Principal; stopped: TurnResult['stopped'] }) => void)
     | undefined;
+  /**
+   * Last answered owner turn's measured split (#1325), read by the
+   * deterministic diagnostic answer («che modello sei / perché lento»)
+   * and written by `drive`. Absent in tests that do not wire it: the
+   * diagnostic then says no turn is measured yet, never invents one.
+   */
+  turnTiming?: TurnTimingRegistry | undefined;
   now?: () => Date;
 };
 
@@ -1204,7 +1212,21 @@ export type TurnEvent =
       attempt: number;
       max: number;
       inMs: number;
+      /**
+       * How long the failed attempt itself took, so the turn meter
+       * attributes it to the provider instead of the remainder. `0`
+       * for `provider_empty`: that attempt completed and its `model`
+       * event already counted it.
+       */
+      ms: number;
     }
+  /**
+   * The provider attempt failed and no retry follows: the turn is
+   * about to throw. Carries the attempt's own duration for the same
+   * attribution as `model_retry.ms` — a failed turn's provider time
+   * is not «contesto e resto».
+   */
+  | { type: 'model_failed'; ms: number }
   /**
    * `args` sono gli argomenti **come il modello li ha chiesti**, non ripuliti.
    *

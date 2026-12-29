@@ -23,6 +23,7 @@ import { initialTaint, spendeIlBudget } from './permissions.js';
 import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
 import { safeProjectInput, safeProjectMessage, safeProjectText } from './project-context.js';
 import { providerMessages } from './provider-checkpoint.js';
+import { createTurnMeter } from './turn-timing.js';
 import {
   type LoopDeps,
   MAX_RESUMES,
@@ -1225,10 +1226,38 @@ async function drive(
       onTurnEnd: undefined,
     };
   }
+  // Last-turn timing for the diagnostic answer and /debug (#1325):
+  // measured here, at the funnel every ending passes, from the same
+  // progress events the surface sees. Interactive owner turns only:
+  // a job fire runs as the owner principal too, and recording it
+  // would make /debug report the job as «ultimo turno». Names and
+  // counts, no args.
+  const meter =
+    deps.turnTiming !== undefined && record.principal.kind === 'owner' && record.jobId === null
+      ? createTurnMeter(Date.now())
+      : undefined;
+  if (meter !== undefined) {
+    const inner = opzioni.onProgress;
+    opzioni.onProgress = (event) => {
+      meter.observe(event, Date.now());
+      return inner?.(event);
+    };
+  }
+  const recordTiming = (outcome: string): void => {
+    if (meter === undefined || deps.turnTiming === undefined) return;
+    deps.turnTiming.record(
+      meter.finish(Date.now(), deps.model, outcome, deps.turnTiming.context(record.id)),
+    );
+  };
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);
+    recordTiming(risultato.reason ?? risultato.stopped);
   } catch (error) {
+    // A failed turn is still the last turn: recording it (provider
+    // time attributed by the meter) keeps /debug from presenting the
+    // previous, older turn as the latest measurement.
+    recordTiming('error');
     // Il rethrow: il provider ha esaurito i ritentativi, `finish` non viene
     // mai raggiunto e il `finally` del connettore sta per cancellare la voce
     // `vivi` con dentro la correzione. Qui la correzione esce dalla porta e

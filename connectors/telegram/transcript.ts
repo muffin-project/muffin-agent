@@ -869,6 +869,10 @@ export function startTranscript(
         case 'tool_retry':
           status = 'riprovo';
           break;
+        case 'model_failed':
+          // The turn is about to throw; the error delivery replaces
+          // the draft, so the status line has nothing new to say.
+          break;
         case 'ask':
           // The approver has already sent the actionable question. Spinning
           // a draft beside it would imply the suspended turn is still working.

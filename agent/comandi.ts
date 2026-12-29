@@ -105,6 +105,14 @@ export type ContestoComandi = {
    * comandi (nessun tool li espone).
    */
   sistema?: SistemaComandi | undefined;
+  /**
+   * `/debug` report (#1325): plain words by default, technical detail
+   * when `dettaglio`. Injected by the surface, which owns the runtime
+   * facts and doctor; absent (REPL) `/debug` keeps its verbosity
+   * toggle meaning. The owner-private gate is the connector's, before
+   * this ever runs.
+   */
+  debug?: ((dettaglio: boolean) => Promise<string>) | undefined;
 };
 
 export type SistemaComandi = {
@@ -144,7 +152,11 @@ export const COMANDI: readonly {
       'modello: [main|light] [--provider <id> | --endpoint <url>] <slug>, --list o niente per lo stato; menu guidato nel terminale con `muffin config`',
   },
   { nome: 'config', aiuto: 'set <chiave> <valore> — solo le poche manopole scrivibili da qui' },
-  { nome: 'debug', aiuto: 'giri, token e millisecondi: on | off (da solo, inverte)' },
+  {
+    nome: 'debug',
+    aiuto:
+      'come sto: modello, lane, tempi e controlli in parole semplici; /debug dettaglio per il tecnico, on | off per le righe nei turni',
+  },
   {
     nome: 'annulla',
     aiuto:
@@ -352,6 +364,12 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
     }
 
     case 'debug': {
+      // With a report wired (Telegram owner DM, gated in the
+      // connector): /debug is the plain-words report, /debug
+      // dettaglio the technical one. on|off keep the verbosity
+      // meaning everywhere.
+      if (ctx.debug !== undefined && (arg === '' || arg === 'dettaglio' || arg === 'tecnico'))
+        return { testo: await ctx.debug(arg !== '') };
       const out = debugCommand(arg, ctx.verbosity);
       return { testo: out.line, ...(out.set === undefined ? {} : { verbosity: out.set }) };
     }
