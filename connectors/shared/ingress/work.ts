@@ -115,6 +115,8 @@ export type WorkRequest = {
   readonly audios?: readonly AudioBlock[] | undefined;
   readonly privateVoiceEvidence?: TurnInput['privateVoiceEvidence'];
   readonly voiceTranscriptDestination?: string | undefined;
+  /** The sender spoke (own voice note, any route): room modality fact, #1319. */
+  readonly voiceNote?: true | undefined;
   readonly onDelta?: ((delta: TurnDelta) => void) | undefined;
   readonly onProgress?: ((event: TurnEvent) => void) | undefined;
   /**
@@ -224,6 +226,7 @@ async function runAgentWork(
         contentTaint: req.contentTaint,
         ...(req.images === undefined ? {} : { images: [...req.images] }),
         ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+        ...(req.voiceNote === undefined ? {} : { voiceNote: true as const }),
         ...transcriptBinding,
         ...(req.privateVoiceEvidence === undefined
           ? {}
@@ -384,6 +387,7 @@ async function runAgentWork(
       // nota vocale è già diventata testo dentro la riga d'arrivo, recintata
       // come dati.
       ...(req.audios === undefined ? {} : { audios: [...req.audios] }),
+      ...(req.voiceNote === undefined ? {} : { voiceNote: true as const }),
       ...transcriptBinding,
       ...(req.privateVoiceEvidence === undefined
         ? {}

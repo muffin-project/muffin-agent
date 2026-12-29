@@ -127,6 +127,20 @@ on the provider catalogue), `local` (always transcribe at home, no catalogue
 question), or `direct` (never transcribe locally). `muffin doctor` also
 reports the last voice note's branch and stage timings (no content).
 
+Spoken replies are off unless you declare them: set `audio.tts.piperModel`
+in `config.json` to a local [Piper](https://github.com/OHF-Voice/piper1-gpl)
+voice (`.onnx` with its `.onnx.json` beside it; `pip install piper-tts`
+provides the `piper` command, voices live at `rhasspy/piper-voices` on
+Hugging Face — Muffin downloads neither). Synthesis is local only: the
+spoken text never leaves the house, there is no cloud TTS and no voice
+cloning. Muffin speaks only in your own paired Telegram DM, only when you
+sent a voice note or explicitly asked for a spoken reply, and only for
+answers up to 600 spoken characters; the written answer is always
+delivered beside the voice bubble, and a synthesis failure says why next
+to the text. `muffin doctor` declares the feature off, names any missing
+piece with its remedy, smoke-tests the real synthesis chain when ready,
+and reports the last spoken reply's timings (no content).
+
 ## Updating an existing installation
 
 `muffin update` installs newly shipped defaults that are missing from your

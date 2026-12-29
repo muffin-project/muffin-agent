@@ -445,6 +445,24 @@ calibrare sui verdetti veri; un messaggio di approvazione già aperto
 in stanza resta visibile anche con verdetto silence; 4d non decisa.
 La riga passa a `su dev` solo col merge.
 
+| Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
+|---|---|---|---|---|---|
+| S5 | Voce in uscita async su Telegram: sintesi locale Piper (`core/audio/sintetizza.ts`, speculare a `trascrivi.ts`: prerequisiti dichiarati, niente installato/scaricato, testo su stdin) → Ogg/Opus via ffmpeg → `sendVoiceWithReceipt`; policy deterministica (`core/audio/voce-uscita.ts`) solo stanza owner-private con binding owner vivo, solo specchio vocale o richiesta esplicita, tetto 600 caratteri parlati, testo sempre consegnato accanto, `record_voice` durante la sintesi, fallback testo+motivo+rimedio, config `audio.tts` (assente = spenta dichiarata in doctor, smoke di sintesi quando pronta), stats uscita senza contenuto (`voice-out-last.json`); modality room dal fatto «ha parlato» (kind voice non inoltrato), non dal blocco audio: il vocale trascritto in locale leggeva `text`. Fuori: cloud TTS, clonazione, voce in gruppo, realtime/streaming, routine vocali | S2, C3 | `connectors/telegram/voice-out.test.ts`: vocale DM owner trascritto in locale → testo + bolla `sendVoice` con receipt, replay senza seconda bolla, richiesta esplicita parla, vocale in gruppo e DM non owner solo testo (canary gate), sintesi fallita → testo+motivo+rimedio, `audio.tts` assente specchio silenzioso/richiesta avvisata, oltre tetto solo testo registrato; `core/audio/sintetizza.test.ts` + `voce-uscita.test.ts`: rimedi, stdin mai argv, gate stanza; doctor spenta/mancante/pronta con smoke | proposta | #1319 |
+
+Stato onesto S5: L1 come sopra. L3 **NOT_RUN**: servono merge su `dev`,
+installazione sul bot di test con Piper e voce italiana veri sulla
+macchina dell'owner, e uso vero — su 10 scambi vocali in DM, se le bolle
+non vengono ascoltate almeno metà delle volte o il tempo vocale→bolla è
+percepibilmente peggiore del testo, lo specchio si spegne e resta la sola
+richiesta esplicita; se la voce Piper italiana è inaccettabile
+all'ascolto, la manopola è il provider dichiarato, non il realtime.
+Residui dichiarati: un crash fra testo consegnato e bolla perde la bolla
+(mai la risposta); un vocale che continua un turno precedente eredita la
+room di quel turno e non fa scattare lo specchio; la richiesta esplicita
+si legge sul testo composto del turno (solo dentro owner-private può
+allargare la modalità, mai il pubblico). La riga passa a `su dev` solo
+col merge.
+
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,

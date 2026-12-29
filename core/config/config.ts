@@ -544,6 +544,26 @@ export const ConfigSchema = z.object({
        * false means Muffin never downloads it and says so instead.
        */
       provisionModel: z.boolean().optional(),
+      /**
+       * Voice out (#1319): local Piper synthesis, owner-private only.
+       * Absent means the feature is **off** and declared as such in
+       * `muffin doctor` — unlike the inbound fields, absence here is not
+       * "look in the PATH", because speaking is a declared choice: the
+       * voice is a fixed synthetic identity the owner picks once, and
+       * the spoken text never leaves the house (no cloud TTS, no
+       * cloning). Present but incomplete (no model) is configured-but-
+       * broken: doctor and the fallback line say which piece is missing.
+       */
+      tts: z
+        .object({
+          /** Il binario Piper. Assente: `piper` dal PATH. */
+          piperBin: z.string().min(1).optional(),
+          /** Il modello voce `.onnx`, con `.onnx.json` accanto. Nessun default, mai scaricato da Muffin. */
+          piperModel: z.string().min(1).optional(),
+          /** Speaker index for multi-speaker Piper voices. Assente: Piper's default. */
+          speaker: z.number().int().min(0).optional(),
+        })
+        .optional(),
     })
     .optional(),
   surfaces: z.object({

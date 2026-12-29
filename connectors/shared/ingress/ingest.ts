@@ -59,6 +59,15 @@ export type Arrival = {
   image?: ImageBlock;
   audio?: AudioBlock;
   privateVoiceEvidence?: PrivateVoiceEvidence;
+  /**
+   * The sender spoke: this arrival is their own voice note, whatever route
+   * it took (direct audio block, local transcript, declared refusal).
+   * Set by the port from the wire kind — a forwarded voice or an audio
+   * file is not the sender speaking. Feeds the room modality, which the
+   * voice-out mirror reads (#1319); without it a locally transcribed
+   * note (the common route, no audio block) read as plain text.
+   */
+  voiceNote?: true;
   /** Internal route fingerprint of a locally transcribed note, never authority. */
   voiceTranscriptDestination?: string;
 };

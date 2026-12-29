@@ -28,12 +28,23 @@ import { type VerificationResult, verifyInferenceRoute } from '../agent/provider
 import { baseToolOrder } from '../agent/runtime.js';
 import { diagnoseConfiguredSearch } from '../agent/search-readiness.js';
 import {
+  type PrerequisitoSintesi,
+  prerequisitiSintesi,
+  type SmokeSintesi,
+  smokeSintesi,
+} from '../core/audio/sintetizza.js';
+import {
   type Prerequisito,
   prerequisitiTrascrizione,
   type SmokeTrascrizione,
   smokeTrascrizione,
 } from '../core/audio/trascrivi.js';
-import { describeVoiceOutcome, readVoiceOutcome } from '../core/audio/voice-stats.js';
+import {
+  describeVoiceOutcome,
+  describeVoiceOutOutcome,
+  readVoiceOutcome,
+  readVoiceOutOutcome,
+} from '../core/audio/voice-stats.js';
 import { calendarAgendaStatus } from '../core/calendar/agenda.js';
 import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
@@ -175,6 +186,8 @@ export type DoctorOptions = {
     path?: string;
     /** Test-only: replaces the real transcription smoke. */
     smoke?: () => Promise<SmokeTrascrizione>;
+    /** Test-only: replaces the real synthesis smoke. */
+    smokeOut?: () => Promise<SmokeSintesi>;
   };
   /**
    * Come `voce.accettaAudio`: tri-stato (`true` vede, `false` non vede,
@@ -1878,6 +1891,64 @@ export async function runDoctor(
     if (ultimoVocale.outcome === 'failed')
       warn('ultimo vocale', describeVoiceOutcome(ultimoVocale));
     else ok('ultimo vocale', describeVoiceOutcome(ultimoVocale));
+  }
+
+  // Voice out (#1319): local Piper, owner-private only, text always beside
+  // the bubble. Absent `audio.tts` is off and said here, not discovered
+  // from a silent reply; present-but-incomplete names the missing piece
+  // with the same remedies synthesis itself would print.
+  if (superficiVocali.length > 0) {
+    const tts = config.audio?.tts;
+    if (tts === undefined) {
+      ok(
+        'voce in uscita',
+        'spenta: nessun audio.tts in config.json, le risposte restano testo. ' +
+          'Per accenderla dichiara audio.tts.piperModel (voce Piper locale, solo DM owner, specchio vocale o richiesta esplicita)',
+      );
+    } else {
+      const depsSintesi = {
+        ...(tts.piperModel === undefined ? {} : { piperModel: tts.piperModel }),
+        ...(tts.piperBin === undefined ? {} : { piperBin: tts.piperBin }),
+        ...(tts.speaker === undefined ? {} : { speaker: tts.speaker }),
+        ...(config.audio?.ffmpegBin === undefined ? {} : { ffmpegBin: config.audio.ffmpegBin }),
+      };
+      const prerequisiti = prerequisitiSintesi(depsSintesi, options.voce?.path);
+      const mancanti = prerequisiti.filter(
+        (x): x is Extract<PrerequisitoSintesi, { ok: false }> => !x.ok,
+      );
+      if (mancanti.length > 0) {
+        warn(
+          'voce in uscita',
+          'audio.tts è dichiarato ma la sintesi locale non è pronta: ' +
+            `${mancanti.map((x) => x.why).join(' · ')} — le risposte restano testo, con la riga che lo dice`,
+          mancanti.map((x) => x.rimedio).join('\n  → '),
+        );
+      } else {
+        // Green means it spoke, not that files exist.
+        const smoke = await (options.voce?.smokeOut ?? (() => smokeSintesi(depsSintesi)))();
+        if (smoke.ok) {
+          ok(
+            'voce in uscita',
+            'Piper locale pronto (prova di sintesi riuscita: ' +
+              `piper ${Math.round(smoke.timings.piperMs ?? 0)}ms · ffmpeg ${Math.round(smoke.timings.ffmpegMs ?? 0)}ms) — ` +
+              'solo DM owner, specchio vocale o richiesta esplicita, testo sempre accanto · ' +
+              prerequisiti.map((x) => (x.ok ? `${x.cosa} ${x.dove}` : x.cosa)).join(' · '),
+          );
+        } else {
+          warn(
+            'voce in uscita',
+            `i pezzi ci sono ma la prova di sintesi fallisce: ${smoke.why} — le risposte restano testo`,
+            smoke.rimedio,
+          );
+        }
+      }
+    }
+    const ultimaUscita = readVoiceOutOutcome(home);
+    if (ultimaUscita !== null) {
+      if (ultimaUscita.outcome === 'failed')
+        warn('ultima voce in uscita', describeVoiceOutOutcome(ultimaUscita));
+      else ok('ultima voce in uscita', describeVoiceOutOutcome(ultimaUscita));
+    }
   }
 
   // Le foto arrivano solo da Telegram: è l'unica superficie che collega
