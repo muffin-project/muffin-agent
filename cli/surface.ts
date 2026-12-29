@@ -43,13 +43,15 @@ import {
 } from '../connectors/telegram/surface.js';
 import { UpdateInbox } from '../connectors/telegram/updates.js';
 import { readActivityDetail, readActivityOverview } from '../core/activity/snapshot.js';
+import { sintetizza } from '../core/audio/sintetizza.js';
 import {
   assicuraModello,
   prerequisitiTrascrizione,
   smokeTrascrizione,
 } from '../core/audio/trascrivi.js';
 import { decidiVoce, type VoiceReader } from '../core/audio/voce.js';
-import { recordVoiceOutcome } from '../core/audio/voice-stats.js';
+import type { VoiceOut } from '../core/audio/voce-uscita.js';
+import { recordVoiceOutcome, recordVoiceOutOutcome } from '../core/audio/voice-stats.js';
 import {
   type Config,
   type ConfigError,
@@ -914,6 +916,33 @@ export function voceFor(runtime: Runtime, home: string): VoiceReader {
     if (result.modo === 'no' || capability.destination === undefined) return result;
     if (result.modo === 'trascritto') return { ...result, destination: capability.destination };
     return { ...result, blocco: { ...result.blocco, destination: capability.destination } };
+  };
+}
+
+/**
+ * The production voice-out port (#1319). Config is read live at each call,
+ * like `voceFor`: declaring `audio.tts` in config.json turns speaking on
+ * without a restart, removing it turns it off. Absent `audio.tts` means
+ * off (declared in doctor); present but incomplete synthesizes into the
+ * declared refusal, which the connector says beside the text. Every
+ * outcome is recorded content-free for doctor (`voice-out-last.json`).
+ */
+export function voceUscitaFor(runtime: Runtime, home: string): VoiceOut {
+  return {
+    configurata: () => runtime.config.audio?.tts !== undefined,
+    sintetizza: (testoParlato) => {
+      const audio = runtime.config.audio;
+      const tts = audio?.tts;
+      return sintetizza(testoParlato, {
+        ...(tts?.piperModel === undefined ? {} : { piperModel: tts.piperModel }),
+        ...(tts?.piperBin === undefined ? {} : { piperBin: tts.piperBin }),
+        ...(tts?.speaker === undefined ? {} : { speaker: tts.speaker }),
+        ...(audio?.ffmpegBin === undefined ? {} : { ffmpegBin: audio.ffmpegBin }),
+      });
+    },
+    registra: (esito) => {
+      recordVoiceOutOutcome(home, { at: new Date().toISOString(), ...esito });
+    },
   };
 }
 
@@ -1950,6 +1979,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // Keep connector indexing and document_read on the same vault root.
     vault: telegramVault(runtime, vaultRoot),
     voce: voceFor(runtime, home),
+    voceUscita: voceUscitaFor(runtime, home),
     vista: vistaFor(runtime),
     comandi: comandiPerTelegram(runtime, home),
     activity: {

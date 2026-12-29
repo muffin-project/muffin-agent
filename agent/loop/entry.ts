@@ -98,7 +98,7 @@ export function resolveEntryRoom(deps: LoopDeps, input: TurnInput): Room {
       replyTo: input.replyTo,
       jobId: input.jobId,
       owner,
-      hasAudio: input.audios !== undefined && input.audios.length > 0,
+      hasAudio: (input.audios !== undefined && input.audios.length > 0) || input.voiceNote === true,
     });
   const supplied = input.room;
   if (
@@ -112,7 +112,8 @@ export function resolveEntryRoom(deps: LoopDeps, input: TurnInput): Room {
       ((input.principal.kind === 'system' || input.principal.kind === 'agent') &&
         fallback().audience.kind === 'owner-private'))
   ) {
-    return input.audios !== undefined && input.audios.length > 0 && supplied.modality === 'text'
+    return ((input.audios !== undefined && input.audios.length > 0) || input.voiceNote === true) &&
+      supplied.modality === 'text'
       ? { ...supplied, modality: 'voice-note' }
       : supplied;
   }

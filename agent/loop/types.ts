@@ -996,6 +996,14 @@ export type TurnInput = {
   privateVoiceEvidence?: PrivateVoiceEvidence;
   /** Internal route fingerprint of a locally transcribed note, never authority. */
   voiceTranscriptDestination?: string;
+  /**
+   * The sender spoke: this turn arrived as their own voice note, on any
+   * route (direct audio, local transcript, declared refusal). Distinct
+   * from `audios`, which only exists when the model hears the bytes —
+   * the room modality derives from this fact, and the voice-out mirror
+   * reads the modality (#1319).
+   */
+  voiceNote?: boolean;
   signal?: AbortSignal;
   /**
    * Le correzioni dell'owner arrivate mentre il turno gira (`/steer`,

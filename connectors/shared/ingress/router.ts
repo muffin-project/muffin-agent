@@ -533,6 +533,7 @@ async function runStage(
           ...(ctx.arrival?.image === undefined ? {} : { images: [ctx.arrival.image] }),
           ...(ctx.arrival?.audio === undefined ? {} : { audios: [ctx.arrival.audio] }),
           voiceTranscriptDestination: ctx.arrival?.voiceTranscriptDestination,
+          ...(ctx.arrival?.voiceNote === undefined ? {} : { voiceNote: true as const }),
           ...(ctx.arrival?.privateVoiceEvidence === undefined
             ? {}
             : { privateVoiceEvidence: ctx.arrival.privateVoiceEvidence }),

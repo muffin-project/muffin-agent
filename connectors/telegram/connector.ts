@@ -37,6 +37,7 @@ import {
 } from '../../core/activity/snapshot.js';
 import type { ApprovalRow } from '../../core/approvals/store.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
+import { decidiVoceUscita, type VoiceOut } from '../../core/audio/voce-uscita.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
 import type { ConnectionProvider } from '../../core/connections/catalog.js';
 import type { ConnectionController } from '../../core/connections/controller.js';
@@ -114,6 +115,7 @@ import {
   type MediaSpec,
   safeVaultName,
   sendDocumentWithReceipt,
+  sendVoiceWithReceipt,
 } from './media.js';
 import { TELEGRAM_ID, telegramPort } from './surface.js';
 
@@ -299,6 +301,16 @@ export type ConnectorDeps = {
    * riscrive la decisione, chiama la stessa funzione.
    */
   voce?: VoiceReader;
+  /**
+   * Come rispondere a voce (#1319) — `core/audio/voce-uscita.ts`.
+   *
+   * Iniettata come `voce`: il connettore decide *se* parlare (policy
+   * deterministica sulla room durevole + binding owner vivo), la porta
+   * iniettata sa *come* (Piper in casa da config) e registra l'esito
+   * senza contenuto. Assente vuol dire «questa installazione non parla»:
+   * le risposte restano testo, come prima.
+   */
+  voceUscita?: VoiceOut;
   /**
    * Cosa fare di un'immagine — `core/vista/vista.ts`.
    *
@@ -2624,8 +2636,15 @@ export class TelegramConnector {
     } else {
       plan = this.maybeRich(answerText, combined, legacy);
     }
+    // Voice out (#1319) rides beside the text, never instead of it, and
+    // only on the call that actually delivers: a replay of an already-sent
+    // plan must not speak twice. The journaled outcome before this call
+    // is that proof; a crash between text and bubble loses the bubble,
+    // never the answer.
+    const alreadySent = this.deps.delivery.recordedOutcome(turnId, leaseIndex) === 'sent';
+    let outcome: TelegramDeliveryOutcome;
     try {
-      return await send(plan);
+      outcome = await send(plan);
     } catch (error) {
       if (canAttempt === undefined || !(error instanceof TelegramError) || error.status !== 429)
         throw error;
@@ -2633,7 +2652,145 @@ export class TelegramConnector {
       // skip delivered parts and check live authority and date before another write.
       await this.sleep(((error.retryAfter ?? 1) + 1) * 1000, this.abortController?.signal);
       if (this.stopping) return 'deferred';
-      return send(plan);
+      outcome = await send(plan);
+    }
+    if (outcome === 'sent' && !alreadySent) {
+      await this.maybeSpeak(record, chatId, threadId, replyToMessage, answerText, api);
+    }
+    return outcome;
+  }
+
+  /**
+   * The spoken bubble beside a delivered answer (#1319). Never throws:
+   * the text is already the answer, and a voice failure is a declared
+   * line beside it, not a failed turn.
+   *
+   * The gate is deterministic and read from durable facts — the room
+   * snapshot on the record (audience, modality), the principal/tenant,
+   * and the *live* owner binding for this chat — never from the model.
+   * Group, unverified direct, unknown, routine and terminal rooms get
+   * text only, even when the turn arrived as a voice note.
+   */
+  private async maybeSpeak(
+    record: TurnRecord | null,
+    chatId: number,
+    threadId: number | null,
+    replyToMessage: number | undefined,
+    answerText: string,
+    api: TelegramApiLike,
+  ): Promise<void> {
+    const voceUscita = this.deps.voceUscita;
+    if (voceUscita === undefined || record === null || this.stopping) return;
+    const started = Date.now();
+    try {
+      const decisione = decidiVoceUscita({
+        room: record.counters.room,
+        ownerHost:
+          record.principal.kind === 'owner' &&
+          record.tenant === 'host' &&
+          record.surface === TELEGRAM_ID &&
+          record.jobId === null &&
+          this.currentOwnerChat() === chatId,
+        inputText: record.inputText,
+        answerText,
+        configurata: voceUscita.configurata(),
+      });
+      const avvisa = async (riga: string): Promise<void> => {
+        try {
+          await present(
+            api,
+            {
+              chatId,
+              ...(threadId === null ? {} : { threadId }),
+              silent: true,
+            },
+            presentationOf(riga),
+          );
+        } catch {
+          // The note is honesty, not delivery: the answer already landed.
+        }
+      };
+      if (!decisione.parla) {
+        if (decisione.motivo === 'troppo-lunga' && decisione.trigger !== undefined) {
+          voceUscita.registra({
+            outcome: 'too-long',
+            trigger: decisione.trigger,
+            chars: [...answerText].length,
+            timings: { totalMs: Date.now() - started },
+          });
+        }
+        if (decisione.avvisa) {
+          await avvisa(
+            decisione.motivo === 'spenta'
+              ? 'La risposta a voce è spenta: nessun `audio.tts` in config.json. `muffin doctor` dice come accenderla.'
+              : decisione.motivo === 'troppo-lunga'
+                ? 'Risposta troppo lunga per la voce (oltre 600 caratteri): te la lascio scritta qui sopra.'
+                : 'Questa risposta non si presta a essere detta a voce: te la lascio scritta qui sopra.',
+          );
+        }
+        return;
+      }
+      const presence = await startPresence(
+        api,
+        chatId,
+        threadId === null ? undefined : threadId,
+        'record_voice',
+      );
+      try {
+        const sintesi = await voceUscita.sintetizza(decisione.testoParlato);
+        if (!sintesi.ok) {
+          voceUscita.registra({
+            outcome: 'failed',
+            trigger: decisione.trigger,
+            chars: [...decisione.testoParlato].length,
+            timings: { ...sintesi.timings, totalMs: Date.now() - started },
+          });
+          await avvisa(
+            `Non sono riuscito a dirla a voce: ${sintesi.why}.` +
+              (sintesi.rimedio === undefined ? '' : `\nRimedio:\n${sintesi.rimedio}`),
+          );
+          return;
+        }
+        const uploadStart = Date.now();
+        try {
+          await sendVoiceWithReceipt(api, chatId, sintesi.ogg, {
+            ...(threadId === null ? {} : { threadId }),
+            ...(replyToMessage === undefined ? {} : { replyTo: replyToMessage }),
+            ...(sintesi.durationSeconds === undefined
+              ? {}
+              : { durationSeconds: sintesi.durationSeconds }),
+          });
+        } catch (error) {
+          voceUscita.registra({
+            outcome: 'failed',
+            trigger: decisione.trigger,
+            chars: [...decisione.testoParlato].length,
+            timings: {
+              ...sintesi.timings,
+              uploadMs: Date.now() - uploadStart,
+              totalMs: Date.now() - started,
+            },
+          });
+          const why = error instanceof Error ? error.message : String(error);
+          await avvisa(`La bolla vocale non è partita: ${why}. La risposta scritta è qui sopra.`);
+          return;
+        }
+        voceUscita.registra({
+          outcome: 'sent',
+          trigger: decisione.trigger,
+          chars: [...decisione.testoParlato].length,
+          timings: {
+            ...sintesi.timings,
+            uploadMs: Date.now() - uploadStart,
+            totalMs: Date.now() - started,
+          },
+        });
+      } finally {
+        await presence.stop();
+      }
+    } catch (error) {
+      const why = error instanceof Error ? error.message : String(error);
+      (this.deps.log ?? (() => {}))(`telegram: voce in uscita fallita — ${why}`);
     }
   }
 
@@ -3900,7 +4057,7 @@ export class TelegramConnector {
                       replyTo: indirizzoDi(incoming),
                     })
                   : undefined;
-              return this.ingest(
+              const arrivo = this.ingest(
                 incoming,
                 spec,
                 ctx.identity.tenant,
@@ -3911,6 +4068,14 @@ export class TelegramConnector {
                 maxTier(tierOf(ctx.identity.principal), contentTaintOf(incoming)),
                 typeof voiceScope === 'string' ? voiceScope : undefined,
               );
+              // Il mittente ha parlato: fatto del filo (kind `voice`, non
+              // inoltrato), indipendente dalla rotta che il vocale prende.
+              // Diventa la modality della room, che lo specchio vocale in
+              // uscita legge (#1319) — un vocale trascritto in locale non
+              // porta blocchi audio e senza questo fatto leggeva «testo».
+              return spec.kind === 'voice' && incoming.forwarded === undefined
+                ? arrivo.then((a) => ({ ...a, voiceNote: true as const }))
+                : arrivo;
             },
           }),
       claim: async (ctx) => {

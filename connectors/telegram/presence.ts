@@ -65,6 +65,8 @@ export async function startPresence(
   api: TelegramApiLike,
   chatId: number,
   threadId?: number,
+  /** `typing` while the turn forms; `record_voice` while a spoken reply synthesizes (#1319). */
+  action: 'typing' | 'record_voice' = 'typing',
 ): Promise<Presence> {
   let stopped = false;
 
@@ -78,15 +80,15 @@ export async function startPresence(
   };
 
   // Works everywhere, including groups, and costs nothing.
-  await safely(() => api.sendChatAction(chatId, 'typing', threadId));
+  await safely(() => api.sendChatAction(chatId, action, threadId));
   const actionTimer: NodeJS.Timeout = setInterval(
-    () => void safely(() => api.sendChatAction(chatId, 'typing', threadId)),
+    () => void safely(() => api.sendChatAction(chatId, action, threadId)),
     ACTION_RENEW_MS,
   );
 
   return {
     async refresh() {
-      await safely(() => api.sendChatAction(chatId, 'typing', threadId));
+      await safely(() => api.sendChatAction(chatId, action, threadId));
     },
     async stop() {
       if (stopped) return;

@@ -270,3 +270,35 @@ export function sendDocumentWithReceipt(
     return typeof document?.file_id === 'string' && document.file_id.trim() !== '';
   });
 }
+
+type VoiceOptions = { threadId?: number; replyTo?: number; durationSeconds?: number };
+
+/**
+ * Checked `sendVoice` receipt for a spoken reply (#1319), on the document
+ * pattern above: the receipt must name this private chat (and topic) and
+ * carry a non-empty `voice.file_id`, or the upload is not attested.
+ *
+ * No caption: the answer text is always delivered beside the bubble as
+ * its own message — the searchable, citable record — and repeating it as
+ * a caption would say the same thing twice in one glance.
+ */
+export function sendVoiceWithReceipt(
+  api: TelegramApiLike,
+  chatId: number,
+  ogg: Buffer,
+  options: VoiceOptions = {},
+): Promise<{ message_id: number }> {
+  const body = new FormData();
+  body.append('chat_id', String(chatId));
+  if (options.threadId !== undefined) body.append('message_thread_id', String(options.threadId));
+  if (options.replyTo !== undefined)
+    body.append('reply_parameters', JSON.stringify({ message_id: options.replyTo }));
+  if (options.durationSeconds !== undefined)
+    body.append('duration', String(options.durationSeconds));
+  body.append('voice', new Blob([new Uint8Array(ogg)], { type: 'audio/ogg' }), 'voce.ogg');
+  return api.upload('sendVoice', body, (result) => {
+    if (!matchesPrivateMessageReceipt(result, chatId, options.threadId)) return false;
+    const voice = (result as Partial<Message.VoiceMessage>).voice;
+    return typeof voice?.file_id === 'string' && voice.file_id.trim() !== '';
+  });
+}

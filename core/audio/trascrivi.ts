@@ -192,7 +192,8 @@ function nonInstallato(nome: string, bin: string): string {
  * stesso motivo di `cli/gateway.ts`: `which` non è garantito su un'immagine
  * minima, ed `existsSync` risponde alla stessa domanda senza un processo.
  */
-function trovaBinario(bin: string, path: string): string | null {
+/** Shared with `sintetizza.ts`: one PATH walk for every declared binary. */
+export function trovaBinario(bin: string, path: string): string | null {
   if (bin.includes('/')) return existsSync(bin) ? bin : null;
   for (const dir of path.split(delimiter)) {
     if (dir.length === 0) continue;

@@ -2519,6 +2519,71 @@ describe('doctor says whether a voice note would be understood, before the first
     expect(c?.detail).toContain('capacità audio non verificata');
     expect(c?.detail).toContain('senza invio né trascrizione');
   });
+
+  it('voice out absent from config is off and declared, not a warning (#1319)', async () => {
+    const dir = conTelegram(home());
+    const c = await checkWith(dir, 'voce in uscita', {
+      voce: { accettaAudio: async () => false, path: join(dir, 'vuota') },
+    });
+    expect(c?.level).toBe('ok');
+    expect(c?.detail).toMatch(/spenta: nessun audio\.tts/);
+  });
+
+  it('voice out declared but pieces missing warns with the Piper remedies (#1319)', async () => {
+    const dir = conTelegram(home());
+    const config = loadConfig(dir);
+    saveConfig(
+      { ...config, audio: { tts: { piperModel: join(dir, 'models', 'voce.onnx') } } },
+      dir,
+    );
+    const c = await checkWith(dir, 'voce in uscita', {
+      voce: { accettaAudio: async () => false, path: join(dir, 'vuota') },
+    });
+    expect(c?.level).toBe('warn');
+    expect(c?.detail).toMatch(/piper non è installato/);
+    expect(c?.detail).toMatch(/voce piper configurata non c'è/);
+    expect(c?.remedy).toContain('pip install piper-tts');
+    expect(c?.remedy).toContain('it_IT-paola-medium.onnx');
+  });
+
+  it('voice out ready when the synthesis smoke passes, and reports the last spoken reply (#1319)', async () => {
+    const dir = conTelegram(home());
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'ffmpeg'), '');
+    writeFileSync(join(bin, 'piper'), '');
+    mkdirSync(join(dir, 'models'));
+    const modello = join(dir, 'models', 'it_IT-paola-medium.onnx');
+    writeFileSync(modello, Buffer.alloc(2 * 1024 * 1024));
+    writeFileSync(`${modello}.json`, '{}');
+    const config = loadConfig(dir);
+    saveConfig({ ...config, audio: { tts: { piperModel: modello } } }, dir);
+    writeFileSync(
+      join(dir, 'voice-out-last.json'),
+      JSON.stringify({
+        at: '2026-12-29T09:00:00.000Z',
+        outcome: 'sent',
+        trigger: 'specchio',
+        chars: 42,
+        timings: { piperMs: 300, ffmpegMs: 50, uploadMs: 200, totalMs: 600 },
+      }),
+    );
+    const c = await checkWith(dir, 'voce in uscita', {
+      voce: {
+        accettaAudio: async () => false,
+        path: bin,
+        smokeOut: async () => ({ ok: true, timings: { piperMs: 280, ffmpegMs: 40 } }),
+      },
+    });
+    expect(c?.level).toBe('ok');
+    expect(c?.detail).toMatch(/Piper locale pronto/);
+    expect(c?.detail).toMatch(/prova di sintesi riuscita/);
+    const ultima = await checkWith(dir, 'ultima voce in uscita', {});
+    expect(ultima?.level).toBe('ok');
+    expect(ultima?.detail).toContain('bolla vocale inviata');
+    expect(ultima?.detail).toContain('piper 300ms');
+    expect(ultima?.detail).not.toContain('Domani');
+  });
 });
 
 /**

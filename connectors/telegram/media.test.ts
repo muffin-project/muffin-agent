@@ -1,6 +1,7 @@
 import type { Message } from '@grammyjs/types';
 import { describe, expect, it } from 'vitest';
-import { attachmentOf, formatoSticker, safeVaultName } from './media.js';
+import type { TelegramApiLike } from './api.js';
+import { attachmentOf, formatoSticker, safeVaultName, sendVoiceWithReceipt } from './media.js';
 
 /**
  * The filename is written by whoever sent the message, and it becomes a path.
@@ -153,5 +154,59 @@ describe('reading a sticker format', () => {
     expect(formatoSticker(tgs)).toBe('tgs');
     expect(formatoSticker(Buffer.alloc(16))).toBe('sconosciuto');
     expect(formatoSticker(Buffer.alloc(0))).toBe('sconosciuto');
+  });
+});
+
+describe('sendVoiceWithReceipt (#1319)', () => {
+  const fakeApi = (result: unknown) => {
+    const calls: { method: string; form: FormData }[] = [];
+    const api = {
+      upload: async (method: string, form: FormData, validReceipt?: (r: unknown) => boolean) => {
+        calls.push({ method, form });
+        if (validReceipt !== undefined && !validReceipt(result))
+          throw new Error('receipt non valido');
+        return result;
+      },
+    } as unknown as TelegramApiLike;
+    return { api, calls };
+  };
+
+  it('uploads Ogg as sendVoice with thread, reply and duration, no caption', async () => {
+    const { api, calls } = fakeApi({
+      message_id: 7,
+      chat: { id: 4242, type: 'private' },
+      message_thread_id: 3,
+      is_topic_message: true,
+      voice: { file_id: 'v1' },
+    });
+    const receipt = await sendVoiceWithReceipt(api, 4242, Buffer.from('OggS'), {
+      threadId: 3,
+      replyTo: 5,
+      durationSeconds: 4,
+    });
+    expect(receipt.message_id).toBe(7);
+    expect(calls[0]!.method).toBe('sendVoice');
+    expect(calls[0]!.form.get('chat_id')).toBe('4242');
+    expect(calls[0]!.form.get('message_thread_id')).toBe('3');
+    expect(calls[0]!.form.get('duration')).toBe('4');
+    expect(calls[0]!.form.get('caption')).toBeNull();
+    const voice = calls[0]!.form.get('voice') as File;
+    expect(voice.name).toBe('voce.ogg');
+    expect(voice.type).toBe('audio/ogg');
+  });
+
+  it('a receipt for another chat, or without voice.file_id, is not attested', async () => {
+    const altra = fakeApi({
+      message_id: 7,
+      chat: { id: 9999, type: 'private' },
+      voice: { file_id: 'v1' },
+    });
+    await expect(sendVoiceWithReceipt(altra.api, 4242, Buffer.from('OggS'))).rejects.toThrow(
+      'receipt non valido',
+    );
+    const senzaVoce = fakeApi({ message_id: 7, chat: { id: 4242, type: 'private' } });
+    await expect(sendVoiceWithReceipt(senzaVoce.api, 4242, Buffer.from('OggS'))).rejects.toThrow(
+      'receipt non valido',
+    );
   });
 });
