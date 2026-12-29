@@ -25,11 +25,25 @@ because they exist. -->
 
 ## Observed evidence
 
+<!-- State NOT_RUN explicitly for any level not run (L0-L4). -->
+
 <!-- Commands/scenarios and observed result. For a bug/fix, record the pre-fix
 failure when the profile/practice requires it. A subagent report alone is not
 evidence. -->
 
 - 
+
+## Out of scope
+
+<!-- Explicitly not claimed here. -->
+
+## Risk
+
+<!-- Blast radius: schema, authority, privacy, effects. Residuals stay visible below. -->
+
+## How to revert
+
+<!-- Exact revert path and what state it leaves behind. -->
 
 ## Issue and plan
 
