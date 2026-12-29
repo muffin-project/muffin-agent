@@ -490,7 +490,13 @@ export type Incoming = {
  * servirebbero a niente. Ogni altro comando resta nell'ordine dei messaggi.
  */
 const CONTROLLO: ReadonlySet<string> = new Set(['stop', 'steer', 'pause', 'resume']);
-const NATIVE_COMMANDS = COMANDI.filter((entry) => entry.soloTerminale !== true).map((entry) => ({
+const NATIVE_COMMANDS = COMANDI.filter(
+  (entry) => entry.soloTerminale !== true && entry.soloOwnerDm !== true,
+).map((entry) => ({
+  command: entry.nome,
+  description: entry.aiuto,
+}));
+const OWNER_DM_COMMANDS = COMANDI.filter((entry) => entry.soloOwnerDm === true).map((entry) => ({
   command: entry.nome,
   description: entry.aiuto,
 }));
@@ -2199,9 +2205,16 @@ export class TelegramConnector {
 
   private async publishConnectionMenu(log: (line: string) => void): Promise<void> {
     const chatId = this.currentOwnerChat();
-    if (chatId === null || this.deps.connectionStatus === undefined) return;
+    if (chatId === null) return;
     try {
-      await this.deps.api.setMyCommands([CONNECTION_MENU_ENTRY, ...NATIVE_COMMANDS], chatId);
+      await this.deps.api.setMyCommands(
+        [
+          ...(this.deps.connectionStatus === undefined ? [] : [CONNECTION_MENU_ENTRY]),
+          ...NATIVE_COMMANDS,
+          ...OWNER_DM_COMMANDS,
+        ],
+        chatId,
+      );
     } catch (error) {
       log(`telegram: menu Connettori non aggiornato — ${String(error)}`);
     }
@@ -4304,6 +4317,14 @@ export class TelegramConnector {
       if (this.isConnectionOwnerDm(incoming)) await this.showConnectionView(incoming.chatId);
       return true;
     }
+    // Commodity C2 (#1312): restart/update only from the owner's own DM,
+    // never group/side/forwarded. Refusal is silent (text continues to
+    // the model like any sentence), same as other owner commands.
+    if (
+      (command === 'riavvia' || command === 'aggiorna') &&
+      (!this.isConnectionOwnerDm(incoming) || incoming.originalDirectMessage !== true)
+    )
+      return false;
     if (!this.deps.comandi || command === '') return false;
     const { principal, sessionKey } = principalFor(incoming, this.deps.config.ownerUserId);
 

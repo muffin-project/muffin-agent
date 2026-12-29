@@ -252,3 +252,71 @@ describe('/stato (ADR-0118)', () => {
     expect(esito.testo).toContain('non so leggere');
   });
 });
+
+describe('/riavvia e /aggiorna (commodity C2)', () => {
+  function sistemaFinto() {
+    const chiamate: string[] = [];
+    let now = 1_000_000;
+    const sistema: NonNullable<ContestoComandi['sistema']> = {
+      anteprimaAggiornamento: async () => ({
+        ok: true as const,
+        canale: 'dev',
+        sha: 'a'.repeat(40),
+        dettaglio: 'dietro di 3 commit',
+      }),
+      riavvia: () => chiamate.push('riavvia'),
+      aggiorna: (sha) => chiamate.push(`aggiorna:${sha}`),
+      now: () => now,
+    };
+    return { sistema, chiamate, avanza: (ms: number) => (now += ms) };
+  }
+  const ctx = (sistema: NonNullable<ContestoComandi['sistema']>) => ({
+    ...contesto(),
+    sistema,
+  });
+
+  it('riavvia chiede conferma e solo conferma esegue', async () => {
+    const f = sistemaFinto();
+    expect((await eseguiComando('/riavvia', ctx(f.sistema))).testo).toContain('conferma');
+    expect(f.chiamate).toEqual([]);
+    await eseguiComando('/riavvia conferma', ctx(f.sistema));
+    expect(f.chiamate).toEqual(['riavvia']);
+    // consumo: seconda conferma senza richiesta rifiutata, scadenza rifiuta
+    expect((await eseguiComando('/riavvia conferma', ctx(f.sistema))).testo).toContain('nessuna');
+    await eseguiComando('/riavvia', ctx(f.sistema));
+    f.avanza(6 * 60_000);
+    expect((await eseguiComando('/riavvia conferma', ctx(f.sistema))).testo).toContain('nessuna');
+    expect(f.chiamate).toEqual(['riavvia']);
+  });
+
+  it('aggiorna: anteprima lega la conferma allo SHA, scadenza rifiuta', async () => {
+    const f = sistemaFinto();
+    const anteprima = await eseguiComando('/aggiorna', ctx(f.sistema));
+    expect(anteprima.testo).toContain('dev aaaaaaaaaaaa');
+    const sbagliata = await eseguiComando('/aggiorna conferma bbbbbbbbbbbb', ctx(f.sistema));
+    expect(sbagliata.testo).toContain('non legata');
+    expect(f.chiamate).toEqual([]);
+    await eseguiComando('/aggiorna conferma aaaaaaaaaaaa', ctx(f.sistema));
+    expect(f.chiamate).toEqual([`aggiorna:${'a'.repeat(40)}`]);
+    // seconda conferma senza anteprima: rifiutata
+    expect(
+      (await eseguiComando('/aggiorna conferma aaaaaaaaaaaa', ctx(f.sistema))).testo,
+    ).toContain('nessuna anteprima');
+    await eseguiComando('/aggiorna', ctx(f.sistema));
+    f.avanza(6 * 60_000);
+    expect(
+      (await eseguiComando('/aggiorna conferma aaaaaaaaaaaa', ctx(f.sistema))).testo,
+    ).toContain('nessuna anteprima');
+    expect(f.chiamate).toHaveLength(1);
+  });
+
+  it('aiuto non elenca i comandi solo DM owner', () => {
+    expect(aiuto(false)).not.toContain('/riavvia');
+    expect(aiuto(true)).not.toContain('/aggiorna');
+  });
+
+  it('senza sistema iniettato rispondono che qui non possono', async () => {
+    expect((await eseguiComando('/riavvia conferma', contesto())).testo).toContain('non posso');
+    expect((await eseguiComando('/aggiorna', contesto())).testo).toContain('non posso');
+  });
+});
