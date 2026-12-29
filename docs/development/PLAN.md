@@ -517,6 +517,14 @@ decisione licenza dell'owner, manifest Piper con artefatti verificati per
 piattaforma (fetta archivi/ambiente Python) e uso vero. La riga passa a
 `su dev` solo col merge.
 
+| C7 | TinyASR lane vocale locale shadow (#1331, fetta 1): entry `tinyasr-voice-input` bloccata nel catalogo spedito (fonti ufficiali discordanti sulla licenza: GPL-3.0-or-later sulla scheda modelli Hugging Face, Apache-2.0 nel repository GitHub a `c2e03f2`, verificate 2026-12-29; nessun artefatto/URL/checksum inventato, autorità solo locale), core shadow benchmark `core/audio/shadow-asr.ts` (WER vs riferimento owner, gate dichiarato unico: ≥20 campioni completi, latenza mediana ≤0,8× Whisper, WER mediano non peggiore; testo shadow mai restituito/consumato, fallimento shadow = rifiuto senza eccezione), ricerca + scheda prova Telegram in `docs/evidence/tinyasr-shadow-2026-12-29.md`. Whisper resta consumato e fallback. Fuori: binario per piattaforma pinnato, wrapper C API, cablaggio shadow in produzione, promozione senza verdetto gate + decisione owner | C6 | `core/audio/shadow-asr.test.ts`: WER sostituzione/inserzione/cancellazione e null senza riferimento, gate insufficiente/veloce-ma-peggiore/accurato-ma-lento/campioni senza riferimento esclusi, `runShadow` metriche-solo (testo shadow assente dal risultato) e fallimento senza throw, entry catalogo bloccata senza artefatti/host/autorità outward | proposta | #1331 |
+
+Stato onesto C7: L1 come sopra, runner shadow iniettato nei test — nessun
+TinyASR vero eseguito, nessun download, nessun cablaggio nel percorso
+vocale. L3 **NOT_RUN**: servono merge su `dev`, licenza chiarita o decisione
+owner, artefatti verificati per piattaforma e benchmark sui vocali veri
+dell'owner con la scheda prova. La riga passa a `su dev` solo col merge.
+
 ## Il resto del lavoro
 
 Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.
