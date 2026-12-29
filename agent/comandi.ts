@@ -97,10 +97,40 @@ export type ContestoComandi = {
    * qualcuno scrive righe.
    */
   model: (argv: string[], out: (riga: string) => void) => Promise<unknown>;
+  /**
+   * `/riavvia` e `/aggiorna` (commodity C2, #1312): iniettato dalla
+   * superficie, che sa eseguire fuori dal gateway. Assente = i comandi
+   * rispondono che qui non possono. Il gate owner+DM sta nel connettore
+   * prima di arrivare qui; il modello non ha nessun percorso a questi
+   * comandi (nessun tool li espone).
+   */
+  sistema?: SistemaComandi | undefined;
+};
+
+export type SistemaComandi = {
+  /** Anteprima update: canale e SHA bersaglio, o errore leggibile. */
+  anteprimaAggiornamento: () => Promise<
+    { ok: true; canale: string; sha: string; dettaglio: string } | { ok: false; testo: string }
+  >;
+  /** Esegue fuori dal gateway (processo staccato). */
+  riavvia: () => void;
+  aggiorna: (sha: string) => void;
+  /** Conferma in attesa, legata allo SHA, con scadenza. */
+  pending?: { sha: string; canale: string; scadeAt: number } | undefined;
+  pendingRiavvia?: { scadeAt: number } | undefined;
+  /** Un update/restart è già in corso: niente concorrenti. */
+  inCorso?: (() => boolean) | undefined;
+  now?: () => number;
 };
 
 /** Una riga per comando: nome, e cosa fa. L'aiuto e l'elenco per il menu di Telegram nascono da qui. */
-export const COMANDI: readonly { nome: string; aiuto: string; soloTerminale?: boolean }[] = [
+export const COMANDI: readonly {
+  nome: string;
+  aiuto: string;
+  soloTerminale?: boolean;
+  /** Solo DM owner Telegram: fuori dal menu globale e dall'aiuto REPL. */
+  soloOwnerDm?: boolean;
+}[] = [
   { nome: 'new', aiuto: 'inizia una conversazione nuova' },
   { nome: 'session', aiuto: "mostra l'id della conversazione" },
   { nome: 'spend', aiuto: 'quanto hai speso questo mese e oggi' },
@@ -125,13 +155,21 @@ export const COMANDI: readonly { nome: string; aiuto: string; soloTerminale?: bo
   { nome: 'steer', aiuto: '<testo> — corregge il turno in corso, al prossimo passo' },
   { nome: 'pause', aiuto: 'ferma job e turni in coda finché non riprendi' },
   { nome: 'resume', aiuto: 'riprende dopo /pause' },
+  { nome: 'riavvia', aiuto: 'riavvia il gateway (chiede conferma)', soloOwnerDm: true },
+  {
+    nome: 'aggiorna',
+    aiuto: 'anteprima update dal canale dev; /aggiorna conferma <sha> lo esegue',
+    soloOwnerDm: true,
+  },
   { nome: 'help', aiuto: 'questo elenco' },
   { nome: 'exit', aiuto: 'esci (o Ctrl+D)', soloTerminale: true },
 ];
 
 /** L'aiuto, generato — mai un secondo elenco scritto a mano accanto al primo. */
 export function aiuto(puoiUscire: boolean): string {
-  const usabili = COMANDI.filter((c) => puoiUscire || c.soloTerminale !== true);
+  const usabili = COMANDI.filter(
+    (c) => (puoiUscire || c.soloTerminale !== true) && c.soloOwnerDm !== true,
+  );
   const largo = Math.max(...usabili.map((c) => c.nome.length));
   return usabili.map((c) => `/${c.nome.padEnd(largo)} ${c.aiuto}`).join('\n');
 }
@@ -237,6 +275,64 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
       if (!ctx.controlli.pausa.attiva()) return { testo: 'non ero in pausa.' };
       ctx.controlli.pausa.togli();
       return { testo: 'ripreso: riparto da quello che è rimasto in coda.' };
+    }
+
+    case 'riavvia': {
+      if (ctx.sistema === undefined) return { testo: 'qui non posso riavviarmi.' };
+      const nowR = ctx.sistema.now?.() ?? Date.now();
+      if (arg !== 'conferma') {
+        ctx.sistema.pendingRiavvia = { scadeAt: nowR + 5 * 60_000 };
+        return {
+          testo:
+            'Riavvio il gateway? I turni in corso si interrompono. Per farlo: /riavvia conferma (vale 5 minuti)',
+        };
+      }
+      if (ctx.sistema.pendingRiavvia === undefined || ctx.sistema.pendingRiavvia.scadeAt < nowR) {
+        ctx.sistema.pendingRiavvia = undefined;
+        return { testo: 'nessuna richiesta valida: fai prima /riavvia.' };
+      }
+      if (ctx.sistema.inCorso?.() === true)
+        return { testo: 'un aggiornamento/riavvio è già in corso: aspetta che finisca.' };
+      ctx.sistema.pendingRiavvia = undefined;
+      ctx.sistema.riavvia();
+      return { testo: 'riavvio in corso: torno tra pochi secondi.' };
+    }
+
+    case 'aggiorna': {
+      if (ctx.sistema === undefined) return { testo: 'qui non posso aggiornarmi.' };
+      const sistema = ctx.sistema;
+      const now = sistema.now?.() ?? Date.now();
+      const [verbo, shaArg] = arg.split(/\s+/).filter((p) => p !== '');
+      if (verbo === 'conferma') {
+        const pending = sistema.pending;
+        if (pending === undefined || pending.scadeAt < now) {
+          sistema.pending = undefined;
+          return { testo: 'nessuna anteprima valida: fai prima /aggiorna.' };
+        }
+        if (shaArg === undefined || !pending.sha.startsWith(shaArg) || shaArg.length < 7)
+          return {
+            testo: `conferma non legata all'anteprima (${pending.canale} ${pending.sha.slice(0, 12)}): /aggiorna conferma ${pending.sha.slice(0, 12)}`,
+          };
+        if (sistema.inCorso?.() === true)
+          return { testo: 'un aggiornamento/riavvio è già in corso: aspetta che finisca.' };
+        sistema.pending = undefined;
+        sistema.aggiorna(pending.sha);
+        return {
+          testo: `aggiornamento a ${pending.canale} ${pending.sha.slice(0, 12)} avviato fuori dal gateway; il riavvio è incluso.`,
+        };
+      }
+      if (verbo !== undefined)
+        return { testo: '/aggiorna — anteprima; /aggiorna conferma <sha> — esegue.' };
+      const anteprima = await sistema.anteprimaAggiornamento();
+      if (!anteprima.ok) return { testo: anteprima.testo };
+      sistema.pending = {
+        sha: anteprima.sha,
+        canale: anteprima.canale,
+        scadeAt: (sistema.now?.() ?? Date.now()) + 5 * 60_000,
+      };
+      return {
+        testo: `${anteprima.dettaglio}\nPer aggiornare a ${anteprima.canale} ${anteprima.sha.slice(0, 12)}: /aggiorna conferma ${anteprima.sha.slice(0, 12)} (vale 5 minuti)`,
+      };
     }
 
     case 'stato':

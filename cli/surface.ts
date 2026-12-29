@@ -1,3 +1,5 @@
+import { spawn } from 'node:child_process';
+import { appendFileSync, existsSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import DatabaseCtor from 'better-sqlite3';
 import { loadAudio } from '../agent/audio.js';
@@ -750,7 +752,113 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * stesso motivo per cui lo fa il REPL: senza, il turno dopo continuerebbe a
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
+function systemCommandInFlight(home: string): boolean {
+  const flag = join(home, 'system-command.inflight');
+  try {
+    return existsSync(flag) && Date.now() - statSync(flag).mtimeMs < 30 * 60_000;
+  } catch {
+    return false;
+  }
+}
+
+function spawnDetached(home: string, args: string[]): void {
+  // Outcome is logged, never silent: system-commands.log in the home.
+  // On systemd the child must leave the gateway cgroup (KillMode=mixed
+  // would SIGKILL it when the main process exits): transient user unit.
+  const log = join(home, 'system-commands.log');
+  appendFileSync(log, `\n[${new Date().toISOString()}] muffin ${args.join(' ')}\n`);
+  writeFileSync(join(home, 'system-command.inflight'), String(Date.now()));
+  const env = { ...process.env, MUFFIN_HOME: home };
+  const launcher = process.argv[1] ?? '';
+  const useSystemd = process.platform === 'linux' && process.env.XDG_RUNTIME_DIR !== undefined;
+  const child = useSystemd
+    ? spawn(
+        'systemd-run',
+        [
+          '--user',
+          '--collect',
+          `--unit=muffin-system-${Date.now()}`,
+          `--property=StandardOutput=append:${log}`,
+          `--property=StandardError=append:${log}`,
+          `--setenv=MUFFIN_HOME=${home}`,
+          `--setenv=PATH=${process.env.PATH ?? ''}`,
+          `--setenv=HOME=${process.env.HOME ?? ''}`,
+          `--property=ExecStopPost=/bin/rm -f ${join(home, 'system-command.inflight')}`,
+          process.execPath,
+          launcher,
+          ...args,
+        ],
+        { detached: true, stdio: ['ignore', 'ignore', 'pipe'], env },
+      )
+    : spawn(process.execPath, [launcher, ...args], {
+        detached: true,
+        stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')],
+        env,
+      });
+  child.stderr?.on('data', (d) => appendFileSync(log, String(d)));
+  child.on('error', (e) => {
+    appendFileSync(log, `spawn error: ${e.message}\n`);
+    rmSync(join(home, 'system-command.inflight'), { force: true });
+  });
+  if (useSystemd) {
+    // systemd-run exits after starting the transient unit: non-zero =
+    // launch failed, release the interlock and say so in the log.
+    child.on('exit', (code) => {
+      if (code !== 0 && code !== null) {
+        appendFileSync(log, `systemd-run exit ${code}: lancio fallito\n`);
+        rmSync(join(home, 'system-command.inflight'), { force: true });
+      }
+    });
+  } else {
+    child.on('exit', () => rmSync(join(home, 'system-command.inflight'), { force: true }));
+  }
+  child.unref();
+}
+
 function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<ConnectorDeps['comandi']> {
+  // Commodity C2 (#1312): one pending confirmation per runtime, bound to
+  // the previewed SHA. Execution is a detached child of this same
+  // launcher, outside the gateway process, so restart/update survive it.
+  const sistema: import('../agent/comandi.js').SistemaComandi = {
+    // Preview runs in an async child: runUpdate is spawnSync with git
+    // fetch, and must never freeze the gateway event loop.
+    anteprimaAggiornamento: () =>
+      new Promise((resolve) => {
+        const child = spawn(
+          process.execPath,
+          [process.argv[1] ?? '', 'update', '--channel', 'dev', '--dry-run'],
+          { env: { ...process.env, MUFFIN_HOME: home } },
+        );
+        let out = '';
+        const timer = setTimeout(() => child.kill('SIGKILL'), 120_000);
+        child.stdout.on('data', (d) => (out = (out + d).slice(-20_000)));
+        child.stderr.on('data', (d) => (out = (out + d).slice(-20_000)));
+        child.on('error', (e) =>
+          resolve({ ok: false as const, testo: `anteprima fallita: ${e.message}` }),
+        );
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          const sha = /--expect-sha ([0-9a-f]{40,64})/.exec(out)?.[1];
+          if (code !== 0 || sha === undefined)
+            return resolve({ ok: false as const, testo: out.trim() || 'anteprima non riuscita.' });
+          if (/già aggiornato|build precedente/.test(out))
+            return resolve({
+              ok: false as const,
+              testo: 'già aggiornato sul canale dev: niente da fare.',
+            });
+          const dettaglio =
+            out
+              .split('\n')
+              .find((l) => l.includes('dietro di'))
+              ?.trim() ?? 'anteprima pronta.';
+          resolve({ ok: true as const, canale: 'dev', sha, dettaglio });
+        });
+      }),
+    inCorso: () => systemCommandInFlight(home),
+    riavvia: () => spawnDetached(home, ['gateway', 'restart']),
+    aggiorna: (sha) =>
+      spawnDetached(home, ['update', '--channel', 'dev', '--expect-sha', sha, '--yes']),
+  };
   return async (riga, sessionId, controlli) => {
     const esito = await eseguiComando(riga, {
       home,
@@ -774,6 +882,7 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
       verbosity: 'normale',
       puoiUscire: false,
       model: (argv, out) => cmdModel(home, argv, { out }),
+      sistema,
     });
     if (esito.sconosciuto === true) return { testo: `comando sconosciuto.\n${aiuto(false)}` };
     if (esito.nuovaSessione === true) {

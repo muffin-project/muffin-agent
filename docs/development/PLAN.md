@@ -438,9 +438,11 @@ generativo. La riga passa a `su dev` solo col merge.
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,
 criterio uso quotidiano. C1: README/installer/update onesti sul canale —
 default `dev` (canale attivo pre-alpha), `main` solo promozione owner, mai
-installare la linea sbagliata in silenzio. Poi `/riavvia`/`/aggiorna` DM
-owner-only, voce in ingresso, browser read-only, MCP remoto read, spike
-subagente.
+installare la linea sbagliata in silenzio (su dev, PR #1310). C2:
+`/riavvia`/`/aggiorna` solo DM owner, deterministici pre-modello,
+anteprima canale+SHA, conferma legata allo SHA con scadenza, esecuzione
+fuori dal gateway (#1312, L3 NOT_RUN). Poi voce in ingresso, browser
+read-only, MCP remoto read, spike subagente.
 
 ## Il resto del lavoro
 

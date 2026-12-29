@@ -245,7 +245,11 @@ describe('il menu dei comandi lo dichiara l avvio', () => {
     const nomi = (h.menu[0] ?? []).map((c) => c.command);
     // Uno solo, e generato: un secondo elenco scritto a mano qui dentro
     // proverebbe soltanto che so scrivere lo stesso codice due volte.
-    expect(nomi).toEqual(COMANDI.filter((c) => c.soloTerminale !== true).map((c) => c.nome));
+    expect(nomi).toEqual(
+      COMANDI.filter((c) => c.soloTerminale !== true && c.soloOwnerDm !== true).map((c) => c.nome),
+    );
+    expect(nomi).not.toContain('riavvia');
+    expect(nomi).not.toContain('aggiorna');
     // `/exit` su Telegram prometterebbe una cosa che non succede.
     expect(nomi).not.toContain('exit');
     // La forma che Telegram accetta: minuscole, cifre e underscore, 1-32.
