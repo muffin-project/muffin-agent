@@ -4,7 +4,8 @@ import { ApprovalStore } from '../core/approvals/store.js';
 import { AutomationRuleStore } from '../core/automation/rules.js';
 import { listRunStatuses } from '../core/autonomy/run-status.js';
 import { BackgroundTaskStore } from '../core/background/tasks.js';
-import { discoverChromium, launchChromium } from '../core/browser/cdp.js';
+import { launchChromium } from '../core/browser/cdp.js';
+import { assessBrowser } from '../core/browser/doctor.js';
 import { BrowserSessions } from '../core/browser/session.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
@@ -1123,11 +1124,12 @@ export function buildRuntime(
   // (`runtime.browser.onStatus`); without a surface it stays silent and
   // the tool results still carry the state.
   const browserSessions = new BrowserSessions({ home, launch: launchChromium });
-  if (discoverChromium() === null) {
+  const browserFinding = assessBrowser();
+  if (browserFinding.state !== 'ready') {
     capabilityGaps.push({
       capability: 'browser_open, browser_act',
       kind: 'disabled',
-      reason: 'nessun Chromium/Chrome su questo computer',
+      reason: browserFinding.plain,
       remedy: 'installa Chrome/Chromium oppure aspetta la capacità browser verificata (doctor)',
     });
   }

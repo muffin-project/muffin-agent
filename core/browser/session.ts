@@ -1,7 +1,18 @@
 import { randomUUID } from 'node:crypto';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { isIP } from 'node:net';
+import { basename, join } from 'node:path';
+import { z } from 'zod';
 import { ensurePrivateDir } from '../config/private-fs.js';
+import { hostAllowed as egressHostAllowed } from '../net/egress.js';
 
 /**
  * Interactive browser sessions (#1336): the general hands, before any
@@ -13,19 +24,35 @@ import { ensurePrivateDir } from '../config/private-fs.js';
  * privacy and safety — deterministically, because those are the parts a
  * poisoned page must not be able to talk its way around:
  *
- *  - navigation and actions stay inside the task allowlist; landing
- *    outside it (redirect, click) pauses the session and tells the owner;
+ *  - the approval that opens a session binds the WHOLE normalized domain
+ *    list (`browserOpenBinding`, wired as the tool's `approvalScope`), so
+ *    a replay with a changed list cannot consume it;
+ *  - only https on public domain names ever navigates: http, IP literals
+ *    (private, loopback, metadata, public), localhost and non-default
+ *    ports are refused before launch, and host matching reuses the egress
+ *    policy's `hostAllowed` — one matching logic, not two;
+ *  - every action re-checks the CURRENT page host before touching
+ *    anything; landing or drifting outside the allowlist pauses the
+ *    session, and the owner's `/browser vai` from outside requires the
+ *    owner to navigate back inside (or stop) — it never just resumes;
  *  - login, MFA and CAPTCHA belong to the owner: a password/one-time-code
- *    field or a CAPTCHA marker hands control over and blocks actions
+ *    field, a password-visibility toggle, a sensitive cross-origin frame
+ *    or a CAPTCHA marker hands control over and blocks mutating actions
  *    until the owner gives it back. Muffin never types into a sensitive
  *    field, so a secret never transits the model, the receipts or the
  *    checkpoint;
  *  - page content is data. Snapshots leave here as structured elements;
- *    the tool layer fences them as tier-3 untrusted text;
- *  - every action writes a content-free receipt (what, which host+path,
- *    outcome — never typed text, never query strings) and a checkpoint,
- *    so a crash or a dead browser resumes at the last URL instead of
- *    starting the task over or duplicating its effects blindly.
+ *    the tool layer fences them as tier-3 untrusted text, downloads
+ *    included, with sanitized names;
+ *  - every action writes a content-free receipt (what, which HOST only,
+ *    outcome — never typed text, never paths, never query strings) and
+ *    an atomic, schema-validated checkpoint whose URL carries no query
+ *    or fragment. A mutating action records intent before it runs: if
+ *    the process or driver dies mid-action the checkpoint says
+ *    "possibly done" and resume waits for the owner to check before
+ *    anything is redone;
+ *  - open/act/control/resume are serialized: an owner pause can never
+ *    interleave with a model action halfway through its checks.
  *
  * The driver is an interface: production is the CDP driver in `cdp.ts`
  * (headed Chromium, no new dependency), tests drive a fake. When no
@@ -39,7 +66,7 @@ export type BrowserElement = {
   /** input type / ARIA role when present. */
   kind?: string;
   label: string;
-  /** Password / one-time-code field: owner-only, never typed into. */
+  /** Password / one-time-code field or toggle: owner-only, never touched. */
   sensitive?: boolean;
 };
 
@@ -49,7 +76,12 @@ export type PageSnapshot = {
   text: string;
   elements: BrowserElement[];
   /** Deterministic handoff signals, not a judgment about the page. */
-  signals: { passwordField: boolean; captcha: boolean };
+  signals: {
+    passwordField: boolean;
+    captcha: boolean;
+    otpField?: boolean;
+    sensitiveFrame?: boolean;
+  };
 };
 
 export interface BrowserDriver {
@@ -63,6 +95,15 @@ export interface BrowserDriver {
   downloads(): Promise<Array<{ name: string; bytes: number }>>;
   currentUrl(): Promise<string>;
   close(): Promise<void>;
+  /**
+   * Navigation guard, installed while the session is running and removed
+   * while the owner holds the window. The driver blocks main-frame
+   * document navigations the guard refuses (clicks, redirects, popups),
+   * so the page cannot drift outside the allowlist between the session's
+   * pre-action check and the action itself. Optional: a driver without
+   * it still gets the session's pre/post host checks.
+   */
+  setGuard?(guard: ((url: string) => boolean) | null): Promise<void>;
 }
 
 export type SessionState =
@@ -77,20 +118,32 @@ export type SessionState =
 export type BrowserStatus = {
   sessionId: string;
   state: SessionState;
-  /** Plain words for the owner DM. Never page content, never secrets. */
+  /** Plain words for the owner DM. Host only, never page content/secrets. */
   plain: string;
   host?: string;
+};
+
+type PendingAction = {
+  kind: 'navigate' | 'click' | 'type' | 'press' | 'upload';
+  step: number;
+  at: string;
 };
 
 type Checkpoint = {
   sessionId: string;
   task: string;
+  /** Egress-style patterns: `example.com` and `*.example.com`. */
   allowedDomains: string[];
   profile: string;
   state: SessionState;
+  /** https URL with query and fragment stripped. */
   lastUrl: string;
   step: number;
   updatedAt: string;
+  /** A mutating action that may already have happened. */
+  pending?: PendingAction;
+  /** After a possibly-done confirmation, snapshot before any mutation. */
+  needsSnapshot?: boolean;
 };
 
 export type ActResult =
@@ -100,47 +153,224 @@ export type ActResult =
 const MAX_TEXT = 12_000;
 const MAX_ELEMENTS = 120;
 
-/** Host of a URL, or null. Only http(s) ever navigates. */
-export function navigableHost(raw: string): string | null {
+/** Keys `press` may send: named control keys only, never characters. */
+const PRESS_KEYS = new Set([
+  'Enter',
+  'Tab',
+  'Escape',
+  'Backspace',
+  'Delete',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'ArrowUp',
+  'ArrowDown',
+  'ArrowLeft',
+  'ArrowRight',
+  ' ',
+]);
+
+const NON_PUBLIC_SUFFIXES = ['.localhost', '.local', '.internal', '.home.arpa', '.invalid'];
+
+/**
+ * A public domain name the browser may ever reach: dotted, label-valid,
+ * never an IP literal (private, loopback, metadata or public — a task
+ * declares domains, and an IP in the list is how a local service gets
+ * named), never localhost or a non-public suffix.
+ */
+export function isPublicDomain(host: string): boolean {
+  const h = host.toLowerCase().replace(/\.$/, '');
+  if (!h.includes('.') || h.length > 253) return false;
+  if (isIP(h) !== 0) return false; // IP literal, forbidden or not: domains only
+  if (h === 'localhost' || NON_PUBLIC_SUFFIXES.some((s) => h.endsWith(s))) return false;
+  const labels = h.split('.');
+  if (labels.some((l) => !/^[a-z0-9]([a-z0-9-]*[a-z0-9])?$/.test(l) || l.length > 63)) return false;
+  // A numeric TLD is an obfuscated IP spelling, not a domain.
+  if (/^[0-9]+$/.test(labels[labels.length - 1] ?? '')) return false;
+  return true;
+}
+
+export type BrowserUrl = { host: string; stripped: string };
+
+/**
+ * The only URLs that ever navigate: https, public domain, no userinfo
+ * (credentials in a URL are secrets in a checkpoint), default port only
+ * (another port is another service on the same host). `stripped` drops
+ * query and fragment — where tokens live — for checkpoint/snapshot use.
+ */
+export function browserUrl(raw: string): BrowserUrl | null {
   try {
     const url = new URL(raw);
-    if (url.protocol !== 'https:' && url.protocol !== 'http:') return null;
-    return url.hostname.toLowerCase();
+    if (url.protocol !== 'https:') return null;
+    if (url.username !== '' || url.password !== '') return null;
+    if (url.port !== '' && url.port !== '443') return null;
+    const host = url.hostname.toLowerCase().replace(/\.$/, '');
+    if (!isPublicDomain(host)) return null;
+    return { host, stripped: `https://${host}${url.pathname}` };
   } catch {
     return null;
   }
 }
 
+/** Host of a navigable URL, or null. */
+export function navigableHost(raw: string): string | null {
+  return browserUrl(raw)?.host ?? null;
+}
+
 /**
- * A declared domain covers itself and its subdomains (`google.com` covers
- * `accounts.google.com`); nothing else. Declaring is the owner's task
- * boundary, so matching is exact-suffix, never substring.
+ * Host matching is the egress policy's, reused verbatim: a pattern is an
+ * exact host or `*.domain` covering exactly one extra label. Declaring
+ * `example.com` normalizes to both patterns (itself + one label of
+ * subdomain); deeper subdomains are declared by name, so every widening
+ * is a line the owner approved.
  */
-export function hostAllowed(host: string, allowedDomains: readonly string[]): boolean {
-  const h = host.toLowerCase();
-  return allowedDomains.some((d) => {
-    const domain = d.toLowerCase().replace(/^\*\./, '');
-    return h === domain || h.endsWith(`.${domain}`);
-  });
+export function hostAllowed(host: string, patterns: readonly string[]): boolean {
+  return egressHostAllowed(host, { allow: patterns });
 }
 
-export function normalizeDomains(domains: readonly string[]): string[] {
+/**
+ * Normalize the declared list to egress patterns, sorted and deduped —
+ * or null if ANY entry is invalid. Silently dropping a bad entry would
+ * let the approved list and the enforced list diverge; refusing the
+ * whole open keeps them identical.
+ */
+export function normalizeDomains(domains: readonly string[]): string[] | null {
+  if (domains.length === 0 || domains.length > 10) return null;
   const out = new Set<string>();
-  for (const raw of domains) {
-    const host = navigableHost(raw.includes('://') ? raw : `https://${raw}`);
-    if (host !== null && host.includes('.')) out.add(host);
+  for (const rawEntry of domains) {
+    let entry = rawEntry.trim().toLowerCase();
+    if (entry === '') return null;
+    let wildcard = false;
+    if (entry.startsWith('*.')) {
+      wildcard = true;
+      entry = entry.slice(2);
+    }
+    if (entry.includes('://')) {
+      const parsed = browserUrl(entry);
+      if (parsed === null) return null;
+      entry = parsed.host;
+    } else if (/[/:?#@\s]/.test(entry)) {
+      return null;
+    }
+    const host = entry.replace(/\.$/, '');
+    if (!isPublicDomain(host)) return null;
+    if (wildcard) {
+      out.add(`*.${host}`);
+    } else {
+      out.add(host);
+      out.add(`*.${host}`);
+    }
   }
-  return [...out];
+  return [...out].sort();
 }
 
-/** Receipts and status carry host+path only: query strings can hold secrets. */
-function hostPath(raw: string): string {
-  try {
-    const url = new URL(raw);
-    return `${url.hostname}${url.pathname}`;
-  } catch {
-    return '(url illeggibile)';
+export function sanitizeProfile(raw: string | undefined): string {
+  return (raw ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64) || 'default';
+}
+
+/**
+ * What the owner's approval binds: the entire normalized domain list,
+ * the opening host and the profile. Wired as the tool's
+ * `approvalScope`, so the approval row is invocation-bound — a replay
+ * with a changed list matches nothing and consumes nothing — and the
+ * context shows the owner every domain before they decide.
+ */
+export function browserOpenBinding(input: {
+  url: string;
+  allowedDomains: readonly string[];
+  profile?: string;
+}): { binding: string; context: string; domains: string[] } | null {
+  const domains = normalizeDomains(input.allowedDomains);
+  const url = browserUrl(input.url);
+  if (domains === null || url === null || !hostAllowed(url.host, domains)) return null;
+  const profile = sanitizeProfile(input.profile);
+  return {
+    binding: JSON.stringify({ domains, host: url.host, profile }),
+    context:
+      `Domini del task (fuori da questi non navigo e mi fermo): ${domains.join(', ')}\n` +
+      `Apro su: ${url.host} · profilo isolato: ${profile}`,
+    domains,
+  };
+}
+
+/** Download names are page-chosen bytes: basename, no controls, capped. */
+export function sanitizeDownloadName(name: string): string {
+  const base = basename(name.replace(/\\/g, '/'));
+  const clean = [...base]
+    .filter((ch) => (ch.codePointAt(0) ?? 0) >= 0x20 && ch.codePointAt(0) !== 0x7f)
+    .join('')
+    .trim()
+    .slice(0, 120);
+  return clean === '' || clean === '.' || clean === '..' ? 'file-scaricato' : clean;
+}
+
+/** Error text for receipts/plain: no URLs (query secrets), capped. */
+function safeError(error: unknown): string {
+  const message = error instanceof Error ? error.message : 'errore browser';
+  return message
+    .replace(/https?:\/\/[^\s'")]+/gi, '(url)')
+    .replace(/\s+/g, ' ')
+    .slice(0, 120);
+}
+
+const CheckpointSchema = z.object({
+  sessionId: z.string().min(1).max(128),
+  task: z.string().max(300),
+  allowedDomains: z.array(z.string().min(1).max(253)).min(1).max(20),
+  profile: z.string().max(128),
+  state: z.enum([
+    'running',
+    'paused',
+    'owner-control',
+    'waiting-owner',
+    'failed',
+    'stopped',
+    'done',
+  ]),
+  lastUrl: z.string().max(2048),
+  step: z.number().int().min(0).max(1_000_000),
+  updatedAt: z.string().max(64),
+  pending: z
+    .object({
+      kind: z.enum(['navigate', 'click', 'type', 'press', 'upload']),
+      step: z.number().int().min(0).max(1_000_000),
+      at: z.string().max(64),
+    })
+    .optional(),
+  needsSnapshot: z.boolean().optional(),
+});
+
+/**
+ * A checkpoint read back from disk is untrusted input (hand-edited,
+ * half-written by an older version, planted): schema first, then the
+ * same semantic rules as a fresh open — patterns revalidated, profile
+ * re-sanitized so it can never escape the profiles dir, URL re-stripped.
+ */
+function validateCheckpoint(raw: unknown): Checkpoint | null {
+  const parsed = CheckpointSchema.safeParse(raw);
+  if (!parsed.success) return null;
+  const c = parsed.data;
+  const patterns = new Set<string>();
+  for (const pattern of c.allowedDomains) {
+    const host = pattern.startsWith('*.') ? pattern.slice(2) : pattern;
+    if (host !== host.toLowerCase() || !isPublicDomain(host)) return null;
+    patterns.add(pattern);
   }
+  const url = browserUrl(c.lastUrl);
+  if (url === null) return null;
+  return {
+    sessionId: c.sessionId,
+    task: c.task,
+    allowedDomains: [...patterns].sort(),
+    profile: sanitizeProfile(c.profile),
+    state: c.state,
+    lastUrl: url.stripped,
+    step: c.step,
+    updatedAt: c.updatedAt,
+    ...(c.pending === undefined ? {} : { pending: c.pending }),
+    ...(c.needsSnapshot === undefined ? {} : { needsSnapshot: c.needsSnapshot }),
+  };
 }
 
 export type BrowserSessionsDeps = {
@@ -155,15 +385,35 @@ export type BrowserSessionsDeps = {
   now?: () => Date;
 };
 
+type Action =
+  | { kind: 'navigate'; url: string }
+  | { kind: 'snapshot' }
+  | { kind: 'click'; ref: string }
+  | { kind: 'type'; ref: string; text: string }
+  | { kind: 'press'; key: string }
+  | { kind: 'upload'; ref: string; filePath: string }
+  | { kind: 'done' };
+
 export class BrowserSessions {
   private driver: BrowserDriver | null = null;
   private checkpoint: Checkpoint | null = null;
   private readonly now: () => Date;
+  /** Serialization chain: open/act/control/resume never interleave. */
+  private queue: Promise<unknown> = Promise.resolve();
   onStatus: ((status: BrowserStatus) => void) | undefined;
 
   constructor(private readonly deps: BrowserSessionsDeps) {
     this.now = deps.now ?? (() => new Date());
     this.onStatus = deps.onStatus;
+  }
+
+  private serialize<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private dir(): string {
@@ -176,24 +426,31 @@ export class BrowserSessions {
     return join(this.dir(), 'session.json');
   }
 
-  private receipt(action: string, detail: string, outcome: string): void {
+  private receipt(action: string, host: string, outcome: string): void {
     const line = JSON.stringify({
       at: this.now().toISOString(),
       session: this.checkpoint?.sessionId ?? null,
       step: this.checkpoint?.step ?? 0,
       action,
-      detail,
+      host,
       outcome,
     });
     appendFileSync(join(this.dir(), 'receipts.jsonl'), `${line}\n`, { mode: 0o600 });
   }
 
+  /** Atomic: temp file in the same dir, then rename over the checkpoint. */
   private persist(): void {
     if (this.checkpoint === null) return;
     this.checkpoint.updatedAt = this.now().toISOString();
-    writeFileSync(this.checkpointPath(), JSON.stringify(this.checkpoint, null, 2), {
-      mode: 0o600,
-    });
+    const path = this.checkpointPath();
+    const tmp = `${path}.tmp-${process.pid}-${randomUUID()}`;
+    try {
+      writeFileSync(tmp, JSON.stringify(this.checkpoint, null, 2), { mode: 0o600 });
+      renameSync(tmp, path);
+    } catch (error) {
+      rmSync(tmp, { force: true });
+      throw error;
+    }
   }
 
   private emit(plain: string): void {
@@ -207,168 +464,407 @@ export class BrowserSessions {
     });
   }
 
+  private guardFor(domains: readonly string[]): (url: string) => boolean {
+    return (raw) => {
+      if (raw === 'about:blank') return true;
+      const url = browserUrl(raw);
+      return url !== null && hostAllowed(url.host, domains);
+    };
+  }
+
+  /** Install/remove the driver navigation guard for the current state. */
+  private async applyGuard(): Promise<void> {
+    if (this.driver?.setGuard === undefined || this.checkpoint === null) return;
+    const running = this.checkpoint.state === 'running';
+    await this.driver.setGuard(running ? this.guardFor(this.checkpoint.allowedDomains) : null);
+  }
+
   status(): { state: SessionState | 'idle'; plain: string } {
     if (this.checkpoint === null) {
       const saved = this.readCheckpoint();
+      if (saved === 'invalid') {
+        return {
+          state: 'failed',
+          plain:
+            'Il checkpoint della sessione browser è illeggibile o non valido: non riprendo niente. Puoi aprire una sessione nuova.',
+        };
+      }
       if (saved !== null && saved.state !== 'done' && saved.state !== 'stopped') {
+        const host = navigableHost(saved.lastUrl) ?? 'host sconosciuto';
         return {
           state: saved.state,
-          plain: `Sessione browser interrotta su ${hostPath(saved.lastUrl)} (passo ${saved.step}). Puoi riprenderla: /browser riprendi.`,
+          plain:
+            `Sessione browser interrotta su ${host} (passo ${saved.step}, stato ${saved.state})` +
+            `${saved.pending === undefined ? '' : `, azione ${saved.pending.kind} forse già avvenuta`}. ` +
+            'Puoi riprenderla: /browser riprendi, o fermarla: /browser stop.',
         };
       }
       return { state: 'idle', plain: 'Nessuna sessione browser attiva.' };
     }
     const c = this.checkpoint;
+    const host = navigableHost(c.lastUrl) ?? 'host sconosciuto';
     return {
       state: c.state,
-      plain: `Browser ${c.state} su ${hostPath(c.lastUrl)}, passo ${c.step}. Domini del task: ${c.allowedDomains.join(', ')}. Comandi: /browser pausa · riprendi · controllo · vai · stop.`,
+      plain:
+        `Browser ${c.state} su ${host}, passo ${c.step}. Domini del task: ${c.allowedDomains.join(', ')}. ` +
+        'Comandi: /browser pausa · riprendi · controllo · vai · stop.',
     };
   }
 
-  private readCheckpoint(): Checkpoint | null {
+  private readCheckpoint(): Checkpoint | 'invalid' | null {
+    const path = this.checkpointPath();
+    if (!existsSync(path)) return null;
     try {
-      const path = this.checkpointPath();
-      if (!existsSync(path)) return null;
-      return JSON.parse(readFileSync(path, 'utf8')) as Checkpoint;
+      return validateCheckpoint(JSON.parse(readFileSync(path, 'utf8'))) ?? 'invalid';
     } catch {
-      return null;
+      return 'invalid';
+    }
+  }
+
+  private sessionDirs(profile: string): { profileDir: string; downloadDir: string } {
+    const profileDir = join(this.dir(), 'profiles', sanitizeProfile(profile));
+    const downloadDir = join(this.dir(), 'downloads');
+    const uploadDir = join(this.dir(), 'uploads');
+    for (const dir of [profileDir, downloadDir, uploadDir]) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      ensurePrivateDir(dir);
+    }
+    return { profileDir, downloadDir };
+  }
+
+  private async launchDriver(
+    profile: string,
+  ): Promise<{ driver: BrowserDriver } | { blocked: string }> {
+    try {
+      return await this.deps.launch(this.sessionDirs(profile));
+    } catch (error) {
+      return { blocked: `Il browser non è partito: ${safeError(error)}. Non insisto.` };
     }
   }
 
   /**
    * Open a task session. The allowlist is declared here, once, and the
    * opening URL must already be inside it — widening mid-task is a new
-   * session and a new owner decision, never a model improvisation.
+   * session and a new owner decision, never a model improvisation. A
+   * refused open (bad list, session already live, no Chromium) never
+   * disturbs a non-terminal session or leaks its driver.
    */
-  async open(input: {
+  open(input: {
     task: string;
     url: string;
     allowedDomains: string[];
     profile?: string;
   }): Promise<ActResult> {
-    const domains = normalizeDomains(input.allowedDomains);
-    const host = navigableHost(input.url);
-    if (host === null) return { ok: false, state: 'failed', plain: 'URL non navigabile.' };
-    if (domains.length === 0 || !hostAllowed(host, domains)) {
+    return this.serialize(() => this.openImpl(input));
+  }
+
+  private async openImpl(input: {
+    task: string;
+    url: string;
+    allowedDomains: string[];
+    profile?: string;
+  }): Promise<ActResult> {
+    const bound = browserOpenBinding(input);
+    if (bound === null) {
       return {
         ok: false,
-        state: 'failed',
-        plain: `Il dominio ${host} non è nella lista del task (${domains.join(', ') || 'vuota'}): non apro niente.`,
+        state: this.checkpoint?.state ?? 'failed',
+        plain:
+          'Non apro niente: serve un URL https su un dominio pubblico, dentro la lista dichiarata, ' +
+          'e ogni dominio della lista deve essere un dominio pubblico valido (niente http, IP, localhost).',
       };
     }
-    if (this.driver !== null && this.checkpoint?.state === 'running') {
+    const existing = this.checkpoint;
+    if (existing !== null && existing.state !== 'done' && existing.state !== 'stopped') {
       return {
         ok: false,
-        state: 'running',
-        plain: 'C’è già una sessione browser attiva: chiudila o fermala prima (/browser stop).',
+        state: existing.state,
+        plain:
+          `C’è già una sessione browser (${existing.state}): non la sostituisco. ` +
+          'Chiudila con /browser stop, poi apri la nuova.',
       };
     }
-    const profile = (input.profile ?? 'default').replace(/[^a-zA-Z0-9_-]/g, '') || 'default';
-    const profileDir = join(this.dir(), 'profiles', profile);
-    const downloadDir = join(this.dir(), 'downloads');
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
-    const launched = await this.deps.launch({ profileDir, downloadDir });
+    if (this.driver !== null) {
+      // Terminal session with a lingering driver: close it before launch,
+      // never leak a window holding the old profile.
+      await this.driver.close().catch(() => {});
+      this.driver = null;
+      this.checkpoint = null;
+    }
+    const profile = sanitizeProfile(input.profile);
+    const launched = await this.launchDriver(profile);
     if ('blocked' in launched) {
       return { ok: false, state: 'failed', plain: launched.blocked };
     }
+    const url = browserUrl(input.url);
+    if (url === null) return { ok: false, state: 'failed', plain: 'URL non navigabile.' };
     this.driver = launched.driver;
     this.checkpoint = {
       sessionId: randomUUID(),
       task: input.task.slice(0, 300),
-      allowedDomains: domains,
+      allowedDomains: bound.domains,
       profile,
       state: 'running',
-      lastUrl: input.url,
+      lastUrl: url.stripped,
       step: 0,
       updatedAt: this.now().toISOString(),
     };
-    this.persist();
-    this.receipt('open', hostPath(input.url), 'ok');
-    this.emit(`Apro il browser su ${host} (profilo isolato, domini: ${domains.join(', ')}).`);
-    return this.act({ kind: 'navigate', url: input.url });
+    try {
+      this.persist();
+      await this.applyGuard();
+    } catch (error) {
+      await this.driver.close().catch(() => {});
+      this.driver = null;
+      this.checkpoint = null;
+      return { ok: false, state: 'failed', plain: `Browser non avviato: ${safeError(error)}.` };
+    }
+    this.receipt('open', url.host, 'ok');
+    this.emit(
+      `Apro il browser su ${url.host} (profilo isolato, domini: ${bound.domains.join(', ')}).`,
+    );
+    return this.actImpl({ kind: 'navigate', url: input.url });
   }
 
   /** Owner control, from the DM. Deterministic, never model-mediated. */
-  async control(
+  control(
     command: 'pausa' | 'riprendi' | 'controllo' | 'vai' | 'stop',
   ): Promise<{ state: SessionState | 'idle'; plain: string }> {
-    if (command === 'riprendi' && this.checkpoint === null) return this.resume();
-    if (this.checkpoint === null) return this.status();
-    if (command === 'riprendi' && this.checkpoint.state === 'failed') {
-      // Dead driver: relaunch from the persisted checkpoint, same profile.
-      this.persist();
-      await this.driver?.close().catch(() => {});
-      this.driver = null;
-      this.checkpoint = null;
-      return this.resume();
+    return this.serialize(() => this.controlImpl(command));
+  }
+
+  private async controlImpl(
+    command: 'pausa' | 'riprendi' | 'controllo' | 'vai' | 'stop',
+  ): Promise<{ state: SessionState | 'idle'; plain: string }> {
+    if (this.checkpoint === null) {
+      if (command === 'riprendi') return this.resumeImpl();
+      if (command === 'stop') {
+        // A saved session can always be stopped, driver or no driver.
+        const saved = this.readCheckpoint();
+        if (
+          saved !== null &&
+          saved !== 'invalid' &&
+          saved.state !== 'done' &&
+          saved.state !== 'stopped'
+        ) {
+          this.checkpoint = { ...saved, state: 'stopped' };
+          delete this.checkpoint.pending;
+          this.persist();
+          this.receipt('stop', navigableHost(saved.lastUrl) ?? '-', 'owner-saved');
+          this.checkpoint = null;
+          return { state: 'stopped', plain: 'Fermata. Nessuna sessione browser attiva.' };
+        }
+      }
+      return this.status();
     }
     const c = this.checkpoint;
     if (command === 'stop') {
       c.state = 'stopped';
+      delete c.pending;
       this.persist();
-      this.receipt('stop', hostPath(c.lastUrl), 'owner');
+      this.receipt('stop', navigableHost(c.lastUrl) ?? '-', 'owner');
+      await this.driver?.setGuard?.(null).catch(() => {});
       await this.driver?.close().catch(() => {});
       this.driver = null;
       this.emit('Sessione browser fermata da te. Il profilo resta isolato in casa.');
-      const plain = this.status().plain;
       this.checkpoint = null;
-      return { state: 'stopped', plain: `Fermata. ${plain}` };
+      return { state: 'stopped', plain: 'Fermata. Nessuna sessione browser attiva.' };
     }
-    c.state =
-      command === 'pausa' ? 'paused' : command === 'controllo' ? 'owner-control' : 'running';
+    if (command === 'pausa' || command === 'controllo') {
+      if (c.state === 'done' || c.state === 'stopped') return this.status();
+      c.state = command === 'pausa' ? 'paused' : 'owner-control';
+      this.persist();
+      await this.applyGuard().catch(() => {});
+      this.receipt(`control:${command}`, navigableHost(c.lastUrl) ?? '-', 'owner');
+      this.emit(
+        command === 'pausa'
+          ? 'Browser in pausa: non tocco niente finché non dici /browser vai.'
+          : 'Controllo a te: fai pure login o quello che serve, poi /browser vai.',
+      );
+      return this.status();
+    }
+    // vai / riprendi: hand control back only from inside the allowlist.
+    if (c.state === 'running') return this.status();
+    if (c.state === 'done' || c.state === 'stopped') return this.status();
+    if (c.state === 'failed' || this.driver === null) {
+      this.persist();
+      await this.driver?.close().catch(() => {});
+      this.driver = null;
+      this.checkpoint = null;
+      return this.resumeImpl();
+    }
+    let current: string;
+    try {
+      current = await this.driver.currentUrl();
+    } catch (error) {
+      c.state = 'failed';
+      this.persist();
+      return {
+        state: 'failed',
+        plain: `Browser non risponde (${safeError(error)}). Checkpoint salvato: /browser riprendi.`,
+      };
+    }
+    const currentUrl = browserUrl(current);
+    if (current === 'about:blank') {
+      // Restored window that never navigated (paused resume): entering
+      // the checkpoint URL is the rientro, inside the allowlist by
+      // construction of the checkpoint.
+      const target = browserUrl(c.lastUrl);
+      if (target === null || !hostAllowed(target.host, c.allowedDomains)) {
+        return { state: c.state, plain: 'Checkpoint fuori dai domini del task: /browser stop.' };
+      }
+      const possiblyDone = c.pending !== undefined;
+      c.state = 'running';
+      delete c.pending;
+      this.persist();
+      await this.applyGuard().catch(() => {});
+      const result = await this.actImpl({ kind: 'navigate', url: c.lastUrl });
+      if (result.ok && possiblyDone) {
+        // Owner confirmed after checking: snapshot before any mutation.
+        c.needsSnapshot = true;
+        this.persist();
+      }
+      return result.ok ? this.status() : { state: result.state, plain: result.plain };
+    }
+    if (currentUrl === null || !hostAllowed(currentUrl.host, c.allowedDomains)) {
+      // Outside the task domains: /browser vai is not a pardon. The
+      // owner navigates back inside in the window, or stops.
+      c.state = 'paused';
+      this.persist();
+      await this.applyGuard().catch(() => {});
+      const host = currentUrl?.host ?? 'una pagina non https';
+      this.emit(
+        `Non riprendo: il browser è su ${host}, fuori dai domini del task. ` +
+          'Rientra tu nella finestra su un dominio del task e ridì /browser vai, oppure /browser stop.',
+      );
+      return {
+        state: 'paused',
+        plain:
+          `Il browser è fuori dai domini del task (${host}): non riprendo. ` +
+          'Rientra nella finestra su un dominio del task, poi /browser vai — oppure /browser stop.',
+      };
+    }
+    const possiblyDone = c.pending !== undefined;
+    c.state = 'running';
+    c.lastUrl = currentUrl.stripped;
+    if (possiblyDone) {
+      // The owner's vai after checking the page is the confirmation:
+      // the pending action is NOT redone, and the model must snapshot
+      // before mutating anything else.
+      delete c.pending;
+      c.needsSnapshot = true;
+    }
     this.persist();
-    this.receipt(`control:${command}`, hostPath(c.lastUrl), 'owner');
+    await this.applyGuard().catch(() => {});
+    this.receipt(
+      'control:vai',
+      currentUrl.host,
+      possiblyDone ? 'owner-confirmed-possibly-done' : 'owner',
+    );
     this.emit(
-      command === 'pausa'
-        ? 'Browser in pausa: non tocco niente finché non dici /browser vai.'
-        : command === 'controllo'
-          ? 'Controllo a te: fai pure login o quello che serve, poi /browser vai.'
-          : 'Riprendo io il browser.',
+      possiblyDone
+        ? 'Ok, hai controllato tu: non ripeto l’azione incerta, riparto da uno snapshot.'
+        : 'Riprendo io il browser.',
     );
     return this.status();
   }
 
   /** Resume after a crash/restart from the persisted checkpoint. */
-  async resume(): Promise<{ state: SessionState | 'idle'; plain: string }> {
+  resume(): Promise<{ state: SessionState | 'idle'; plain: string }> {
+    return this.serialize(() => this.resumeImpl());
+  }
+
+  private async resumeImpl(): Promise<{ state: SessionState | 'idle'; plain: string }> {
+    if (this.checkpoint !== null) return this.status();
     const saved = this.readCheckpoint();
+    if (saved === 'invalid') {
+      return {
+        state: 'failed',
+        plain: 'Checkpoint browser non valido: non riprendo niente. Apri una sessione nuova.',
+      };
+    }
     if (saved === null || saved.state === 'done' || saved.state === 'stopped') {
       return { state: 'idle', plain: 'Niente da riprendere.' };
     }
-    const profileDir = join(this.dir(), 'profiles', saved.profile);
-    const downloadDir = join(this.dir(), 'downloads');
-    mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-    mkdirSync(downloadDir, { recursive: true, mode: 0o700 });
-    const launched = await this.deps.launch({ profileDir, downloadDir });
+    const launched = await this.launchDriver(saved.profile);
     if ('blocked' in launched) return { state: 'failed', plain: launched.blocked };
     this.driver = launched.driver;
-    this.checkpoint = { ...saved, state: 'running' };
+    this.checkpoint = { ...saved };
+    const c = this.checkpoint;
+    const host = navigableHost(c.lastUrl) ?? '-';
+    this.receipt('resume', host, `state:${saved.state}`);
+    if (c.pending !== undefined) {
+      // Possibly-done: restore the page for the owner to check (unless
+      // the uncertain action was the navigation itself), wait for their
+      // confirmation, redo nothing.
+      c.state = 'waiting-owner';
+      this.persist();
+      await this.applyGuard().catch(() => {});
+      if (c.pending.kind !== 'navigate') {
+        await this.driver.navigate(c.lastUrl).catch(() => {});
+      }
+      this.emit(
+        `Sessione ripresa su ${host}, ma l’ultima azione (${c.pending.kind}, passo ${c.pending.step}) ` +
+          'potrebbe essere già avvenuta: controlla tu nella finestra, poi /browser vai. Non la ripeto.',
+      );
+      return {
+        state: 'waiting-owner',
+        plain:
+          `Ripresa in attesa: l’azione ${c.pending.kind} al passo ${c.pending.step} potrebbe essere già avvenuta. ` +
+          'Controlla nella finestra, poi /browser vai (non la ripeto) o /browser stop.',
+      };
+    }
+    if (saved.state === 'running' || saved.state === 'failed') {
+      c.state = 'running';
+      this.persist();
+      await this.applyGuard().catch(() => {});
+      this.emit(`Riprendo la sessione browser su ${host} (passo ${c.step}).`);
+      const result = await this.actImpl({ kind: 'navigate', url: c.lastUrl });
+      return result.ok ? this.status() : { state: result.state, plain: result.plain };
+    }
+    // Paused / owner-control / waiting-owner resume as exactly that:
+    // the window reopens, nothing navigates or acts until /browser vai.
+    c.state = saved.state;
     this.persist();
-    this.receipt('resume', hostPath(saved.lastUrl), 'ok');
-    this.emit(`Riprendo la sessione browser su ${hostPath(saved.lastUrl)} (passo ${saved.step}).`);
-    const result = await this.act({ kind: 'navigate', url: saved.lastUrl });
-    return result.ok ? this.status() : { state: result.state, plain: result.plain };
+    await this.applyGuard().catch(() => {});
+    this.emit(
+      `Sessione browser riaperta su ${host} in stato ${c.state}: non tocco niente finché non dici /browser vai.`,
+    );
+    return {
+      state: c.state,
+      plain: `Sessione riaperta in stato ${c.state} su ${host}. /browser vai per farmi riprendere, /browser stop per chiudere.`,
+    };
   }
 
-  async act(
-    action:
-      | { kind: 'navigate'; url: string }
-      | { kind: 'snapshot' }
-      | { kind: 'click'; ref: string }
-      | { kind: 'type'; ref: string; text: string }
-      | { kind: 'press'; key: string }
-      | { kind: 'upload'; ref: string; filePath: string }
-      | { kind: 'done' },
-  ): Promise<ActResult> {
+  act(action: Action): Promise<ActResult> {
+    return this.serialize(() => this.actImpl(action));
+  }
+
+  private async actImpl(action: Action): Promise<ActResult> {
     const c = this.checkpoint;
     if (c === null || this.driver === null) {
       return { ok: false, state: 'failed', plain: 'Nessuna sessione browser attiva.' };
     }
+    const driver = this.driver;
     if (action.kind === 'done') {
+      // Done is a model claim, subject to the owner's pause/control:
+      // while the owner holds the window, only the owner ends it.
+      if (c.state === 'paused' || c.state === 'owner-control' || c.state === 'waiting-owner') {
+        return {
+          ok: false,
+          state: c.state,
+          plain:
+            'Browser fermo per tua scelta: il task lo chiudi tu con /browser stop, o ridammi il controllo con /browser vai.',
+        };
+      }
+      if (c.state === 'done' || c.state === 'stopped') {
+        return { ok: false, state: c.state, plain: 'Sessione già chiusa.' };
+      }
       c.state = 'done';
+      delete c.pending;
       this.persist();
-      this.receipt('done', hostPath(c.lastUrl), 'ok');
-      await this.driver.close().catch(() => {});
+      this.receipt('done', navigableHost(c.lastUrl) ?? '-', 'ok');
+      await driver.setGuard?.(null).catch(() => {});
+      await driver.close().catch(() => {});
       this.driver = null;
       this.emit('Task browser finito, browser chiuso.');
       const snapshot: PageSnapshot = {
@@ -381,20 +877,62 @@ export class BrowserSessions {
       this.checkpoint = null;
       return { ok: true, snapshot, downloads: [] };
     }
-    if (c.state === 'paused' || c.state === 'owner-control' || c.state === 'waiting-owner') {
+    if (c.state !== 'running') {
       return {
         ok: false,
         state: c.state,
         plain:
           c.state === 'waiting-owner'
-            ? 'Sto aspettando te sul browser (login/MFA/CAPTCHA): quando hai fatto, /browser vai.'
-            : 'Browser fermo per tua scelta: /browser vai per farmi riprendere.',
+            ? 'Sto aspettando te sul browser (login/MFA/CAPTCHA o azione da verificare): quando hai fatto, /browser vai.'
+            : c.state === 'failed'
+              ? 'Browser in errore: checkpoint salvato, /browser riprendi.'
+              : 'Browser fermo per tua scelta: /browser vai per farmi riprendere.',
+      };
+    }
+    if (c.needsSnapshot === true && action.kind !== 'snapshot') {
+      return {
+        ok: false,
+        state: c.state,
+        plain: 'Prima uno snapshot: dopo un’azione incerta non agisco alla cieca.',
+      };
+    }
+    // Pre-action host check, every kind: the page may have drifted
+    // (redirect, popup, owner navigation, timer) since the last step.
+    // Nothing — not even a snapshot read or a type — happens on a host
+    // outside the task allowlist.
+    let current: string;
+    try {
+      current = await driver.currentUrl();
+    } catch (error) {
+      return this.failAction(action.kind, error);
+    }
+    const currentUrl = browserUrl(current);
+    // The one blank-page exception: the opening/resume navigation from
+    // about:blank to a validated inside-allowlist target.
+    const openingNavigate = current === 'about:blank' && action.kind === 'navigate';
+    if (
+      !openingNavigate &&
+      (currentUrl === null || !hostAllowed(currentUrl.host, c.allowedDomains))
+    ) {
+      c.state = 'paused';
+      this.persist();
+      await this.applyGuard().catch(() => {});
+      const host = currentUrl?.host ?? 'una pagina non https';
+      this.receipt(action.kind, currentUrl?.host ?? '-', 'refused-current-outside-allowlist');
+      this.emit(
+        `Mi sono fermato: il browser è su ${host}, fuori dai domini del task. ` +
+          'Rientra tu nella finestra o /browser stop.',
+      );
+      return {
+        ok: false,
+        state: 'paused',
+        plain: `Pagina corrente fuori allowlist (${host}): non agisco, sessione in pausa, owner avvisato.`,
       };
     }
     if (action.kind === 'navigate') {
-      const host = navigableHost(action.url);
-      if (host === null || !hostAllowed(host, c.allowedDomains)) {
-        this.receipt('navigate', hostPath(action.url), 'refused-outside-allowlist');
+      const target = browserUrl(action.url);
+      if (target === null || !hostAllowed(target.host, c.allowedDomains)) {
+        this.receipt('navigate', target?.host ?? '-', 'refused-outside-allowlist');
         return {
           ok: false,
           state: c.state,
@@ -402,108 +940,188 @@ export class BrowserSessions {
         };
       }
     }
+    if (action.kind === 'press' && !PRESS_KEYS.has(action.key)) {
+      return {
+        ok: false,
+        state: c.state,
+        plain: `Tasto non consentito (${action.key.slice(0, 32)}): solo tasti di controllo nominati, mai caratteri.`,
+      };
+    }
+    if (
+      (action.kind === 'click' || action.kind === 'type' || action.kind === 'upload') &&
+      !/^[a-zA-Z0-9_-]{1,32}$/.test(action.ref)
+    ) {
+      return {
+        ok: false,
+        state: c.state,
+        plain: 'Riferimento elemento non valido: rifai uno snapshot.',
+      };
+    }
     try {
-      const detail =
-        action.kind === 'navigate'
-          ? hostPath(action.url)
-          : action.kind === 'type'
-            ? `ref ${action.ref}, ${action.text.length} caratteri`
-            : action.kind === 'upload'
-              ? `ref ${action.ref}`
-              : action.kind === 'click'
-                ? `ref ${action.ref}`
-                : action.kind;
-      if (action.kind === 'type' || action.kind === 'click' || action.kind === 'upload') {
-        // Sensitive-field refusal needs the current page shape: check the
-        // element before touching it, every time, not from model memory.
-        const before = await this.driver.snapshot();
-        const element = before.elements.find((e) => e.ref === action.ref);
-        if (element === undefined) {
-          this.receipt(action.kind, detail, 'refused-unknown-ref');
-          return {
-            ok: false,
-            state: c.state,
-            plain: `Elemento ${action.ref} non c’è più sulla pagina: rifai uno snapshot.`,
-          };
-        }
-        if (action.kind === 'type' && element.sensitive) {
-          c.state = 'waiting-owner';
+      if (action.kind !== 'snapshot' && action.kind !== 'navigate') {
+        // Sensitive-field refusal needs the current page shape: check
+        // before touching anything, every time, not from model memory.
+        const before = await driver.snapshot();
+        const beforeUrl = browserUrl(before.url);
+        if (beforeUrl === null || !hostAllowed(beforeUrl.host, c.allowedDomains)) {
+          c.state = 'paused';
           this.persist();
-          this.receipt('type', detail, 'refused-sensitive-owner-handoff');
+          await this.applyGuard().catch(() => {});
+          this.receipt(action.kind, beforeUrl?.host ?? '-', 'refused-current-outside-allowlist');
           this.emit(
-            'Serve te: c’è un campo password/codice. Non lo tocco io — scrivilo tu nel browser, poi /browser vai.',
+            'Mi sono fermato: la pagina è fuori dai domini del task. Rientra tu o /browser stop.',
           );
           return {
             ok: false,
-            state: 'waiting-owner',
-            plain:
-              'Campo sensibile (password/codice): lo compila l’owner nel browser, mai io. Controllo consegnato.',
+            state: 'paused',
+            plain: 'Pagina corrente fuori allowlist: non agisco, sessione in pausa.',
           };
         }
+        if (before.signals.captcha || before.signals.passwordField || before.signals.otpField) {
+          return this.handoff(action.kind, before.signals, beforeUrl.host);
+        }
+        if (action.kind === 'click' || action.kind === 'type' || action.kind === 'upload') {
+          const element = before.elements.find((e) => e.ref === action.ref);
+          if (element === undefined) {
+            this.receipt(action.kind, beforeUrl.host, 'refused-unknown-ref');
+            return {
+              ok: false,
+              state: c.state,
+              plain: `Elemento ${action.ref} non c’è più sulla pagina: rifai uno snapshot.`,
+            };
+          }
+          if (element.sensitive === true || element.kind === 'password') {
+            return this.handoff(
+              action.kind,
+              { passwordField: true, captcha: false },
+              beforeUrl.host,
+            );
+          }
+        }
       }
-      if (action.kind === 'navigate') await this.driver.navigate(action.url);
-      else if (action.kind === 'click') await this.driver.click(action.ref);
-      else if (action.kind === 'type') await this.driver.type(action.ref, action.text);
-      else if (action.kind === 'press') await this.driver.press(action.key);
-      else if (action.kind === 'upload') await this.driver.upload(action.ref, action.filePath);
-
-      const snapshot = await this.driver.snapshot();
-      const landedHost = navigableHost(snapshot.url);
-      c.step += 1;
-      c.lastUrl = snapshot.url;
-      if (landedHost === null || !hostAllowed(landedHost, c.allowedDomains)) {
-        c.state = 'paused';
+      // Intent before effect: from here a crash leaves "possibly done".
+      if (action.kind !== 'snapshot') {
+        c.pending = { kind: action.kind, step: c.step + 1, at: this.now().toISOString() };
         this.persist();
-        this.receipt(action.kind, detail, `landed-outside-allowlist:${hostPath(snapshot.url)}`);
+      }
+      if (action.kind === 'navigate') await driver.navigate(action.url);
+      else if (action.kind === 'click') await driver.click(action.ref);
+      else if (action.kind === 'type') await driver.type(action.ref, action.text.slice(0, 10_000));
+      else if (action.kind === 'press') await driver.press(action.key);
+      else if (action.kind === 'upload') await driver.upload(action.ref, action.filePath);
+
+      const snapshot = await driver.snapshot();
+      const landed = browserUrl(snapshot.url);
+      c.step += 1;
+      delete c.pending;
+      if (action.kind === 'snapshot') delete c.needsSnapshot;
+      if (landed === null || !hostAllowed(landed.host, c.allowedDomains)) {
+        c.state = 'paused';
+        if (landed !== null) c.lastUrl = landed.stripped;
+        this.persist();
+        await this.applyGuard().catch(() => {});
+        this.receipt(action.kind, landed?.host ?? '-', 'landed-outside-allowlist');
         this.emit(
-          `Mi sono fermato: la pagina è finita su ${hostPath(snapshot.url)}, fuori dai domini del task. Decidi tu: /browser vai o stop.`,
+          `Mi sono fermato: la pagina è finita su ${landed?.host ?? 'una pagina non https'}, fuori dai domini del task. ` +
+            'Rientra tu nella finestra e ridì /browser vai, oppure /browser stop.',
         );
         return {
           ok: false,
           state: 'paused',
-          plain: `Atterrato fuori allowlist (${hostPath(snapshot.url)}): sessione in pausa, owner avvisato.`,
+          plain: `Atterrato fuori allowlist (${landed?.host ?? 'non https'}): sessione in pausa, owner avvisato.`,
         };
       }
-      const downloads = await this.driver.downloads().catch(() => []);
-      for (const file of downloads) this.receipt('download', file.name, `${file.bytes} byte`);
-      this.receipt(action.kind, detail, 'ok');
-      if (snapshot.signals.captcha || snapshot.signals.passwordField) {
+      c.lastUrl = landed.stripped;
+      const rawDownloads = await driver.downloads().catch(() => []);
+      const downloads = rawDownloads.map((file) => ({
+        name: sanitizeDownloadName(file.name),
+        bytes: Math.max(0, Math.floor(file.bytes) || 0),
+      }));
+      for (const file of downloads)
+        this.receipt('download', landed.host, `${file.name} ${file.bytes} byte`);
+      this.receipt(action.kind, landed.host, 'ok');
+      if (snapshot.signals.captcha || snapshot.signals.passwordField || snapshot.signals.otpField) {
         c.state = 'waiting-owner';
         this.persist();
-        this.emit(
-          snapshot.signals.captcha
-            ? 'Serve te: c’è un CAPTCHA. Non lo risolvo io — fallo tu nel browser, poi /browser vai.'
-            : 'Serve te: pagina di login. Entra tu nel browser, poi /browser vai.',
-        );
+        await this.applyGuard().catch(() => {});
+        this.emit(this.handoffPlain(snapshot.signals));
       } else {
         this.persist();
-        this.emit(`Passo ${c.step}: ${action.kind} su ${hostPath(snapshot.url)} — ok.`);
+        this.emit(`Passo ${c.step}: ${action.kind} su ${landed.host} — ok.`);
       }
       return {
         ok: true,
         snapshot: {
-          ...snapshot,
+          url: landed.stripped,
+          title: snapshot.title.slice(0, 200),
           text: snapshot.text.slice(0, MAX_TEXT),
-          elements: snapshot.elements.slice(0, MAX_ELEMENTS),
+          elements: snapshot.elements.slice(0, MAX_ELEMENTS).map((e) => ({
+            ...e,
+            label: e.label.slice(0, 120),
+          })),
+          signals: snapshot.signals,
         },
         downloads,
       };
     } catch (error) {
-      // Error recovery: checkpoint stays, state says failed, resume
-      // relaunches at the last URL. The error text is ours/driver's —
-      // never page content — and receipts keep the shape.
-      c.state = 'failed';
-      this.persist();
-      const message = error instanceof Error ? error.message : 'errore browser';
-      this.receipt(action.kind, hostPath(c.lastUrl), `failed:${message.slice(0, 120)}`);
-      this.emit(
-        `Browser in errore al passo ${c.step} su ${hostPath(c.lastUrl)}. Checkpoint salvato: /browser riprendi.`,
-      );
-      return {
-        ok: false,
-        state: 'failed',
-        plain: `Errore browser (${message.slice(0, 160)}). Checkpoint al passo ${c.step}: riprendi con /browser riprendi o riapri la sessione.`,
-      };
+      return this.failAction(action.kind, error);
     }
+  }
+
+  private handoffPlain(signals: PageSnapshot['signals']): string {
+    if (signals.captcha) {
+      return 'Serve te: c’è un CAPTCHA. Non lo risolvo io — fallo tu nel browser, poi /browser vai.';
+    }
+    if (signals.otpField) {
+      return 'Serve te: c’è un campo codice (OTP). Non lo tocco io — scrivilo tu nel browser, poi /browser vai.';
+    }
+    if (signals.sensitiveFrame) {
+      return 'Serve te: c’è un riquadro di login/pagamento di un altro sito. Gestiscilo tu nel browser, poi /browser vai.';
+    }
+    return 'Serve te: pagina di login. Entra tu nel browser, poi /browser vai.';
+  }
+
+  private async handoff(
+    kind: string,
+    signals: PageSnapshot['signals'],
+    host: string,
+  ): Promise<ActResult> {
+    const c = this.checkpoint;
+    if (c === null)
+      return { ok: false, state: 'failed', plain: 'Nessuna sessione browser attiva.' };
+    c.state = 'waiting-owner';
+    this.persist();
+    await this.applyGuard().catch(() => {});
+    this.receipt(kind, host, 'refused-sensitive-owner-handoff');
+    this.emit(this.handoffPlain(signals));
+    return {
+      ok: false,
+      state: 'waiting-owner',
+      plain:
+        'Campo sensibile (password/codice/CAPTCHA): lo compila l’owner nel browser, mai io. Controllo consegnato.',
+    };
+  }
+
+  private async failAction(kind: string, error: unknown): Promise<ActResult> {
+    const c = this.checkpoint;
+    if (c === null)
+      return { ok: false, state: 'failed', plain: 'Nessuna sessione browser attiva.' };
+    // Pending intent, if recorded, stays: the action may have happened.
+    c.state = 'failed';
+    this.persist();
+    await this.applyGuard().catch(() => {});
+    const host = navigableHost(c.lastUrl) ?? '-';
+    this.receipt(kind, host, `failed:${safeError(error)}`);
+    this.emit(
+      `Browser in errore al passo ${c.step} su ${host}. Checkpoint salvato: /browser riprendi.`,
+    );
+    return {
+      ok: false,
+      state: 'failed',
+      plain:
+        `Errore browser (${safeError(error)}). Checkpoint al passo ${c.step}` +
+        `${c.pending === undefined ? '' : `, azione ${c.pending.kind} forse già avvenuta`}: ` +
+        'riprendi con /browser riprendi.',
+    };
   }
 }

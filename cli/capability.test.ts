@@ -207,12 +207,14 @@ describe('doctor plain-words wiring', () => {
     expect(check?.detail).toMatch(/decisione/);
   });
 
-  it('nothing wanted, nothing installed => quiet ok line, no plain section', async () => {
+  it('nothing wanted, nothing installed => only the browser finding, no capability noise', async () => {
     const dir = home();
     const report = await runDoctor(dir);
-    expect(report.findings).toEqual([]);
+    // The interactive-browser finding is always assessed (#1336); its
+    // state depends on this machine's Chromium, ready only with proof.
+    expect(report.findings?.map((f) => f.id)).toEqual(['browser:interactive']);
+    expect(['ready', 'needs-owner']).toContain(report.findings?.[0]?.state);
     const check = report.checks.find((c) => c.name === 'capacità');
-    expect(check?.level).toBe('ok');
-    expect(formatReport(report)).not.toContain('In parole semplici');
+    expect(check?.level).toBe(report.findings?.[0]?.state === 'ready' ? 'ok' : 'warn');
   });
 });
