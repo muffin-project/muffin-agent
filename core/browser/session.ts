@@ -60,7 +60,17 @@ import { hostAllowed as egressHostAllowed } from '../net/egress.js';
  *  - a saved non-terminal checkpoint on disk is a live session even
  *    after a restart: `open` refuses to replace it (the file is left
  *    untouched) and the approval context tells the owner it exists
- *    before they decide (`openNotice`).
+ *    before they decide (`openNotice`). A checkpoint claiming a
+ *    terminal state (`done`/`stopped`) while still carrying a pending
+ *    possibly-done action is incoherent and invalid: it is never
+ *    resumed and the owner is told, instead of the uncertainty being
+ *    silently erased by the terminal label;
+ *  - the navigation guard is fail-closed: if installing it fails the
+ *    session pauses (or the open fails) and the owner is notified —
+ *    it never runs unguarded because an install error was swallowed.
+ *    While the guard is active the driver closes every popup/new tab
+ *    before it can load (see `cdp.ts`); popups the owner opens while
+ *    holding the window (pause/owner-control/waiting) are theirs.
  *
  * The driver is an interface: production is the CDP driver in `cdp.ts`
  * (headed Chromium, no new dependency), tests drive a fake. When no
@@ -112,6 +122,11 @@ export interface BrowserDriver {
    * it still gets the session's pre/post host checks.
    */
   setGuard?(guard: ((url: string) => boolean) | null): Promise<void>;
+  /**
+   * The driver closed a popup/new tab before it loaded (guard active).
+   * Wired by the session to notify the owner; host only, never a URL.
+   */
+  onPopupClosed?: (host: string | null) => void;
 }
 
 export type SessionState =
@@ -166,7 +181,17 @@ export type ActResult =
  * keeps the pending intent — it may have happened.
  */
 export class BrowserRefRefused extends Error {
-  constructor(readonly reason: 'sensitive' | 'ambiguous' | 'hidden' | 'not-found' | 'wrong-kind') {
+  constructor(
+    readonly reason:
+      | 'sensitive'
+      | 'ambiguous'
+      | 'hidden'
+      | 'not-found'
+      | 'wrong-kind'
+      | 'disabled'
+      | 'read-only'
+      | 'not-focused',
+  ) {
     super(`ref refused: ${reason}`);
     this.name = 'BrowserRefRefused';
   }
@@ -381,6 +406,11 @@ function validateCheckpoint(raw: unknown): Checkpoint | null {
   }
   const url = browserUrl(c.lastUrl);
   if (url === null) return null;
+  // Terminal + pending is incoherent: a possibly-done action can only
+  // be closed by the owner (vai/stop), never by a done/stopped label
+  // appearing next to it in the file. Invalid, with notice — the
+  // uncertainty must not be erased by treating the file as finished.
+  if (c.pending !== undefined && (c.state === 'done' || c.state === 'stopped')) return null;
   return {
     sessionId: c.sessionId,
     task: c.task,
@@ -494,11 +524,55 @@ export class BrowserSessions {
     };
   }
 
-  /** Install/remove the driver navigation guard for the current state. */
-  private async applyGuard(): Promise<void> {
-    if (this.driver?.setGuard === undefined || this.checkpoint === null) return;
+  /**
+   * Install/remove the driver navigation guard for the current state.
+   * Returns the error instead of throwing/swallowing: installing the
+   * guard is what makes `running` safe, so a failure there must pause
+   * the session and notify the owner — never fail open into running.
+   */
+  private async applyGuard(): Promise<Error | null> {
+    if (this.driver?.setGuard === undefined || this.checkpoint === null) return null;
     const running = this.checkpoint.state === 'running';
-    await this.driver.setGuard(running ? this.guardFor(this.checkpoint.allowedDomains) : null);
+    try {
+      await this.driver.setGuard(running ? this.guardFor(this.checkpoint.allowedDomains) : null);
+      return null;
+    } catch (error) {
+      return error instanceof Error ? error : new Error('guard install failed');
+    }
+  }
+
+  /**
+   * Guard update for a non-running transition (pause/handoff/failed):
+   * the session is already stopped, so a removal failure cannot fail
+   * open — but the owner is still told the window may stay guarded.
+   */
+  private async applyGuardWarn(): Promise<void> {
+    const error = await this.applyGuard();
+    if (error !== null) {
+      this.emit(
+        `Attenzione: non sono riuscito ad aggiornare la guardia del browser (${safeError(error)}). ` +
+          'Resto fermo: /browser vai per riprovare o /browser stop.',
+      );
+    }
+  }
+
+  /**
+   * Installing the guard failed on the way into `running`: pause,
+   * persist, notify. The pending possibly-done intent, if any, stays
+   * exactly as it was — the owner confirms again on the next vai.
+   */
+  private guardInstallFailed(error: Error): { state: SessionState; plain: string } {
+    const c = this.checkpoint;
+    if (c === null) return { state: 'failed', plain: 'Nessuna sessione browser attiva.' };
+    c.state = 'paused';
+    this.persist();
+    const host = navigableHost(c.lastUrl) ?? '-';
+    this.receipt('guard', host, `install-failed:${safeError(error)}`);
+    const plain =
+      `Non riprendo: la guardia di navigazione non si è installata (${safeError(error)}), ` +
+      'quindi resto in pausa invece di guidare senza protezione. /browser vai per riprovare o /browser stop.';
+    this.emit(plain);
+    return { state: 'paused', plain };
   }
 
   status(): { state: SessionState | 'idle'; plain: string } {
@@ -508,7 +582,7 @@ export class BrowserSessions {
         return {
           state: 'failed',
           plain:
-            'Il checkpoint della sessione browser è illeggibile o non valido: non riprendo niente. Puoi aprire una sessione nuova.',
+            'Il checkpoint della sessione browser è illeggibile, non valido o incoerente (per esempio chiuso ma con un’azione forse già avvenuta): non riprendo niente e non lo tratto come finito. Puoi aprire una sessione nuova.',
         };
       }
       if (saved !== null && saved.state !== 'done' && saved.state !== 'stopped') {
@@ -558,7 +632,20 @@ export class BrowserSessions {
     profile: string,
   ): Promise<{ driver: BrowserDriver } | { blocked: string }> {
     try {
-      return await this.deps.launch(this.sessionDirs(profile));
+      const launched = await this.deps.launch(this.sessionDirs(profile));
+      if ('driver' in launched) {
+        // Popup closed before loading while the guard is active: the
+        // owner hears about it in DM (host only), with a receipt.
+        launched.driver.onPopupClosed = (host) => {
+          if (this.checkpoint === null || this.checkpoint.state !== 'running') return;
+          this.receipt('popup', host ?? '-', 'closed-before-load');
+          this.emit(
+            `Ho chiuso una finestra popup${host === null ? '' : ` verso ${host}`} prima che caricasse: ` +
+              'finché guido io non si aprono nuove finestre. Se ti serve, /browser controllo e aprila tu.',
+          );
+        };
+      }
+      return launched;
     } catch (error) {
       return { blocked: `Il browser non è partito: ${safeError(error)}. Non insisto.` };
     }
@@ -581,7 +668,7 @@ export class BrowserSessions {
         : null;
     const saved = existing === null && this.checkpoint === null ? this.readCheckpoint() : null;
     if (saved === 'invalid') {
-      return 'Attenzione: il checkpoint della sessione browser precedente è illeggibile e verrà sostituito da questa apertura.';
+      return 'Attenzione: il checkpoint della sessione browser precedente è illeggibile o incoerente (per esempio chiuso ma con un’azione forse già avvenuta) e verrà sostituito da questa apertura: approva solo se hai già verificato tu quell’azione.';
     }
     const c =
       existing ??
@@ -687,12 +774,25 @@ export class BrowserSessions {
     };
     try {
       this.persist();
-      await this.applyGuard();
+      const guardError = await this.applyGuard();
+      if (guardError !== null) throw guardError;
     } catch (error) {
+      // Never running unguarded, and no half-open checkpoint left on
+      // disk claiming a running session that never started.
+      this.checkpoint.state = 'failed';
+      this.receipt('open', url.host, `guard-install-failed:${safeError(error)}`);
+      this.emit(
+        `Browser non avviato: la guardia di navigazione non si è installata (${safeError(error)}). Non guido senza protezione.`,
+      );
       await this.driver.close().catch(() => {});
       this.driver = null;
       this.checkpoint = null;
-      return { ok: false, state: 'failed', plain: `Browser non avviato: ${safeError(error)}.` };
+      rmSync(this.checkpointPath(), { force: true });
+      return {
+        ok: false,
+        state: 'failed',
+        plain: `Browser non avviato: guardia di navigazione non installata (${safeError(error)}). Non guido senza protezione.`,
+      };
     }
     this.receipt('open', url.host, 'ok');
     this.emit(
@@ -749,7 +849,7 @@ export class BrowserSessions {
       if (c.state === 'done' || c.state === 'stopped') return this.status();
       c.state = command === 'pausa' ? 'paused' : 'owner-control';
       this.persist();
-      await this.applyGuard().catch(() => {});
+      await this.applyGuardWarn();
       this.receipt(`control:${command}`, navigableHost(c.lastUrl) ?? '-', 'owner');
       this.emit(
         command === 'pausa'
@@ -790,9 +890,11 @@ export class BrowserSessions {
       }
       const possiblyDone = c.pending !== undefined;
       c.state = 'running';
+      this.persist();
+      const guardError = await this.applyGuard();
+      if (guardError !== null) return this.guardInstallFailed(guardError);
       delete c.pending;
       this.persist();
-      await this.applyGuard().catch(() => {});
       const result = await this.actImpl({ kind: 'navigate', url: c.lastUrl });
       if (result.ok && possiblyDone) {
         // Owner confirmed after checking: snapshot before any mutation.
@@ -806,7 +908,7 @@ export class BrowserSessions {
       // owner navigates back inside in the window, or stops.
       c.state = 'paused';
       this.persist();
-      await this.applyGuard().catch(() => {});
+      await this.applyGuardWarn();
       const host = currentUrl?.host ?? 'una pagina non https';
       this.emit(
         `Non riprendo: il browser è su ${host}, fuori dai domini del task. ` +
@@ -822,15 +924,18 @@ export class BrowserSessions {
     const possiblyDone = c.pending !== undefined;
     c.state = 'running';
     c.lastUrl = currentUrl.stripped;
+    this.persist();
+    const guardError = await this.applyGuard();
+    if (guardError !== null) return this.guardInstallFailed(guardError);
     if (possiblyDone) {
       // The owner's vai after checking the page is the confirmation:
       // the pending action is NOT redone, and the model must snapshot
-      // before mutating anything else.
+      // before mutating anything else. Consumed only once the guard
+      // is really installed, so a failed install keeps the uncertainty.
       delete c.pending;
       c.needsSnapshot = true;
+      this.persist();
     }
-    this.persist();
-    await this.applyGuard().catch(() => {});
     this.receipt(
       'control:vai',
       currentUrl.host,
@@ -855,7 +960,8 @@ export class BrowserSessions {
     if (saved === 'invalid') {
       return {
         state: 'failed',
-        plain: 'Checkpoint browser non valido: non riprendo niente. Apri una sessione nuova.',
+        plain:
+          'Checkpoint browser non valido o incoerente (per esempio chiuso ma con un’azione forse già avvenuta): non riprendo niente e non lo tratto come finito. Apri una sessione nuova solo dopo aver verificato tu.',
       };
     }
     if (saved === null || saved.state === 'done' || saved.state === 'stopped') {
@@ -874,7 +980,7 @@ export class BrowserSessions {
       // confirmation, redo nothing.
       c.state = 'waiting-owner';
       this.persist();
-      await this.applyGuard().catch(() => {});
+      await this.applyGuardWarn();
       if (c.pending.kind !== 'navigate') {
         await this.driver.navigate(c.lastUrl).catch(() => {});
       }
@@ -892,7 +998,8 @@ export class BrowserSessions {
     if (saved.state === 'running' || saved.state === 'failed') {
       c.state = 'running';
       this.persist();
-      await this.applyGuard().catch(() => {});
+      const guardError = await this.applyGuard();
+      if (guardError !== null) return this.guardInstallFailed(guardError);
       this.emit(`Riprendo la sessione browser su ${host} (passo ${c.step}).`);
       const result = await this.actImpl({ kind: 'navigate', url: c.lastUrl });
       return result.ok ? this.status() : { state: result.state, plain: result.plain };
@@ -901,7 +1008,7 @@ export class BrowserSessions {
     // the window reopens, nothing navigates or acts until /browser vai.
     c.state = saved.state;
     this.persist();
-    await this.applyGuard().catch(() => {});
+    await this.applyGuardWarn();
     this.emit(
       `Sessione browser riaperta su ${host} in stato ${c.state}: non tocco niente finché non dici /browser vai.`,
     );
@@ -1007,7 +1114,7 @@ export class BrowserSessions {
     ) {
       c.state = 'paused';
       this.persist();
-      await this.applyGuard().catch(() => {});
+      await this.applyGuardWarn();
       const host = currentUrl?.host ?? 'una pagina non https';
       this.receipt(action.kind, currentUrl?.host ?? '-', 'refused-current-outside-allowlist');
       this.emit(
@@ -1057,7 +1164,7 @@ export class BrowserSessions {
         if (beforeUrl === null || !hostAllowed(beforeUrl.host, c.allowedDomains)) {
           c.state = 'paused';
           this.persist();
-          await this.applyGuard().catch(() => {});
+          await this.applyGuardWarn();
           this.receipt(action.kind, beforeUrl?.host ?? '-', 'refused-current-outside-allowlist');
           this.emit(
             'Mi sono fermato: la pagina è fuori dai domini del task. Rientra tu o /browser stop.',
@@ -1110,7 +1217,7 @@ export class BrowserSessions {
         c.state = 'paused';
         if (landed !== null) c.lastUrl = landed.stripped;
         this.persist();
-        await this.applyGuard().catch(() => {});
+        await this.applyGuardWarn();
         this.receipt(action.kind, landed?.host ?? '-', 'landed-outside-allowlist');
         this.emit(
           `Mi sono fermato: la pagina è finita su ${landed?.host ?? 'una pagina non https'}, fuori dai domini del task. ` +
@@ -1134,7 +1241,7 @@ export class BrowserSessions {
       if (snapshot.signals.captcha || snapshot.signals.passwordField || snapshot.signals.otpField) {
         c.state = 'waiting-owner';
         this.persist();
-        await this.applyGuard().catch(() => {});
+        await this.applyGuardWarn();
         this.emit(this.handoffPlain(snapshot.signals));
       } else {
         this.persist();
@@ -1170,8 +1277,12 @@ export class BrowserSessions {
           ok: false,
           state: c.state,
           plain:
-            'Elemento non più affidabile sulla pagina (riferimento duplicato, nascosto o sparito): ' +
-            'non ho toccato niente. Rifai uno snapshot.',
+            error.reason === 'disabled' || error.reason === 'read-only'
+              ? 'Elemento disabilitato o di sola lettura: non ho toccato niente e non lo conto come fatto. Rifai uno snapshot o aspetta che si abiliti.'
+              : error.reason === 'not-focused'
+                ? 'Il campo non ha preso il focus: non ho scritto niente e non lo conto come fatto. Rifai uno snapshot.'
+                : 'Elemento non più affidabile sulla pagina (riferimento duplicato, nascosto o sparito): ' +
+                  'non ho toccato niente. Rifai uno snapshot.',
         };
       }
       return this.failAction(action.kind, error);
@@ -1201,7 +1312,7 @@ export class BrowserSessions {
       return { ok: false, state: 'failed', plain: 'Nessuna sessione browser attiva.' };
     c.state = 'waiting-owner';
     this.persist();
-    await this.applyGuard().catch(() => {});
+    await this.applyGuardWarn();
     this.receipt(kind, host, 'refused-sensitive-owner-handoff');
     this.emit(this.handoffPlain(signals));
     return {
@@ -1219,7 +1330,7 @@ export class BrowserSessions {
     // Pending intent, if recorded, stays: the action may have happened.
     c.state = 'failed';
     this.persist();
-    await this.applyGuard().catch(() => {});
+    await this.applyGuardWarn();
     const host = navigableHost(c.lastUrl) ?? '-';
     this.receipt(kind, host, `failed:${safeError(error)}`);
     this.emit(

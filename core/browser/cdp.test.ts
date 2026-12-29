@@ -8,6 +8,7 @@ import {
   launchChromium,
   minimalChromiumEnv,
   PopupGuard,
+  PopupInterception,
   popupDecision,
   probeChromium,
   type RawSnapshot,
@@ -210,7 +211,7 @@ describe('launch honesty (blocker 5)', () => {
     expect(env).toEqual({ PATH: '/usr/bin', DISPLAY: ':0' });
   });
 
-  it('popup decision closes outside-guard targets, watches blank and allowed ones', () => {
+  it('popup decision closes every popup while the guard is active, allows owner-held', () => {
     const guard = (url: string) => {
       try {
         const parsed = new URL(url);
@@ -220,57 +221,183 @@ describe('launch honesty (blocker 5)', () => {
       }
     };
     expect(popupDecision('https://evil.example/', guard)).toBe('close');
-    // Inside the allowlist is not a final verdict: it stays watched so
-    // a later redirect outside is caught on the target change.
-    expect(popupDecision('https://example.com/pay', guard)).toBe('watch');
-    expect(popupDecision('about:blank', guard)).toBe('watch');
+    // Inside the allowlist is closed too: one driven page, no second
+    // window where a redirect outside could hide.
+    expect(popupDecision('https://example.com/pay', guard)).toBe('close');
+    expect(popupDecision('about:blank', guard)).toBe('close');
+    expect(popupDecision('', guard)).toBe('close');
+    // Owner holds the window (guard off): popups roam.
     expect(popupDecision('https://evil.example/', null)).toBe('allow');
   });
 
-  it('popup allowed inside then redirecting outside is closed; main page never is', () => {
-    const guard = (url: string) => {
-      try {
-        const parsed = new URL(url);
-        return parsed.protocol === 'https:' && parsed.hostname === 'example.com';
-      } catch {
-        return false;
-      }
-    };
+  it('popup guard: main page never closed, unknown main id fails closed', () => {
+    const guard = () => true;
     const watchdog = new PopupGuard('main-target');
     watchdog.setGuard(guard);
-    // Opened inside the allowlist: watched, not grandfathered.
     expect(watchdog.handle({ targetId: 'pop', type: 'page', url: 'https://example.com/pay' })).toBe(
-      'watch',
-    );
-    expect(watchdog.isWatched('pop')).toBe(true);
-    // Redirect outside (targetInfoChanged): closed.
-    expect(
-      watchdog.handle({ targetId: 'pop', type: 'page', url: 'https://evil.example/phish' }),
-    ).toBe('close');
-    expect(watchdog.isWatched('pop')).toBe(false);
-    // Blank popup that navigates outside: closed too.
-    expect(watchdog.handle({ targetId: 'pop2', type: 'page', url: 'about:blank' })).toBe('watch');
-    expect(watchdog.handle({ targetId: 'pop2', type: 'page', url: 'https://evil.example/' })).toBe(
       'close',
     );
+    expect(watchdog.handle({ targetId: 'pop2', type: 'page', url: 'about:blank' })).toBe('close');
     // The driven main page landing outside is the session's pause, not
     // a popup close: the owner navigates back in that window.
     expect(
       watchdog.handle({ targetId: 'main-target', type: 'page', url: 'https://evil.example/' }),
     ).toBe('ignore');
-    // Owner holds the window (guard off): popups roam unwatched...
+    expect(watchdog.handle({ targetId: 'w', type: 'worker', url: 'https://evil.example/' })).toBe(
+      'ignore',
+    );
     watchdog.setGuard(null);
     expect(watchdog.handle({ targetId: 'pop3', type: 'page', url: 'https://evil.example/' })).toBe(
       'allow',
     );
-    // ...but reinstalling the guard re-judges existing targets.
-    watchdog.setGuard(guard);
-    expect(watchdog.handle({ targetId: 'pop3', type: 'page', url: 'https://evil.example/' })).toBe(
-      'close',
+    // No main id: nothing can be proven to be the main page, so while
+    // the guard is active every page target closes.
+    const unknown = new PopupGuard(null);
+    unknown.setGuard(guard);
+    expect(
+      unknown.handle({ targetId: 'anything', type: 'page', url: 'https://example.com/' }),
+    ).toBe('close');
+  });
+
+  it('auto-attach pauses a popup before navigation: outside request hits zero', async () => {
+    // Fake browser CDP endpoint. A popup's first request can only
+    // leave once it is released (runIfWaitingForDebugger) — that is
+    // the waitForDebuggerOnStart contract — so `outsideHits` counts
+    // releases of outside popups. Interception must close, never
+    // release, while the guard is active.
+    const handlers = new Map<string, Array<(params: never) => void>>();
+    const calls: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> =
+      [];
+    let outsideHits = 0;
+    const emit = (method: string, params: unknown) => {
+      for (const handler of handlers.get(method) ?? []) handler(params as never);
+    };
+    const browser = {
+      on: (method: string, handler: (params: never) => void) => {
+        handlers.set(method, [...(handlers.get(method) ?? []), handler]);
+        return () => {};
+      },
+      call: async (method: string, params: Record<string, unknown> = {}, sessionId?: string) => {
+        calls.push({ method, params, ...(sessionId === undefined ? {} : { sessionId }) });
+        if (method === 'Runtime.runIfWaitingForDebugger' && sessionId === 'sess-evil') {
+          outsideHits += 1;
+        }
+        if (method === 'Target.getTargets') {
+          return {
+            targetInfos: [
+              { targetId: 'main-target', type: 'page', url: 'https://example.com/' },
+              { targetId: 'leftover', type: 'page', url: 'https://evil.example/' },
+            ],
+          };
+        }
+        return {};
+      },
+    };
+    const interception = new PopupInterception('main-target', browser);
+    const closedHosts: Array<string | null> = [];
+    interception.onPopupClosed = (host) => closedHosts.push(host);
+    await interception.install();
+    // Discovery + auto-attach with wait-for-debugger, before anything.
+    expect(calls.map((c) => c.method)).toEqual([
+      'Target.setDiscoverTargets',
+      'Target.setAutoAttach',
+    ]);
+    expect(calls[1]?.params).toEqual({
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+
+    const guard = (url: string) => url.startsWith('https://example.com/');
+    interception.setGuard(guard);
+    // Existing targets re-judged on guard resume: leftover closed,
+    // main page untouched.
+    await interception.rejudgeExisting();
+    expect(calls).toContainEqual({
+      method: 'Target.closeTarget',
+      params: { targetId: 'leftover' },
+    });
+    expect(calls.some((c) => c.params?.targetId === 'main-target')).toBe(false);
+
+    // The race that mattered: window.open to an outside URL. The
+    // target arrives paused (attachedToTarget, waitingForDebugger)
+    // and is closed from that state — never released, so the outside
+    // request never leaves.
+    emit('Target.attachedToTarget', {
+      sessionId: 'sess-evil',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'evil-pop', type: 'page', url: 'https://evil.example/phish' },
+    });
+    // Inside-allowlist popup: closed pre-navigation too.
+    emit('Target.attachedToTarget', {
+      sessionId: 'sess-inside',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'inside-pop', type: 'page', url: 'https://example.com/pay' },
+    });
+    // Wiring second net: targetInfoChanged for a popup is closed.
+    emit('Target.targetInfoChanged', {
+      targetInfo: { targetId: 'changed-pop', type: 'page', url: 'https://evil.example/' },
+    });
+    emit('Target.targetCreated', {
+      targetInfo: { targetId: 'created-pop', type: 'page', url: 'about:blank' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const closed = calls
+      .filter((c) => c.method === 'Target.closeTarget')
+      .map((c) => c.params?.targetId);
+    expect(closed).toEqual(
+      expect.arrayContaining(['leftover', 'evil-pop', 'inside-pop', 'changed-pop', 'created-pop']),
     );
-    expect(watchdog.handle({ targetId: 'pop4', type: 'page', url: 'https://example.com/ok' })).toBe(
-      'watch',
+    expect(calls.some((c) => c.method === 'Runtime.runIfWaitingForDebugger')).toBe(false);
+    expect(outsideHits).toBe(0);
+    expect(closedHosts).toContain('evil.example');
+
+    // Workers/frames and the main page are released, not closed.
+    emit('Target.attachedToTarget', {
+      sessionId: 'sess-worker',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'worker-1', type: 'worker', url: 'https://example.com/w.js' },
+    });
+    emit('Target.attachedToTarget', {
+      sessionId: 'sess-main',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'main-target', type: 'page', url: 'https://example.com/' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const released = calls
+      .filter((c) => c.method === 'Runtime.runIfWaitingForDebugger')
+      .map((c) => c.sessionId);
+    expect(released).toEqual(['sess-worker', 'sess-main']);
+    expect(outsideHits).toBe(0);
+
+    // Owner holds the window: popups are released and roam.
+    interception.setGuard(null);
+    emit('Target.attachedToTarget', {
+      sessionId: 'sess-owner',
+      waitingForDebugger: true,
+      targetInfo: { targetId: 'owner-pop', type: 'page', url: 'https://evil.example/' },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(
+      calls.some(
+        (c) => c.method === 'Runtime.runIfWaitingForDebugger' && c.sessionId === 'sess-owner',
+      ),
+    ).toBe(true);
+  });
+
+  it('popup interception install/rejudge failures throw instead of failing open', async () => {
+    const failing = {
+      on: () => () => {},
+      call: async (method: string) => {
+        throw new Error(`CDP refused ${method}`);
+      },
+    };
+    await expect(new PopupInterception('main-target', failing).install()).rejects.toThrow(
+      'setDiscoverTargets',
     );
+    const interception = new PopupInterception('main-target', failing);
+    interception.setGuard(() => true);
+    await expect(interception.rejudgeExisting()).rejects.toThrow('getTargets');
   });
 });
 
@@ -290,6 +417,11 @@ describe('ref forgery (planted data-muffin-ref)', () => {
     style: { display: string; visibility: string; opacity: string };
     clicked: boolean;
     focused: boolean;
+    disabled: boolean;
+    readOnly: boolean;
+    value: string;
+    textContent: string;
+    ownerDocument: unknown;
     getAttribute: (k: string) => string | null;
     setAttribute: (k: string, v: string) => void;
     removeAttribute: (k: string) => void;
@@ -310,6 +442,14 @@ describe('ref forgery (planted data-muffin-ref)', () => {
       activeElement: null as FakeEl | null,
       execCommand: (cmd: string, _ui: boolean, text?: string) => {
         execLog.push({ cmd, ...(text === undefined ? {} : { text }), target: doc.activeElement });
+        const target = doc.activeElement as (FakeEl & { insertFails?: boolean }) | null;
+        if (target?.insertFails === true) return false;
+        // Faithful enough: selectAll + insertText replaces the value.
+        if (cmd === 'insertText' && target !== null) {
+          target.value = text ?? '';
+          target.innerText = text ?? '';
+          target.textContent = text ?? '';
+        }
         return true;
       },
       querySelectorAll: (selector: string): FakeEl[] => {
@@ -345,6 +485,11 @@ describe('ref forgery (planted data-muffin-ref)', () => {
         },
         clicked: false,
         focused: false,
+        disabled: spec.disabled === true,
+        readOnly: spec.readOnly === true,
+        value: String(spec.value ?? ''),
+        textContent: String(spec.innerText ?? ''),
+        ownerDocument: doc,
         getAttribute: (k) => el.attrs.get(k) ?? null,
         setAttribute: (k, v) => void el.attrs.set(k, v),
         removeAttribute: (k) => void el.attrs.delete(k),
@@ -355,10 +500,13 @@ describe('ref forgery (planted data-muffin-ref)', () => {
         },
         focus: () => {
           el.focused = true;
-          doc.activeElement = el;
+          if (spec.focusFails !== true) doc.activeElement = el;
         },
         dispatchEvent: () => true,
       };
+      if (spec.insertFails === true) {
+        (el as FakeEl & { insertFails?: boolean }).insertFails = true;
+      }
       elements.push(el);
     }
     const run = (script: string): unknown => {
@@ -463,5 +611,113 @@ describe('ref forgery (planted data-muffin-ref)', () => {
       expect(el.focused).toBe(false);
     }
     expect(page.execLog).toEqual([]);
+  });
+  it('disabled/read-only targets are refused, never a false ok', () => {
+    const page = fakePage([
+      { tag: 'button', attrs: { 'data-muffin-ref': 'e1' }, innerText: 'Invia', disabled: true },
+      {
+        tag: 'input',
+        attrs: { type: 'text', 'data-muffin-ref': 'e2' },
+        name: 'nome',
+        disabled: true,
+      },
+      {
+        tag: 'input',
+        attrs: { type: 'text', 'data-muffin-ref': 'e3' },
+        name: 'cognome',
+        readOnly: true,
+        value: 'vecchio',
+      },
+      {
+        tag: 'button',
+        attrs: { 'data-muffin-ref': 'e4', 'aria-disabled': 'true' },
+        innerText: 'Continua',
+      },
+      {
+        tag: 'input',
+        attrs: { type: 'file', 'data-muffin-ref': 'e5' },
+        name: 'allegato',
+        disabled: true,
+      },
+    ]);
+    const [button, disabledInput, readOnlyInput, ariaButton, file] = page.elements as [
+      FakeEl,
+      FakeEl,
+      FakeEl,
+      FakeEl,
+      FakeEl,
+    ];
+    expect(page.run(refActionScript('e1', 'click'))).toBe('disabled');
+    expect(page.run(refActionScript('e2', 'type', 'Giusto'))).toBe('disabled');
+    expect(page.run(refActionScript('e3', 'type', 'Giusto'))).toBe('read-only');
+    expect(page.run(refActionScript('e4', 'click'))).toBe('disabled');
+    expect(page.run(refActionScript('e5', 'upload'))).toBe('disabled');
+    for (const el of [button, disabledInput, readOnlyInput, ariaButton, file]) {
+      expect(el.clicked).toBe(false);
+      expect(el.focused).toBe(false);
+    }
+    expect(readOnlyInput.value).toBe('vecchio');
+    expect(page.execLog).toEqual([]);
+  });
+
+  it('typing verifies focus and insertText landing; a swallowed insert is not ok', () => {
+    const page = fakePage([
+      {
+        tag: 'input',
+        attrs: { type: 'text', 'data-muffin-ref': 'e1' },
+        name: 'nome',
+        focusFails: true,
+      },
+      {
+        tag: 'input',
+        attrs: { type: 'text', 'data-muffin-ref': 'e2' },
+        name: 'cognome',
+        insertFails: true,
+        value: 'vecchio',
+      },
+      { tag: 'input', attrs: { type: 'text', 'data-muffin-ref': 'e3' }, name: 'citta' },
+    ]);
+    const [noFocus, noInsert, good] = page.elements as [FakeEl, FakeEl, FakeEl];
+    // Focus never lands: nothing is typed anywhere.
+    expect(page.run(refActionScript('e1', 'type', 'Giusto'))).toBe('not-focused');
+    expect(page.execLog).toEqual([]);
+    // insertText swallowed (returns false, value unchanged): not ok.
+    expect(page.run(refActionScript('e2', 'type', 'Giusto'))).toBe('insert-failed');
+    expect(noInsert.value).toBe('vecchio');
+    // The honest path verifies the value really became the text.
+    expect(page.run(refActionScript('e3', 'type', 'Torino'))).toBe('ok');
+    expect(good.value).toBe('Torino');
+    expect(noFocus.value).toBe('');
+  });
+
+  it('sensitive wording past char 120 of innerText still classifies', () => {
+    const padding = 'parola '.repeat(30); // > 120 chars before the toggle wording
+    const page = fakePage([
+      { tag: 'button', attrs: { 'data-muffin-ref': 'e1' }, innerText: `${padding}mostra password` },
+      { tag: 'button', innerText: `${padding}mostra password` },
+    ]);
+    const [toggle] = page.elements as [FakeEl];
+    // In-page action check on full innerText.
+    expect(page.run(refActionScript('e1', 'click'))).toBe('sensitive');
+    expect(toggle.clicked).toBe(false);
+    // Snapshot classification on full text (display label truncated).
+    const snapshot = page.run(SNAPSHOT_SCRIPT) as RawSnapshot;
+    const enriched = enrichSnapshot(snapshot);
+    expect(enriched.elements.every((e) => e.sensitive)).toBe(true);
+    expect(enriched.signals.passwordField).toBe(true);
+    // And directly at the RawElement layer.
+    const direct = enrichSnapshot(
+      raw({
+        elements: [
+          {
+            ref: 'e9',
+            tag: 'button',
+            label: padding.slice(0, 120),
+            text: `${padding}show password`,
+          },
+        ],
+      }),
+    );
+    expect(direct.elements[0]?.sensitive).toBe(true);
   });
 });

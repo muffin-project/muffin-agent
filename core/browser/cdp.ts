@@ -25,11 +25,23 @@ import { BrowserRefRefused, browserUrl } from './session.js';
  *
  * While a session runs, the session installs a navigation guard: main-
  * frame document requests outside it are failed at the network layer
- * (Fetch interception), and every popup target stays watched for as
- * long as the guard is active — a popup opened inside the allowlist
- * that later redirects outside it is closed on the target change, not
- * just judged once at creation. So a click, redirect or popup cannot
- * drift outside the task allowlist between the session's checks.
+ * (Fetch interception on the driven page), and popups/new tabs cannot
+ * load at all. Judging a popup on `targetCreated` is too late — its
+ * first request may already be on the wire before the close lands —
+ * so the browser session auto-attaches to every new target with
+ * `waitForDebuggerOnStart`: a popup is paused before navigation, and
+ * while the guard is active it is closed from that paused state,
+ * never released. Inside-allowlist popups are closed too: the session
+ * drives one page, and a second window it does not drive is exactly
+ * where a redirect outside would hide. Only while the owner holds
+ * the window (guard removed: pause/owner-control/waiting) are new
+ * targets released and allowed to roam; reinstalling the guard
+ * re-judges and closes whatever already exists. Installing any part
+ * of this (auto-attach, discovery, Fetch, re-judging) failing is
+ * fail-closed: launch is blocked or the session pauses, never
+ * running unguarded. Subresources and iframe documents still load
+ * normally — the allowlist governs main-frame navigation, actions
+ * and popups, not CDN assets; sensitive frames hand off to the owner.
  * Actions wait for the navigation lifecycle (load event) instead of a
  * fixed sleep.
  *
@@ -37,8 +49,13 @@ import { BrowserRefRefused, browserUrl } from './session.js';
  * strips every `data-muffin-ref` the page planted (hidden elements
  * included), then assigns its own; and every click/type/upload
  * re-verifies in-page, in the same evaluation as the action, that the
- * ref resolves to exactly one visible, non-sensitive element of the
- * right kind. A planted, duplicated or moved ref is refused before
+ * ref resolves to exactly one visible, non-sensitive, enabled (and
+ * for typing, writable) element of the right kind. Sensitive wording
+ * is judged on the element's full text, never a 120-char prefix a
+ * page can pad past. Typing verifies focus actually landed and
+ * `insertText` actually changed the field to the intended text: a
+ * disabled/read-only field or a swallowed insert is never a false
+ * `ok`. A planted, duplicated or moved ref is refused before
  * anything is touched (`BrowserRefRefused`).
  *
  * If no Chromium/Chrome exists on the machine this refuses honestly and
@@ -146,6 +163,14 @@ type CdpMessage = {
   params?: unknown;
   result?: unknown;
   error?: { message: string };
+  /** Flattened auto-attach session (popup/worker targets). */
+  sessionId?: string;
+};
+
+/** The slice of a CDP connection the popup interception needs. */
+export type CdpEndpoint = {
+  on: (method: string, handler: (params: never, sessionId?: string) => void) => () => void;
+  call: (method: string, params?: Record<string, unknown>, sessionId?: string) => Promise<unknown>;
 };
 
 class Cdp {
@@ -154,7 +179,7 @@ class Cdp {
     number,
     { resolve: (v: unknown) => void; reject: (e: Error) => void }
   >();
-  private handlers = new Map<string, Set<(params: never) => void>>();
+  private handlers = new Map<string, Set<(params: never, sessionId?: string) => void>>();
 
   constructor(private readonly socket: WebSocket) {
     socket.addEventListener('message', (event) => {
@@ -175,7 +200,7 @@ class Cdp {
       if (message.method !== undefined) {
         for (const handler of this.handlers.get(message.method) ?? []) {
           try {
-            handler(message.params as never);
+            handler(message.params as never, message.sessionId);
           } catch {
             // An event handler must never kill the socket listener.
           }
@@ -188,19 +213,21 @@ class Cdp {
     });
   }
 
-  on(method: string, handler: (params: never) => void): () => void {
+  on(method: string, handler: (params: never, sessionId?: string) => void): () => void {
     const set = this.handlers.get(method) ?? new Set();
     set.add(handler);
     this.handlers.set(method, set);
     return () => set.delete(handler);
   }
 
-  call(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+  call(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       try {
-        this.socket.send(JSON.stringify({ id, method, params }));
+        this.socket.send(
+          JSON.stringify({ id, method, params, ...(sessionId === undefined ? {} : { sessionId }) }),
+        );
       } catch (error) {
         this.pending.delete(id);
         reject(error instanceof Error ? error : new Error('CDP send failed'));
@@ -236,6 +263,8 @@ export type RawElement = {
   tag: string;
   kind?: string;
   label: string;
+  /** Full element text for sensitive classification (label is display-truncated). */
+  text?: string;
   type?: string;
   autocomplete?: string;
   name?: string;
@@ -265,7 +294,7 @@ const SENSITIVE_FRAME =
   /(accounts\.|login|sign[- ]?in|oauth|authorize|auth\.|stripe|paypal|checkout|payment|3dsecure|secure\.)/;
 
 function elementText(el: RawElement): string {
-  return [el.type, el.autocomplete, el.name, el.id, el.placeholder, el.ariaLabel, el.label]
+  return [el.type, el.autocomplete, el.name, el.id, el.placeholder, el.ariaLabel, el.label, el.text]
     .filter((v) => v !== undefined)
     .join(' ')
     .toLowerCase();
@@ -391,7 +420,11 @@ export const SNAPSHOT_SCRIPT = `(() => {
       els.push({
         ref, tag: el.tagName.toLowerCase(),
         kind: type || el.getAttribute('role') || undefined,
-        label: label(el), type: type || undefined,
+        label: label(el),
+        // Full text, not the 120-char display label: sensitive wording
+        // padded past char 120 must still classify (bounded for size).
+        text: String(el.innerText || '').slice(0, 20000) || undefined,
+        type: type || undefined,
         autocomplete: (el.getAttribute('autocomplete') || '').toLowerCase() || undefined,
         name: el.name || undefined, id: el.id || undefined,
         placeholder: el.placeholder || undefined,
@@ -421,9 +454,15 @@ export const SNAPSHOT_SCRIPT = `(() => {
  * (a duplicate is a forgery or a moved ref — refuse, never pick the
  * first), that element must be visible, must not be sensitive by the
  * same signals `classifySensitive` uses (password/OTP naming,
- * autocomplete, toggle wording, split code boxes), and must be the
- * right kind for the action. Returns 'ok' or the refusal reason;
- * nothing is touched on a refusal.
+ * autocomplete, toggle wording, split code boxes — judged on the
+ * FULL innerText, never a 120-char prefix), must be the right kind
+ * for the action, and must be enabled (typing: also writable).
+ * Typing then verifies focus really landed on the element and that
+ * `insertText` really produced the intended value; a swallowed
+ * insert returns 'insert-failed', never a false 'ok'. Refusals touch
+ * nothing; 'insert-failed' may have partially happened, so the
+ * driver surfaces it as a plain failure (possibly-done), not a
+ * ref refusal.
  */
 export function refActionScript(
   ref: string,
@@ -434,10 +473,21 @@ export function refActionScript(
     action === 'click'
       ? `el.scrollIntoView({block:'center'}); el.click();`
       : action === 'type'
-        ? `el.focus(); document.execCommand('selectAll', false); ` +
-          `document.execCommand('insertText', false, ${JSON.stringify(text ?? '')}); ` +
-          `el.dispatchEvent(new Event('input', {bubbles:true})); ` +
-          `el.dispatchEvent(new Event('change', {bubbles:true}));`
+        ? `const doc = el.ownerDocument || document;
+  el.focus();
+  if (doc.activeElement !== el) return 'not-focused';
+  const intended = ${JSON.stringify(text ?? '')};
+  const selected = doc.execCommand('selectAll', false);
+  const inserted = doc.execCommand('insertText', false, intended);
+  if (selected !== true || inserted !== true) return 'insert-failed';
+  if (tag === 'input' || tag === 'textarea') {
+    if (el.value !== intended) return 'insert-failed';
+  } else {
+    const got = String(el.innerText || el.textContent || '');
+    if (got !== intended && !got.includes(intended)) return 'insert-failed';
+  }
+  el.dispatchEvent(new Event('input', {bubbles:true}));
+  el.dispatchEvent(new Event('change', {bubbles:true}));`
         : `/* upload: verification only, files are set over CDP */`;
   return `(() => {
   const docs = [document];
@@ -458,8 +508,10 @@ export function refActionScript(
   if (!(rect.width > 0 && rect.height > 0) || style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return 'hidden';
   const type = (el.getAttribute('type') || '').toLowerCase();
   const autocomplete = (el.getAttribute('autocomplete') || '').toLowerCase();
+  // Full innerText: a page padding 120 chars before "mostra password"
+  // must not walk the toggle past the sensitive check.
   const words = [type, autocomplete, el.name || '', el.id || '', el.placeholder || '',
-    el.getAttribute('aria-label') || '', String(el.innerText || '').slice(0, 120)]
+    el.getAttribute('aria-label') || '', String(el.innerText || '')]
     .join(' ').toLowerCase();
   const splitBoxes = [];
   for (const doc of docs) {
@@ -487,60 +539,195 @@ export function refActionScript(
     if (!editable) return 'wrong-kind';
   }
   if (${JSON.stringify(action)} === 'upload' && !(tag === 'input' && type === 'file')) return 'wrong-kind';
+  // A disabled/read-only target silently swallows click()/insertText:
+  // acting anyway and returning 'ok' would be a false success.
+  const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true' ||
+    (typeof el.closest === 'function' && el.closest('fieldset[disabled]') !== null);
+  if (disabled) return 'disabled';
+  if (${JSON.stringify(action)} === 'type') {
+    const readOnly = el.readOnly === true || el.getAttribute('aria-readonly') === 'true' ||
+      (tag !== 'input' && tag !== 'textarea' && el.isContentEditable === false);
+    if (readOnly) return 'read-only';
+  }
   ${act}
   return 'ok';
 })()`;
 }
 
 /**
- * What to do with a popup target while a guard is installed. Inside
- * the allowlist is NOT a final verdict: the popup stays `watch`ed for
- * as long as the guard is active, so a later redirect outside the
- * allowlist is caught on the next target change and closed. Only the
- * owner holding the window (guard removed) lets popups roam.
+ * What to do with a popup/new-tab target. While the guard is active
+ * EVERY popup is closed — outside the allowlist, inside it, or still
+ * `about:blank` on its way somewhere: the session drives one page,
+ * and judging a popup's first URL is exactly the race that lets an
+ * outside request leave before the close (or a redirect slip past a
+ * watched-but-open window). Only the owner holding the window
+ * (guard removed) lets popups roam.
  */
 export function popupDecision(
-  url: string,
+  _url: string,
   guard: ((url: string) => boolean) | null,
-): 'allow' | 'close' | 'watch' {
-  if (guard === null) return 'allow';
-  if (url === 'about:blank' || url === '') return 'watch';
-  return guard(url) ? 'watch' : 'close';
+): 'allow' | 'close' {
+  return guard === null ? 'allow' : 'close';
 }
 
 export type PopupTargetInfo = { targetId?: string; type?: string; url?: string };
 
 /**
- * Popup watchdog state: every page target except the driven main page
- * is re-judged on creation AND on every info change while the guard
- * is active (allow -> redirect outside -> close). Removing the guard
- * (owner pause/control) stops watching; reinstalling it re-judges the
- * targets that already exist, so a popup opened under owner control
- * cannot smuggle itself past the resumed guard.
+ * Popup decision state. The driven main page is never a popup; if its
+ * id is unknown (`mainTargetId === null`) nothing can be proven to be
+ * the main page, so while the guard is active every page target is
+ * closed — fail-closed, never "probably the main one, let it load".
+ * (Launch also refuses to start without a main target id.)
  */
 export class PopupGuard {
   private guard: ((url: string) => boolean) | null = null;
-  private readonly watched = new Set<string>();
 
   constructor(private readonly mainTargetId: string | null) {}
 
   setGuard(guard: ((url: string) => boolean) | null): void {
     this.guard = guard;
-    if (guard === null) this.watched.clear();
   }
 
   /** 'close' = close this target now; anything else leaves it alone. */
-  handle(info: PopupTargetInfo): 'close' | 'watch' | 'allow' | 'ignore' {
+  handle(info: PopupTargetInfo): 'close' | 'allow' | 'ignore' {
     if (info.type !== 'page' || info.targetId === undefined) return 'ignore';
-    if (info.targetId === this.mainTargetId) return 'ignore';
-    const decision = popupDecision(info.url ?? '', this.guard);
-    if (decision === 'watch') this.watched.add(info.targetId);
-    else this.watched.delete(info.targetId);
-    return decision;
+    if (this.mainTargetId !== null && info.targetId === this.mainTargetId) return 'ignore';
+    return popupDecision(info.url ?? '', this.guard);
+  }
+}
+
+/**
+ * Pre-navigation popup interception over the browser CDP session.
+ *
+ * `Target.setAutoAttach` with `waitForDebuggerOnStart` pauses every
+ * new target before it navigates or runs script. A popup that
+ * arrives while the guard is active is closed from that paused
+ * state and never released (`Runtime.runIfWaitingForDebugger` is
+ * simply never sent), so its first request — inside or outside the
+ * allowlist — never leaves: hit count zero, by construction, not by
+ * winning a race against `targetCreated`. While the owner holds the
+ * window (guard removed) popups are released and roam; non-page
+ * targets (workers, OOPIF frames) are always released — subresources
+ * and iframe documents load normally, the guard governs main-frame
+ * navigation, actions and popups. `targetCreated`/`targetInfoChanged`
+ * stay wired as the second net for targets that already existed when
+ * the guard resumed (re-judged in `rejudgeExisting`, where a close
+ * failure fails the guard install instead of being swallowed).
+ */
+export class PopupInterception {
+  private readonly guardState: PopupGuard;
+  private guard: ((url: string) => boolean) | null = null;
+  private readonly notifiedClosed = new Set<string>();
+  onPopupClosed: ((host: string | null) => void) | undefined;
+
+  constructor(
+    private readonly mainTargetId: string | null,
+    private readonly browser: CdpEndpoint,
+  ) {
+    this.guardState = new PopupGuard(mainTargetId);
   }
 
-  isWatched(targetId: string): boolean {
-    return this.watched.has(targetId);
+  /**
+   * Wire the events, then turn on discovery + auto-attach. Any
+   * failure throws: a driver without pre-navigation interception
+   * must not launch as if it had it.
+   */
+  async install(): Promise<void> {
+    this.browser.on('Target.targetCreated', (params: { targetInfo?: PopupTargetInfo }) =>
+      this.onTarget(params.targetInfo ?? {}),
+    );
+    this.browser.on('Target.targetInfoChanged', (params: { targetInfo?: PopupTargetInfo }) =>
+      this.onTarget(params.targetInfo ?? {}),
+    );
+    this.browser.on(
+      'Target.attachedToTarget',
+      (params: {
+        sessionId?: string;
+        targetInfo?: PopupTargetInfo;
+        waitingForDebugger?: boolean;
+      }) => this.onAttached(params),
+    );
+    await this.browser.call('Target.setDiscoverTargets', { discover: true });
+    await this.browser.call('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+  }
+
+  setGuard(guard: ((url: string) => boolean) | null): void {
+    this.guard = guard;
+    this.guardState.setGuard(guard);
+  }
+
+  /**
+   * Close page targets that already exist as the guard resumes (a
+   * popup opened under owner control cannot smuggle itself past).
+   * Awaited: if listing or closing fails, the guard install fails
+   * and the session pauses instead of running half-guarded.
+   */
+  async rejudgeExisting(): Promise<void> {
+    const existing = (await this.browser.call('Target.getTargets')) as {
+      targetInfos?: PopupTargetInfo[];
+    };
+    for (const info of existing.targetInfos ?? []) {
+      if (this.guardState.handle(info) === 'close' && info.targetId !== undefined) {
+        await this.closeTarget(info);
+      }
+    }
+  }
+
+  private onTarget(info: PopupTargetInfo): void {
+    if (this.guardState.handle(info) === 'close' && info.targetId !== undefined) {
+      // Event path: a failed close of a paused target still leaves it
+      // paused (never released), so swallowing here stays fail-closed.
+      void this.closeTarget(info).catch(() => {});
+    }
+  }
+
+  private onAttached(params: {
+    sessionId?: string;
+    targetInfo?: PopupTargetInfo;
+    waitingForDebugger?: boolean;
+  }): void {
+    if (params.waitingForDebugger !== true) return;
+    const info = params.targetInfo ?? {};
+    const isMain =
+      this.mainTargetId !== null &&
+      info.targetId !== undefined &&
+      info.targetId === this.mainTargetId;
+    const isPopup = info.type === 'page' && !isMain;
+    if (isPopup && this.guard !== null) {
+      // Paused before navigation: close, never release. Without a
+      // target id there is nothing to close — leaving it paused is
+      // the fail-closed outcome, so still no release.
+      if (info.targetId !== undefined) void this.closeTarget(info).catch(() => {});
+      return;
+    }
+    // Owner-held popup, the main page, workers and frames: release.
+    if (params.sessionId !== undefined) {
+      void this.browser
+        .call('Runtime.runIfWaitingForDebugger', {}, params.sessionId)
+        .catch(() => {});
+    }
+  }
+
+  private async closeTarget(info: PopupTargetInfo): Promise<void> {
+    try {
+      await this.browser.call('Target.closeTarget', { targetId: info.targetId });
+    } catch (error) {
+      // Already gone (the attached/targetCreated nets race each other
+      // to close the same popup): that is the desired end state, not
+      // a guard-install failure. Anything else still throws.
+      const message = error instanceof Error ? error.message : '';
+      if (!/no target|not found|already closed/i.test(message)) throw error;
+      return;
+    }
+    if (info.targetId !== undefined && !this.notifiedClosed.has(info.targetId)) {
+      if (this.notifiedClosed.size > 200) this.notifiedClosed.clear();
+      this.notifiedClosed.add(info.targetId);
+      this.onPopupClosed?.(browserUrl(info.url ?? '')?.host ?? null);
+    }
   }
 }
 
@@ -583,7 +770,10 @@ function refRefusal(verdict: unknown): BrowserRefRefused {
     verdict === 'sensitive' ||
       verdict === 'ambiguous' ||
       verdict === 'hidden' ||
-      verdict === 'wrong-kind'
+      verdict === 'wrong-kind' ||
+      verdict === 'disabled' ||
+      verdict === 'read-only' ||
+      verdict === 'not-focused'
       ? verdict
       : 'not-found',
   );
@@ -707,10 +897,18 @@ export async function launchChromium(input: {
       kill();
       return { blocked: 'Il browser è partito ma senza una pagina controllabile: mi fermo qui.' };
     }
-    // The driven page is never a "popup": the watchdog must not close
+    // The driven page is never a "popup": interception must not close
     // it when it lands outside (the session pauses and the owner
-    // navigates back in that very window).
-    mainTargetId = page.id ?? null;
+    // navigates back in that very window). Without its id nothing can
+    // be proven to be the main page — fail closed, do not launch.
+    if (page.id === undefined || page.id === '') {
+      kill();
+      return {
+        blocked:
+          'Il browser è partito ma senza un’identità verificabile per la pagina principale: mi fermo qui, non guido senza poter distinguere i popup.',
+      };
+    }
+    mainTargetId = page.id;
     socket = await openSocket(page.webSocketDebuggerUrl, 5_000);
     browserSocket = await openSocket(browserWsUrl, 5_000);
   } catch (error) {
@@ -723,9 +921,13 @@ export async function launchChromium(input: {
   const browserCdp = new Cdp(browserSocket);
   let guard: ((url: string) => boolean) | null = null;
   let mainFrameId: string | null = null;
-  const popupGuard = new PopupGuard(mainTargetId);
+  const popupInterception = new PopupInterception(mainTargetId, browserCdp);
 
   try {
+    // Pre-navigation popup interception first: if auto-attach or
+    // discovery fails, launch is blocked — never a driver that only
+    // looks guarded.
+    await popupInterception.install();
     await cdp.call('Page.enable');
     await cdp.call('Runtime.enable');
     await cdp.call('DOM.enable');
@@ -781,24 +983,11 @@ export async function launchChromium(input: {
       }
     },
   );
-  // Popups/new targets: while the guard is active EVERY page target
-  // except the driven one is re-judged on creation and on every info
-  // change — a popup allowed inside the allowlist that redirects
-  // outside it is closed then, not grandfathered by its first URL.
-  // Watched popups stay visible for the owner; the session keeps
-  // driving the original page and never types into a popup.
-  const onTarget = (info: PopupTargetInfo): void => {
-    if (popupGuard.handle(info) === 'close' && info.targetId !== undefined) {
-      void browserCdp.call('Target.closeTarget', { targetId: info.targetId }).catch(() => {});
-    }
-  };
-  browserCdp.on('Target.targetCreated', (params: { targetInfo?: never }) =>
-    onTarget(params.targetInfo ?? {}),
-  );
-  browserCdp.on('Target.targetInfoChanged', (params: { targetInfo?: never }) =>
-    onTarget(params.targetInfo ?? {}),
-  );
-  await browserCdp.call('Target.setDiscoverTargets', { discover: true }).catch(() => {});
+  // Popups/new tabs are handled by PopupInterception (installed
+  // above): paused by auto-attach before navigation, closed while
+  // the guard is active, released only while the owner holds the
+  // window. The session drives the original page and never types
+  // into a popup.
 
   const evaluate = async (expression: string): Promise<unknown> => {
     const result = (await cdp.call('Runtime.evaluate', {
@@ -850,23 +1039,26 @@ export async function launchChromium(input: {
 
   const driver: BrowserDriver = {
     async setGuard(next) {
-      guard = next;
-      popupGuard.setGuard(next);
       if (next === null) {
-        await cdp.call('Fetch.disable').catch(() => {});
-      } else {
-        await cdp.call('Fetch.enable', {
-          patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }],
-        });
-        // Re-judge targets that already exist: a popup opened while
-        // the owner held the window (guard off) and now sitting
-        // outside the allowlist is closed as the guard resumes, and
-        // one sitting inside becomes watched from here on.
-        const existing = (await browserCdp.call('Target.getTargets').catch(() => null)) as {
-          targetInfos?: PopupTargetInfo[];
-        } | null;
-        for (const info of existing?.targetInfos ?? []) onTarget(info);
+        // Remove the network guard first; if that fails the popup
+        // guard stays installed too (fail-closed) and the error
+        // reaches the session, which pauses and notifies the owner.
+        await cdp.call('Fetch.disable');
+        guard = null;
+        popupInterception.setGuard(null);
+        return;
       }
+      // Popup guard first, so a popup arriving mid-install is already
+      // closed from its paused state; then the Fetch guard; then
+      // re-judge targets that already exist. Any failure throws with
+      // the guards that did install left active — the session pauses
+      // instead of running unguarded.
+      guard = next;
+      popupInterception.setGuard(next);
+      await cdp.call('Fetch.enable', {
+        patterns: [{ urlPattern: '*', resourceType: 'Document', requestStage: 'Request' }],
+      });
+      await popupInterception.rejudgeExisting();
     },
     async navigate(url) {
       if (browserUrl(url) === null) throw new Error('navigation refused: not https public domain');
@@ -903,7 +1095,14 @@ export async function launchChromium(input: {
     async type(ref, text) {
       await actAndSettle(async () => {
         const verdict = await evaluate(refActionScript(ref, 'type', text));
-        if (verdict !== 'ok') throw refRefusal(verdict);
+        if (verdict === 'ok') return;
+        // insertText was attempted but did not land as intended: it
+        // may have partially happened, so this is a plain failure
+        // (possibly-done stays), not a before-touching ref refusal.
+        if (verdict === 'insert-failed') {
+          throw new Error('type verification failed: insertText did not land');
+        }
+        throw refRefusal(verdict);
       });
     },
     async press(key) {
@@ -948,7 +1147,7 @@ export async function launchChromium(input: {
     },
     async close() {
       guard = null;
-      popupGuard.setGuard(null);
+      popupInterception.setGuard(null);
       try {
         socket.close();
       } catch {
@@ -962,5 +1161,11 @@ export async function launchChromium(input: {
       kill();
     },
   };
+  Object.defineProperty(driver, 'onPopupClosed', {
+    get: () => popupInterception.onPopupClosed,
+    set: (handler: ((host: string | null) => void) | undefined) => {
+      popupInterception.onPopupClosed = handler;
+    },
+  });
   return { driver };
 }

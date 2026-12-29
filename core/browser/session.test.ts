@@ -537,4 +537,145 @@ describe('interactive browser session', () => {
       '/opt/chrome',
     );
   });
+  it('terminal checkpoint with pending is invalid with notice, both done and stopped', async () => {
+    for (const state of ['done', 'stopped'] as const) {
+      const fake = fakeDriver();
+      const home = mkdtempSync(join(tmpdir(), 'muffin-browser-'));
+      writeCheckpoint(home, {
+        ...baseCheckpoint,
+        state,
+        pending: { kind: 'click', step: 4, at: '2026-12-29T00:00:00.000Z' },
+      });
+      let launches = 0;
+      const manager = new BrowserSessions({
+        home,
+        launch: async () => {
+          launches += 1;
+          return { driver: fake.driver };
+        },
+      });
+      // Not treated as finished/idle: failed status with the notice.
+      expect(manager.status().state, state).toBe('failed');
+      expect(manager.status().plain).toContain('incoerente');
+      expect(manager.status().plain).toContain('forse già avvenuta');
+      expect(manager.status().plain).not.toContain('segreto');
+      // Approval context warns before any replacement.
+      const notice = manager.openNotice();
+      expect(notice, state).toContain('incoerente');
+      expect(notice).toContain('forse già avvenuta');
+      // Resume refuses; nothing launches.
+      const resumed = await manager.resume();
+      expect(resumed.state, state).toBe('failed');
+      expect(resumed.plain).toContain('incoerente');
+      expect(launches).toBe(0);
+    }
+  });
+
+  it('guard install failure never runs fail-open: open fails, vai/resume pause + notify', async () => {
+    // Open: guard install throws -> failed, driver closed, no
+    // checkpoint left claiming a running session, owner notified.
+    const fakeOpen = fakeDriver();
+    fakeOpen.driver.setGuard = async (guard) => {
+      if (guard !== null) throw new Error('Fetch.enable refused');
+    };
+    const openStatuses: string[] = [];
+    const openCase = sessions(fakeOpen.driver, openStatuses);
+    const opened = await openCase.manager.open({
+      task: 't',
+      url: 'https://example.com/',
+      allowedDomains: ['example.com'],
+    });
+    expect(opened.ok).toBe(false);
+    expect(opened.ok === false && opened.state).toBe('failed');
+    expect(opened.ok === false && opened.plain).toContain('guardia');
+    expect(fakeOpen.isClosed()).toBe(true);
+    expect(existsSync(join(openCase.home, 'browser', 'session.json'))).toBe(false);
+    expect(openStatuses.join(' ')).toContain('guardia');
+
+    // Vai: guard install throws on resume-from-pause -> paused, not
+    // running, owner notified, actions refused.
+    const fake = fakeDriver();
+    const statuses: string[] = [];
+    const { manager } = sessions(fake.driver, statuses);
+    await manager.open({ task: 't', url: 'https://example.com/', allowedDomains: ['example.com'] });
+    await manager.control('pausa');
+    fake.driver.setGuard = async (guard) => {
+      if (guard !== null) throw new Error('Fetch.enable refused');
+    };
+    const vai = await manager.control('vai');
+    expect(vai.state).toBe('paused');
+    expect(vai.plain).toContain('guardia');
+    expect(manager.status().state).toBe('paused');
+    expect(statuses.join(' ')).toContain('resto in pausa');
+    expect((await manager.act({ kind: 'snapshot' })).ok).toBe(false);
+    expect((await manager.act({ kind: 'click', ref: 'e1' })).ok).toBe(false);
+    expect(fake.clicks).toEqual([]);
+
+    // Resume from a saved running checkpoint: same fail-closed pause,
+    // no navigation happens unguarded.
+    const fakeResume = fakeDriver();
+    fakeResume.driver.setGuard = async (guard) => {
+      if (guard !== null) throw new Error('auto-attach refused');
+    };
+    const home = mkdtempSync(join(tmpdir(), 'muffin-browser-'));
+    writeCheckpoint(home, { ...baseCheckpoint, state: 'running' });
+    const resumeStatuses: string[] = [];
+    const resumeManager = new BrowserSessions({
+      home,
+      launch: async () => ({ driver: fakeResume.driver }),
+      onStatus: (status) => resumeStatuses.push(status.plain),
+    });
+    const resumed = await resumeManager.resume();
+    expect(resumed.state).toBe('paused');
+    expect(resumed.plain).toContain('guardia');
+    expect(resumeManager.status().state).toBe('paused');
+    expect(fakeResume.getUrl()).toBe('about:blank');
+    expect(resumeStatuses.join(' ')).toContain('resto in pausa');
+    expect((await resumeManager.act({ kind: 'snapshot' })).ok).toBe(false);
+  });
+
+  it('popup closed before load notifies the owner with host only', async () => {
+    const fake = fakeDriver();
+    const statuses: string[] = [];
+    const { home, manager } = sessions(fake.driver, statuses);
+    await manager.open({ task: 't', url: 'https://example.com/', allowedDomains: ['example.com'] });
+    fake.driver.onPopupClosed?.('evil.example');
+    expect(statuses.join(' ')).toContain('popup');
+    expect(statuses.join(' ')).toContain('evil.example');
+    expect(statuses.join(' ')).toContain('prima che caricasse');
+    const receipts = readFileSync(join(home, 'browser', 'receipts.jsonl'), 'utf8');
+    expect(receipts).toContain('"action":"popup"');
+    expect(receipts).toContain('closed-before-load');
+  });
+  it('guard failure on vai does not consume a possibly-done pending action', async () => {
+    const fake = fakeDriver();
+    const home = mkdtempSync(join(tmpdir(), 'muffin-browser-'));
+    writeCheckpoint(home, {
+      ...baseCheckpoint,
+      state: 'failed',
+      pending: { kind: 'click', step: 4, at: '2026-12-29T00:00:00.000Z' },
+    });
+    const manager = new BrowserSessions({
+      home,
+      launch: async () => ({ driver: fake.driver }),
+    });
+    expect((await manager.resume()).state).toBe('waiting-owner');
+    fake.setUrl('https://example.com/form');
+    fake.driver.setGuard = async (guard) => {
+      if (guard !== null) throw new Error('Fetch.enable refused');
+    };
+    const vai = await manager.control('vai');
+    expect(vai.state).toBe('paused');
+    const checkpoint = JSON.parse(readFileSync(join(home, 'browser', 'session.json'), 'utf8')) as {
+      state: string;
+      pending?: unknown;
+    };
+    expect(checkpoint.state).toBe('paused');
+    expect(checkpoint.pending).toEqual({
+      kind: 'click',
+      step: 4,
+      at: '2026-12-29T00:00:00.000Z',
+    });
+    expect((await manager.act({ kind: 'done' })).ok).toBe(false);
+  });
 });
