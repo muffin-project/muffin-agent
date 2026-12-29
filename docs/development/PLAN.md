@@ -478,7 +478,17 @@ enable/doctor, smoke di trascrizione vera in doctor, timing per stadio
 senza contenuto con ultimo vocale in doctor, sonda catalogo autenticata e
 `audio.mode` auto|local|direct, deadline da durata dichiarata e ack onesto
 se l'elaborazione è lunga; L3 NOT_RUN (vocali veri sulla macchina
-dell'owner). Poi browser read-only, MCP remoto read, spike subagente.
+dell'owner). C4: browser read-only statico (#1320) — lettore pubblico
+senza login/cookie/JavaScript: tetto grezzo HTML 2M caratteri separato
+dal tetto di output 50k (articolo oltre il vecchio taglio recuperato
+dall'estrazione locale), charset dichiarato/meta/BOM rispettato, sniff
+HTML solo su content-type generico, esito dichiarato
+estratto/grezzo/guscio-sospetto (guscio JS = «non letto», mai riassunto),
+nessun testo del server fuori dal fence, fallback sulle risposte DNS già
+validate; L3 NOT_RUN (link vero mandato su Telegram + guscio JS onesto,
+dopo merge su `dev` e installazione sul bot di test). Browser headless
+solo se la misura sui link veri mostra gusci dominanti, con disegno
+egress proprio. Poi MCP remoto read, spike subagente.
 
 ## Il resto del lavoro
 

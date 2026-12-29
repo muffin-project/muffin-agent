@@ -7,12 +7,26 @@ const TOKEN = 'bot1234567890:AAsegretissimoQuestoNonDeveApparireMai';
 describe('causaDiRete — dice la causa, e non puo dire un segreto', () => {
   it('nomina la classe e il codice quando il codice ha forma di codice', () => {
     const errore = new TypeError('fetch failed');
-    (errore as { cause?: unknown }).cause = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+    (errore as { cause?: unknown }).cause = Object.assign(new Error('read ECONNRESET'), {
+      code: 'ECONNRESET',
+    });
     expect(causaDiRete(errore)).toBe('TypeError (ECONNRESET)');
   });
 
   it('senza causa resta la sola classe', () => {
     expect(causaDiRete(new TypeError('fetch failed'))).toBe('TypeError');
+  });
+
+  it('il codice in superficie (node:http/dns, non undici) esce con la stessa forma imposta', () => {
+    const errore = Object.assign(new Error('connect ECONNREFUSED 93.184.216.34:443'), {
+      code: 'ECONNREFUSED',
+    });
+    expect(causaDiRete(errore)).toBe('Error (ECONNREFUSED)');
+    const ostile = Object.assign(new Error('boom'), {
+      code: `https://api.telegram.org/${TOKEN}/getUpdates`,
+    });
+    expect(causaDiRete(ostile)).toBe('Error');
+    expect(causaDiRete(ostile)).not.toContain(TOKEN);
   });
 
   it('quello che non e un Error non inventa una classe', () => {
@@ -29,21 +43,27 @@ describe('causaDiRete — dice la causa, e non puo dire un segreto', () => {
    * aspetta la prossima versione della dipendenza.
    */
   it('un messaggio che porta il token non esce, nemmeno se e il solo dettaglio disponibile', () => {
-    const errore = new TypeError(`Failed to parse URL from https://api.telegram.org/${TOKEN}/getUpdates`);
+    const errore = new TypeError(
+      `Failed to parse URL from https://api.telegram.org/${TOKEN}/getUpdates`,
+    );
     expect(causaDiRete(errore)).not.toContain(TOKEN);
     expect(causaDiRete(errore)).toBe('TypeError');
   });
 
   it('un messaggio della causa che porta il token non esce', () => {
     const errore = new TypeError('fetch failed');
-    (errore as { cause?: unknown }).cause = new Error(`connect fallita su https://api.telegram.org/${TOKEN}/getMe`);
+    (errore as { cause?: unknown }).cause = new Error(
+      `connect fallita su https://api.telegram.org/${TOKEN}/getMe`,
+    );
     expect(causaDiRete(errore)).not.toContain(TOKEN);
     expect(causaDiRete(errore)).toBe('TypeError');
   });
 
   it('un codice a forma di URL non e un codice', () => {
     const errore = new TypeError('fetch failed');
-    (errore as { cause?: unknown }).cause = { code: `https://api.telegram.org/${TOKEN}/getUpdates` };
+    (errore as { cause?: unknown }).cause = {
+      code: `https://api.telegram.org/${TOKEN}/getUpdates`,
+    };
     expect(causaDiRete(errore)).not.toContain(TOKEN);
     expect(causaDiRete(errore)).toBe('TypeError');
   });
@@ -80,7 +100,9 @@ describe('causaDiRete — dice la causa, e non puo dire un segreto', () => {
    */
   it('scende oltre un livello: una cause annidata a due passi porta comunque il codice', () => {
     const codiceDiSistema = { code: 'ECONNRESET' };
-    const causaIntermedia = Object.assign(new Error('other side closed'), { cause: codiceDiSistema });
+    const causaIntermedia = Object.assign(new Error('other side closed'), {
+      cause: codiceDiSistema,
+    });
     const errore = new TypeError('fetch failed');
     (errore as { cause?: unknown }).cause = causaIntermedia;
     expect(causaDiRete(errore)).toBe('TypeError (ECONNRESET)');
@@ -130,7 +152,9 @@ describe('la forma su cui si regge: i fallimenti veri di questo fetch', () => {
     const effimero = net.createServer();
     const porta = await ascolta(effimero);
     await new Promise<void>((r) => effimero.close(() => r()));
-    expect(await causaDi(`http://127.0.0.1:${porta}/${TOKEN}/getUpdates`)).toBe('TypeError (ECONNREFUSED)');
+    expect(await causaDi(`http://127.0.0.1:${porta}/${TOKEN}/getUpdates`)).toBe(
+      'TypeError (ECONNREFUSED)',
+    );
   });
 
   /**
@@ -164,12 +188,16 @@ describe('la forma su cui si regge: i fallimenti veri di questo fetch', () => {
 
   it('nessuna risposta: il timeout si distingue gia dal nome', async () => {
     const porta = await ascolta(net.createServer(() => {}));
-    expect(await causaDi(`http://127.0.0.1:${porta}/${TOKEN}/getUpdates`, 300)).toBe('TimeoutError');
+    expect(await causaDi(`http://127.0.0.1:${porta}/${TOKEN}/getUpdates`, 300)).toBe(
+      'TimeoutError',
+    );
   });
 
   it('nessuno di questi fallimenti veri porta il token', async () => {
     const porta = await ascolta(net.createServer((s) => s.destroy()));
-    expect(await causaDi(`http://127.0.0.1:${porta}/${TOKEN}/getUpdates`)).not.toContain('AAsegretissimo');
+    expect(await causaDi(`http://127.0.0.1:${porta}/${TOKEN}/getUpdates`)).not.toContain(
+      'AAsegretissimo',
+    );
     expect(await causaDi(`http://[/${TOKEN}`)).not.toContain('AAsegretissimo');
   });
 });

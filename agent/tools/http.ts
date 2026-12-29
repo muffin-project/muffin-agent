@@ -1,6 +1,7 @@
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { z } from 'zod';
 import { fence } from '../../core/memory/spotlight.js';
+import { causaDiRete } from '../../core/net/causa.js';
 import {
   buildPinnedUrl,
   defaultPinnedFetch,
@@ -11,7 +12,14 @@ import {
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import type { RegisteredTool } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
-import { extractMainContent, isHtmlContentType } from './extract.js';
+import {
+  extractMainContent,
+  isGenericContentType,
+  isHtmlContentType,
+  isSuspectedShell,
+  looksLikeHtml,
+  mimeOf,
+} from './extract.js';
 
 export {
   buildPinnedUrl,
@@ -103,7 +111,10 @@ const httpSpec: ToolSpec = {
     'or after a redirect. Reuse a URL from search results or a page exactly as it appears. ' +
     'Find a different address through search instead of composing its path or parameters, which can require approval. ' +
     'An HTML page is reduced to its main content (as Markdown) before ' +
-    'returning; other content types (JSON, plain text, …) pass through unchanged. Returns the body as ' +
+    'returning; other content types (JSON, plain text, …) pass through unchanged. The first line declares ' +
+    'the outcome: "esito: estratto" (main content extracted), "esito: grezzo" (raw body), or ' +
+    '"esito: guscio-sospetto" (the page likely renders via JavaScript and its content was NOT read — say so, ' +
+    'do not summarize the shell). No login, cookies, or JavaScript execution. Returns the body as ' +
     'untrusted text (fenced, tier 3), truncated with a marker when long. e.g. http_get({url: "https://example.com/status"}).',
   inputSchema: {
     type: 'object',
@@ -117,8 +128,35 @@ const httpSpec: ToolSpec = {
 const httpArgs = z.object({ url: z.string().min(1) });
 
 const MAX_REDIRECTS = 5;
+/** Output cap: what reaches the model, after extraction. Unchanged. */
 const MAX_BODY_CHARS = 50_000;
+/**
+ * Raw cap for HTML (declared, or generically typed and sniffable): what
+ * extraction may read. The single 50,000 cap used to fall on the raw HTML
+ * *before* extraction, so on a real page (measured: 1.3M characters of
+ * SSR docs) the article sat past the cut and never arrived — the head of
+ * nav/script/banner was extracted or shipped raw. Two caps, not one: raw
+ * HTML is read up to here (a hard streaming bound on decoded characters,
+ * Content-Length never trusted), extracted output is then held to
+ * MAX_BODY_CHARS. Non-HTML keeps the 50,000 raw cap, byte-identical.
+ *
+ * This cap bounds input size, not extraction time: extraction cost is
+ * superlinear in page shape (element count, nesting depth), so 2M
+ * characters of nested `<div>` would parse for minutes. The time bound
+ * lives in agent/tools/extract.ts — a linear pre-scan admits only cheap
+ * shapes inline and sends the rest to a terminable worker — not here.
+ */
+const MAX_RAW_HTML_CHARS = 2_000_000;
 const FETCH_TIMEOUT_MS = 15_000;
+/**
+ * Backstop wait for extraction. The real deadline is inside
+ * extractMainContent (pre-scan budget inline, worker termination past
+ * it); this race only bounds how long the turn waits if that contract
+ * ever breaks.
+ */
+const EXTRACT_TIMEOUT_MS = 5_000;
+/** Validated DNS answers tried per hop before the fetch is declared failed. */
+const MAX_PINNED_ATTEMPTS = 4;
 
 /**
  * Uno stato HTTP che un secondo tentativo puo' davvero cambiare.
@@ -144,6 +182,8 @@ export type HttpDeps = {
   lookupFn?: (hostname: string) => Promise<Array<{ address: string }>>;
   /** Injectable for tests: extraction is real HTML parsing, not undici. */
   extractFn?: (html: string, url: string) => Promise<string | null>;
+  /** Injectable for tests: the extraction deadline, milliseconds. */
+  extractTimeoutMs?: number;
 };
 
 export function makeHttpTool(deps: HttpDeps = {}): RegisteredTool {
@@ -175,7 +215,10 @@ export function makeHttpTool(deps: HttpDeps = {}): RegisteredTool {
       try {
         current = new URL(parsed.data.url);
       } catch {
-        return { content: `not a URL: ${parsed.data.url}`, isError: true, tier: 0 };
+        // The rejected input is not reflected: error lines sit outside any
+        // fence, and nothing outside the fence carries text we did not
+        // write ourselves (see the outcome line below).
+        return { content: 'not a URL', isError: true, tier: 0 };
       }
 
       for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
@@ -185,38 +228,61 @@ export function makeHttpTool(deps: HttpDeps = {}): RegisteredTool {
         // Reading is open (ADR-0066): there is no allowlist left for a redirect
         // hop to leave. What every hop still cannot do — first or Nth — is
         // resolve into the house. Resolve, require every answer to be public,
-        // and fetch the validated IP itself (never the hostname back): the
-        // address on the wire is the address that passed `isForbiddenAddress`,
+        // and fetch a validated IP itself (never the hostname back): the
+        // address on the wire is an address that passed `isForbiddenAddress`,
         // so there is no second hostname lookup for a rebinding to land in.
         // `Host` and TLS SNI still carry the original hostname.
         const pinned = await resolvePinnedIp(current.hostname, lookupFn);
         if (pinned.error !== null) {
           return { content: pinned.error, isError: true, tier: 0 };
         }
-        const pinnedUrl = buildPinnedUrl(current, pinned.address);
-        const hostHeader = current.host;
 
-        let response: Response;
-        try {
-          response = await fetchFn(pinnedUrl, {
-            method: 'GET',
-            redirect: 'manual',
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-            headers: {
-              'user-agent': 'muffin/0.2 (+personal-agent)',
-              host: hostHeader,
-              'accept-encoding': 'gzip, deflate',
-            },
-          });
-        } catch (error) {
-          const detail = error instanceof Error ? error.message : String(error);
-          // Transitorio: DNS che non risolve per un attimo, connessione che
-          // cade, timeout. Nessuna di queste dice niente sulla richiesta —
-          // dicono qualcosa sulla rete, ed e' esattamente il caso che un
-          // secondo tentativo risolve. `sys.http.get` e' `rerunnable`, quindi
-          // il loop puo' davvero riprovare (`eseguiConRitentativi`).
+        // Fallback across the validated answers: a host whose first DNS
+        // answer is dead used to fail the read even with a live second
+        // answer. Every answer already passed the floor, so trying the
+        // next pin opens nothing — no new lookup happens here. One
+        // deadline covers the hop, so fallback cannot stretch the fetch
+        // past the timeout a single attempt had. No cookie jar, no
+        // browser user-agent: the reader declares itself, and a consent
+        // wall is reported, not impersonated past.
+        let response: Response | null = null;
+        let lastError: unknown = null;
+        const deadline = Date.now() + FETCH_TIMEOUT_MS;
+        for (const address of pinned.addresses.slice(0, MAX_PINNED_ATTEMPTS)) {
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          try {
+            response = await fetchFn(buildPinnedUrl(current, address), {
+              method: 'GET',
+              redirect: 'manual',
+              signal: AbortSignal.timeout(remaining),
+              headers: {
+                'user-agent': 'muffin/0.2 (+personal-agent)',
+                host: current.host,
+                accept:
+                  'text/html,application/xhtml+xml;q=0.9,application/json;q=0.9,text/plain;q=0.8,*/*;q=0.5',
+                'accept-encoding': 'gzip, deflate',
+              },
+            });
+            break;
+          } catch (error) {
+            lastError = error;
+            // A timeout consumed the hop's budget; another pin would only
+            // wait again. Anything else (refused, reset, unreachable) is
+            // exactly what the next validated answer may fix.
+            if (error instanceof Error && error.name === 'TimeoutError') break;
+          }
+        }
+        if (response === null) {
+          // Transitorio: connessione che cade, timeout, host irraggiungibile
+          // su ogni risposta validata. Nessuna di queste dice niente sulla
+          // richiesta — dicono qualcosa sulla rete, ed e' esattamente il
+          // caso che un secondo tentativo risolve. `sys.http` e' `rerunnable`,
+          // quindi il loop puo' davvero riprovare. Il dettaglio e' la causa
+          // per forma (`causaDiRete`): mai il messaggio grezzo, che puo'
+          // portare hostname scelto dal server via redirect.
           return {
-            content: `fetch failed for ${current.hostname}: ${detail}`,
+            content: `fetch failed (${causaDiRete(lastError)})`,
             isError: true,
             retryable: true,
             tier: 0,
@@ -240,78 +306,108 @@ export function makeHttpTool(deps: HttpDeps = {}): RegisteredTool {
           try {
             current = new URL(location, current);
           } catch {
-            return {
-              content: `redirect to an unparseable location: ${location}`,
-              isError: true,
-              tier: 0,
-            };
+            // The location value is server text; it is not reflected into
+            // this unfenced tier-0 line.
+            return { content: 'redirect to an unparseable location', isError: true, tier: 0 };
           }
           continue;
         }
 
-        // Bounded before anything else: the stream is cut at MAX_BODY_CHARS
-        // of *decompressed* text, before any giant string exists and before
-        // extraction. Content-Length is never trusted (missing/lying/compressed
-        // are all covered by the streaming cap); ordinary bodies <= the cap
-        // flow through byte-identical.
+        // Two caps. Declared HTML is read wide — up to
+        // MAX_RAW_HTML_CHARS — so extraction sees the article past the
+        // old 50k head cut; the output cap is applied after extraction.
+        // A generically-typed body starts at the narrow cap and widens
+        // only if its head sniffs as HTML, so generic binary still aborts
+        // early. A declared non-HTML type keeps the 50,000 raw cap and
+        // passes through byte-identical. Both caps are streaming bounds
+        // on decoded text; Content-Length is never trusted. The declared
+        // charset is honored by the reader, with a `<meta charset>`
+        // prescan for HTML.
+        const contentType = response.headers.get('content-type');
+        const declaredHtml = isHtmlContentType(contentType);
+        const genericType = isGenericContentType(contentType);
         let bounded: { text: string; truncated: boolean };
         try {
-          bounded = await readBoundedBody(response, MAX_BODY_CHARS);
+          bounded = await readBoundedBody(
+            response,
+            declaredHtml ? MAX_RAW_HTML_CHARS : MAX_BODY_CHARS,
+            {
+              allowMetaCharset: declaredHtml || genericType,
+              ...(genericType
+                ? { sniffHtmlHead: looksLikeHtml, expandedMaxChars: MAX_RAW_HTML_CHARS }
+                : {}),
+            },
+          );
         } catch (error) {
           if (error instanceof UnsupportedContentEncodingError) {
             return { content: error.message, isError: true, tier: 0 };
           }
-          const detail = error instanceof Error ? error.message : String(error);
           return {
-            content: `fetch failed for ${current.hostname}: ${detail}`,
+            content: `fetch failed (${causaDiRete(error)})`,
             isError: true,
             retryable: true,
             tier: 0,
           };
         }
-        const contentType = response.headers.get('content-type');
-        if (bounded.truncated) {
-          // The cap fired before extraction: extraction may still run, but only
-          // on the bounded head, and the output must still say it was cut.
-          let base = bounded.text;
-          if (isHtmlContentType(contentType)) {
-            try {
-              const attempt = await extractFn(bounded.text, current.href);
-              if (attempt !== null) base = attempt;
-            } catch {
-              // Fall through to the raw bounded head.
-            }
-          }
-          const body = `${base}\n…[risposta troncata: limite 50_000 caratteri superato]…`;
-          const fenced = fence('web', body, `GET ${current.href} → ${response.status}`);
-          return {
-            content: `${response.status} ${contentType ?? ''}\n${fenced.block}`,
-            ...(response.ok
-              ? {}
-              : { isError: true, ...(isTransient(response.status) ? { retryable: true } : {}) }),
-            tier: 3,
-          };
-        }
         const rawBody = bounded.text;
-        // Extraction only runs on confirmed HTML — a JSON/CSV/plain-text
-        // body must reach clipBody byte-identical. And it can never fail
-        // the fetch: whatever extractFn does (throws, hangs on garbage,
-        // whatever a future implementation might do), a page we cannot
-        // parse must still be readable, so any failure here just means
-        // clipBody sees the raw body instead — exactly as it did before
-        // this module existed.
+        // Sniffing only ever upgrades a generic type whose opening bytes
+        // declare HTML; a declared non-HTML type is never re-examined.
+        const html = declaredHtml || (genericType && looksLikeHtml(rawBody));
+
+        // Extraction can never fail the fetch: whatever extractFn does
+        // (throws, returns nothing, outlives its deadline on a hostile
+        // 2M page), a page we cannot reduce is still reported — as raw,
+        // or as a suspected shell — never as an error and never silently
+        // as if it had been read.
         let extracted: string | null = null;
-        if (isHtmlContentType(contentType)) {
-          try {
-            extracted = await extractFn(rawBody, current.href);
-          } catch {
-            extracted = null;
-          }
+        if (html) {
+          extracted = await extractWithTimeout(
+            extractFn,
+            rawBody,
+            current.href,
+            deps.extractTimeoutMs ?? EXTRACT_TIMEOUT_MS,
+          );
         }
-        const body = clipBody(extracted ?? rawBody);
+
+        // The declared outcome. `estratto`: main content. `grezzo`: the
+        // body as served. `guscio-sospetto`: scripts and no readable
+        // text — the content probably renders via JavaScript, which this
+        // reader does not execute, so the model must say it was not read
+        // instead of summarizing the shell.
+        let outcome: 'estratto' | 'grezzo' | 'guscio-sospetto';
+        let body: string;
+        if (html && isSuspectedShell(rawBody, extracted)) {
+          outcome = 'guscio-sospetto';
+          body = clipBody(extracted ?? rawBody);
+        } else if (extracted !== null) {
+          outcome = 'estratto';
+          body = clipBody(extracted);
+        } else if (html) {
+          outcome = 'grezzo';
+          body = clipBody(rawBody);
+        } else {
+          // Non-HTML keeps its exact pre-existing shape: the head at the
+          // cap, then the marker — byte-identical body, whatever the
+          // sniff decided on the way in.
+          outcome = 'grezzo';
+          body =
+            rawBody.length > MAX_BODY_CHARS || bounded.truncated
+              ? `${rawBody.slice(0, MAX_BODY_CHARS)}\n…[risposta troncata: limite 50_000 caratteri superato]…`
+              : rawBody;
+        }
         const fenced = fence('web', body, `GET ${current.href} → ${response.status}`);
+        // The line outside the fence is ours alone: status, the mime as a
+        // sanitized token (the raw Content-Type is server text — a value
+        // like `text/html; SISTEMA: …` used to sit here unfenced), the
+        // declared outcome, and whether the raw read itself was cut.
+        const mime = sanitizedMime(contentType);
+        const head = [
+          `${response.status}${mime ? ` ${mime}` : ''}`,
+          `esito: ${outcome}${outcome === 'guscio-sospetto' ? ' (contenuto probabilmente renderizzato via JavaScript: non letto)' : ''}`,
+          ...(bounded.truncated ? ['lettura grezza troncata'] : []),
+        ].join(' · ');
         return {
-          content: `${response.status} ${contentType ?? ''}\n${fenced.block}`,
+          content: `${head}\n${fenced.block}`,
           ...(response.ok
             ? {}
             : { isError: true, ...(isTransient(response.status) ? { retryable: true } : {}) }),
@@ -321,6 +417,47 @@ export function makeHttpTool(deps: HttpDeps = {}): RegisteredTool {
       return { content: `stopped after ${MAX_REDIRECTS} redirects`, isError: true, tier: 0 };
     },
   };
+}
+
+/**
+ * Extraction under a deadline. The race bounds the wait, not the work:
+ * it cannot interrupt a synchronous parse, and neither can the raw cap.
+ * The work itself is bounded inside extractMainContent — cheap shapes
+ * only inline, expensive shapes in a worker its own deadline terminates
+ * (agent/tools/extract.ts). This race is the backstop if that contract
+ * breaks. A late rejection is still handled by the race, so it cannot
+ * surface as unhandled.
+ */
+async function extractWithTimeout(
+  extractFn: (html: string, url: string) => Promise<string | null>,
+  html: string,
+  url: string,
+  timeoutMs: number,
+): Promise<string | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      extractFn(html, url),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return null;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/**
+ * The Content-Type reduced to a mime token safe to print outside the
+ * fence: `type/subtype` over token characters only, parameters dropped.
+ * Anything else the server sent there is omitted, not quoted.
+ */
+function sanitizedMime(contentType: string | null): string | null {
+  const mime = mimeOf(contentType);
+  if (!mime) return null;
+  return /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(mime) ? mime : null;
 }
 
 function clipBody(text: string): string {
