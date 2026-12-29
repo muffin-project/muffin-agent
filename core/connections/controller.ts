@@ -1,5 +1,6 @@
 import type { ConnectionProvider as Service } from './catalog.js';
 import type { PreparedCheck } from './check.js';
+import type { PreparedDisconnect } from './disconnect.js';
 
 /** Owner controls for the service card. This contract is never a model tool. */
 export type ConnectionAction =
@@ -37,6 +38,7 @@ export type ConnectionProvider = {
 export function createConnectionController(
   providers: readonly ConnectionProvider[],
   prepare?: (id: Service) => PreparedCheck | null,
+  prepareDisconnect?: (id: Service) => PreparedDisconnect | null,
 ) {
   const byId = new Map(providers.map((provider) => [provider.id, provider]));
   return {
@@ -57,6 +59,17 @@ export function createConnectionController(
           const state = await check.run(signal);
           return current() && !signal.aborted ? state : 'failed';
         },
+      };
+    },
+    prepareDisconnect(actor: ConnectionActor, id: Service): PreparedDisconnect | null {
+      if (!actor.isCurrentOwnerDm()) return null;
+      const disconnect = prepareDisconnect?.(id);
+      if (!disconnect) return null;
+      const current = () => actor.isCurrentOwnerDm() && disconnect.current();
+      return {
+        provider: disconnect.provider,
+        current,
+        run: () => current() && disconnect.run(),
       };
     },
     async handle(
