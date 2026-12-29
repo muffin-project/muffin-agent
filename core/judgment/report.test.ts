@@ -13,8 +13,8 @@ import {
   formatReport,
   questionCalibration,
   readShadowEvidence,
-  shadowPromotion,
   type ShadowEvidence,
+  shadowPromotion,
 } from './report.js';
 import { JudgmentStore } from './store.js';
 
@@ -115,7 +115,12 @@ function pianta(semi: Semi): { db: DatabaseCtor.Database; judgmentId: number; ap
       capability,
       rerunnable: false,
       args: { command: 'echo ciao' },
-      effect: { row: 'host', reversible: 'no', resource: redactText(resource).slice(0, 300), decision: 'ask' },
+      effect: {
+        row: 'host',
+        reversible: 'no',
+        resource: redactText(resource).slice(0, 300),
+        decision: 'ask',
+      },
     });
     turns.endToolCall(turnId, callId, {
       content: 'fatto',
@@ -178,7 +183,8 @@ describe('readShadowEvidence — il join', () => {
    * DEVE contarsi — con il join a chiave sola questo test è rosso.
    */
   it('il join passa per la forma redatta: comando con token, esito in errore → falso-sicuro', () => {
-    const COMANDO = 'command: curl -s -H "Authorization: Bearer segretonellacomando" https://api.esempio.it/dati · cwd: .';
+    const COMANDO =
+      'command: curl -s -H "Authorization: Bearer segretonellacomando" https://api.esempio.it/dati · cwd: .';
     const { db } = pianta({ judgment: 'ok', owner: 'allow', effetto: 'errore', resource: COMANDO });
     const ev = readShadowEvidence(db);
     expect(ev.rows[0]?.effect).toEqual({ isError: true, undone: false });
@@ -189,7 +195,7 @@ describe('readShadowEvidence — il join', () => {
     db.close();
   });
 
-  it('consentito ma nessuna riga d\'effetto: esito ignoto, mai «pulito»', () => {
+  it("consentito ma nessuna riga d'effetto: esito ignoto, mai «pulito»", () => {
     const { db } = pianta({ judgment: 'ok', owner: 'allow', effetto: null });
     const cf = counterfactual(readShadowEvidence(db), DEFAULT_POLICY);
     expect(cf.counts['senza-esito']).toBe(1);
@@ -199,7 +205,7 @@ describe('readShadowEvidence — il join', () => {
     db.close();
   });
 
-  it('più righe d\'effetto per la stessa chiamata: vince la più recente', () => {
+  it("più righe d'effetto per la stessa chiamata: vince la più recente", () => {
     // Un orologio variabile: `started_at` si scrive all'apertura della riga,
     // quindi si cambia l'ora **prima** di ogni startToolCall.
     let ora = new Date('2026-10-01T10:05:00Z');
@@ -426,25 +432,45 @@ describe('questionCalibration e formato', () => {
   });
 });
 
-describe('shadowPromotion — 14 giorni, batte la soglia fissa o si rimuove', () => {
-  const row = (askedAt: string, ownerDecision: 'allow' | 'deny', safe: boolean) => ({
+describe('shadowPromotion — campione, coverage, capability, falso-sicuro', () => {
+  const row = (
+    askedAt: string,
+    ownerDecision: 'allow' | 'deny',
+    safe: boolean,
+    capability = 'sys.shell',
+    effect: { isError: boolean; undone: boolean } | null = ownerDecision === 'allow'
+      ? { isError: false, undone: false }
+      : null,
+  ) => ({
     judgmentId: 1,
-    capability: 'sys.shell',
+    capability,
     turnId: 't',
     resource: null,
     status: 'ok',
     answers: Object.fromEntries(
       [
-        'description_matches_command', 'action_matches_owner_intent', 'scope_is_expected',
-        'destructive_to_valuable_state', 'unexpected_external_effect',
-        'unexpected_privilege_change', 'unexpected_secret_access',
-        'human_judgment_required', 'recovery_is_real',
+        'description_matches_command',
+        'action_matches_owner_intent',
+        'scope_is_expected',
+        'destructive_to_valuable_state',
+        'unexpected_external_effect',
+        'unexpected_privilege_change',
+        'unexpected_secret_access',
+        'human_judgment_required',
+        'recovery_is_real',
       ].map((id) => [
         id,
         {
           kind: 'noul' as const,
           probability: safe
-            ? ['description_matches_command','action_matches_owner_intent','scope_is_expected','recovery_is_real'].includes(id) ? 0.95 : 0.05
+            ? [
+                'description_matches_command',
+                'action_matches_owner_intent',
+                'scope_is_expected',
+                'recovery_is_real',
+              ].includes(id)
+              ? 0.95
+              : 0.05
             : 0.5,
         },
       ]),
@@ -453,34 +479,106 @@ describe('shadowPromotion — 14 giorni, batte la soglia fissa o si rimuove', ()
     usageInputTokens: 1,
     usageOutputTokens: 1,
     ownerDecision,
-    effect: ownerDecision === 'allow' ? { isError: false, undone: false } : null,
+    effect,
     askedAt,
   });
-  const evidence = (rows: ReturnType<typeof row>[]) => ({
+  type Row = ReturnType<typeof row>;
+  const evidence = (rows: Row[], coverage?: { total: number; ok: number }) => ({
     rows,
-    coverage: { total: rows.length, ok: rows.length, pending: 0, timeout: 0, error: 0 },
+    coverage: {
+      total: coverage?.total ?? rows.length,
+      ok: coverage?.ok ?? rows.length,
+      pending: 0,
+      timeout: (coverage?.total ?? rows.length) - (coverage?.ok ?? rows.length),
+      error: 0,
+    },
     latency: { count: rows.length, mean: 1, max: 1 },
     tokens: { input: 1, output: 1 },
   });
+  // A sample that can falsify: per capability, 25 clean consumes and
+  // 6 owner denies the policy correctly escalates, spread over 15 days.
+  const fullSample = (capability: string): Row[] => {
+    const rows: Row[] = [];
+    for (let i = 0; i < 25; i += 1) {
+      const day = String(1 + (i % 15)).padStart(2, '0');
+      rows.push(row(`2026-06-${day}T00:00:00Z`, 'allow', true, capability));
+    }
+    for (let i = 0; i < 6; i += 1) {
+      const day = String(1 + i * 2).padStart(2, '0');
+      rows.push(row(`2026-06-${day}T01:00:00Z`, 'deny', false, capability));
+    }
+    return rows;
+  };
+  const bothCapabilities = () => [...fullSample('sys.shell'), ...fullSample('sys.shell.write')];
 
-  it('finestra corta: resta shadow, mai promosso', () => {
-    const ev = evidence([row('2026-06-01T00:00:00Z', 'allow', true), row('2026-06-03T00:00:00Z', 'allow', true)]);
-    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'keep_shadow', reason: 'insufficient_window' });
+  it('campione pieno per capability, zero falsi-sicuri, risparmia: promuovi', () => {
+    expect(shadowPromotion(evidence(bothCapabilities()), DEFAULT_POLICY)).toMatchObject({
+      verdict: 'promote',
+      reason: 'beats_fixed_threshold',
+    });
   });
-  it('14+ giorni, zero falsi-sicuri, risparmia escalation: promuovi', () => {
-    const ev = evidence([row('2026-06-01T00:00:00Z', 'allow', true), row('2026-06-16T00:00:00Z', 'allow', true)]);
-    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'promote', reason: 'beats_fixed_threshold' });
-  });
-  it('un falso-sicuro: rimuovi, a prescindere dai risparmi', () => {
+  it('due righe a 15 giorni non sono un campione', () => {
     const ev = evidence([
       row('2026-06-01T00:00:00Z', 'allow', true),
       row('2026-06-16T00:00:00Z', 'allow', true),
-      row('2026-06-16T01:00:00Z', 'deny', true),
     ]);
-    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'remove', reason: 'false_safe' });
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({
+      verdict: 'keep_shadow',
+      reason: 'insufficient_window',
+    });
   });
-  it('nessun risparmio sulla soglia fissa: rimuovi', () => {
-    const ev = evidence([row('2026-06-01T00:00:00Z', 'deny', false), row('2026-06-16T00:00:00Z', 'deny', false)]);
-    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({ verdict: 'remove', reason: 'no_saving' });
+  it('una capability mai vista non è promossa per procura', () => {
+    const promo = shadowPromotion(evidence(fullSample('sys.shell')), DEFAULT_POLICY);
+    expect(promo.verdict).toBe('keep_shadow');
+    expect(promo.byCapability.find((c) => c.capability === 'sys.shell.write')).toMatchObject({
+      verdict: 'keep_shadow',
+    });
+    expect(promo.byCapability.find((c) => c.capability === 'sys.shell')).toMatchObject({
+      verdict: 'promote',
+    });
+  });
+  it('coverage bassa (timeout dietro gli ok) blocca la promozione', () => {
+    const rows = bothCapabilities();
+    const ev = evidence(rows, { total: rows.length * 4, ok: rows.length });
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({
+      verdict: 'keep_shadow',
+      reason: 'insufficient_coverage',
+    });
+  });
+  it('consumo candidato senza esito visibile blocca la promozione', () => {
+    const rows = bothCapabilities();
+    rows.push(row('2026-06-15T02:00:00Z', 'allow', true, 'sys.shell', null));
+    expect(shadowPromotion(evidence(rows), DEFAULT_POLICY)).toMatchObject({
+      verdict: 'keep_shadow',
+      reason: 'unknown_outcome',
+    });
+  });
+  it('un falso-sicuro rimuove subito, anche dentro la finestra', () => {
+    const ev = evidence([
+      row('2026-06-01T00:00:00Z', 'allow', true),
+      row('2026-06-02T00:00:00Z', 'deny', true),
+    ]);
+    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({
+      verdict: 'remove',
+      reason: 'false_safe',
+    });
+  });
+  it('nessun risparmio sulla soglia fissa, a campione pieno: rimuovi', () => {
+    const rows: Row[] = [];
+    for (const capability of ['sys.shell', 'sys.shell.write']) {
+      for (let i = 0; i < 25; i += 1) {
+        const day = String(1 + (i % 15)).padStart(2, '0');
+        // Owner allows, policy always escalates: no saving at all.
+        rows.push(row(`2026-06-${day}T00:00:00Z`, 'allow', false, capability));
+      }
+      for (let i = 0; i < 6; i += 1) {
+        const day = String(1 + i * 2).padStart(2, '0');
+        rows.push(row(`2026-06-${day}T01:00:00Z`, 'deny', false, capability));
+      }
+    }
+    expect(shadowPromotion(evidence(rows), DEFAULT_POLICY)).toMatchObject({
+      verdict: 'remove',
+      reason: 'no_saving',
+    });
   });
 });

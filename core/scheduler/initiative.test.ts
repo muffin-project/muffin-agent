@@ -2,8 +2,8 @@ import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import {
   applyInitiativeDeclaration,
-  initiativeRails,
   InitiativeStore,
+  initiativeRails,
   settleInitiativeText,
   stripInitiativeDecision,
 } from './initiative.js';
@@ -20,71 +20,303 @@ const base = {
   quietHours: QUIET,
   budgetExhausted: false,
   ownerPrivate: true,
-  signal: null,
-  armedRoutine: false,
+  channel: 'telegram',
+  trigger: { tier: 0 as const, kind: 'commitment_due' as const, anchor: 'commitment:s:1:x' },
 };
 
-describe('initiativeRails — boundaries only, no opinion', () => {
+describe('initiativeRails — decideProactive, not a copy', () => {
   it('passes when rails are clean (model judges)', () => {
     expect(initiativeRails(base)).toBeNull();
   });
-  it('budget defers, quiet defers, observed wake beats quiet', () => {
-    expect(initiativeRails({ ...base, budgetExhausted: true })).toEqual({ verdict: 'defer', reason: 'budget' });
-    expect(initiativeRails({ ...base, now: NIGHT })).toEqual({ verdict: 'defer', reason: 'quiet_hours' });
+  it('budget defers retryable, quiet defers to its end, observed wake beats quiet', () => {
+    expect(initiativeRails({ ...base, budgetExhausted: true })).toMatchObject({
+      verdict: 'defer',
+      reason: 'budget',
+      retryAt: NOON,
+    });
+    const quiet = initiativeRails({ ...base, now: NIGHT });
+    expect(quiet).toMatchObject({ verdict: 'defer', reason: 'quiet_hours' });
+    expect(quiet?.retryAt?.getTime()).toBeGreaterThan(NIGHT.getTime());
     expect(initiativeRails({ ...base, kind: 'wake', source: 'observed', now: NIGHT })).toBeNull();
+    // A circadian wake inside quiet hours does not beat them.
+    expect(
+      initiativeRails({ ...base, kind: 'wake', source: 'circadian', now: NIGHT }),
+    ).toMatchObject({ verdict: 'defer', reason: 'quiet_hours' });
   });
-  it('tainted signal never arms; armed routine is not blocked by it', () => {
-    const signal = { id: 'commitment:s:1', tier: 2 as const, dueAt: NOON };
-    expect(initiativeRails({ ...base, signal })).toEqual({ verdict: 'silence', reason: 'tainted_signal' });
-    expect(initiativeRails({ ...base, kind: 'wake', signal, armedRoutine: true })).toBeNull();
+  it('tier and lineage denies come from the gate', () => {
+    expect(initiativeRails({ ...base, trigger: { ...base.trigger, tier: 2 } })).toMatchObject({
+      verdict: 'silence',
+      reason: 'tainted_signal',
+    });
+    expect(
+      initiativeRails({
+        ...base,
+        trigger: {
+          ...base.trigger,
+          lineage: { ownerBytes: false, untrusted: true },
+        },
+      }),
+    ).toMatchObject({ verdict: 'silence', reason: 'tainted_signal' });
+    expect(
+      initiativeRails({
+        ...base,
+        trigger: {
+          ...base.trigger,
+          lineage: { ownerBytes: true, untrusted: true },
+        },
+      }),
+    ).toBeNull();
   });
-  it('non-owner-private silences', () => {
-    expect(initiativeRails({ ...base, ownerPrivate: false })).toEqual({ verdict: 'silence', reason: 'not_owner_private' });
+  it('non-owner-private defers retryable, never burns the day', () => {
+    expect(initiativeRails({ ...base, ownerPrivate: false })).toMatchObject({
+      verdict: 'defer',
+      reason: 'not_owner_private',
+    });
   });
 });
 
 describe('applyInitiativeDeclaration — model verdict, code enforcement', () => {
   it('share delivers the body, declaration stripped', () => {
-    expect(applyInitiativeDeclaration('INITIATIVE_DECISION: share concrete_signal\nDomani alle 9: dentista.')).toEqual({
-      verdict: 'share', reason: 'concrete_signal', deliverText: 'Domani alle 9: dentista.',
+    expect(
+      applyInitiativeDeclaration(
+        'INITIATIVE_DECISION: share concrete_signal\nDomani alle 9: dentista.',
+      ),
+    ).toEqual({
+      verdict: 'share',
+      reason: 'concrete_signal',
+      deliverText: 'Domani alle 9: dentista.',
     });
   });
   it('silence delivers nothing', () => {
     expect(applyInitiativeDeclaration('INITIATIVE_DECISION: silence model_silence')).toEqual({
-      verdict: 'silence', reason: 'model_silence', deliverText: '',
+      verdict: 'silence',
+      reason: 'model_silence',
+      deliverText: '',
     });
   });
   it('no declaration = no unsolicited message', () => {
     expect(applyInitiativeDeclaration('Ciao! Ho notato una cosa.')).toEqual({
-      verdict: 'silence', reason: 'invalid_declaration', deliverText: '',
+      verdict: 'silence',
+      reason: 'invalid_declaration',
+      deliverText: '',
     });
   });
-  it('share with empty body is silence, not a blank bubble', () => {
-    expect(applyInitiativeDeclaration('INITIATIVE_DECISION: share concrete_signal').verdict).toBe('silence');
+  it('share with empty body or mismatched reason is silence', () => {
+    expect(applyInitiativeDeclaration('INITIATIVE_DECISION: share concrete_signal').verdict).toBe(
+      'silence',
+    );
+    expect(applyInitiativeDeclaration('INITIATIVE_DECISION: share model_silence\nx').verdict).toBe(
+      'silence',
+    );
+    expect(applyInitiativeDeclaration('INITIATIVE_DECISION: silence concrete_signal').verdict).toBe(
+      'silence',
+    );
   });
   it('strip removes machinery variants anywhere', () => {
-    expect(stripInitiativeDecision('Testo\n**initiative_decision:** share concrete_signal')).toBe('Testo');
+    expect(stripInitiativeDecision('Testo\n**initiative_decision:** share concrete_signal')).toBe(
+      'Testo',
+    );
   });
 });
 
 describe('InitiativeStore diary', () => {
-  it('claim-first: one verdict per kind/day, settle closes prepare once', () => {
+  it('claim-first, winner-only settle, replay delivers empty never null', () => {
     const db = new DatabaseCtor(':memory:');
     const store = new InitiativeStore(db, () => NOON);
-    expect(store.claim({ kind: 'evening', localDate: '2026-06-15', verdict: 'prepare', reason: 'concrete_signal', signalIds: ['commitment:s:1'] })).toBe(true);
-    expect(store.claim({ kind: 'evening', localDate: '2026-06-15', verdict: 'prepare', reason: 'concrete_signal', signalIds: [] })).toBe(false);
-    store.attachJob('evening', '2026-06-15', 'job-1');
-    expect(settleInitiativeText(store, 'job-1', 'INITIATIVE_DECISION: silence model_silence', 'answered')).toBe('');
-    expect(store.get('evening', '2026-06-15')).toMatchObject({ verdict: 'silence', reason: 'model_silence', jobId: 'job-1' });
-    expect(settleInitiativeText(store, 'job-1', 'INITIATIVE_DECISION: share concrete_signal\nx', 'answered')).toBeNull();
+    expect(
+      store.claim({
+        kind: 'evening',
+        localDate: '2026-06-15',
+        verdict: 'prepare',
+        reason: 'concrete_signal',
+        signalIds: ['commitment:s:1:2026-06-16T07:00:00.000Z'],
+      }),
+    ).toBe(true);
+    expect(
+      store.claim({
+        kind: 'evening',
+        localDate: '2026-06-15',
+        verdict: 'prepare',
+        reason: 'concrete_signal',
+        signalIds: [],
+      }),
+    ).toBe(false);
+    expect(store.attachJob('evening', '2026-06-15', 'job-1')).toBe(true);
+    expect(store.attachJob('evening', '2026-06-15', 'job-2')).toBe(false);
+    expect(
+      settleInitiativeText(
+        store,
+        'job-1',
+        'INITIATIVE_DECISION: silence model_silence',
+        'answered',
+      ),
+    ).toBe('');
+    expect(store.get('evening', '2026-06-15')).toMatchObject({
+      verdict: 'silence',
+      reason: 'model_silence',
+      jobId: 'job-1',
+    });
+    // Replay/loser: empty, so no caller falls through to raw delivery.
+    expect(
+      settleInitiativeText(
+        store,
+        'job-1',
+        'INITIATIVE_DECISION: share concrete_signal\nx',
+        'answered',
+      ),
+    ).toBe('');
+    expect(settleInitiativeText(store, 'unknown-job', 'x', 'answered')).toBeNull();
     db.close();
   });
-  it('non-answered final delivers stripped error text, diary silence', () => {
+
+  it('every non-share final is recorded silence with its reason, delivering nothing', () => {
+    for (const final of ['ask', 'error', 'budget', 'thrown'] as const) {
+      const db = new DatabaseCtor(':memory:');
+      const store = new InitiativeStore(db, () => NOON);
+      store.claim({
+        kind: 'wake',
+        localDate: '2026-06-15',
+        verdict: 'prepare',
+        reason: 'concrete_signal',
+        signalIds: [],
+        jobId: 'job-2',
+      });
+      expect(settleInitiativeText(store, 'job-2', 'testo da non consegnare', final)).toBe('');
+      expect(store.get('wake', '2026-06-15')).toMatchObject({
+        verdict: 'silence',
+        reason: final,
+      });
+      db.close();
+    }
+  });
+
+  it('defer is retryable: superseded by the next verdict, terminal verdicts are not', () => {
     const db = new DatabaseCtor(':memory:');
     const store = new InitiativeStore(db, () => NOON);
-    store.claim({ kind: 'wake', localDate: '2026-06-15', verdict: 'prepare', reason: 'concrete_signal', signalIds: [], jobId: 'job-2' });
-    expect(settleInitiativeText(store, 'job-2', 'budget esaurito', 'budget')).toBe('budget esaurito');
-    expect(store.get('wake', '2026-06-15')?.verdict).toBe('silence');
+    expect(
+      store.claim({
+        kind: 'wake',
+        localDate: '2026-06-15',
+        verdict: 'defer',
+        reason: 'budget',
+        signalIds: [],
+        retryAt: NOON,
+      }),
+    ).toBe(true);
+    expect(store.dueDefers(NOON)).toHaveLength(1);
+    expect(
+      store.claim({
+        kind: 'wake',
+        localDate: '2026-06-15',
+        verdict: 'prepare',
+        reason: 'concrete_signal',
+        signalIds: [],
+      }),
+    ).toBe(true);
+    expect(store.dueDefers(NOON)).toHaveLength(0);
+    expect(
+      store.claim({
+        kind: 'wake',
+        localDate: '2026-06-15',
+        verdict: 'silence',
+        reason: 'no_sensor_event',
+        signalIds: [],
+      }),
+    ).toBe(false);
+    db.close();
+  });
+
+  it('claim+job+attach are atomic: a fault rolls all three back', () => {
+    const db = new DatabaseCtor(':memory:');
+    const store = new InitiativeStore(db, () => NOON);
+    const jobs = new JobStore(db, () => NOON);
+    expect(() =>
+      store.claimPrepareWithJob(
+        {
+          kind: 'evening',
+          localDate: '2026-06-15',
+          reason: 'concrete_signal',
+          signalIds: [],
+        },
+        () => {
+          jobs.addOnce({ channel: 'telegram', goal: 'prepara' });
+          throw new Error('fault injection');
+        },
+      ),
+    ).toThrow('fault injection');
+    expect(store.get('evening', '2026-06-15')).toBeNull();
+    expect(jobs.list()).toHaveLength(0);
+    const jobId = store.claimPrepareWithJob(
+      {
+        kind: 'evening',
+        localDate: '2026-06-15',
+        reason: 'concrete_signal',
+        signalIds: [],
+      },
+      () => jobs.addOnce({ channel: 'telegram', goal: 'prepara' }).id,
+    );
+    expect(jobId).not.toBeNull();
+    expect(store.get('evening', '2026-06-15')?.jobId).toBe(jobId);
+    db.close();
+  });
+
+  it('claim+pull are atomic: a failed pull leaves no diary share', () => {
+    const db = new DatabaseCtor(':memory:');
+    const store = new InitiativeStore(db, () => NOON);
+    expect(
+      store.claimBriefWithPull(
+        {
+          kind: 'wake',
+          localDate: '2026-06-15',
+          reason: 'armed_routine',
+          signalIds: [],
+          jobId: 'brief-1',
+        },
+        () => false,
+      ),
+    ).toBe(false);
+    expect(store.get('wake', '2026-06-15')).toBeNull();
+    expect(
+      store.claimBriefWithPull(
+        {
+          kind: 'wake',
+          localDate: '2026-06-15',
+          reason: 'armed_routine',
+          signalIds: [],
+          jobId: 'brief-1',
+        },
+        () => true,
+      ),
+    ).toBe(true);
+    // The brief job is not a preparation: its settle is the routine's.
+    expect(settleInitiativeText(store, 'brief-1', 'brief text', 'answered')).toBeNull();
+    db.close();
+  });
+
+  it('share burns the signal anchor; cooldown sees the other anchor', () => {
+    const db = new DatabaseCtor(':memory:');
+    const store = new InitiativeStore(db, () => NOON);
+    const signalId = 'commitment:s:1:2026-06-16T07:00:00.000Z';
+    store.claim({
+      kind: 'evening',
+      localDate: '2026-06-15',
+      verdict: 'prepare',
+      reason: 'concrete_signal',
+      signalIds: [signalId],
+      jobId: 'job-3',
+    });
+    expect(store.hasSharedSignal(signalId)).toBe(false);
+    expect(
+      settleInitiativeText(
+        store,
+        'job-3',
+        'INITIATIVE_DECISION: share concrete_signal\nDomani dentista.',
+        'answered',
+      ),
+    ).toBe('Domani dentista.');
+    expect(store.hasSharedSignal(signalId)).toBe(true);
+    expect(store.sharedToday('2026-06-15', 'wake')).toBe(true);
+    expect(store.sharedToday('2026-06-15', 'evening')).toBe(false);
     db.close();
   });
 });

@@ -1,6 +1,6 @@
 import { AnchorLane, AnchorStore } from '../core/scheduler/anchors.js';
 import type { Deliver } from '../core/scheduler/scheduler.js';
-import { runInitiative } from './initiative-run.js';
+import { retryDeferredInitiatives, runInitiative } from './initiative-run.js';
 import type { Runtime } from './runtime.js';
 
 /**
@@ -51,6 +51,7 @@ export function makeAnchorLane(runtime: Runtime, deliver?: Deliver): AnchorLane 
         ownerMessageTimes: episodes.map((e) => new Date(e.createdAt)),
       };
     },
+    onTick: (now) => retryDeferredInitiatives(runtime, deliver, now),
     onAnchor: (anchor) => {
       if (anchor.kind === 'sleep') {
         void runtime.consolidation.runNow('sleep_anchor').catch(() => {});

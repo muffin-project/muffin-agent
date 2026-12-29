@@ -4,12 +4,10 @@ import { stripDecisionMachinery } from '../core/decision-declaration.js';
 import { fence } from '../core/memory/spotlight.js';
 import type { TrustTier } from '../core/policy/types.js';
 import type { ExecResult } from '../core/sandbox/executor.js';
-import { settleInitiativeText } from '../core/scheduler/initiative.js';
 import type { JobFireStore } from '../core/scheduler/job-fires.js';
 import { type Job, jobPayload } from '../core/scheduler/jobs.js';
 import {
   type Candidate,
-  detectCandidate,
   deviationContract,
   EMPTY_BODY_FALLBACK,
   type FinalOutcome,
@@ -37,6 +35,11 @@ import {
   dispatchRuntimeEvent,
   type RuntimeEvent,
 } from './automation.js';
+import {
+  cancelInitiativeIfBlocked,
+  deviationCandidate,
+  settleInitiativeFinal,
+} from './initiative-gate.js';
 import { providerMessages } from './loop/provider-checkpoint.js';
 import { type LoopDeps, runTurn, type TurnInput, type TurnResult } from './loop.js';
 import { recoveredText } from './recovered-text.js';
@@ -383,54 +386,6 @@ function deviationGate(
   return { candidate: deviationCandidate(deps, job.deviationPolicy), ownerPrivate };
 }
 
-/**
- * The one sensor read behind every state-deviation judgment (#1311
- * routine gate, #1329 initiative preparation): charged facts and
- * active state assertions through `detectCandidate`. A broken read is
- * no candidate, never a crash and never an invented signal.
- */
-export function deviationCandidate(
-  deps: LoopDeps,
-  policy: Extract<Job, { kind: 'goal' }>['deviationPolicy'],
-  now: Date = deps.now?.() ?? new Date(),
-): Candidate | null {
-  try {
-    // The detector's dedicated query, eligibility before any cap —
-    // never the prompt section's charged five, which newer ineligible
-    // rows can starve (see MemoryStore.routineDeviationFacts).
-    const facts = (deps.memory?.store.routineDeviationFacts('host', now) ?? []).map((f) => ({
-      id: f.id,
-      importance: f.importance,
-      trustTier: f.trustTier,
-      origin: f.origin,
-      recordedAt: f.recordedAt,
-      validFrom: f.validFrom,
-      validTo: f.validTo,
-    }));
-    const state = deps.state ?? deps.memory?.store.state;
-    const assertions = (state?.activeAssertions('host') ?? []).map((a) => ({
-      id: a.id,
-      dimension: a.dimension,
-      label: a.value.label,
-      sourceKind: a.sourceKind,
-      trustTier: a.trustTier,
-      recordedAt: a.recordedAt,
-      validFrom: a.validFrom,
-      validTo: a.validTo,
-      subject: a.subject,
-    }));
-    const candidate = detectCandidate({
-      policy,
-      facts,
-      assertions,
-      now,
-    });
-    return candidate;
-  } catch {
-    return null;
-  }
-}
-
 function ownerPrivateRoom(deps: LoopDeps, job: Job): boolean {
   return (
     resolveRoutineRoom({
@@ -494,11 +449,21 @@ function settleDeviation(
   job: Job,
   turnId: string,
   text: string,
-  final: FinalOutcome,
+  final: FinalOutcome | 'ask' | 'error' | 'thrown',
 ): string {
   // A job never declares to the group judge either: both machineries
   // strip on every scheduler path, ledger or not.
   return stripDecisionMachinery(settleDeviationInner(deps, job, turnId, text, final));
+}
+
+/** Mark an outcome as recorded initiative silence for the scheduler. */
+function markInitiativeSilence(deps: LoopDeps, job: Job, outcome: JobOutcome): JobOutcome {
+  if (outcome.text !== '' || deps.initiative === undefined) return outcome;
+  const row = deps.initiative.getByJobId(job.id);
+  if (row !== null && row.role === 'prepare' && row.verdict === 'silence') {
+    outcome.silent = true;
+  }
+  return outcome;
 }
 
 function settleDeviationInner(
@@ -506,13 +471,25 @@ function settleDeviationInner(
   job: Job,
   turnId: string,
   text: string,
-  final: FinalOutcome,
+  final: FinalOutcome | 'ask' | 'error' | 'thrown',
 ): string {
-  // #1329: an initiative preparation job settles its share/silence
-  // verdict here; empty deliverText is the recorded silence.
+  // #1329: an initiative preparation job settles through the one
+  // revalidation gate; every non-share final (ask/error/budget/
+  // thrown included) is recorded silence, never delivered text.
   if (job.kind === 'goal' && deps.initiative !== undefined) {
-    const settled = settleInitiativeText(deps.initiative, job.id, text, final);
+    const settled = settleInitiativeFinal(
+      deps,
+      job.id,
+      job.channel,
+      text,
+      final === 'non_answer' ? 'error' : final,
+    );
     if (settled !== null) return settled;
+  }
+  // Ask/error/thrown finals settle nothing for a routine: its
+  // occurrence is still open or speaks through the error path.
+  if (final === 'ask' || final === 'error' || final === 'thrown') {
+    return stripRoutineDecision(text);
   }
   if (job.kind !== 'goal' || job.deviationPolicy === 'never') {
     return stripRoutineDecision(text);
@@ -601,22 +578,12 @@ async function runGoal(
   signal: AbortSignal | undefined,
   admit: (() => boolean) | undefined,
 ): Promise<JobOutcome | FireDeferred | FireSettleOnly> {
-  // #1329 prepare/cancel: a prepared initiative whose concrete signal
-  // resolved before the fire (commitment done/removed) cancels in
-  // silence — speculation on the work, never on the interruption. No
-  // model call, diary closed as cancelled.
-  if (deps.initiative !== undefined) {
-    const prepared = deps.initiative.getByJobId(job.id);
-    const signalId = prepared?.signalIds.find((id) => id.startsWith('commitment:'));
-    if (prepared?.verdict === 'prepare' && signalId !== undefined) {
-      const stillOpen = deps.todos
-        .dueCommitments('host', new Date(Date.now() + 366 * 24 * 60 * 60 * 1000))
-        .some((c) => `commitment:${c.sessionId}:${c.seq}` === signalId);
-      if (!stillOpen) {
-        deps.initiative.settleVerdict(job.id, 'silence', 'cancelled');
-        return { stopped: 'answered', text: '', turnId };
-      }
-    }
+  // #1329 prepare/cancel: the one revalidation gate, before the
+  // model is touched. Anything that moved since prepare — signal
+  // resolved, candidate gone, quiet/budget/tier/privacy/expiry —
+  // cancels in recorded silence. No model call, no message.
+  if (cancelInitiativeIfBlocked(deps, job.id, job.channel)) {
+    return { stopped: 'answered', text: '', silent: true, turnId };
   }
   const session = deps.sessions.open(`job-${job.id.slice(0, 8)}-${randomBytes(3).toString('hex')}`);
   // Persist the gate decision before anything model-shaped happens:
@@ -735,21 +702,34 @@ async function runGoal(
   ) {
     // A final non-answer closes the occurrence in the ledger as executed
     // (never skipped: an error must speak), with the persisted candidate.
+    // An initiative preparation is the exception: its error/budget text
+    // is recorded silence, because no share verdict ever landed.
     outcome.text = settleDeviation(
       deps,
       job,
       turnId,
       outcome.text,
-      outcome.stopped === 'budget' ? 'budget' : 'non_answer',
+      outcome.stopped === 'budget' ? 'budget' : 'error',
     );
+  } else if (outcome.stopped === 'ask') {
+    // An ask from an unsolicited preparation is not a message: it
+    // settles as recorded silence, and a later approved resume
+    // settles as the loser (empty), never as a late share. A routine
+    // ask still speaks its question exactly as before.
+    outcome.text = settleDeviation(deps, job, turnId, outcome.text, 'ask');
   } else {
-    // ask / suspended / aborted (a yield the scheduler retries): the
-    // occurrence is still open. Strip the machinery
-    // line from what is shown now, settle nothing — the final outcome
-    // settles against the persisted gate when it truly lands.
-    outcome.text = stripDecisionMachinery(outcome.text);
+    // suspended / aborted (a yield the scheduler retries): the
+    // occurrence is still open. Strip the machinery line from what
+    // is shown now, settle nothing — the final outcome settles
+    // against the persisted gate when it truly lands. A preparation
+    // shows nothing at all while it is still open.
+    const row = deps.initiative?.getByJobId(job.id);
+    outcome.text =
+      row !== null && row !== undefined && row.role === 'prepare'
+        ? ''
+        : stripDecisionMachinery(outcome.text);
   }
-  return outcome;
+  return markInitiativeSilence(deps, job, outcome);
 }
 
 const SCRIPT_ISOLATION_BLOCKED = 'bloccato: isolamento non disponibile';
@@ -827,25 +807,33 @@ async function resolveBound(
   // exactly as it would for a live run, never calling `runJob` a second time.
   const recovered = blockedScriptReply(job, existing) ?? recoveredText(deps.sessions, existing);
   const stopped = existing.outcome ?? 'error';
-  return {
+  // Recovery reuses the persisted gate (a legacy occurrence without
+  // one settles candidate-null). A routine `ask`/`aborted` ending is
+  // not final — strip only. An initiative preparation's ask/error/
+  // budget recovery is recorded silence, winner-only like the live
+  // path, so a crash cannot resurrect a non-share as a message.
+  const text =
+    job.kind !== 'goal' || stopped === 'aborted'
+      ? stripDecisionMachinery(recovered)
+      : settleDeviation(
+          deps,
+          job,
+          existing.id,
+          recovered,
+          stopped === 'answered'
+            ? 'answered'
+            : stopped === 'budget'
+              ? 'budget'
+              : stopped === 'ask'
+                ? 'ask'
+                : 'error',
+        );
+  return markInitiativeSilence(deps, job, {
     stopped,
-    // Recovery reuses the persisted gate (a legacy occurrence without
-    // one settles candidate-null). `ask` and `aborted` endings are not
-    // final — the occurrence is still open and will settle at its true
-    // outcome: strip only, no ledger row, no delivered mark.
-    text:
-      job.kind !== 'goal' || stopped === 'ask' || stopped === 'aborted'
-        ? stripDecisionMachinery(recovered)
-        : settleDeviation(
-            deps,
-            job,
-            existing.id,
-            recovered,
-            stopped === 'answered' ? 'answered' : stopped === 'budget' ? 'budget' : 'non_answer',
-          ),
+    text,
     turnId: existing.id,
     recovered: true,
-  };
+  });
 }
 
 /**
@@ -943,6 +931,15 @@ export function makeJobRunner(
         return await resolveBound(deps, job, winner, signal, exec, scope, jobBudget);
       return await runFresh(deps, job, winner, signal, exec, scope, jobBudget);
     } catch (error) {
+      // A thrown initiative preparation is recorded silence, never a
+      // delivered "job fallito": no share verdict landed. Settling
+      // now makes any later lane final the loser (empty).
+      if (job.kind === 'goal' && deps.initiative !== undefined) {
+        const settled = settleInitiativeFinal(deps, job.id, job.channel, '', 'thrown');
+        if (settled !== null) {
+          return { stopped: 'error', text: '', silent: true, turnId: boundTurnId };
+        }
+      }
       // A thrown fire is a final non-answer only when no turn is still
       // open to finish it later. Then a policy routine's ledger closes
       // here too — an occurrence the scheduler reports as failed must
@@ -962,7 +959,7 @@ export function makeJobRunner(
           job,
           boundTurnId,
           `job fallito: ${error instanceof Error ? error.message : String(error)}`,
-          'non_answer',
+          'error',
         );
         return { stopped: 'error', text, turnId: boundTurnId };
       }
@@ -1082,11 +1079,11 @@ function skipForBudget(
     },
     aperta.claimToken,
   );
-  return {
+  return markInitiativeSilence(deps, job, {
     stopped: 'budget',
     text: job.kind === 'goal' ? settleDeviation(deps, job, turnId, testo, 'budget') : testo,
     turnId,
-  };
+  });
 }
 
 /**

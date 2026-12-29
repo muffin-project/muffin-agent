@@ -1774,6 +1774,7 @@ export function buildRuntime(
       state: memoryStore.state,
       routineJudgment,
       initiative,
+      quietHours: budgets.quietHours,
       groupIntervention,
       // #1311 morning brief: sources pre-collected by code before the
       // fire; a disconnected/failed source is a declared line, never

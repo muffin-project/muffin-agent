@@ -112,6 +112,12 @@ export type ProactiveContext = {
   now: Date;
   quietHours: QuietHours;
   budgetExhausted: boolean;
+  /**
+   * The owner is demonstrably awake (an observed wake anchor): quiet
+   * hours defer speaking to a sleeping owner, and that premise is
+   * false here. Tier, lineage and budget rails are unaffected.
+   */
+  ownerAwake?: boolean;
 };
 
 export type ProactiveDecision =
@@ -136,7 +142,7 @@ export function decideProactive(trigger: ProactiveTrigger, ctx: ProactiveContext
     // Defer to the next quiet-window end: a fresh day, and past quiet hours.
     return { effect: 'defer', until: quietEnd, reason: 'budget' };
   }
-  if (inQuietHours(ctx.now, ctx.quietHours)) {
+  if (ctx.ownerAwake !== true && inQuietHours(ctx.now, ctx.quietHours)) {
     return { effect: 'defer', until: quietEnd, reason: 'quiet_hours' };
   }
   return { effect: 'allow' };

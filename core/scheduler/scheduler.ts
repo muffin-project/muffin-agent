@@ -71,6 +71,13 @@ export type JobOutcome = {
   turnId: string | null;
   /** The runner found this outcome already persisted. */
   recovered?: true;
+  /**
+   * The runner already recorded an intentional silence (an initiative
+   * preparation whose final was not a share: ask/error/budget/thrown).
+   * The scheduler settles the fire without attempting delivery, even
+   * when `stopped` is `error` — whose empty text otherwise speaks.
+   */
+  silent?: true;
 };
 
 /**
@@ -608,7 +615,7 @@ export class Scheduler {
      * una race di fencing avrebbe lo stesso aspetto di una giornata in cui il
      * sito era su. Il silenzio è una risposta; un guasto silenzioso no.
      */
-    if (outcome.text.trim() === '' && outcome.stopped !== 'error') {
+    if (outcome.silent === true || (outcome.text.trim() === '' && outcome.stopped !== 'error')) {
       this.routineDelivered(job, outcome.stopped, outcome.turnId, false);
       try {
         this.settleFire(job);
