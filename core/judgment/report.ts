@@ -1,6 +1,6 @@
 import type DatabaseCtor from 'better-sqlite3';
 import { redactText } from '../tracing/redact.js';
-import { SHADOW_PACK } from './pack.js';
+import { SHADOW_PACK, SHADOW_PACK_CAPABILITIES } from './pack.js';
 import type { JudgmentAnswer } from './port.js';
 
 /**
@@ -83,6 +83,8 @@ export type EvidenceRow = {
   usageOutputTokens: number | null;
   /** La decisione dell'owner: `null` = domanda ritirata o ancora aperta. */
   ownerDecision: 'allow' | 'deny' | null;
+  /** Quando il giudizio è stato chiesto (ISO), per la finestra di promozione. */
+  askedAt?: string | null;
   /** L'esito reale, se la chiamata è arrivata al mondo. */
   effect: { isError: boolean; undone: boolean } | null;
 };
@@ -129,11 +131,13 @@ export function readShadowEvidence(db: DatabaseCtor.Database): ShadowEvidence {
   const conApprovals = tabella('approvals');
   const grezze = db
     .prepare(
-      `SELECT j.id, j.capability, j.turn_id, j.status, j.answers, j.latency_ms,
+      `SELECT j.id, j.capability, j.turn_id, j.status, j.answers, j.latency_ms, j.asked_at,
               j.usage_input_tokens, j.usage_output_tokens,
-              ${conApprovals
-                ? 'a.decision AS owner_decision, a.withdrawn_at, a.resource AS owner_resource, a.capability AS owner_capability'
-                : "NULL AS owner_decision, NULL AS withdrawn_at, NULL AS owner_resource, j.capability AS owner_capability"}
+              ${
+                conApprovals
+                  ? 'a.decision AS owner_decision, a.withdrawn_at, a.resource AS owner_resource, a.capability AS owner_capability'
+                  : 'NULL AS owner_decision, NULL AS withdrawn_at, NULL AS owner_resource, j.capability AS owner_capability'
+              }
        FROM ask_judgments j
        ${conApprovals ? 'LEFT JOIN approvals a ON a.id = j.approval_id' : ''}
        ORDER BY j.id`,
@@ -166,6 +170,7 @@ export function readShadowEvidence(db: DatabaseCtor.Database): ShadowEvidence {
       ownerDecision:
         r['withdrawn_at'] !== null && r['withdrawn_at'] !== undefined ? null : ownerDecision,
       effect: null,
+      askedAt: typeof r['asked_at'] === 'string' ? r['asked_at'] : null,
     } satisfies EvidenceRow;
   });
 
@@ -186,10 +191,13 @@ export function readShadowEvidence(db: DatabaseCtor.Database): ShadowEvidence {
         turnId: riga.turnId,
         capability: riga.capability,
         grezza: riga.resource,
-        redatta: riga.resource.length > MAX_RESOURCE_CHARS
-          ? redactText(riga.resource.slice(0, MAX_RESOURCE_CHARS))
-          : redactText(riga.resource),
-      }) as { is_error: number | null; undone_at: string | null; started_at: string | null } | undefined;
+        redatta:
+          riga.resource.length > MAX_RESOURCE_CHARS
+            ? redactText(riga.resource.slice(0, MAX_RESOURCE_CHARS))
+            : redactText(riga.resource),
+      }) as
+        | { is_error: number | null; undone_at: string | null; started_at: string | null }
+        | undefined;
       if (esito !== undefined && esito['started_at'] !== null) {
         riga.effect = {
           isError: esito['is_error'] === 1,
@@ -316,7 +324,7 @@ export function counterfactual(evidence: ShadowEvidence, policy: CandidatePolicy
       // mancante, ed è esattamente il difetto trovato dal giudice della
       // PR #822. Sta in una categoria a sé: visibile, fuori dalle quattro.
       categoria = 'senza-esito';
-      dettaglio = 'consentito, nessuna riga d\'effetto trovata';
+      dettaglio = "consentito, nessuna riga d'effetto trovata";
     } else if (consuma) {
       if (riga.ownerDecision === 'deny') {
         categoria = 'falso-sicuro';
@@ -393,6 +401,223 @@ export function questionCalibration(evidence: ShadowEvidence): QuestionCalibrati
 
 const numero = (v: number | null, cifre = 2): string => (v === null ? '—' : v.toFixed(cifre));
 
+/**
+ * La promozione misurata (#1329, research System1/2): lo shadow consuma
+ * solo se la politica candidata batte la soglia fissa — «chiedi sempre»
+ * (mai consumare) — in costo atteso con pesi dichiarati, su evidenza
+ * che può davvero falsificarla:
+ *
+ * - **per capability**: ogni capability del pacchetto si giudica da
+ *   sola; una mai vista non è promossa per procura, e un falso-sicuro
+ *   in una rimuove quella capability (e quindi il verdetto globale);
+ * - **campione**: abbastanza righe giudicabili, abbastanza consumi
+ *   candidati e abbastanza rifiuti owner da aver potuto osservare un
+ *   falso-sicuro — due righe a quindici giorni di distanza non sono
+ *   una misura;
+ * - **coverage**: la finestra si misura sulle sole righe giudicabili,
+ *   distribuite su giorni distinti, e la frazione di giudizi ok e
+ *   decisi deve reggere — mille timeout dietro due ok non promuovono;
+ * - **senza esito**: un consumo candidato il cui esito reale è ignoto
+ *   è un possibile falso-sicuro non osservato: blocca la promozione,
+ *   non sparisce dal conto;
+ * - **falso-sicuro = rimuovi, subito**: anche dentro la finestra,
+ *   anche con campione piccolo. Il costo asimmetrico è il punto.
+ *
+ * Il verdetto è un report, mai un auto-consumo: promuovere è decisione
+ * di autorità dell'owner. Se non batte, la conclusione onesta è
+ * rimuovere il porto, non tenerlo shadow per sempre.
+ */
+export type ShadowPromotionReason =
+  | 'beats_fixed_threshold'
+  | 'insufficient_window'
+  | 'insufficient_sample'
+  | 'insufficient_coverage'
+  | 'unknown_outcome'
+  | 'false_safe'
+  | 'no_saving';
+
+export type ShadowCapabilityPromotion = {
+  capability: string;
+  verdict: 'promote' | 'keep_shadow' | 'remove';
+  reason: ShadowPromotionReason;
+  evidenceSpanDays: number;
+  distinctDays: number;
+  giudicabili: number;
+  candidateConsumes: number;
+  ownerDenies: number;
+  unknownConsumes: number;
+  /** Coverage di questa capability: ok sul suo totale, decisi sui suoi ok. */
+  coverage: { okRatio: number; decidedRatio: number };
+  candidateCost: number;
+  fixedCost: number;
+};
+
+export type ShadowPromotion = {
+  verdict: 'promote' | 'keep_shadow' | 'remove';
+  reason: ShadowPromotionReason;
+  windowDays: number;
+  evidenceSpanDays: number;
+  giudicabili: number;
+  candidateCost: number;
+  fixedCost: number;
+  /** Coverage dei giudizi: ok sul totale, decisi sugli ok. */
+  coverage: { okRatio: number; decidedRatio: number };
+  byCapability: ShadowCapabilityPromotion[];
+};
+
+/** Soglie dichiarate della promozione: parametri, mai architettura. */
+export type ShadowPromotionThresholds = {
+  windowDays: number;
+  /** Giorni distinti con evidenza giudicabile dentro la finestra. */
+  minDistinctDays: number;
+  minGiudicabili: number;
+  /** Consumi candidati osservati: dove un falso-sicuro si vedrebbe. */
+  minCandidateConsumes: number;
+  /** Rifiuti owner osservati: la classe che il falso-sicuro tradisce. */
+  minOwnerDenies: number;
+  minOkRatio: number;
+  minDecidedRatio: number;
+};
+
+export const SHADOW_PROMOTION_THRESHOLDS: ShadowPromotionThresholds = {
+  windowDays: 14,
+  minDistinctDays: 7,
+  minGiudicabili: 30,
+  minCandidateConsumes: 20,
+  minOwnerDenies: 5,
+  minOkRatio: 0.9,
+  minDecidedRatio: 0.8,
+};
+export const SHADOW_PROMOTION_WINDOW_DAYS = SHADOW_PROMOTION_THRESHOLDS.windowDays;
+/** Pesi dichiarati: un falso-sicuro vale 20 escalation inutili. */
+export const SHADOW_PROMOTION_WEIGHTS = { falseSafe: 20, uselessEscalation: 1 } as const;
+
+function capabilityPromotion(
+  capability: string,
+  rows: readonly EvidenceRow[],
+  policy: CandidatePolicy,
+  weights: { falseSafe: number; uselessEscalation: number },
+  thresholds: ShadowPromotionThresholds,
+): ShadowCapabilityPromotion {
+  const giudicabili = rows.filter((r) => r.status === 'ok' && r.ownerDecision !== null);
+  // Coverage per capability, dalle sue righe: i timeout o gli ok
+  // senza decisione di una capability non si nascondono dietro gli
+  // ok dell'altra (né dietro righe fuori pacchetto).
+  const okRows = rows.filter((r) => r.status === 'ok').length;
+  const coverage = {
+    okRatio: rows.length === 0 ? 0 : okRows / rows.length,
+    decidedRatio: okRows === 0 ? 0 : giudicabili.length / okRows,
+  };
+  const coverageOk =
+    coverage.okRatio >= thresholds.minOkRatio &&
+    coverage.decidedRatio >= thresholds.minDecidedRatio;
+  const cf = counterfactual(
+    {
+      rows: giudicabili,
+      coverage: {
+        total: giudicabili.length,
+        ok: giudicabili.length,
+        pending: 0,
+        timeout: 0,
+        error: 0,
+      },
+      latency: { count: 0, mean: null, max: null },
+      tokens: { input: 0, output: 0 },
+    },
+    policy,
+  );
+  const stamps = giudicabili
+    .map((r) => (r.askedAt == null ? Number.NaN : Date.parse(r.askedAt)))
+    .filter((t) => Number.isFinite(t));
+  const spanDays = stamps.length < 2 ? 0 : (Math.max(...stamps) - Math.min(...stamps)) / 86_400_000;
+  const distinctDays = new Set(stamps.map((t) => new Date(t).toISOString().slice(0, 10))).size;
+  const candidateConsumes = giudicabili.filter((r) => evaluatePolicy(r.answers, policy)).length;
+  const ownerDenies = giudicabili.filter((r) => r.ownerDecision === 'deny').length;
+  // Consumo candidato con esito ignoto: il falso-sicuro che il join
+  // non ha potuto vedere. Conta a parte, blocca la promozione.
+  const unknownConsumes = giudicabili.filter(
+    (r) => r.ownerDecision === 'allow' && r.effect === null && evaluatePolicy(r.answers, policy),
+  ).length;
+  const candidateCost =
+    cf.counts['falso-sicuro'] * weights.falseSafe +
+    cf.counts['escalation-inutile'] * weights.uselessEscalation;
+  const fixedCost =
+    (cf.counts['escalation-inutile'] + cf.counts['concordo-consuma']) * weights.uselessEscalation;
+  const base = {
+    capability,
+    evidenceSpanDays: spanDays,
+    distinctDays,
+    giudicabili: giudicabili.length,
+    candidateConsumes,
+    ownerDenies,
+    unknownConsumes,
+    coverage,
+    candidateCost,
+    fixedCost,
+  };
+  if (cf.counts['falso-sicuro'] > 0) {
+    return { ...base, verdict: 'remove', reason: 'false_safe' };
+  }
+  if (spanDays < thresholds.windowDays || distinctDays < thresholds.minDistinctDays) {
+    return { ...base, verdict: 'keep_shadow', reason: 'insufficient_window' };
+  }
+  if (giudicabili.length < thresholds.minGiudicabili || ownerDenies < thresholds.minOwnerDenies) {
+    return { ...base, verdict: 'keep_shadow', reason: 'insufficient_sample' };
+  }
+  if (!coverageOk) {
+    return { ...base, verdict: 'keep_shadow', reason: 'insufficient_coverage' };
+  }
+  if (unknownConsumes > 0) {
+    return { ...base, verdict: 'keep_shadow', reason: 'unknown_outcome' };
+  }
+  // No saving at full sample removes even when the candidate never
+  // consumes; promoting, instead, needs observed consumes.
+  if (candidateCost >= fixedCost) return { ...base, verdict: 'remove', reason: 'no_saving' };
+  if (candidateConsumes < thresholds.minCandidateConsumes) {
+    return { ...base, verdict: 'keep_shadow', reason: 'insufficient_sample' };
+  }
+  return { ...base, verdict: 'promote', reason: 'beats_fixed_threshold' };
+}
+
+export function shadowPromotion(
+  evidence: ShadowEvidence,
+  policy: CandidatePolicy,
+  weights: { falseSafe: number; uselessEscalation: number } = SHADOW_PROMOTION_WEIGHTS,
+  thresholds: ShadowPromotionThresholds = SHADOW_PROMOTION_THRESHOLDS,
+): ShadowPromotion {
+  // Solo le capability del pacchetto: righe di altre capability non
+  // sono evidenza per questo porto, in nessuna direzione — coverage
+  // inclusa, che si misura per capability sulle sue righe.
+  const byCapability = SHADOW_PACK_CAPABILITIES.map((capability) =>
+    capabilityPromotion(
+      capability,
+      evidence.rows.filter((r) => r.capability === capability),
+      policy,
+      weights,
+      thresholds,
+    ),
+  );
+  const removed = byCapability.find((c) => c.verdict === 'remove');
+  const kept = byCapability.find((c) => c.verdict === 'keep_shadow');
+  const verdict = removed !== undefined ? 'remove' : kept !== undefined ? 'keep_shadow' : 'promote';
+  const reason = removed?.reason ?? kept?.reason ?? ('beats_fixed_threshold' as const);
+  return {
+    verdict,
+    reason,
+    windowDays: thresholds.windowDays,
+    evidenceSpanDays: Math.min(...byCapability.map((c) => c.evidenceSpanDays)),
+    giudicabili: byCapability.reduce((n, c) => n + c.giudicabili, 0),
+    candidateCost: byCapability.reduce((n, c) => n + c.candidateCost, 0),
+    fixedCost: byCapability.reduce((n, c) => n + c.fixedCost, 0),
+    // Il globale è il minimo per capability: mai una media che maschera.
+    coverage: {
+      okRatio: Math.min(...byCapability.map((c) => c.coverage.okRatio)),
+      decidedRatio: Math.min(...byCapability.map((c) => c.coverage.decidedRatio)),
+    },
+    byCapability,
+  };
+}
+
 /** Il testo del report: ciò che l'owner legge prima di decidere una promozione. */
 export function formatReport(evidence: ShadowEvidence, policy: CandidatePolicy): string {
   const cf = counterfactual(evidence, policy);
@@ -451,5 +676,19 @@ export function formatReport(evidence: ShadowEvidence, policy: CandidatePolicy):
       righe.push(`  · ${e.capability} · ${perEsempio(e.resource)} — ${e.dettaglio}`);
     }
   }
+  const promo = shadowPromotion(evidence, policy);
+  righe.push(
+    '',
+    '# Promozione shadow (per capability, vs soglia fissa «chiedi sempre»)',
+    `coverage (minimo per capability): ok ${(promo.coverage.okRatio * 100).toFixed(0)}% · decisi ${(promo.coverage.decidedRatio * 100).toFixed(0)}%`,
+  );
+  for (const c of promo.byCapability) {
+    righe.push(
+      `  ${c.capability}: ${c.verdict} (${c.reason}) · finestra ${c.evidenceSpanDays.toFixed(1)}g/${c.distinctDays} giorni · giudicabili ${c.giudicabili} · coverage ok ${(c.coverage.okRatio * 100).toFixed(0)}% decisi ${(c.coverage.decidedRatio * 100).toFixed(0)}% · consumi candidati ${c.candidateConsumes} · rifiuti owner ${c.ownerDenies} · consumi senza esito ${c.unknownConsumes} · costo ${c.candidateCost} vs fisso ${c.fixedCost}`,
+    );
+  }
+  righe.push(
+    `verdetto: ${promo.verdict} (${promo.reason}) — promuovere resta decisione dell'owner, mai automatica`,
+  );
   return righe.join('\n');
 }

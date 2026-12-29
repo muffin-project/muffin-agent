@@ -1,4 +1,5 @@
 import type Database from 'better-sqlite3';
+import { FEEDBACK_WINDOW_MS, parseDecision, stripDecision } from '../decision-declaration.js';
 import type { DeviationPolicy, RoutineFamily } from './jobs.js';
 
 /**
@@ -213,28 +214,7 @@ export type Declaration = { action: 'execute' | 'adapt' | 'skip'; reason: Deviat
  * on every routine delivery path apply this, not only the happy parse.
  */
 export function stripRoutineDecision(text: string): string {
-  // Markdown/case variants are still machinery: `**routine_decision:**`,
-  // `_ROUTINE_DECISION:_`, `> Routine-Decision:`, a backticked or bulleted
-  // line, decorations (`_*~`) after the token (`ROUTINE_DECISION_:`), or
-  // the token trailing real text on the same line. Cut from the token to
-  // end of line; a decoration-only prefix (`**`, `> -`) goes with it, real
-  // text before the token stays. The lookbehind keeps an identifier that
-  // merely contains the token (`my_routine_decision:`) owner-facing.
-  const token =
-    /(?<![A-Za-z0-9]_*)ROUTINE[_-]DECISION[\s*_~`]*(?::|：|\s+(?:execute|adapt|skip)\b)/i;
-  return text
-    .split('\n')
-    .flatMap((line) => {
-      const match = token.exec(line);
-      if (match === null) return [line];
-      const prefix = line
-        .slice(0, match.index)
-        .trimEnd()
-        .replace(/\s*[*_~`]+$/, '');
-      return /[^\s*_~`>#+\-[\]()]/.test(prefix) ? [prefix] : [];
-    })
-    .join('\n')
-    .trim();
+  return stripDecision(text, 'ROUTINE_DECISION', ['execute', 'adapt', 'skip']);
 }
 
 /**
@@ -249,14 +229,15 @@ export const EMPTY_BODY_FALLBACK =
 
 /** Parse the structured first line. Anything else is not a declaration. */
 export function parseDeclaration(text: string): { declaration: Declaration; rest: string } | null {
-  const match = /^\s*ROUTINE_DECISION:\s*(execute|adapt|skip)\s+([a-z_]+)\s*\n?/.exec(text);
-  if (match === null) return null;
-  const reason = match[2] as DeviationReason;
-  if (!(DEVIATION_REASONS as readonly string[]).includes(reason)) return null;
-  return {
-    declaration: { action: match[1] as Declaration['action'], reason },
-    rest: stripRoutineDecision(text.slice(match[0].length)),
-  };
+  const parsed = parseDecision(
+    text,
+    'ROUTINE_DECISION',
+    ['execute', 'adapt', 'skip'],
+    DEVIATION_REASONS,
+  );
+  return parsed === null
+    ? null
+    : { declaration: { action: parsed.action, reason: parsed.reason }, rest: parsed.rest };
 }
 
 /**
@@ -478,7 +459,7 @@ export type FeedbackHistoryRow = {
 };
 
 /** Feedback must judge a recent occurrence, never reach back indefinitely. */
-export const FEEDBACK_WINDOW_MS = 48 * 60 * 60 * 1000;
+export { FEEDBACK_WINDOW_MS };
 
 function hydrateGate(r: Record<string, unknown>): OccurrenceGate {
   let signalIds: string[] = [];

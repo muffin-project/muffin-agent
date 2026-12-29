@@ -1,7 +1,7 @@
+import { stripDecisionMachinery } from '../core/decision-declaration.js';
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
-import { EMPTY_BODY_FALLBACK, stripRoutineDecision } from '../core/scheduler/routine-judgment.js';
+import { EMPTY_BODY_FALLBACK } from '../core/scheduler/routine-judgment.js';
 import type { RoutineReceipt } from '../core/scheduler/scheduler.js';
-import { stripGroupDecision } from '../core/surface/group-intervention.js';
 import { isOwnerActivityAutonomous } from '../core/turns/activity-allowance.js';
 import type { LaneEvent, LaneRun } from '../core/turns/lane.js';
 import {
@@ -10,6 +10,7 @@ import {
   type TurnRecord,
 } from '../core/turns/store.js';
 import { settleGroupText } from './group-intervention-settle.js';
+import { settleInitiativeFinal } from './initiative-gate.js';
 import { harnessMessage } from './loop/message-origin.js';
 import { continueTurn, type LoopDeps, type ResumeStream, resumeTurn } from './loop.js';
 import type { Message } from './providers/types.js';
@@ -162,6 +163,33 @@ async function settleLaneText(
   // through this lane, and the verdict/DM journal must not depend on
   // which path happened to finish the turn.
   if (record.jobId === null) return settleGroupText(deps, record, text, stopped);
+  // #1329: an initiative preparation settles through the one
+  // revalidation gate on this path too — a resume is a new moment.
+  // Ask/error/budget/cap finals are recorded silence; aborted/
+  // suspended/continuable are still open and show nothing. Only a
+  // revalidated share verdict delivers text, winner-only.
+  if (deps.initiative !== undefined) {
+    const channel = deps.jobs?.get(record.jobId)?.channel ?? record.surface;
+    if (stopped === 'aborted' || stopped === 'suspended' || stopped === 'continuable') {
+      const row = deps.initiative.getByJobId(record.jobId);
+      if (row !== null && row.role === 'prepare') return '';
+    } else {
+      const initiativeText = settleInitiativeFinal(
+        deps,
+        record.jobId,
+        channel,
+        text,
+        stopped === 'answered'
+          ? 'answered'
+          : stopped === 'budget'
+            ? 'budget'
+            : stopped === 'ask'
+              ? 'ask'
+              : 'error',
+      );
+      if (initiativeText !== null) return initiativeText;
+    }
+  }
   // A job is never judged by the group intervention judge and never
   // declares — but both machineries strip, wherever the job lands.
   if (
@@ -170,7 +198,7 @@ async function settleLaneText(
     stopped === 'suspended' ||
     stopped === 'continuable'
   ) {
-    return stripGroupDecision(stripRoutineDecision(text));
+    return stripDecisionMachinery(text);
   }
   const settled = deps.routineJudgment?.settleByTurn({
     jobId: record.jobId,
@@ -183,8 +211,8 @@ async function settleLaneText(
       ? {}
       : { ownerPrivate: record.counters.room.audience.kind === 'owner-private' }),
   });
-  if (settled !== undefined && settled !== null) return stripGroupDecision(settled);
-  const body = stripGroupDecision(stripRoutineDecision(text));
+  if (settled !== undefined && settled !== null) return stripDecisionMachinery(settled);
+  const body = stripDecisionMachinery(text);
   if (body !== '') return body;
   // Empty after stripping and nothing settled it: a policy routine
   // speaks the fallback instead of vanishing; a never/script job
@@ -196,6 +224,13 @@ async function settleLaneText(
     /* unreadable job row: legacy silence stands */
   }
   return body;
+}
+
+/** True when the diary recorded this job's final as initiative silence. */
+function isInitiativeSilence(deps: LoopDeps, record: TurnRecord): boolean {
+  if (record.jobId === null || deps.initiative === undefined) return false;
+  const row = deps.initiative.getByJobId(record.jobId);
+  return row !== null && row.role === 'prepare' && row.verdict === 'silence';
 }
 
 /** Whether this ending closes the occurrence (ledger + delivered apply). */
@@ -308,20 +343,47 @@ export function makeLaneRunner(
        * there is an address, the reason goes there.
        */
       const record = deps.turns.get(turnId);
+      // `claimed` is not a refusal this process owns: another process
+      // holds the turn and its final settles the diary and the
+      // delivery. The loser delivers nothing — the claimed detail
+      // would land as a duplicate diagnostic next to the winner's
+      // real final — and marks nothing: `mark(turnId, null)` closes
+      // a still-pending delivery as "no separate reply", reconciling
+      // the winner's share away undelivered. Same rule the
+      // autonomous grant race already keeps in `runAutonomous`.
+      if (outcome.why === 'claimed') return { refused: outcome.detail };
+      // #1329: a refused resume of an initiative preparation is
+      // recorded silence and never delivers the refusal detail —
+      // unsolicited diagnostics are exactly what the gate exists to
+      // prevent, with or without a reply address.
+      if (
+        record !== null &&
+        record.jobId !== null &&
+        deps.initiative?.getByJobId(record.jobId)?.role === 'prepare'
+      ) {
+        const channel = deps.jobs?.get(record.jobId)?.channel ?? record.surface;
+        settleInitiativeFinal(deps, record.jobId, channel, '', 'error');
+        if (record.replyTo != null) mark(deps, turnId, null);
+        return { refused: outcome.detail };
+      }
       if (record?.replyTo != null) {
         const detail =
           record.status === 'done'
             ? await settleLaneText(deps, record, outcome.detail, record.outcome ?? 'error')
             : record.jobId !== null
-              ? stripGroupDecision(stripRoutineDecision(outcome.detail))
+              ? stripDecisionMachinery(outcome.detail)
               : outcome.detail;
-        await sendAndRecord(
-          deps,
-          record,
-          detail,
-          undefined,
-          record.status === 'done' && isFinalStop(record.outcome ?? 'error'),
-        );
+        if (detail === '' && isInitiativeSilence(deps, record)) {
+          mark(deps, turnId, null);
+        } else {
+          await sendAndRecord(
+            deps,
+            record,
+            detail,
+            undefined,
+            record.status === 'done' && isFinalStop(record.outcome ?? 'error'),
+          );
+        }
       }
       return { refused: outcome.detail };
     }
@@ -361,6 +423,13 @@ export function makeLaneRunner(
     // #1315 silence verdict: nothing goes to the room, and that is a
     // completed delivery decision, not a pending one — close the row
     // (null = no separate reply to send) and record group_delivered=0.
+    if (record !== null && finalText === '' && isInitiativeSilence(deps, record)) {
+      // Recorded initiative silence is a completed delivery decision:
+      // close the row instead of leaving it pending for a recovery
+      // path to resurrect the non-share text.
+      mark(deps, turnId, null);
+      return { stopped: outcome.stopped };
+    }
     if (
       record !== null &&
       finalText === '' &&
@@ -646,6 +715,14 @@ async function runAutonomous(
     finalText !== '' &&
     isSilentResume(deps, auto, current, outcome.stopped)
   ) {
+    return { stopped: outcome.stopped };
+  }
+  if (current !== null && finalText === '' && isInitiativeSilence(deps, current)) {
+    try {
+      deps.turns.delivered(record.id, null);
+    } catch {
+      /* bookkeeping may not undo a chosen silence */
+    }
     return { stopped: outcome.stopped };
   }
   if (current?.replyTo != null && finalText !== '') {

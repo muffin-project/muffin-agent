@@ -119,7 +119,7 @@ export type CommitmentObservation = {
  * Without the instant, an owner who pushed a promise from Tuesday to Friday
  * would never hear about it again.
  */
-function commitmentAnchor(c: DueCommitment): string {
+export function commitmentAnchor(c: DueCommitment): string {
   return `commitment:${c.sessionId}:${c.seq}:${c.dueAt.toISOString()}`;
 }
 

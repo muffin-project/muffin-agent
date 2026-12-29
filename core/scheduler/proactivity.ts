@@ -112,6 +112,12 @@ export type ProactiveContext = {
   now: Date;
   quietHours: QuietHours;
   budgetExhausted: boolean;
+  /**
+   * The owner is demonstrably awake (an observed wake anchor): quiet
+   * hours defer speaking to a sleeping owner, and that premise is
+   * false here. Tier, lineage and budget rails are unaffected.
+   */
+  ownerAwake?: boolean;
 };
 
 export type ProactiveDecision =
@@ -119,7 +125,10 @@ export type ProactiveDecision =
   | { effect: 'defer'; until: Date; reason: 'quiet_hours' | 'budget' }
   | { effect: 'deny'; reason: 'tainted_source' | 'untrusted_lineage' };
 
-export function decideProactive(trigger: ProactiveTrigger, ctx: ProactiveContext): ProactiveDecision {
+export function decideProactive(
+  trigger: ProactiveTrigger,
+  ctx: ProactiveContext,
+): ProactiveDecision {
   if (trigger.tier > 1) {
     return { effect: 'deny', reason: 'tainted_source' };
   }
@@ -136,7 +145,7 @@ export function decideProactive(trigger: ProactiveTrigger, ctx: ProactiveContext
     // Defer to the next quiet-window end: a fresh day, and past quiet hours.
     return { effect: 'defer', until: quietEnd, reason: 'budget' };
   }
-  if (inQuietHours(ctx.now, ctx.quietHours)) {
+  if (ctx.ownerAwake !== true && inQuietHours(ctx.now, ctx.quietHours)) {
     return { effect: 'defer', until: quietEnd, reason: 'quiet_hours' };
   }
   return { effect: 'allow' };
@@ -153,7 +162,7 @@ function localMinutes(date: Date, tz: string): number {
   const h = Number(parts.find((p) => p.type === 'hour')?.value ?? '0');
   const m = Number(parts.find((p) => p.type === 'minute')?.value ?? '0');
   // Intl can render midnight as "24" in en-GB; fold it back to 0.
-  return ((h % 24) * 60 + m);
+  return (h % 24) * 60 + m;
 }
 
 function hhmmToMinutes(hhmm: string): number {
@@ -173,6 +182,9 @@ export function inQuietHours(now: Date, q: QuietHours): boolean {
 /** The next occurrence of HH:MM in `tz` strictly after `after`. */
 export function nextTimeOfDay(hhmm: string, tz: string, after: Date): Date {
   const [h, m] = hhmm.split(':').map(Number);
-  const interval = CronExpressionParser.parse(`${m ?? 0} ${h ?? 0} * * *`, { tz, currentDate: after });
+  const interval = CronExpressionParser.parse(`${m ?? 0} ${h ?? 0} * * *`, {
+    tz,
+    currentDate: after,
+  });
   return interval.next().toDate();
 }

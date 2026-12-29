@@ -475,6 +475,28 @@ si legge sul testo composto del turno (solo dentro owner-private può
 allargare la modalità, mai il pubblico). La riga passa a `su dev` solo
 col merge.
 
+| S6 | Proattività da ancora (System1/2, research 2026-12-29): sensori deterministici esistenti (ancore risveglio/sera, impegni datati, candidato stato S3), niente polling LLM; rail unici da `decideProactive` (tier/lineage/budget/quiet — risveglio osservato batte solo quiet e solo dentro la finestra ancora 4h (`anchor_at` preservato tra retry defer; retry wake oltre finestra = silenzio `stale`, `ownerAwake` scade con la finestra)) + owner-private, mai una copia; segnali filtrati uno a uno (tainted in testa non blocca il pulito dietro), dedup segnale condiviso e cooldown una speak-first/giorno tra ancore; defer budget/quiet/privacy ritentabile sul tick ancora, scade con la sua data locale e, per wake, con la finestra ancora; giudizio SHARE/SILENZIO del modello nel turno con costi asimmetrici nel contratto e ragioni accoppiate; risveglio+brief armato = claim+pull atomici, ack solo dopo pull riuscito e mai per brief silent, candidato skip-strength o cooldown dell’altra ancora (niente pull, silenzio registrato); sera/non armato = claim+job+attach atomici, rivalidazione unica (`agent/initiative-gate.ts`) a fire/resume/consegna su staleness/expiry/quiet/budget/tier/lineage/privacy/cooldown, cancel in silenzio se l'evidenza cade; ogni finale non-SHARE (ask/error/budget/thrown/cancelled) e ogni resume rifiutato di una preparazione è silenzio registrato nel diario `initiative_decisions`, mai detail consegnato; nella race `claimed` il perdente non consegna e non marca la delivery (la chiude il finale del vincitore, per prepare/brief/owner), settle winner-only, replay consegna vuoto; unificazione dichiarazione routine/gruppi/iniziativa (`core/decision-declaration.ts`) e finestra feedback unica; promozione shadow System One misurata per capability: campione/coverage (ok e decisi dalle righe della capability, globale = minimo)/giorni distinti minimi dichiarati, consumo senza esito blocca, costo atteso sotto la soglia fissa «chiedi sempre», un falso-sicuro = rimuovi subito, verdetto nel report, mai auto-consumo | S3 | `core/scheduler/initiative.test.ts` (rail via gate, dichiarazione accoppiata, finali non-SHARE, defer ritentabile, fault-injection claim/job/attach e claim/pull, dedup/cooldown) + `agent/initiative-run.test.ts` (filtro tainted/lineage, defer retry/expiry, wake retry stale oltre finestra, ack silent/skip/pull-fail, cooldown brief e preparazione, sensore thrown) + `agent/turn-lane-initiative-refused.test.ts` (resume rifiutato: silenzio registrato, mai detail; claimed: perdente senza consegna né mark, diario aperto) + `agent/initiative-gate.test.ts` (matrice rivalidazione, settle a consegna, wiring scheduler: cancel pre-fire senza modello, thrown senza delivery, share una volta; mutazione gate rimossa = rosso verificato) + `core/judgment/report.test.ts` (campione/coverage/capability/senza-esito/falso-sicuro immediato/no-saving) | proposta | #1329 |
+
+Stato onesto S6: L1 come sopra. L3 **NOT_RUN**: servono merge su `dev`,
+installazione sul bot di test e uso vero (brief anticipato al risveglio
+reale, sera con/senza segnale, feedback owner sui verdetti). Ordine
+System1/2 residuo dichiarato, non in questa PR: unificazione
+ledger/confidenza/sensibilità/label oltre dichiarazione+feedback;
+attesa misurata gruppi oltre la riga di contratto (prematurità da
+feedback); routing tier/effort per compito e tool deferred;
+calibrazione recettività p_accept per contesto dai ledger — soglie
+dinamiche solo dopo calibrazione, altrimenti resta la fissa.
+Calibrazione System 1 dai ledger storici locali (audit Mac 2026-12-29,
+sola lettura): `~/.muffin/muffin.db` attivo (lane main openrouter/free,
+cooldown auth grok/chatgpt) e DB muffin.ai `~/dev/Muffin` con
+proactive/group/agreement/voice ledger — prima export aggregato senza
+testi (conteggi/date/esiti per contesto), import a strati con
+provenienza `muffin.ai:<tabella>:<id>` e audience per record, ambiguo =
+privato owner mai gruppo, segreti mai importati. Gateway test sul Mac:
+giorni di test vecchio/nuovo con latenza reale e eval dai fallimenti
+veri prima di promuovere soglie o dichiarare L3. La riga passa a
+`su dev` solo col merge.
+
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,

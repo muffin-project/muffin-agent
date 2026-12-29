@@ -448,6 +448,7 @@ export class JobStore {
   private readonly ranOnceStmt: Database.Statement;
   private readonly disableStmt: Database.Statement;
   private readonly capStmt: Database.Statement;
+  private readonly pullForwardStmt: Database.Statement;
 
   constructor(
     private readonly db: Database.Database,
@@ -533,6 +534,10 @@ export class JobStore {
     this.capStmt = db.prepare(`UPDATE jobs SET per_job_usd = @cap WHERE id = @id AND active = 1`);
     this.ranOnceStmt = db.prepare(
       `UPDATE jobs SET last_run_at = @now, active = 0 WHERE id = @id AND active = 1`,
+    );
+    this.pullForwardStmt = db.prepare(
+      `UPDATE jobs SET next_fire_at = @to
+       WHERE id = @id AND active = 1 AND next_fire_at = @expected AND @to < @expected`,
     );
   }
 
@@ -814,6 +819,22 @@ export class JobStore {
       throw new JobError(`tetto per-job non valido: "${capUsd}" (attesi dollari, es. 0.50)`);
     }
     return this.capStmt.run({ id, cap: capUsd }).changes > 0;
+  }
+
+  /**
+   * Pull the next occurrence forward to `to` (#1329 wake anchor): a CAS
+   * on the exact cursor the caller read, so a raced advance/run wins
+   * and this returns false instead of resurrecting a consumed slot.
+   * Only ever earlier; cadence resumes via the normal `markRan`.
+   */
+  pullForward(id: string, expectedNextFireAt: Date, to: Date): boolean {
+    return (
+      this.pullForwardStmt.run({
+        id,
+        expected: expectedNextFireAt.toISOString(),
+        to: to.toISOString(),
+      }).changes > 0
+    );
   }
 
   /** Soft-delete: the row stays (§I-8), it just stops firing. */

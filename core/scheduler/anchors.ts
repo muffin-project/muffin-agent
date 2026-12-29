@@ -50,7 +50,13 @@ export type AnchorInputs = {
   eveningAt?: string | undefined;
 };
 
-const WAKE_CATCHUP_MS = 4 * 60 * 60 * 1000;
+/**
+ * The anchor window: how long after its scheduled moment an anchor
+ * occurrence is still itself. Past it the anchor is `missed`, a wake
+ * defer retry is stale, and an observed wake no longer proves the
+ * owner is awake (`ownerAwake` expires with the window).
+ */
+export const WAKE_CATCHUP_MS = 4 * 60 * 60 * 1000;
 const EVENING_CATCHUP_MS = 4 * 60 * 60 * 1000;
 const SLEEP_CATCHUP_MS = 2 * 60 * 60 * 1000;
 
@@ -257,6 +263,8 @@ export type AnchorLaneDeps = {
   inputs: (now: Date) => AnchorInputs;
   /** Consumer hook, called only for anchors this tick actually emitted. */
   onAnchor?: ((anchor: Anchor) => void) | undefined;
+  /** Every-tick hook, before planning: retryable work (initiative defers). */
+  onTick?: ((now: Date) => void) | undefined;
 };
 
 /**
@@ -269,6 +277,11 @@ export class AnchorLane {
   constructor(private readonly deps: AnchorLaneDeps) {}
 
   tick(now: Date): Anchor[] {
+    try {
+      this.deps.onTick?.(now);
+    } catch {
+      // Retryable work never breaks the tick that carries it.
+    }
     const emitted: Anchor[] = [];
     let inputs: AnchorInputs;
     try {

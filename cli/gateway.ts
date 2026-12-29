@@ -1297,7 +1297,7 @@ export async function cmdGatewayRun(
     // cambio di policy, solo un secondo chiamante accanto a quello del boot.
     makeTraceRetentionTick(home, runtime.config.traces.retentionDays),
     // #1311 anchors on the same beat, same silencing as commitments.
-    makeAnchorLane(runtime),
+    makeAnchorLane(runtime, deliver),
     // #1311: the deviation ledger's delivered fact, after the real attempt.
     (job, turnId, delivered) => {
       if (turnId !== null) runtime.deps.routineJudgment?.markDeliveredForTurn(turnId, delivered);
