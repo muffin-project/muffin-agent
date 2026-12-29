@@ -1212,7 +1212,21 @@ export type TurnEvent =
       attempt: number;
       max: number;
       inMs: number;
+      /**
+       * How long the failed attempt itself took, so the turn meter
+       * attributes it to the provider instead of the remainder. `0`
+       * for `provider_empty`: that attempt completed and its `model`
+       * event already counted it.
+       */
+      ms: number;
     }
+  /**
+   * The provider attempt failed and no retry follows: the turn is
+   * about to throw. Carries the attempt's own duration for the same
+   * attribution as `model_retry.ms` — a failed turn's provider time
+   * is not «contesto e resto».
+   */
+  | { type: 'model_failed'; ms: number }
   /**
    * `args` sono gli argomenti **come il modello li ha chiesti**, non ripuliti.
    *

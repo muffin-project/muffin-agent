@@ -24,7 +24,7 @@ import { JobStore } from '../core/scheduler/jobs.js';
 import { Scheduler, type SchedulerEvent } from '../core/scheduler/scheduler.js';
 import { DELIVERED } from '../core/surface/types.js';
 import type { TurnLane } from '../core/turns/lane.js';
-import { ModelLane } from '../core/turns/model-lane.js';
+import { LANE_JOBS, ModelLane } from '../core/turns/model-lane.js';
 import { TurnStore } from '../core/turns/store.js';
 import {
   cmdGatewayInstall,
@@ -778,6 +778,76 @@ describe("cmdGatewayRun's own assembly", () => {
       // Untouched: exactly what `waitingTurn` suspended, claimed by nobody.
       expect(row).toEqual({ status: 'waiting', claimedBy: null });
 
+      signals.emit('SIGTERM');
+      await done;
+    } finally {
+      await fake.close();
+    }
+  }, 10_000);
+
+  it('modelLane.onRelease wakes the turn lane the moment a job frees it (#1325 wiring)', async () => {
+    // The unit test proves ModelLane fires onRelease; only this one
+    // proves cmdGatewayRun actually wired it to turnLane.tick — the
+    // foreground-fairness claim. Deleting that one line in
+    // cli/gateway.ts turns this red while the unit stays green.
+    const fake = await fakeCompletionsServer();
+    try {
+      const dir = mkdtempSync(join(tmpdir(), 'muffin-gw-onrelease-'));
+      homes.push(dir);
+      runInit({
+        home: dir,
+        provider: 'openai-compat',
+        baseUrl: fake.url,
+        apiKey: 'sk-never-called',
+      });
+
+      let ticks = 0;
+      let wakesOnRelease = -1;
+      const signals = new EventEmitter();
+      const done = cmdGatewayRun(
+        dir,
+        { signals, tickMs: 5, sleep: () => new Promise((r) => setTimeout(r, 1)) },
+        ({ turnLane, modelLane }) => {
+          const tick = turnLane.tick.bind(turnLane);
+          turnLane.tick = (...args: Parameters<TurnLane['tick']>) => {
+            ticks += 1;
+            return tick(...args);
+          };
+          // A job holds the lane, then frees it: the wake must land
+          // synchronously on release, before the gateway even starts
+          // ticking — so no gateway tick can be what woke it.
+          expect(modelLane.take(LANE_JOBS)).toBeNull();
+          modelLane.release(LANE_JOBS);
+          wakesOnRelease = ticks;
+        },
+      );
+      await vi.waitFor(() => expect(wakesOnRelease).toBeGreaterThanOrEqual(0), {
+        timeout: 5000,
+        interval: 5,
+      });
+      expect(wakesOnRelease).toBe(1);
+      // Wait until the gateway actually holds the lock (its signal
+      // handler is live) before asking it to stop.
+      await vi.waitFor(
+        () => {
+          const db = new DatabaseCtor(paths(dir).db, { readonly: true });
+          try {
+            const row = db.prepare(`SELECT pid FROM gateway_lock WHERE id = 1`).get() as
+              | { pid: number | null }
+              | undefined;
+            expect(row?.pid).toBe(process.pid);
+          } finally {
+            db.close();
+          }
+        },
+        { timeout: 5000, interval: 5 },
+      );
+      // Boot complete = signal handlers live; emitting earlier loses
+      // the signal and the drain never starts.
+      await vi.waitFor(async () => expect((await readGatewayBoot(dir, 500))?.ready).toBe(true), {
+        timeout: 5000,
+        interval: 10,
+      });
       signals.emit('SIGTERM');
       await done;
     } finally {

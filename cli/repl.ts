@@ -246,6 +246,8 @@ export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): stri
         return `· modello ${event.status}, ${Math.round(event.idleMs / 1000)}s inattivo`;
       case 'model_retry':
         return `· provider ${event.class} tentativo ${event.attempt}/${event.max} fra ${event.inMs}ms`;
+      case 'model_failed':
+        return `· provider fallito dopo ${event.ms}ms, nessun retry`;
       case 'tool_start':
         return `· ${event.name}…`;
       case 'tool_retry':
@@ -269,6 +271,8 @@ export function formatProgressLine(event: TurnEvent, verbosity: Verbosity): stri
     case 'round':
     case 'chatgpt_catalog':
     case 'model':
+    // The turn is about to throw; the error line that follows says it.
+    case 'model_failed':
       return null;
     case 'model_status':
       return event.status === 'stalled'

@@ -32,16 +32,40 @@ const STRANGER = 555002;
 
 const msg = (
   id: number,
-  over: { chatId: number; fromId: number; text: string; type?: string },
+  over: {
+    chatId: number;
+    fromId: number;
+    text: string;
+    type?: string;
+    /** Forum topic the message lives in (supergroup). */
+    threadId?: number;
+    /** The text arrived as a forward, not typed in this chat. */
+    forwarded?: boolean;
+  },
 ): Update =>
   ({
     update_id: id,
     message: {
       message_id: id,
-      date: 0,
+      // A realistic wire date: `date: 0` is not an original direct
+      // message (`reactions.ts` requires date > 0), so owner-DM-only
+      // commands silently never ran against this fixture.
+      date: Math.floor(Date.now() / 1000),
       chat: { id: over.chatId, type: over.type ?? 'private' },
       from: { id: over.fromId, is_bot: false, first_name: 'x' },
       text: over.text,
+      ...(over.threadId === undefined
+        ? {}
+        : { is_topic_message: true, message_thread_id: over.threadId }),
+      ...(over.forwarded === true
+        ? {
+            forward_origin: {
+              type: 'user',
+              date: Math.floor(Date.now() / 1000),
+              sender_user: { id: STRANGER, is_bot: false, first_name: 'y' },
+            },
+          }
+        : {}),
     },
   }) as unknown as Update;
 
@@ -116,7 +140,14 @@ function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo:
   };
 
   const connector = new TelegramConnector({
-    loop: { ...runtime.deps, provider } satisfies LoopDeps,
+    // The sealed-owner binding `currentOwnerChat` reads: without it
+    // owner-DM-only commands (/riavvia, /debug) can never run here,
+    // however realistic the update fixture is.
+    loop: {
+      ...runtime.deps,
+      provider,
+      workMessageOwner: () => ({ userId: OWNER, chatId: OWNER }),
+    } satisfies LoopDeps,
     sessions: runtime.deps.sessions,
     lane: new ModelLane(),
     inbox: new UpdateInbox(runtime.db),
@@ -241,8 +272,16 @@ describe('il menu dei comandi lo dichiara l avvio', () => {
     const h = harness(async () => ({ testo: 'ok' }));
     await h.connector.run(h.controller.signal);
 
-    expect(h.menu).toHaveLength(1);
+    // Two publications: the native menu for everyone, then the
+    // owner-DM-scoped one (this harness binds the owner, like a real
+    // install) which adds the soloOwnerDm commands.
+    expect(h.menu).toHaveLength(2);
     const nomi = (h.menu[0] ?? []).map((c) => c.command);
+    const nomiOwner = (h.menu[1] ?? []).map((c) => c.command);
+    expect(nomiOwner).toEqual([
+      ...nomi,
+      ...COMANDI.filter((c) => c.soloOwnerDm === true).map((c) => c.nome),
+    ]);
     // Uno solo, e generato: un secondo elenco scritto a mano qui dentro
     // proverebbe soltanto che so scrivere lo stesso codice due volte.
     expect(nomi).toEqual(
@@ -318,6 +357,27 @@ describe('/debug è solo DM owner (#1325)', () => {
       return { testo: 'segreto-debug' };
     });
     await deliver(h2, [msg(1, { chatId: STRANGER, fromId: STRANGER, text: '/debug dettaglio' })]);
+    expect(chiamato).toBe(false);
+    expect(h2.sent.some((s) => s.text.includes('segreto-debug'))).toBe(false);
+  });
+
+  it('canary: topic forum (anche owner) e inoltrato in DM owner non vedono il comando', async () => {
+    let chiamato = false;
+    const comando = async () => {
+      chiamato = true;
+      return { testo: 'segreto-debug' };
+    };
+    const h = harness(comando);
+    await deliver(h, [
+      msg(1, { chatId: -900, fromId: OWNER, text: '/debug', type: 'supergroup', threadId: 42 }),
+    ]);
+    expect(chiamato).toBe(false);
+    expect(h.sent.some((s) => s.text.includes('segreto-debug'))).toBe(false);
+
+    const h2 = harness(comando);
+    await deliver(h2, [
+      msg(1, { chatId: OWNER, fromId: OWNER, text: '/debug dettaglio', forwarded: true }),
+    ]);
     expect(chiamato).toBe(false);
     expect(h2.sent.some((s) => s.text.includes('segreto-debug'))).toBe(false);
   });

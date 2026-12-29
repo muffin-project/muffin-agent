@@ -1086,11 +1086,13 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
             attempt,
             max: MAX_TRANSPORT_RETRIES,
             inMs: waitMs,
+            ms: Date.now() - chatCallStartedAt,
           });
           await sleep(waitMs, AbortSignal.any(waitSignals));
           continue;
         }
       }
+      input.onProgress?.({ type: 'model_failed', ms: Date.now() - chatCallStartedAt });
       throw error;
     }
     // The signal is the fact; the result is only how it arrived. The OpenAI
@@ -1265,6 +1267,9 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           attempt: run.providerEmptyStreak,
           max: MAX_PROVIDER_EMPTY_RETRIES,
           inMs: waitMs,
+          // The empty answer completed: its `model` event above
+          // already counted the attempt; only the wait is new.
+          ms: 0,
         });
         await sleep(waitMs, AbortSignal.any(waitSignals));
         continue;

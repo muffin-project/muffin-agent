@@ -19,25 +19,36 @@
 
 /**
  * One measured turn, split where the seconds actually went. `modelMs`
- * is the sum of the provider rounds the loop itself timed
- * (`TurnEvent` `model`), `toolMs` the tool rounds, and `otherMs` the
- * remainder — context assembly, recall, bookkeeping — labelled as a
- * remainder, never dressed up as a precise phase it is not.
+ * is provider time as the loop itself timed it: completed rounds
+ * (`TurnEvent` `model`), failed attempts and the declared waits
+ * before a provider retry — never dumped into the remainder.
+ * `toolMs` is the wall-clock union of the tool intervals
+ * (`tool_end.ms` anchored at its arrival), so parallel tools are
+ * counted once, not summed past the turn's own total. `otherMs` is
+ * the remainder — context assembly, recall, bookkeeping — labelled
+ * as a remainder, never dressed up as a precise phase it is not.
  */
 export type TurnTiming = {
   totalMs: number;
   modelMs: number;
   toolMs: number;
   otherMs: number;
+  /** Served model (`event.model` of the last round) when one completed; else the requested one. */
   model: string;
+  /** True when `model` is who actually served, false when no round completed. */
+  modelServed?: boolean | undefined;
   at: string;
   /** Tool names the turn actually called, in order. Names only, never args. */
   toolsCalled?: string[] | undefined;
   /** Provider-reported input tokens of the last model round: the real context size. */
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
-  /** Model retries/fallbacks the surface was told about during the turn. */
-  retries?: number | undefined;
+  /** Provider retries (transport / empty answer), counted apart from tool retries. */
+  providerRetries?: number | undefined;
+  /** Tool retries, counted apart from provider retries. */
+  toolRetries?: number | undefined;
+  /** Tool calls that ended in error. */
+  toolsFailed?: number | undefined;
   /** Terminal reason when the turn did not simply answer. */
   outcome?: string | undefined;
   /** Compiled state block was included in this turn's context. */
@@ -46,20 +57,27 @@ export type TurnTiming = {
   toolsExposed?: number | undefined;
 };
 
+export type TurnContextFacts = { stateIncluded: boolean; toolsExposed: number };
+
 export type TurnTimingRegistry = {
   record(timing: TurnTiming): void;
   last(): TurnTiming | undefined;
-  /** Engine-side context facts for the turn now running; merged by `drive`. */
-  noteContext(facts: { stateIncluded: boolean; toolsExposed: number }): void;
-  context(): { stateIncluded: boolean; toolsExposed: number } | undefined;
+  /**
+   * Engine-side context facts, bound to the turn that produced them.
+   * A bare slot would let a job (or the previous turn) pollute the
+   * next owner turn's `/debug` line with stale facts.
+   */
+  noteContext(turnId: string, facts: TurnContextFacts): void;
+  /** Read-and-consume the facts noted for exactly this turn, if any. */
+  context(turnId: string): TurnContextFacts | undefined;
   /** Turn totals this process measured, for p50/p95 in /debug. */
   totals(): number[];
 };
 
-/** In-memory, per-process: the last answered owner turn this process ran. */
+/** In-memory, per-process: the last measured owner turn this process ran. */
 export function createTurnTimingRegistry(): TurnTimingRegistry {
   let last: TurnTiming | undefined;
-  let context: ReturnType<TurnTimingRegistry['context']>;
+  const contexts = new Map<string, TurnContextFacts>();
   const totals: number[] = [];
   return {
     record(timing) {
@@ -68,11 +86,128 @@ export function createTurnTimingRegistry(): TurnTimingRegistry {
       if (totals.length > 100) totals.shift();
     },
     last: () => last,
-    noteContext(facts) {
-      context = facts;
+    noteContext(turnId, facts) {
+      contexts.set(turnId, facts);
+      // A turn that dies between note and record must not leak its
+      // entry for the life of the process.
+      while (contexts.size > 16) {
+        const oldest = contexts.keys().next().value;
+        if (oldest === undefined) break;
+        contexts.delete(oldest);
+      }
     },
-    context: () => context,
+    context(turnId) {
+      const facts = contexts.get(turnId);
+      contexts.delete(turnId);
+      return facts;
+    },
     totals: () => [...totals],
+  };
+}
+
+/** The progress-event fields the meter reads; `TurnEvent` satisfies it structurally. */
+export type MeterEvent = {
+  type: string;
+  ms?: number | undefined;
+  inMs?: number | undefined;
+  model?: string | undefined;
+  name?: string | undefined;
+  isError?: boolean | undefined;
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+};
+
+/**
+ * Accumulates one turn's split from the same progress events the
+ * surface sees. Pure given the arrival clock, so parallel tools,
+ * provider retries and the served model are testable without timers.
+ */
+export function createTurnMeter(startedAtMs: number) {
+  let modelMs = 0;
+  let providerRetries = 0;
+  let toolRetries = 0;
+  let toolsFailed = 0;
+  let servedModel: string | undefined;
+  let inputTokens: number | undefined;
+  let outputTokens: number | undefined;
+  const toolsCalled: string[] = [];
+  const toolIntervals: [number, number][] = [];
+  return {
+    observe(event: MeterEvent, atMs: number): void {
+      switch (event.type) {
+        case 'model':
+          modelMs += event.ms ?? 0;
+          if (event.model !== undefined) servedModel = event.model;
+          inputTokens = event.inputTokens;
+          outputTokens = event.outputTokens;
+          break;
+        case 'model_retry':
+          // Failed attempt (`ms`, 0 when the `model` event already
+          // counted it) plus the declared wait: provider time.
+          providerRetries += 1;
+          modelMs += (event.ms ?? 0) + (event.inMs ?? 0);
+          break;
+        case 'model_failed':
+          modelMs += event.ms ?? 0;
+          break;
+        case 'tool_start':
+          if (event.name !== undefined) toolsCalled.push(event.name);
+          break;
+        case 'tool_end': {
+          if (event.isError === true) toolsFailed += 1;
+          const ms = Math.max(0, event.ms ?? 0);
+          toolIntervals.push([atMs - ms, atMs]);
+          break;
+        }
+        case 'tool_retry':
+          toolRetries += 1;
+          toolIntervals.push([atMs, atMs + Math.max(0, event.inMs ?? 0)]);
+          break;
+        default:
+          break;
+      }
+    },
+    finish(
+      atMs: number,
+      requestedModel: string,
+      outcome: string,
+      context: TurnContextFacts | undefined,
+    ): TurnTiming {
+      const totalMs = Math.max(0, atMs - startedAtMs);
+      // Wall union, clamped to the turn: parallel tools overlap, and
+      // a retry wait cut short by the turn ending is not tool time
+      // the owner actually waited past the end.
+      let toolMs = 0;
+      let cursor = Number.NEGATIVE_INFINITY;
+      const sorted = toolIntervals
+        .map(([a, b]): [number, number] => [Math.max(a, startedAtMs), Math.min(b, atMs)])
+        .filter(([a, b]) => b > a)
+        .sort((x, y) => x[0] - y[0]);
+      for (const [a, b] of sorted) {
+        const from = Math.max(a, cursor);
+        if (b > from) toolMs += b - from;
+        cursor = Math.max(cursor, b);
+      }
+      return {
+        totalMs,
+        modelMs,
+        toolMs,
+        otherMs: Math.max(0, totalMs - modelMs - toolMs),
+        model: servedModel ?? requestedModel,
+        modelServed: servedModel !== undefined,
+        at: new Date(atMs).toISOString(),
+        toolsCalled,
+        ...(inputTokens === undefined ? {} : { inputTokens }),
+        ...(outputTokens === undefined ? {} : { outputTokens }),
+        providerRetries,
+        toolRetries,
+        toolsFailed,
+        outcome,
+        ...(context === undefined
+          ? {}
+          : { stateIncluded: context.stateIncluded, toolsExposed: context.toolsExposed }),
+      };
+    },
   };
 }
 
@@ -120,12 +255,12 @@ export function renderDiagnostic(facts: DiagnosticFacts): string {
   } else {
     const t = facts.last;
     const parts = [
-      `modello ${seconds(t.modelMs)}`,
+      `modello/provider ${seconds(t.modelMs)}`,
       ...(t.toolMs > 0 ? [`tool ${seconds(t.toolMs)}`] : []),
       `contesto e resto ${seconds(t.otherMs)}`,
     ];
     lines.push(
-      `Ultimo turno misurato: ${seconds(t.totalMs)} in tutto — ${parts.join(', ')} (modello ${t.model}).`,
+      `Ultimo turno misurato: ${seconds(t.totalMs)} in tutto — ${parts.join(', ')} (modello ${t.modelServed === false ? 'richiesto' : 'servito'} ${t.model}).`,
     );
     if (t.modelMs >= t.totalMs / 2)
       lines.push(
@@ -154,15 +289,25 @@ export type DebugFacts = DiagnosticFacts & {
 /**
  * `/debug` (#1325): plain words by default, technical detail only on
  * request (`/debug dettaglio`). Owner-private only — the connector
- * gates it like `/riavvia`; this renderer additionally never receives
- * secrets, paths, args or message content, only names, counts and
- * timings. Fix actions are offered, never run: each needs the owner's
- * explicit consent through its own command.
+ * gates it like `/riavvia`. Doctor details/remedies are third-party
+ * text (probe errors carry paths and URLs): like `sys_inspect`'s
+ * check lines, they never reach the surface raw — paths and URLs
+ * are redacted here, whatever the caller handed in. Fix actions are
+ * offered, never run: each needs the owner's explicit consent
+ * through its own command.
  */
+export function redactDoctorText(text: string): string {
+  return text
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/\S+/gi, '[url]')
+    .replace(/(?:~|\.{1,2})?\/(?:[\w.@%+=,-]+\/)+[\w.@%+=,-]*/g, '[percorso]')
+    .replace(/\b[A-Za-z]:\\[^\s]+/g, '[percorso]');
+}
+
 export function renderDebugReport(facts: DebugFacts, dettaglio: boolean): string {
   const lines = [renderDiagnostic(facts)];
   const problems = (facts.doctor ?? []).filter((c) => c.level !== 'ok');
-  if (facts.safeMode) lines.push(`Attenzione: sono in modalità degradata (${facts.safeMode}).`);
+  if (facts.safeMode)
+    lines.push(`Attenzione: sono in modalità degradata (${redactDoctorText(facts.safeMode)}).`);
   if (facts.doctor === undefined) {
     lines.push('Controlli di sistema (doctor): non disponibili da qui.');
   } else if (problems.length === 0) {
@@ -170,11 +315,12 @@ export function renderDebugReport(facts: DebugFacts, dettaglio: boolean): string
   } else {
     lines.push(
       `Controlli di sistema (doctor): ${problems.length} da guardare — ${problems
-        .map((c) => `${c.name}: ${c.detail}`)
+        .map((c) => `${c.name}: ${redactDoctorText(c.detail)}`)
         .join('; ')}.`,
     );
     for (const c of problems)
-      if (c.remedy) lines.push(`Per sistemare ${c.name}: ${c.remedy} (dimmi tu se farlo).`);
+      if (c.remedy)
+        lines.push(`Per sistemare ${c.name}: ${redactDoctorText(c.remedy)} (dimmi tu se farlo).`);
   }
   const totals = [...(facts.totals ?? [])].sort((a, b) => a - b);
   if (totals.length > 0) {
@@ -201,10 +347,10 @@ export function renderDebugReport(facts: DebugFacts, dettaglio: boolean): string
     lines.push('ultimo turno: nessuno misurato in questo processo');
   } else {
     lines.push(
-      `ultimo turno: totale ${Math.round(t.totalMs)} ms = modello ${Math.round(t.modelMs)} ms + tool ${Math.round(t.toolMs)} ms + contesto/resto ${Math.round(t.otherMs)} ms`,
-      `modello servito: ${t.model}; esito: ${t.outcome ?? 'answered'}; retry/fallback: ${t.retries ?? 0}`,
+      `ultimo turno: totale ${Math.round(t.totalMs)} ms (modello/provider ${Math.round(t.modelMs)} ms, tool ${Math.round(t.toolMs)} ms, contesto/resto ${Math.round(t.otherMs)} ms)`,
+      `modello ${t.modelServed === false ? 'richiesto (nessun giro completato)' : 'servito'}: ${t.model}; esito: ${t.outcome ?? 'answered'}; retry provider: ${t.providerRetries ?? 0}; retry tool: ${t.toolRetries ?? 0}`,
       `contesto: ${t.inputTokens ?? '?'} token in, ${t.outputTokens ?? '?'} out; stato compilato incluso: ${t.stateIncluded === undefined ? '?' : t.stateIncluded ? 'sì' : 'no'}; tool esposti: ${t.toolsExposed ?? '?'}`,
-      `tool chiamati: ${(t.toolsCalled ?? []).length === 0 ? 'nessuno' : (t.toolsCalled ?? []).join(', ')}`,
+      `tool chiamati: ${(t.toolsCalled ?? []).length === 0 ? 'nessuno' : (t.toolsCalled ?? []).join(', ')}${(t.toolsFailed ?? 0) > 0 ? ` (falliti: ${t.toolsFailed})` : ''}`,
     );
   }
   if (facts.doctor !== undefined)
@@ -223,21 +369,44 @@ function safeHost(url: string): string {
 /**
  * Verbatim-history budget, estimated tokens (4 chars/token, the same
  * estimator as the prefix budget). Every turn alike.
+ *
+ * The ceiling has one declared exception: the recent-messages floor
+ * below. Six huge recent messages can exceed the budget — continuity
+ * of the last exchanges wins over the cap, and the claim is exactly
+ * that, no stronger.
  */
 export const HISTORY_TOKEN_BUDGET = 6_000;
 
-/** Keep at least this many recent messages whatever their size. */
+/**
+ * Keep at least this many recent messages whatever their size
+ * (before first-user alignment, which may drop orphaned replies
+ * among them — those were never shown as history anyway).
+ */
 const HISTORY_MIN_MESSAGES = 6;
 
-export function trimHistoryToTokenBudget<T extends { content: string }>(
-  kept: T[],
+/**
+ * Trim oldest-first and keep the accounting honest: every removed
+ * row lands in `dropped`, including when the window had dropped
+ * nothing before (`dropped: 0` in, trim cuts, `dropped > 0` out) —
+ * that count is what makes `buildContext` announce the cut and
+ * align the projection to the first retained user request instead
+ * of opening on an orphaned assistant reply in silence.
+ */
+export function trimHistoryToTokenBudget<T extends { content: string; role?: string }>(
+  history: { kept: T[]; dropped: number },
   budgetTokens: number = HISTORY_TOKEN_BUDGET,
-): T[] {
+): { kept: T[]; dropped: number } {
+  const { kept, dropped } = history;
   let total = kept.reduce((n, m) => n + Math.ceil(m.content.length / 4), 0);
   let start = 0;
   while (total > budgetTokens && kept.length - start > HISTORY_MIN_MESSAGES) {
     total -= Math.ceil(kept[start]!.content.length / 4);
     start += 1;
   }
-  return start === 0 ? kept : kept.slice(start);
+  if (start === 0 && dropped === 0) return history;
+  // A cut happened here or upstream: align to the first user request.
+  const firstUser = kept.findIndex((m, i) => i >= start && m.role === 'user');
+  const aligned = firstUser < 0 ? kept.length : firstUser;
+  if (aligned === 0) return history;
+  return { kept: kept.slice(aligned), dropped: dropped + aligned };
 }

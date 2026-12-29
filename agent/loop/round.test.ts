@@ -538,6 +538,7 @@ describe('un solo fallback, mai un secondo tentativo in streaming', () => {
         attempt: 1,
         max: MAX_TRANSPORT_RETRIES,
         inMs: expect.any(Number),
+        ms: expect.any(Number),
       },
     ]);
   });
@@ -1205,6 +1206,7 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
         attempt: 1,
         max: 3,
         inMs: expect.any(Number),
+        ms: 0,
       },
       {
         type: 'model_retry',
@@ -1212,6 +1214,7 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
         attempt: 2,
         max: 3,
         inMs: expect.any(Number),
+        ms: 0,
       },
       {
         type: 'model_retry',
@@ -1219,6 +1222,7 @@ describe('verità del fallimento provider/risultato (P0-A)', () => {
         attempt: 3,
         max: 3,
         inMs: expect.any(Number),
+        ms: 0,
       },
     ]);
   });

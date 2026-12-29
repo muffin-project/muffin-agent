@@ -547,6 +547,9 @@ describe('corsia occupata: il router accoda, sveglia e chiude l evento', () => {
       expect(esito).toEqual({ kind: 'suspended', workId: 'w1' });
       expect(traccia.scritture).toContain('wake');
       expect(traccia.scritture).toContain('finish');
+      // Immediate ack (#1325): queued behind a busy lane is never met
+      // with silence — the queue notice goes out once, now.
+      expect(traccia.detto).toEqual(['📥 in coda: rispondo appena finisco con quello di prima.']);
       expect(traccia.stadi).not.toContain('deliver');
       expect(traccia.stadi).not.toContain('settle');
       expect(env.loop.turns.get('w1')?.status).toBe('runnable');

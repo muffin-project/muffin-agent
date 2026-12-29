@@ -23,6 +23,7 @@ import { initialTaint, spendeIlBudget } from './permissions.js';
 import { openingPrivateHistoryAdmission, privateHistoryAdmission } from './private-history.js';
 import { safeProjectInput, safeProjectMessage, safeProjectText } from './project-context.js';
 import { providerMessages } from './provider-checkpoint.js';
+import { createTurnMeter } from './turn-timing.js';
 import {
   type LoopDeps,
   MAX_RESUMES,
@@ -1227,63 +1228,36 @@ async function drive(
   }
   // Last-turn timing for the diagnostic answer and /debug (#1325):
   // measured here, at the funnel every ending passes, from the same
-  // progress events the surface sees — model ms is the loop's own
-  // timing, tool ms is wall between tool_start/tool_end, the rest is
-  // labelled a remainder. Owner turns only; names and counts, no args.
-  const timingStartedAt = Date.now();
-  let modelMs = 0;
-  let toolMs = 0;
-  let toolStartedAt: number | undefined;
-  let retries = 0;
-  let inputTokens: number | undefined;
-  let outputTokens: number | undefined;
-  const toolsCalled: string[] = [];
-  if (deps.turnTiming !== undefined && record.principal.kind === 'owner') {
+  // progress events the surface sees. Interactive owner turns only:
+  // a job fire runs as the owner principal too, and recording it
+  // would make /debug report the job as «ultimo turno». Names and
+  // counts, no args.
+  const meter =
+    deps.turnTiming !== undefined && record.principal.kind === 'owner' && record.jobId === null
+      ? createTurnMeter(Date.now())
+      : undefined;
+  if (meter !== undefined) {
     const inner = opzioni.onProgress;
     opzioni.onProgress = (event) => {
-      if (event.type === 'model') {
-        modelMs += event.ms;
-        inputTokens = event.inputTokens;
-        outputTokens = event.outputTokens;
-      } else if (event.type === 'tool_start') {
-        toolsCalled.push(event.name);
-        toolStartedAt = Date.now();
-      } else if (event.type === 'tool_end' && toolStartedAt !== undefined) {
-        toolMs += Date.now() - toolStartedAt;
-        toolStartedAt = undefined;
-      } else if (event.type === 'model_retry' || event.type === 'tool_retry') {
-        retries += 1;
-      }
+      meter.observe(event, Date.now());
       return inner?.(event);
     };
   }
+  const recordTiming = (outcome: string): void => {
+    if (meter === undefined || deps.turnTiming === undefined) return;
+    deps.turnTiming.record(
+      meter.finish(Date.now(), deps.model, outcome, deps.turnTiming.context(record.id)),
+    );
+  };
   let risultato: TurnResult;
   try {
     risultato = await guidaIlTurno(deps, record, turn, opzioni, recupero);
-    if (deps.turnTiming !== undefined && record.principal.kind === 'owner') {
-      const totalMs = Date.now() - timingStartedAt;
-      const ctx = deps.turnTiming.context();
-      deps.turnTiming.record({
-        totalMs,
-        modelMs,
-        toolMs,
-        otherMs: Math.max(0, totalMs - modelMs - toolMs),
-        model: deps.model,
-        at: new Date().toISOString(),
-        toolsCalled,
-        ...(inputTokens === undefined ? {} : { inputTokens }),
-        ...(outputTokens === undefined ? {} : { outputTokens }),
-        retries,
-        outcome: risultato.reason ?? risultato.stopped,
-        ...(ctx === undefined
-          ? {}
-          : {
-              stateIncluded: ctx.stateIncluded,
-              toolsExposed: ctx.toolsExposed,
-            }),
-      });
-    }
+    recordTiming(risultato.reason ?? risultato.stopped);
   } catch (error) {
+    // A failed turn is still the last turn: recording it (provider
+    // time attributed by the meter) keeps /debug from presenting the
+    // previous, older turn as the latest measurement.
+    recordTiming('error');
     // Il rethrow: il provider ha esaurito i ritentativi, `finish` non viene
     // mai raggiunto e il `finally` del connettore sta per cancellare la voce
     // `vivi` con dentro la correzione. Qui la correzione esce dalla porta e
