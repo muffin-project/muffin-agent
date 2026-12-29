@@ -114,9 +114,18 @@ Linux the personal installer prints the one package-manager line it cannot
 perform and continues where it safely can.
 
 Text setup for Telegram and Discord can finish before the local voice model is
-present. Muffin prepares that model on the first attachment that needs local
-transcription. That attachment may take longer while the model downloads. Run
-`muffin doctor` to see whether the local transcription tools are available.
+present. Muffin never downloads the whisper model (~142 MiB) without recorded
+consent: pass `--download-voice-model` to `muffin surface enable telegram` to record
+that consent, download the model then, and smoke-test the real transcription
+chain. Voice notes are listened to on Telegram only; on Discord the flag
+records no consent and downloads nothing. Without the flag, enable and `muffin doctor`
+declare exactly which pieces are missing (`ffmpeg`, `whisper-cli`, model)
+before the first voice note arrives. With consent recorded, a failed download
+is retried on the first voice note that needs local transcription.
+`audio.mode` in `config.json` can declare routing: `auto` (default, measured
+on the provider catalogue), `local` (always transcribe at home, no catalogue
+question), or `direct` (never transcribe locally). `muffin doctor` also
+reports the last voice note's branch and stage timings (no content).
 
 ## Updating an existing installation
 

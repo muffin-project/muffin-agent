@@ -4750,6 +4750,10 @@ export class TelegramConnector {
         ...(this.deps.vault === undefined ? {} : { vault: this.deps.vault }),
         ...(this.deps.voce === undefined ? {} : { voce: this.deps.voce }),
         ...(voiceHistoryScope === undefined ? {} : { voiceHistoryScope }),
+        ...(spec.durationSeconds === undefined ? {} : { durationSeconds: spec.durationSeconds }),
+        // One honest ack if transcription runs long, private chat only: in a
+        // group it would be noise for everyone else.
+        ...(incoming.isPrivate ? { ack: (testo: string) => this.dilloA(incoming, testo) } : {}),
         ...(this.deps.vista === undefined ? {} : { vista: this.deps.vista }),
         // Un-prefixed on the shared side (§4 invariant 11); the port's own
         // name is added here, so the line in `gateway.err` is unchanged.
@@ -4923,7 +4927,9 @@ export class TelegramConnector {
     let voiceTranscriptDestination: Arrivo['voiceTranscriptDestination'];
     const righeAudio: string[] = [];
     if (this.deps.voce !== undefined && tipoAudio(assoluto) !== null) {
-      const esito = await this.deps.voce(assoluto);
+      const esito = await this.deps.voce(assoluto, false, {
+        ...(spec.durationSeconds === undefined ? {} : { durationSeconds: spec.durationSeconds }),
+      });
       if (esito.modo === 'ascolta') {
         righeAudio.push(
           `[video ricevuto: ${quanto} — te ne faccio sentire l'audio in questo messaggio]`,

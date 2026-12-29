@@ -28,6 +28,8 @@ export type MediaSpec = {
   originalName: string;
   bytes: number;
   kind: 'photo' | 'document' | 'audio' | 'voice' | 'video' | 'sticker';
+  /** Declared duration in seconds, when Telegram states one. Derives the transcription deadline. */
+  durationSeconds?: number;
 };
 
 /**
@@ -61,6 +63,7 @@ export function attachmentOf(message: Message): MediaSpec | null {
       originalName: message.audio.file_name ?? 'audio',
       bytes: message.audio.file_size ?? 0,
       kind: 'audio',
+      durationSeconds: message.audio.duration,
     };
   }
   if (message.voice) {
@@ -69,6 +72,7 @@ export function attachmentOf(message: Message): MediaSpec | null {
       originalName: 'vocale.ogg',
       bytes: message.voice.file_size ?? 0,
       kind: 'voice',
+      durationSeconds: message.voice.duration,
     };
   }
   if (message.video) {
@@ -77,6 +81,7 @@ export function attachmentOf(message: Message): MediaSpec | null {
       originalName: message.video.file_name ?? 'video.mp4',
       bytes: message.video.file_size ?? 0,
       kind: 'video',
+      durationSeconds: message.video.duration,
     };
   }
   if (message.animation) {
@@ -86,6 +91,7 @@ export function attachmentOf(message: Message): MediaSpec | null {
       originalName: message.animation.file_name ?? 'animazione.mp4',
       bytes: message.animation.file_size ?? 0,
       kind: 'video',
+      durationSeconds: message.animation.duration,
     };
   }
   if (message.video_note) {
@@ -95,6 +101,7 @@ export function attachmentOf(message: Message): MediaSpec | null {
       originalName: 'video-nota.mp4',
       bytes: message.video_note.file_size ?? 0,
       kind: 'video',
+      durationSeconds: message.video_note.duration,
     };
   }
   if (message.sticker) {

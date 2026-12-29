@@ -1,8 +1,18 @@
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  truncateSync,
+  writeFileSync,
+  writeSync,
+} from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { audioDestination } from '../../../agent/providers/configured.js';
+import { MODELLO_MAGIC_GGML, MODELLO_MIN_BYTE } from '../../../core/audio/trascrivi.js';
 import { inferenceChain, loadConfig, paths } from '../../../core/config/config.js';
 import {
   clearChainPauses,
@@ -189,7 +199,15 @@ function configureLocalAudio(inst: Install, mainModel: string, useDefaultModelPa
   mkdirSync(dirname(fakeModel), { recursive: true });
   writeFileSync(fakeFfmpeg, FAKE_FFMPEG);
   writeFileSync(fakeWhisper, FAKE_WHISPER_CLI);
-  writeFileSync(fakeModel, 'not a real ggml model, existence is all that is checked');
+  // Plausible, not real: production refuses a model file without the ggml
+  // magic and a model's dimension, so the fixture is a sparse file carrying
+  // exactly that shape. The fake whisper never reads it.
+  const fd = openSync(fakeModel, 'w');
+  const magic = Buffer.alloc(4);
+  magic.writeUInt32LE(MODELLO_MAGIC_GGML, 0);
+  writeSync(fd, magic, 0, 4, 0);
+  closeSync(fd);
+  truncateSync(fakeModel, MODELLO_MIN_BYTE);
   chmodSync(fakeFfmpeg, 0o755);
   chmodSync(fakeWhisper, 0o755);
 
@@ -372,8 +390,9 @@ describe('acceptance · C8 · audio — nota vocale', () => {
     try {
       configureLocalAudio(inst, textModel, true);
       const log = join(inst.workspace, 'local-audio.log');
-      writeFileSync(log, '');
       gw = await pairOwner(inst, tg, OWNER_ID);
+      // Enable may smoke the local route; the log measures voice notes only.
+      writeFileSync(log, '');
       const changed = await inst.muffin(['model', 'main', unknown]);
       expect(changed.code, changed.err).toBe(0);
       expect(loadConfig(inst.home).models.main).toBe(unknown);
@@ -446,8 +465,9 @@ describe('acceptance · C8 · audio — nota vocale', () => {
         },
       });
       const log = join(inst.workspace, 'local-audio.log');
-      writeFileSync(log, '');
       gw = await pairOwner(inst, tg, OWNER_ID);
+      // Enable may smoke the local route; the log measures voice notes only.
+      writeFileSync(log, '');
       const voice = voceReale();
       for (const [provider, model, answer] of [
         [other, otherModel, 'C8 secondary reply'],
@@ -468,7 +488,11 @@ describe('acceptance · C8 · audio — nota vocale', () => {
         expect(readFileSync(log, 'utf8')).toBe('');
         if (provider === other) expect(inst.provider.main()).toHaveLength(0);
       }
-      expect(probes).toEqual([otherModel, primaryModel]);
+      // The first probe is the enable-time declaration, a separate CLI
+      // process whose catalogue cache cannot be shared with the gateway;
+      // the gateway then probes the paused route once and, after recovery,
+      // the primary once — no repeat within the gateway.
+      expect(probes).toEqual([otherModel, otherModel, primaryModel]);
       expect(other.main()).toHaveLength(1);
     } finally {
       await gw?.stop();
@@ -488,7 +512,11 @@ describe('acceptance · C8 · audio — nota vocale', () => {
         compiled: true,
         modelCatalogue: (body) => {
           probes.push(body);
-          if (probes.length === 1) return [];
+          // Probe 1 is the enable-time declaration (its own CLI process);
+          // probe 2 is the first voice note in the gateway. Both see an
+          // empty catalogue, so the note is held unverified; the catalogue
+          // recovers from probe 3 on.
+          if (probes.length <= 2) return [];
           const inputs = mode === 'audio' ? ['text', 'audio'] : ['text'];
           return [{ id: model, architecture: { input_modalities: inputs } }];
         },
@@ -500,8 +528,8 @@ describe('acceptance · C8 · audio — nota vocale', () => {
         // The local fallback is available without opting into private excerpts.
         configureLocalAudio(inst, model, true);
         const log = join(inst.workspace, 'local-audio.log');
-        writeFileSync(log, '');
         gw = await pairOwner(inst, tg, OWNER_ID);
+        writeFileSync(log, '');
         const voice = voceReale();
         const sentAudio: number[] = [];
         const transcripts: boolean[] = [];
@@ -539,7 +567,7 @@ describe('acceptance · C8 · audio — nota vocale', () => {
         }
         const local = 'ffmpeg\nwhisper\n';
         expect({ requests, sentAudio, transcripts, runs }).toEqual({
-          requests: [1, 2, 2],
+          requests: [2, 3, 3],
           sentAudio: mode === 'audio' ? [0, 1, 1] : [0, 0, 0],
           transcripts: mode === 'audio' ? [false, false, false] : [false, true, true],
           runs: mode === 'audio' ? ['', '', ''] : ['', local, local + local],
@@ -552,7 +580,7 @@ describe('acceptance · C8 · audio — nota vocale', () => {
           ),
         );
         expect(allAudio).toHaveLength(mode === 'audio' ? 2 : 0);
-        expect(probes).toEqual(['', '']);
+        expect(probes).toEqual(['', '', '']);
         expect(inst.provider.main()).toHaveLength(3);
       } finally {
         await gw?.stop();

@@ -100,7 +100,7 @@ async function modalitaMisurate(
   model: string,
   deps: ModalitaDeps,
 ): Promise<readonly unknown[] | null> {
-  const chiave = `${baseUrl} ${model}`;
+  const chiave = `${baseUrl} ${model} ${deps.apiKey === undefined ? 'anon' : 'auth'}`;
   const gia = risposte.get(chiave);
   if (gia !== undefined) return gia;
   const domanda = chiedi(baseUrl, model, deps);

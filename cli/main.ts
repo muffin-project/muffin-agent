@@ -1488,7 +1488,11 @@ async function cmdSurface(argv: string[]): Promise<number> {
   if (sub === 'enable' && id) {
     const { values } = parseArgs({
       args: rest,
-      options: { owner: { type: 'string' }, 'api-base': { type: 'string' } },
+      options: {
+        owner: { type: 'string' },
+        'api-base': { type: 'string' },
+        'download-voice-model': { type: 'boolean' },
+      },
     });
     return cmdSurfaceEnable(
       home,
@@ -1496,6 +1500,7 @@ async function cmdSurface(argv: string[]): Promise<number> {
       values.owner,
       values['api-base'],
       isatty(0) ? (question) => promptSecret(question) : undefined,
+      { downloadVoiceModel: values['download-voice-model'] === true },
     );
   }
   if (sub === 'disable' && id) return cmdSurfaceDisable(home, id);
