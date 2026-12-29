@@ -1,6 +1,6 @@
 # ADR-0057 — Il canale si dichiara: `muffin update` sceglie il ramo e nomina sempre l'altro
 
-**Stato:** accettato · 2026-09-03
+**Stato:** accettato · 2026-09-03 — punto 1 (default `main`) superato il 2026-12-29 dalla corsia commodity: default `dev`, canale attivo pre-alpha; promozione umana e lag-note restano.
 
 ## Contesto
 

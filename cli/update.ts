@@ -77,10 +77,10 @@ import { promptLine } from './prompt.js';
  *
  * ## Il canale, e perché il comando non può più tacerlo
  *
- * `main` resta il canale **predefinito**, e per la ragione di sempre: è la
- * linea promossa, e la PR di promozione `dev → main` fa girare l'intera CI
- * esattamente sull'albero che sta per diventare `main`. È la verifica più
- * forte che questo repository produca.
+ * Dal 2026-12-29 (priorità commodity dell'owner) il canale **predefinito**
+ * è `dev`, la linea attiva pre-alpha dove le slice atterrano: installare o
+ * aggiornare in silenzio verso `main` fermo era la linea sbagliata. `main`
+ * resta promozione umana dell'owner, scelta esplicita con `--channel main`.
  *
  * Ma `main` avanza **solo** quando un umano apre e mergia quella PR, e fino al
  * 03/09/2026 questo comando non sapeva distinguere due situazioni opposte che
@@ -138,7 +138,7 @@ import { promptLine } from './prompt.js';
  */
 const CHANNELS = ['main', 'dev'] as const;
 export type Channel = (typeof CHANNELS)[number];
-const DEFAULT_CHANNEL: Channel = 'main';
+const DEFAULT_CHANNEL: Channel = 'dev';
 const UPSTREAM_OF: Readonly<Record<Channel, Channel | null>> = { main: 'dev', dev: null };
 
 function isChannel(x: string): x is Channel {
@@ -243,7 +243,7 @@ export type UpdateDeps = {
   home?: string;
   dryRun?: boolean;
   rollback?: boolean;
-  /** Da quale ramo leggere. `main` (promosso) di default; `dev` è una scelta esplicita, mai un default salvato — vedi la testa di questo file. */
+  /** Da quale ramo leggere. `dev` (canale attivo pre-alpha) di default; `main` è la scelta esplicita della linea promossa, mai un default salvato — vedi la testa di questo file. */
   channel?: Channel;
   /** Full channel commit from a prior preview, checked before any installation effects. */
   expectedTargetSha?: string;
@@ -1644,8 +1644,8 @@ export const UPDATE_USAGE = `uso:
                                          --dry-run  mostra distanza e SHA del canale
                                          --expect-sha  rifiuta se lo SHA del canale è cambiato
                                          --yes      salta la domanda «riavvio ora?»
-                                         --channel  da quale ramo leggere (default: main,
-                                                    la linea promossa). Qualunque canale
+                                         --channel  da quale ramo leggere (default: dev, canale attivo pre-alpha;
+                                                    main = linea promossa dall'owner). Qualunque canale
                                                     scegli, il comando dice sempre quanti
                                                     commit ci sono sull'altro.
   muffin update --rollback [--yes]      torna alla release precedente (flip inverso)

@@ -146,9 +146,9 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
 
   it('installa in una casa esistente un default comparso dopo la sua nascita', () => {
     const remote = dir('muffin-up-remote-');
-    sh('git', ['init', '-q', '-b', 'main', '--bare', remote], remote);
+    sh('git', ['init', '-q', '-b', 'dev', '--bare', remote], remote);
     const seed = dir('muffin-up-seed-');
-    sh('git', ['init', '-q', '-b', 'main'], seed);
+    sh('git', ['init', '-q', '-b', 'dev'], seed);
     sh('git', ['config', 'user.email', 't@t'], seed);
     sh('git', ['config', 'user.name', 't'], seed);
     mkdirSync(join(seed, 'cli'));
@@ -158,7 +158,7 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
     sh('git', ['add', '.'], seed);
     sh('git', ['commit', '-qm', 'v1'], seed);
     sh('git', ['remote', 'add', 'origin', remote], seed);
-    sh('git', ['push', '-q', '-u', 'origin', 'main'], seed);
+    sh('git', ['push', '-q', '-u', 'origin', 'dev'], seed);
 
     const installed = dir('muffin-up-installed-');
     sh('git', ['clone', '-q', remote, installed], tmpdir());
@@ -168,7 +168,7 @@ describe('`muffin update` riconcilia i default della release nuova', () => {
     writeFileSync(join(seed, 'defaults', 'skills', 'nuova', 'SKILL.md'), '# nuova\n');
     sh('git', ['add', '.'], seed);
     sh('git', ['commit', '-qm', 'v2'], seed);
-    sh('git', ['push', '-q', 'origin', 'main'], seed);
+    sh('git', ['push', '-q', 'origin', 'dev'], seed);
 
     const entry0 = join(installed, 'dist', 'cli', 'main.js');
     mkdirSync(dirname(entry0), { recursive: true });

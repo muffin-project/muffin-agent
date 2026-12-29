@@ -397,6 +397,15 @@ stato non porta la continuità in uso reale. L3 **NOT_RUN**: servono merge su
 usa lo stato reale, deviazione da routine motivata dallo stato registrata).
 La riga passa a `su dev` solo col merge, come ogni altra riga di questo piano.
 
+### Corsia commodity/breadth (priorità owner 2026-12-29)
+
+Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,
+criterio uso quotidiano. C1: README/installer/update onesti sul canale —
+default `dev` (canale attivo pre-alpha), `main` solo promozione owner, mai
+installare la linea sbagliata in silenzio. Poi `/riavvia`/`/aggiorna` DM
+owner-only, voce in ingresso, browser read-only, MCP remoto read, spike
+subagente.
+
 ## Il resto del lavoro
 
 Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.
