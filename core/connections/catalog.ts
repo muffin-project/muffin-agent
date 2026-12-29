@@ -27,10 +27,20 @@ export const connectionAuthority =
   'Solo tu, da questa chat privata, puoi collegare, verificare o scollegare. ' +
   'Muffin da solo non può farlo, e in gruppo o in altre chat questa scheda non esiste.';
 
-/** MCP card authority: chat only shows the registration, it never acts on it. */
-export const mcpConnectionAuthority =
-  'Solo tu puoi cambiare i server MCP, dal computer di Muffin. ' +
-  'Da questa chat privata li vedi soltanto, e in gruppo o in altre chat questa scheda non esiste.';
+/** Authority stated on a card. MCP: chat only shows the registration, never acts on it. */
+export function connectionAuthorityFor(provider: ConnectionProvider): string {
+  return provider === 'mcp'
+    ? 'Solo tu puoi cambiare i server MCP, dal computer di Muffin. ' +
+        'Da questa chat privata li vedi soltanto, e in gruppo o in altre chat questa scheda non esiste.'
+    : connectionAuthority;
+}
+
+/** Egress hosts each service needs, declared once for access checks and card text. */
+export const connectionEgressHosts = {
+  github: ['api.github.com'],
+  gmail: ['gmail.googleapis.com'],
+  calendar: ['www.googleapis.com', 'oauth2.googleapis.com'],
+} as const;
 
 export const services = {
   github: {
@@ -46,7 +56,8 @@ export const services = {
     ],
     remaining:
       'Passo ancora manuale: salvare la credenziale sul computer di Muffin, indicare il repository ' +
-      'e consentire api.github.com nella policy di rete (egress) di questa Home. ' +
+      `e consentire ${connectionEgressHosts.github.join(' e ')} ` +
+      'nella policy di rete (egress) di questa Home. ' +
       'Finché Muffin non ha una sua GitHub App registrata, questo non può avvenire da chat senza farti incollare un segreto, e non lo facciamo.',
     links: {
       start: {
@@ -63,7 +74,7 @@ export const services = {
       'muffin secret set github_read_token',
       'muffin github connect OWNER/REPO',
     ],
-    access: 'api.github.com',
+    access: connectionEgressHosts.github[0],
     inspect: 'muffin github status',
     check: 'muffin github status --verify',
     remove: 'muffin github disconnect',
@@ -81,7 +92,8 @@ export const services = {
     ],
     remaining:
       'Passo ancora manuale: salvare il token sul computer di Muffin, indicare l’indirizzo ' +
-      'dell’account e consentire gmail.googleapis.com nella policy di rete (egress) di questa Home. ' +
+      `dell’account e consentire ${connectionEgressHosts.gmail.join(' e ')} ` +
+      'nella policy di rete (egress) di questa Home. ' +
       'Google non offre un device flow per questo scope e Muffin non ha un suo client OAuth registrato: ' +
       'finché manca, il collegamento completo da chat non è possibile senza segreti in chat, e non lo facciamo.',
     links: {
@@ -99,7 +111,7 @@ export const services = {
       'muffin secret set gmail_metadata_token',
       'muffin gmail select EMAIL',
     ],
-    access: 'gmail.googleapis.com',
+    access: connectionEgressHosts.gmail[0],
     inspect: 'muffin gmail status',
     check: 'muffin gmail status --verify',
     remove: 'muffin gmail disconnect',
@@ -117,8 +129,9 @@ export const services = {
     ],
     remaining:
       'Passo ancora manuale: installare il client OAuth desktop sul computer di Muffin, scegliere ' +
-      'calendario e fuso, approvare il consenso in quel browser e consentire www.googleapis.com ' +
-      'e oauth2.googleapis.com nella policy di rete (egress) di questa Home. ' +
+      'calendario e fuso, approvare il consenso in quel browser e consentire ' +
+      `${connectionEgressHosts.calendar.join(' e ')} ` +
+      'nella policy di rete (egress) di questa Home. ' +
       'Muffin non ha un suo client OAuth registrato, quindi il consenso non può partire da questa chat.',
     links: {
       start: {
@@ -136,7 +149,7 @@ export const services = {
       'muffin calendar select CALENDAR_ID --timezone IANA_ZONE',
       'muffin calendar connect',
     ],
-    access: 'www.googleapis.com',
+    access: connectionEgressHosts.calendar[0],
     inspect: 'muffin calendar status',
     check: 'muffin calendar status --verify',
     remove: 'muffin calendar disconnect',

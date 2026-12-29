@@ -1,11 +1,12 @@
 import {
   type ConnectionProvider,
   connectionAuthority,
+  connectionAuthorityFor,
+  connectionEgressHosts,
   connectionLabel,
   connectionProviders,
   connectionStateSentence,
   type LocalConnection,
-  mcpConnectionAuthority,
   services,
 } from '../../core/connections/catalog.js';
 import type { InlineButton } from './api.js';
@@ -75,7 +76,7 @@ function describeConnection(status: LocalConnection, checkable: boolean): string
     '',
     'Cosa può fare Muffin: ' + service.scope,
     service.permissions,
-    status.provider === 'mcp' ? mcpConnectionAuthority : connectionAuthority,
+    connectionAuthorityFor(status.provider),
   ];
   if (status.count !== undefined) lines.push('Server registrati: ' + status.count + '.');
   if (status.provider === 'mcp' && status.state === 'configured') {
@@ -106,7 +107,7 @@ function describeConnection(status: LocalConnection, checkable: boolean): string
   } else if (status.reason === 'egress' || status.reason === 'oauth-policy') {
     const host =
       status.reason === 'oauth-policy'
-        ? 'oauth2.googleapis.com'
+        ? connectionEgressHosts.calendar[1]
         : 'access' in service
           ? service.access
           : '';
