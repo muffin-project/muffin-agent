@@ -446,6 +446,8 @@ export type ShadowCapabilityPromotion = {
   candidateConsumes: number;
   ownerDenies: number;
   unknownConsumes: number;
+  /** Coverage di questa capability: ok sul suo totale, decisi sui suoi ok. */
+  coverage: { okRatio: number; decidedRatio: number };
   candidateCost: number;
   fixedCost: number;
 };
@@ -496,9 +498,19 @@ function capabilityPromotion(
   policy: CandidatePolicy,
   weights: { falseSafe: number; uselessEscalation: number },
   thresholds: ShadowPromotionThresholds,
-  coverageOk: boolean,
 ): ShadowCapabilityPromotion {
   const giudicabili = rows.filter((r) => r.status === 'ok' && r.ownerDecision !== null);
+  // Coverage per capability, dalle sue righe: i timeout o gli ok
+  // senza decisione di una capability non si nascondono dietro gli
+  // ok dell'altra (né dietro righe fuori pacchetto).
+  const okRows = rows.filter((r) => r.status === 'ok').length;
+  const coverage = {
+    okRatio: rows.length === 0 ? 0 : okRows / rows.length,
+    decidedRatio: okRows === 0 ? 0 : giudicabili.length / okRows,
+  };
+  const coverageOk =
+    coverage.okRatio >= thresholds.minOkRatio &&
+    coverage.decidedRatio >= thresholds.minDecidedRatio;
   const cf = counterfactual(
     {
       rows: giudicabili,
@@ -539,6 +551,7 @@ function capabilityPromotion(
     candidateConsumes,
     ownerDenies,
     unknownConsumes,
+    coverage,
     candidateCost,
     fixedCost,
   };
@@ -572,13 +585,9 @@ export function shadowPromotion(
   weights: { falseSafe: number; uselessEscalation: number } = SHADOW_PROMOTION_WEIGHTS,
   thresholds: ShadowPromotionThresholds = SHADOW_PROMOTION_THRESHOLDS,
 ): ShadowPromotion {
-  const okRatio =
-    evidence.coverage.total === 0 ? 0 : evidence.coverage.ok / evidence.coverage.total;
-  const decided = evidence.rows.filter((r) => r.status === 'ok' && r.ownerDecision !== null).length;
-  const decidedRatio = evidence.coverage.ok === 0 ? 0 : decided / evidence.coverage.ok;
-  const coverageOk = okRatio >= thresholds.minOkRatio && decidedRatio >= thresholds.minDecidedRatio;
   // Solo le capability del pacchetto: righe di altre capability non
-  // sono evidenza per questo porto, in nessuna direzione.
+  // sono evidenza per questo porto, in nessuna direzione — coverage
+  // inclusa, che si misura per capability sulle sue righe.
   const byCapability = SHADOW_PACK_CAPABILITIES.map((capability) =>
     capabilityPromotion(
       capability,
@@ -586,7 +595,6 @@ export function shadowPromotion(
       policy,
       weights,
       thresholds,
-      coverageOk,
     ),
   );
   const removed = byCapability.find((c) => c.verdict === 'remove');
@@ -601,7 +609,11 @@ export function shadowPromotion(
     giudicabili: byCapability.reduce((n, c) => n + c.giudicabili, 0),
     candidateCost: byCapability.reduce((n, c) => n + c.candidateCost, 0),
     fixedCost: byCapability.reduce((n, c) => n + c.fixedCost, 0),
-    coverage: { okRatio, decidedRatio },
+    // Il globale è il minimo per capability: mai una media che maschera.
+    coverage: {
+      okRatio: Math.min(...byCapability.map((c) => c.coverage.okRatio)),
+      decidedRatio: Math.min(...byCapability.map((c) => c.coverage.decidedRatio)),
+    },
     byCapability,
   };
 }
@@ -668,11 +680,11 @@ export function formatReport(evidence: ShadowEvidence, policy: CandidatePolicy):
   righe.push(
     '',
     '# Promozione shadow (per capability, vs soglia fissa «chiedi sempre»)',
-    `coverage: ok ${(promo.coverage.okRatio * 100).toFixed(0)}% · decisi ${(promo.coverage.decidedRatio * 100).toFixed(0)}%`,
+    `coverage (minimo per capability): ok ${(promo.coverage.okRatio * 100).toFixed(0)}% · decisi ${(promo.coverage.decidedRatio * 100).toFixed(0)}%`,
   );
   for (const c of promo.byCapability) {
     righe.push(
-      `  ${c.capability}: ${c.verdict} (${c.reason}) · finestra ${c.evidenceSpanDays.toFixed(1)}g/${c.distinctDays} giorni · giudicabili ${c.giudicabili} · consumi candidati ${c.candidateConsumes} · rifiuti owner ${c.ownerDenies} · consumi senza esito ${c.unknownConsumes} · costo ${c.candidateCost} vs fisso ${c.fixedCost}`,
+      `  ${c.capability}: ${c.verdict} (${c.reason}) · finestra ${c.evidenceSpanDays.toFixed(1)}g/${c.distinctDays} giorni · giudicabili ${c.giudicabili} · coverage ok ${(c.coverage.okRatio * 100).toFixed(0)}% decisi ${(c.coverage.decidedRatio * 100).toFixed(0)}% · consumi candidati ${c.candidateConsumes} · rifiuti owner ${c.ownerDenies} · consumi senza esito ${c.unknownConsumes} · costo ${c.candidateCost} vs fisso ${c.fixedCost}`,
     );
   }
   righe.push(

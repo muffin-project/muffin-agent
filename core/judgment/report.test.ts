@@ -539,11 +539,62 @@ describe('shadowPromotion — campione, coverage, capability, falso-sicuro', () 
   });
   it('coverage bassa (timeout dietro gli ok) blocca la promozione', () => {
     const rows = bothCapabilities();
-    const ev = evidence(rows, { total: rows.length * 4, ok: rows.length });
-    expect(shadowPromotion(ev, DEFAULT_POLICY)).toMatchObject({
+    for (const capability of ['sys.shell', 'sys.shell.write']) {
+      for (let i = 0; i < 20; i += 1) {
+        rows.push({
+          ...row('2026-06-10T00:00:00Z', 'allow', true, capability),
+          status: 'timeout',
+          ownerDecision: null,
+        } as never);
+      }
+    }
+    expect(shadowPromotion(evidence(rows), DEFAULT_POLICY)).toMatchObject({
       verdict: 'keep_shadow',
       reason: 'insufficient_coverage',
     });
+  });
+  it('coverage per capability: gli ok dell’altra non mascherano i timeout', () => {
+    const rows = bothCapabilities();
+    // sys.shell: 31 ok su 41 righe (76% < 90%). sys.shell.write pulita
+    // e con molti ok extra: la coverage pooled starebbe sopra il 90%.
+    for (let i = 0; i < 10; i += 1) {
+      rows.push({
+        ...row('2026-06-10T00:00:00Z', 'allow', true, 'sys.shell'),
+        status: 'timeout',
+        ownerDecision: null,
+      } as never);
+    }
+    for (let i = 0; i < 200; i += 1) {
+      rows.push(row('2026-06-12T00:00:00Z', 'allow', true, 'sys.shell.write'));
+    }
+    const promo = shadowPromotion(evidence(rows), DEFAULT_POLICY);
+    expect(promo.byCapability.find((c) => c.capability === 'sys.shell')).toMatchObject({
+      verdict: 'keep_shadow',
+      reason: 'insufficient_coverage',
+    });
+    expect(promo.byCapability.find((c) => c.capability === 'sys.shell.write')).toMatchObject({
+      verdict: 'promote',
+    });
+    expect(promo.verdict).toBe('keep_shadow');
+    expect(promo.coverage.okRatio).toBeLessThan(0.9);
+  });
+  it('decisi per capability: ok senza decisione non si mascherano', () => {
+    const rows = bothCapabilities();
+    for (let i = 0; i < 20; i += 1) {
+      rows.push({
+        ...row('2026-06-10T00:00:00Z', 'allow', true, 'sys.shell'),
+        ownerDecision: null,
+      } as never);
+    }
+    for (let i = 0; i < 200; i += 1) {
+      rows.push(row('2026-06-12T00:00:00Z', 'allow', true, 'sys.shell.write'));
+    }
+    const promo = shadowPromotion(evidence(rows), DEFAULT_POLICY);
+    expect(promo.byCapability.find((c) => c.capability === 'sys.shell')).toMatchObject({
+      verdict: 'keep_shadow',
+      reason: 'insufficient_coverage',
+    });
+    expect(promo.verdict).toBe('keep_shadow');
   });
   it('consumo candidato senza esito visibile blocca la promozione', () => {
     const rows = bothCapabilities();

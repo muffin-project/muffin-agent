@@ -3,6 +3,7 @@ import { commitmentAnchor, resolveLineage } from '../core/scheduler/commitments.
 import {
   type InitiativeFinal,
   type InitiativeRow,
+  observedWakeAwake,
   settleInitiativeText,
 } from '../core/scheduler/initiative.js';
 import { decideProactive } from '../core/scheduler/proactivity.js';
@@ -160,7 +161,14 @@ export function revalidateInitiative(
       now,
       quietHours,
       budgetExhausted: deps.budgetExhausted('host'),
-      ownerAwake: row.kind === 'wake' && row.source === 'observed',
+      // Observed wake beats quiet only inside the anchor window: a
+      // preparation resumed that night is back under the quiet rail.
+      ownerAwake: observedWakeAwake({
+        kind: row.kind,
+        source: row.source,
+        anchorAt: new Date(row.anchorAt ?? row.decidedAt),
+        now,
+      }),
     },
   );
   if (decision.effect === 'deny') return blocked('tainted_signal');

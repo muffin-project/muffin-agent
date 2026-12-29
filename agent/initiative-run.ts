@@ -1,5 +1,5 @@
 import { civilDay } from '../core/calendar/civil-day.js';
-import type { Anchor } from '../core/scheduler/anchors.js';
+import { type Anchor, WAKE_CATCHUP_MS } from '../core/scheduler/anchors.js';
 import { commitmentAnchor, resolveLineage } from '../core/scheduler/commitments.js';
 import {
   type InitiativeKind,
@@ -106,8 +106,30 @@ export function runInitiative(
   if (anchor.kind !== 'wake' && anchor.kind !== 'evening') return;
   const kind: InitiativeKind = anchor.kind;
   const now = new Date(anchor.emittedAt);
+  const anchorAt = new Date(anchor.scheduledFor);
   const store = runtime.deps.initiative ?? new InitiativeStore(runtime.db);
   try {
+    // The wake window is the anchor window: a defer retry (or a late
+    // emission) past it is stale recorded silence — no brief pull, no
+    // ack, no preparation speaking for a morning that is over. The
+    // anchor lane already marks such anchors missed; the retry path
+    // re-enters here, so the guard lives here too.
+    if (
+      kind === 'wake' &&
+      Number.isFinite(anchorAt.getTime()) &&
+      now.getTime() - anchorAt.getTime() > WAKE_CATCHUP_MS
+    ) {
+      store.claim({
+        kind,
+        localDate: anchor.localDate,
+        verdict: 'silence',
+        reason: 'stale',
+        signalIds: [],
+        source: anchor.source,
+        anchorAt,
+      });
+      return;
+    }
     // Atomicity precondition: claim, job and pull commit together
     // only on one connection. A store wired elsewhere fails closed
     // as recorded silence rather than arming an orphan job.
@@ -119,6 +141,7 @@ export function runInitiative(
         reason: 'thrown',
         signalIds: [],
         source: anchor.source,
+        anchorAt,
       });
       return;
     }
@@ -129,6 +152,7 @@ export function runInitiative(
     const base = {
       kind,
       source: anchor.source,
+      anchorAt,
       now,
       quietHours: runtime.quietHours,
       budgetExhausted: runtime.budget.exhausted(),
@@ -165,6 +189,7 @@ export function runInitiative(
             reason: rails.reason,
             signalIds: [candidateSignal.id],
             source: anchor.source,
+            anchorAt,
             retryAt: rails.retryAt,
           });
           return;
@@ -190,6 +215,21 @@ export function runInitiative(
     ];
 
     if (brief !== null) {
+      // Cooldown binds the brief too: the other anchor already spoke
+      // today, so no pull-forward and no ack — the armed occurrence
+      // keeps its own slot, and the silence is recorded.
+      if (store.sharedToday(anchor.localDate, kind)) {
+        store.claim({
+          kind,
+          localDate: anchor.localDate,
+          verdict: 'silence',
+          reason: 'cooldown',
+          signalIds,
+          source: anchor.source,
+          anchorAt,
+        });
+        return;
+      }
       const rails = initiativeRails({
         ...base,
         trigger: { tier: brief.tier, kind: 'fact_actionable', anchor: `brief:${brief.id}` },
@@ -202,6 +242,7 @@ export function runInitiative(
           reason: rails.reason,
           signalIds,
           source: anchor.source,
+          anchorAt,
           retryAt: rails.retryAt,
         });
         return;
@@ -227,6 +268,7 @@ export function runInitiative(
           signalIds,
           jobId: brief.id,
           source: anchor.source,
+          anchorAt,
           ackStatus: ackEligible ? null : 'skipped',
         },
         () => {
@@ -249,6 +291,7 @@ export function runInitiative(
             reason: 'pull_failed',
             signalIds,
             source: anchor.source,
+            anchorAt,
             retryAt: now,
           });
         }
@@ -283,6 +326,7 @@ export function runInitiative(
           reason: rails.reason,
           signalIds,
           source: anchor.source,
+          anchorAt,
           retryAt: rails.retryAt,
         });
         return;
@@ -294,6 +338,7 @@ export function runInitiative(
         reason: sawTainted ? 'tainted_signal' : 'no_sensor_event',
         signalIds,
         source: anchor.source,
+        anchorAt,
       });
       return;
     }
@@ -307,6 +352,7 @@ export function runInitiative(
         reason: 'cooldown',
         signalIds,
         source: anchor.source,
+        anchorAt,
       });
       return;
     }
@@ -329,6 +375,7 @@ export function runInitiative(
           reason: rails.reason,
           signalIds,
           source: anchor.source,
+          anchorAt,
           retryAt: rails.retryAt,
         });
         return;
@@ -359,6 +406,7 @@ export function runInitiative(
         reason: signal === null ? 'state_deviation' : 'concrete_signal',
         signalIds,
         source: anchor.source,
+        anchorAt,
       },
       () =>
         runtime.jobs.addOnce({
@@ -388,6 +436,7 @@ export function runInitiative(
         reason: 'thrown',
         signalIds: [],
         source: anchor.source,
+        anchorAt,
       });
     } catch {
       /* the diary itself is unreachable; nothing honest left to write */
@@ -428,7 +477,7 @@ export function retryDeferredInitiatives(
         timezone: runtime.quietHours.timezone,
         source: row.source ?? 'quiet_hours',
         status: 'emitted',
-        scheduledFor: row.decidedAt,
+        scheduledFor: row.anchorAt ?? row.decidedAt,
         emittedAt: now.toISOString(),
       },
       deliver,

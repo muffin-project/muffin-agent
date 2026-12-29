@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { parseDecision, stripDecision } from '../decision-declaration.js';
 import { ensureColumn } from '../lock/durable.js';
 import type { TrustTier } from '../policy/types.js';
-import type { AnchorSource } from './anchors.js';
+import { type AnchorSource, WAKE_CATCHUP_MS } from './anchors.js';
 import { FireLog } from './firelog.js';
 import {
   decideProactive,
@@ -108,6 +108,24 @@ export type InitiativeSignal = {
 };
 
 /**
+ * An observed wake proves the owner awake only inside the anchor
+ * window: a morning observation does not beat quiet hours that
+ * night, on a defer retry or on a resumed preparation.
+ */
+export function observedWakeAwake(input: {
+  kind: InitiativeKind;
+  source: AnchorSource | null;
+  anchorAt: Date | null;
+  now: Date;
+}): boolean {
+  if (input.kind !== 'wake' || input.source !== 'observed' || input.anchorAt === null) {
+    return false;
+  }
+  const age = input.now.getTime() - input.anchorAt.getTime();
+  return age >= 0 && age <= WAKE_CATCHUP_MS;
+}
+
+/**
  * The deterministic boundaries, delegated to the one proactivity gate.
  * Returns the blocking verdict, or null when the model may judge.
  * `defer` is retryable; `silence` is terminal for the day. Privacy is
@@ -117,6 +135,8 @@ export type InitiativeSignal = {
 export function initiativeRails(input: {
   kind: InitiativeKind;
   source: AnchorSource;
+  /** The anchor's scheduled moment; `ownerAwake` expires with its window. */
+  anchorAt?: Date | null;
   now: Date;
   quietHours: QuietHours;
   budgetExhausted: boolean;
@@ -145,9 +165,14 @@ export function initiativeRails(input: {
       now: input.now,
       quietHours: input.quietHours,
       budgetExhausted: input.budgetExhausted,
-      // An observed wake is the owner demonstrably awake; every other
-      // anchor source keeps the quiet rail exactly as the gate has it.
-      ownerAwake: input.kind === 'wake' && input.source === 'observed',
+      // An observed wake is the owner demonstrably awake, inside the
+      // anchor window only; every other source keeps the quiet rail.
+      ownerAwake: observedWakeAwake({
+        kind: input.kind,
+        source: input.source,
+        anchorAt: input.anchorAt ?? input.now,
+        now: input.now,
+      }),
     },
   );
   if (decision.effect === 'allow') return null;
@@ -255,6 +280,7 @@ CREATE TABLE IF NOT EXISTS initiative_decisions (
   role       TEXT NOT NULL DEFAULT 'prepare' CHECK (role IN ('prepare','brief')),
   source     TEXT,
   retry_at   TEXT,
+  anchor_at  TEXT,
   PRIMARY KEY (kind, local_date, tenant_id)
 );
 `;
@@ -271,6 +297,8 @@ export type InitiativeRow = {
   role: InitiativeRole;
   source: AnchorSource | null;
   retryAt: string | null;
+  /** The anchor's scheduled moment, preserved across defer retries. */
+  anchorAt: string | null;
 };
 
 function hydrate(row: Record<string, unknown>): InitiativeRow {
@@ -310,6 +338,7 @@ function hydrate(row: Record<string, unknown>): InitiativeRow {
         ? source
         : null,
     retryAt: typeof row['retry_at'] === 'string' ? row['retry_at'] : null,
+    anchorAt: typeof row['anchor_at'] === 'string' ? row['anchor_at'] : null,
   };
 }
 
@@ -324,6 +353,7 @@ export type InitiativeClaim = {
   source?: AnchorSource | null;
   retryAt?: Date | null;
   ackStatus?: InitiativeRow['ackStatus'];
+  anchorAt?: Date | null;
 };
 
 /**
@@ -349,6 +379,10 @@ export class InitiativeStore {
     );
     ensureColumn(db, 'initiative_decisions', 'source', 'source TEXT');
     ensureColumn(db, 'initiative_decisions', 'retry_at', 'retry_at TEXT');
+    ensureColumn(db, 'initiative_decisions', 'anchor_at', 'anchor_at TEXT');
+    // Rows written before `anchor_at`: the claim instant is the best
+    // surviving approximation of the anchor moment.
+    db.exec(`UPDATE initiative_decisions SET anchor_at = decided_at WHERE anchor_at IS NULL`);
     // Rows written before `role` existed: the brief claim is the one
     // whose reason says so.
     db.exec(
@@ -385,8 +419,8 @@ export class InitiativeStore {
       .prepare(
         `INSERT INTO initiative_decisions
            (kind, local_date, tenant_id, verdict, reason, signal_ids, job_id,
-            ack_status, decided_at, role, source, retry_at)
-         VALUES (?, ?, 'host', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ack_status, decided_at, role, source, retry_at, anchor_at)
+         VALUES (?, ?, 'host', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(kind, local_date, tenant_id) DO UPDATE SET
            verdict = excluded.verdict,
            reason = excluded.reason,
@@ -396,7 +430,8 @@ export class InitiativeStore {
            decided_at = excluded.decided_at,
            role = excluded.role,
            source = excluded.source,
-           retry_at = excluded.retry_at
+           retry_at = excluded.retry_at,
+           anchor_at = COALESCE(initiative_decisions.anchor_at, excluded.anchor_at)
          WHERE initiative_decisions.verdict = 'defer'
          RETURNING kind`,
       )
@@ -412,6 +447,7 @@ export class InitiativeStore {
         input.role ?? 'prepare',
         input.source ?? null,
         input.retryAt?.toISOString() ?? null,
+        input.anchorAt?.toISOString() ?? null,
       ) as { kind: string } | undefined;
     return row !== undefined;
   }

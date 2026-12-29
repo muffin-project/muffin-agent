@@ -101,6 +101,17 @@ describe('revalidateInitiative', () => {
     });
     f.db.close();
   });
+  it('observed wake ownerAwake expires: resumed that night, quiet blocks', () => {
+    const f = fixture();
+    f.db
+      .prepare(`UPDATE initiative_decisions SET kind = 'wake', source = 'observed', anchor_at = ?`)
+      .run('2026-06-15T04:40:00.000Z');
+    // 23:30 Rome: the 06:40 observation no longer beats quiet hours.
+    expect(
+      revalidateInitiative(f.deps, f.job.id, 'telegram', new Date('2026-06-15T21:30:00Z')),
+    ).toMatchObject({ state: 'blocked', reason: 'quiet_hours' });
+    f.db.close();
+  });
   it('tier raised after prepare blocks', () => {
     const f = fixture();
     f.db.prepare(`UPDATE todos SET tier = 2, due_tier = 2`).run();

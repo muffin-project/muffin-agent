@@ -344,6 +344,49 @@ describe('runInitiative', () => {
     db.close();
   });
 
+  it('brief cooldown: other anchor already spoke, no pull, no ack', () => {
+    const now = new Date('2026-06-15T04:40:00Z');
+    const { db, jobs, initiative, runtime } = fixture(now);
+    const brief = addBrief(jobs);
+    const fireBefore = jobs.get(brief.id)?.nextFireAt.toISOString();
+    initiative.claim({
+      kind: 'evening',
+      localDate: '2026-06-15',
+      verdict: 'share',
+      reason: 'concrete_signal',
+      signalIds: [],
+    });
+    const deliver = vi.fn(async () => ({ delivered: true }));
+    runInitiative(runtime, anchor('wake', now.toISOString()), deliver as never);
+    expect(initiative.get('wake', '2026-06-15')).toMatchObject({
+      verdict: 'silence',
+      reason: 'cooldown',
+    });
+    expect(jobs.get(brief.id)?.nextFireAt.toISOString()).toBe(fireBefore);
+    expect(deliver).not.toHaveBeenCalled();
+    db.close();
+  });
+
+  it('wake defer retry past the anchor window closes stale, never pulls late', () => {
+    const now = new Date('2026-06-15T04:40:00Z'); // 06:40 Rome
+    const { db, jobs, initiative, runtime, budget } = fixture(now, { budget: true });
+    const brief = addBrief(jobs);
+    const fireBefore = jobs.get(brief.id)?.nextFireAt.toISOString();
+    const deliver = vi.fn(async () => ({ delivered: true }));
+    runInitiative(runtime, anchor('wake', now.toISOString()), deliver as never);
+    expect(initiative.get('wake', '2026-06-15')).toMatchObject({ verdict: 'defer' });
+    budget.exhausted = false;
+    // Five hours later the wake window (4h) is over: stale silence.
+    retryDeferredInitiatives(runtime, deliver as never, new Date('2026-06-15T09:40:00Z'));
+    expect(initiative.get('wake', '2026-06-15')).toMatchObject({
+      verdict: 'silence',
+      reason: 'stale',
+    });
+    expect(jobs.get(brief.id)?.nextFireAt.toISOString()).toBe(fireBefore);
+    expect(deliver).not.toHaveBeenCalled();
+    db.close();
+  });
+
   it('thrown sensor is recorded silence, not a vanished anchor', () => {
     const now = new Date('2026-06-15T19:00:00Z');
     const { db, todos, initiative, runtime } = fixture(now);

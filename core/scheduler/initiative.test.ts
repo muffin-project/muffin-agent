@@ -43,6 +43,29 @@ describe('initiativeRails — decideProactive, not a copy', () => {
       initiativeRails({ ...base, kind: 'wake', source: 'circadian', now: NIGHT }),
     ).toMatchObject({ verdict: 'defer', reason: 'quiet_hours' });
   });
+  it('ownerAwake expires with the anchor window', () => {
+    const anchorAt = new Date('2026-06-15T04:40:00Z'); // observed wake 06:40 Rome
+    // Inside the window, quiet is beaten.
+    expect(
+      initiativeRails({
+        ...base,
+        kind: 'wake',
+        source: 'observed',
+        anchorAt,
+        now: new Date('2026-06-15T05:30:00Z'),
+      }),
+    ).toBeNull();
+    // That night the morning observation proves nothing: quiet defers.
+    expect(
+      initiativeRails({
+        ...base,
+        kind: 'wake',
+        source: 'observed',
+        anchorAt,
+        now: new Date('2026-06-15T21:30:00Z'),
+      }),
+    ).toMatchObject({ verdict: 'defer', reason: 'quiet_hours' });
+  });
   it('tier and lineage denies come from the gate', () => {
     expect(initiativeRails({ ...base, trigger: { ...base.trigger, tier: 2 } })).toMatchObject({
       verdict: 'silence',
@@ -223,6 +246,32 @@ describe('InitiativeStore diary', () => {
         signalIds: [],
       }),
     ).toBe(false);
+    db.close();
+  });
+
+  it('anchor_at is preserved across defer refreshes: the window never slides', () => {
+    const db = new DatabaseCtor(':memory:');
+    const store = new InitiativeStore(db, () => NOON);
+    const anchorAt = new Date('2026-06-15T04:40:00Z');
+    store.claim({
+      kind: 'wake',
+      localDate: '2026-06-15',
+      verdict: 'defer',
+      reason: 'budget',
+      signalIds: [],
+      retryAt: NOON,
+      anchorAt,
+    });
+    store.claim({
+      kind: 'wake',
+      localDate: '2026-06-15',
+      verdict: 'defer',
+      reason: 'budget',
+      signalIds: [],
+      retryAt: NOON,
+      anchorAt: new Date('2026-06-15T09:40:00Z'),
+    });
+    expect(store.get('wake', '2026-06-15')?.anchorAt).toBe(anchorAt.toISOString());
     db.close();
   });
 

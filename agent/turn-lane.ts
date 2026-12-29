@@ -343,6 +343,24 @@ export function makeLaneRunner(
        * there is an address, the reason goes there.
        */
       const record = deps.turns.get(turnId);
+      // #1329: a refused resume of an initiative preparation is
+      // recorded silence and never delivers the refusal detail —
+      // unsolicited diagnostics are exactly what the gate exists to
+      // prevent, with or without a reply address. The one exception
+      // is `claimed`: another process owns the turn and its final
+      // will settle the diary, so this loser only stays silent.
+      if (
+        record !== null &&
+        record.jobId !== null &&
+        deps.initiative?.getByJobId(record.jobId)?.role === 'prepare'
+      ) {
+        if (outcome.why !== 'claimed') {
+          const channel = deps.jobs?.get(record.jobId)?.channel ?? record.surface;
+          settleInitiativeFinal(deps, record.jobId, channel, '', 'error');
+        }
+        if (record.replyTo != null) mark(deps, turnId, null);
+        return { refused: outcome.detail };
+      }
       if (record?.replyTo != null) {
         const detail =
           record.status === 'done'
