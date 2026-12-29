@@ -23,6 +23,13 @@ import { findCheckoutRoot } from './git-root.js';
 import { realishPath } from './init.js';
 import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
 import { makeStatusLine } from './status-line.js';
+import {
+  detachedSystemStatusReporter,
+  liveSystemStatus,
+  type SystemPhase,
+  sanitizeReason,
+  transitionSystemStatus,
+} from './system-status.js';
 import { styleFor } from './ui.js';
 
 export { findCheckoutRoot };
@@ -1755,30 +1762,134 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     (text) => process.stderr.write(text),
     process.stderr.isTTY === true,
   );
+  // #1333: when this update was asked from the owner's Telegram DM, a
+  // live status message is waiting in the home state. This process is
+  // the producer of the real phases: it writes them synchronously as
+  // steps begin/fail (the living gateway edits the message, throttled),
+  // and it owns final delivery once the gateway may be down. A plain
+  // terminal update has no such state and behaves exactly as before.
+  const liveStatus = values['dry-run'] || values.rollback ? null : liveSystemStatus(home, 'update');
+  const live =
+    liveStatus !== null &&
+    (expectedTargetSha === undefined ||
+      liveStatus.targetVersion === undefined ||
+      liveStatus.targetVersion === expectedTargetSha)
+      ? liveStatus
+      : null;
+  const reporter = live === null ? null : detachedSystemStatusReporter(home);
+  const phaseForStep = (name: string): SystemPhase | null =>
+    name === 'fetch'
+      ? 'downloading'
+      : name === 'release' || name === 'npm ci' || name === 'smoke test'
+        ? 'installing'
+        : null;
+  const failure: { last: { name: string; detail: string } | null } = { last: null };
   const result = runUpdate({
     home,
     channel: requested,
     ...(expectedTargetSha === undefined ? {} : { expectedTargetSha }),
     dryRun: values['dry-run'] ?? false,
     rollback: values.rollback ?? false,
-    onBegin: (name) => status.show(`${UPDATE_PHRASE[name] ?? name}…`),
-    onStep: (s) => status.line(`${s.done ? '✓' : '!'} ${s.name.padEnd(14)} ${s.detail}`),
+    onBegin: (name) => {
+      status.show(`${UPDATE_PHRASE[name] ?? name}…`);
+      const phase = phaseForStep(name);
+      if (live !== null && phase !== null)
+        transitionSystemStatus(home, phase, {}, { kind: 'update', id: live.id });
+    },
+    onStep: (s) => {
+      status.line(`${s.done ? '✓' : '!'} ${s.name.padEnd(14)} ${s.detail}`);
+      if (!s.done) failure.last = { name: s.name, detail: s.detail };
+      if (live !== null && s.done && s.name === 'flip')
+        transitionSystemStatus(home, 'installing', {}, { kind: 'update', id: live.id });
+    },
   });
   status.stop();
 
-  if (result.code !== 0 || values['dry-run']) return result.code;
+  if (values['dry-run']) return result.code;
+  if (result.code !== 0) {
+    if (reporter !== null && live !== null)
+      await reporter.advance(
+        'failed',
+        {
+          reason: sanitizeReason(
+            failure.last === null
+              ? `l’aggiornamento è uscito con codice ${result.code}`
+              : `${failure.last.name}: ${failure.last.detail}`,
+          ),
+          remedy: 'il codice in esecuzione non è stato sostituito; riprova con /aggiorna',
+        },
+        { kind: 'update', id: live.id },
+      );
+    return result.code;
+  }
 
   if (!result.activated) {
     process.stderr.write(
       'Usa `muffin gateway status` per controllare il processo in esecuzione.\n',
     );
+    if (reporter !== null && live !== null)
+      await reporter.advance(
+        'done',
+        { note: 'eri già aggiornato: niente da installare.' },
+        { kind: 'update', id: live.id },
+      );
     return 0;
   }
-  if (result.installedSha === undefined) return 1;
+  if (result.installedSha === undefined) {
+    if (reporter !== null && live !== null)
+      await reporter.advance(
+        'failed',
+        {
+          reason: 'installazione finita senza una versione verificata da attivare',
+          remedy: 'controlla con `muffin gateway status`, poi riprova con /aggiorna',
+        },
+        { kind: 'update', id: live.id },
+      );
+    return 1;
+  }
+  if (reporter !== null && live !== null)
+    await reporter.advance(
+      'restarting',
+      { versionAfter: result.installedSha },
+      { kind: 'update', id: live.id },
+    );
   const restart = await offerGatewayRestart(home, {
     yes: values.yes ?? false,
     platform: process.platform,
     expectedSha: result.installedSha,
   });
+  if (reporter !== null && live !== null) {
+    if (restart.outcome === 'verified')
+      await reporter.advance(
+        'done',
+        {
+          versionAfter: result.installedSha,
+          note: 'il gateway è tornato sulla versione nuova e risponde.',
+        },
+        { kind: 'update', id: live.id },
+      );
+    else if (restart.outcome === 'deferred')
+      await reporter.advance(
+        'failed',
+        {
+          versionAfter: result.installedSha,
+          reason:
+            'versione nuova installata, ma il gateway non è supervisionato e non si è riavviato',
+          remedy: 'riavvia il gateway a mano: al ritorno chiudo questo messaggio come pronto',
+        },
+        { kind: 'update', id: live.id },
+      );
+    else
+      await reporter.advance(
+        'timeout',
+        {
+          versionAfter: result.installedSha,
+          reason: 'il gateway non ha confermato il ritorno sulla versione nuova in tempo',
+          remedy:
+            'controlla sul computer con `muffin gateway status`; se torna, aggiorno questo messaggio',
+        },
+        { kind: 'update', id: live.id },
+      );
+  }
   return restart.outcome === 'unconfirmed' ? 1 : 0;
 }

@@ -547,6 +547,20 @@ vocale. L3 **NOT_RUN**: servono merge su `dev`, licenza chiarita o decisione
 owner, artefatti verificati per piattaforma e benchmark sui vocali veri
 dell'owner con la scheda prova. La riga passa a `su dev` solo col merge.
 
+| C8 | Stato tempo reale `/riavvia`/`/aggiorna` (#1333, sopra C2): un solo messaggio nella DM owner editato in tempo reale (controllo/scarico/installo/riavvio/verifico/pronto/fallito con motivo+rimedio, tempo trascorso, versione prima→dopo se nota, nessuna percentuale inventata), edit throttled con throttle persistito condiviso fra processi, stato privato in home (`system-command-status.json`, 0600, chat id mai renderizzato/loggato) che sopravvive al riavvio: l'updater/`gateway restart` staccati scrivono le fasi reali (step updater, esito verifica), il gateway vivo edita, il nuovo gateway riprende lo stesso messaggio e chiude pronto (anche correggendo un timeout se torna in finestra), timeout onesto a scadenza (riavvio 5m, update 20m), fallback dichiarato con un solo messaggio finale se l'edit è impossibile, gate DM owner e nessun percorso dal modello invariati | C2 | `cli/system-status.test.ts`: sequenza edit su un solo messaggio con fasi/tempo/versioni, throttle e bypass finale, persistenza+ripresa dopo restart simulato, boot durante download non chiude, fallback edit e send iniziale fallito, timeout+correzione a pronto, motivo sanitizzato (niente token/chat id), binding owner cambiato blocca la consegna, guardie transizione, rilascio inflight; `agent/comandi.test.ts` chat id inoltrato e risposta vuota; `connectors/telegram/comandi-telegram.test.ts` owner DM senza secondo messaggio e canary gruppo/non-owner; `cli/gateway.test.ts` producer restart senza supervisore chiude fallito con rimedio | proposta | #1333 |
+
+Stato onesto C8: L1 come sopra, API Telegram finta e restart simulato —
+nessun edit vero su Telegram, nessun update/riavvio vero della macchina
+dell'owner. L3 **NOT_RUN**: servono merge su `dev`, installazione sul bot
+di test e `/riavvia` + `/aggiorna` veri dalla DM owner osservando lo
+stesso messaggio dall'inizio a pronto, più un caso fallito/timeout vero.
+Residui dichiarati: se muoiono sia il gateway sia il processo staccato,
+nessun processo vivo può editare il timeout finché qualcosa non riparte
+(la ripresa al boot chiude allora); in una finestra REPL senza gateway le
+fasi intermedie non vengono editate finché il gateway non torna o il
+processo staccato non chiude l'esito. La riga passa a `su dev` solo col
+merge.
+
 ## Il resto del lavoro
 
 Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.

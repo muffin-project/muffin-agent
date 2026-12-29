@@ -264,8 +264,14 @@ describe('/riavvia e /aggiorna (commodity C2)', () => {
         sha: 'a'.repeat(40),
         dettaglio: 'dietro di 3 commit',
       }),
-      riavvia: () => chiamate.push('riavvia'),
-      aggiorna: (sha) => chiamate.push(`aggiorna:${sha}`),
+      riavvia: async (chatId) => {
+        chiamate.push(`riavvia:${chatId}`);
+        return '';
+      },
+      aggiorna: async (sha, chatId) => {
+        chiamate.push(`aggiorna:${sha}:${chatId}`);
+        return '';
+      },
       now: () => now,
     };
     return { sistema, chiamate, avanza: (ms: number) => (now += ms) };
@@ -280,13 +286,13 @@ describe('/riavvia e /aggiorna (commodity C2)', () => {
     expect((await eseguiComando('/riavvia', ctx(f.sistema))).testo).toContain('conferma');
     expect(f.chiamate).toEqual([]);
     await eseguiComando('/riavvia conferma', ctx(f.sistema));
-    expect(f.chiamate).toEqual(['riavvia']);
+    expect(f.chiamate).toEqual(['riavvia:undefined']);
     // consumo: seconda conferma senza richiesta rifiutata, scadenza rifiuta
     expect((await eseguiComando('/riavvia conferma', ctx(f.sistema))).testo).toContain('nessuna');
     await eseguiComando('/riavvia', ctx(f.sistema));
     f.avanza(6 * 60_000);
     expect((await eseguiComando('/riavvia conferma', ctx(f.sistema))).testo).toContain('nessuna');
-    expect(f.chiamate).toEqual(['riavvia']);
+    expect(f.chiamate).toEqual(['riavvia:undefined']);
   });
 
   it('aggiorna: anteprima lega la conferma allo SHA, scadenza rifiuta', async () => {
@@ -297,7 +303,7 @@ describe('/riavvia e /aggiorna (commodity C2)', () => {
     expect(sbagliata.testo).toContain('non legata');
     expect(f.chiamate).toEqual([]);
     await eseguiComando('/aggiorna conferma aaaaaaaaaaaa', ctx(f.sistema));
-    expect(f.chiamate).toEqual([`aggiorna:${'a'.repeat(40)}`]);
+    expect(f.chiamate).toEqual([`aggiorna:${'a'.repeat(40)}:undefined`]);
     // seconda conferma senza anteprima: rifiutata
     expect(
       (await eseguiComando('/aggiorna conferma aaaaaaaaaaaa', ctx(f.sistema))).testo,
@@ -308,6 +314,14 @@ describe('/riavvia e /aggiorna (commodity C2)', () => {
       (await eseguiComando('/aggiorna conferma aaaaaaaaaaaa', ctx(f.sistema))).testo,
     ).toContain('nessuna anteprima');
     expect(f.chiamate).toHaveLength(1);
+  });
+
+  it('la chat di origine arriva al sistema e la risposta vuota non duplica il messaggio di stato', async () => {
+    const f = sistemaFinto();
+    await eseguiComando('/riavvia', ctx(f.sistema));
+    const esito = await eseguiComando('/riavvia conferma', { ...ctx(f.sistema), chatId: 555001 });
+    expect(esito.testo).toBe('');
+    expect(f.chiamate).toEqual(['riavvia:555001']);
   });
 
   it('aiuto non elenca i comandi solo DM owner', () => {

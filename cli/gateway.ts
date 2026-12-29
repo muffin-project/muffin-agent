@@ -97,6 +97,7 @@ import { notDelivered } from '../core/surface/types.js';
 import { type LaneEvent, TurnLane } from '../core/turns/lane.js';
 import { ModelLane } from '../core/turns/model-lane.js';
 import { attachSendFile, connectSurfaces } from './surface.js';
+import { detachedSystemStatusReporter, liveSystemStatus, sanitizeReason } from './system-status.js';
 import {
   currentGatewayPid,
   describeBuild,
@@ -597,15 +598,32 @@ export async function cmdGatewayRestart(
   const platform = deps.platform ?? process.platform;
   const readGatewayPid = deps.readGatewayPid ?? (() => currentGatewayPid(home));
 
+  // #1333: a /riavvia from the owner's DM left a live status message in
+  // the home state; this detached process outlives the gateway and owns
+  // its phases/final delivery. A terminal restart has no such state.
+  const live = liveSystemStatus(home, 'restart');
+  const reporter = live === null ? null : detachedSystemStatusReporter(home);
+
   const status = checkSupervisor(platform, home, readGatewayPid() !== null, {
     ...realSupervisorProbes(),
     ...deps.supervisorProbes,
   });
   if (!status.engaged) {
     process.stderr.write(`nessun gateway supervisionato: ${status.detail}\n  → ${status.remedy}\n`);
+    if (reporter !== null && live !== null)
+      await reporter.advance(
+        'failed',
+        {
+          reason: sanitizeReason(`nessun gateway supervisionato: ${status.detail}`),
+          remedy: sanitizeReason(status.remedy),
+        },
+        { kind: 'restart', id: live.id },
+      );
     return 1;
   }
 
+  if (reporter !== null && live !== null)
+    await reporter.advance('restarting', {}, { kind: 'restart', id: live.id });
   const verdict = await restartSupervisedGateway(
     home,
     restartCommand(platform, status.serviceName),
@@ -616,9 +634,25 @@ export async function cmdGatewayRestart(
   );
   if (verdict.restarted) {
     process.stdout.write(`${verdict.line}\n`);
+    if (reporter !== null && live !== null)
+      await reporter.advance(
+        'done',
+        { note: 'il gateway è tornato e risponde.' },
+        { kind: 'restart', id: live.id },
+      );
     return 0;
   }
   process.stderr.write(`${verdict.line}\n`);
+  if (reporter !== null && live !== null)
+    await reporter.advance(
+      'timeout',
+      {
+        reason: sanitizeReason(verdict.line),
+        remedy:
+          'controlla sul computer con `muffin gateway status`; se torna, aggiorno questo messaggio',
+      },
+      { kind: 'restart', id: live.id },
+    );
   return 1;
 }
 

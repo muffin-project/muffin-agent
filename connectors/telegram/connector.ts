@@ -4898,6 +4898,7 @@ export class TelegramConnector {
       // sua corsia, e `/stop` dal gruppo non ferma il turno della privata.
       controlli: controlliPerCorsia(this.corsie, this.corsia(incoming.chatId), this.deps.pausa),
       esegui: this.deps.comandi,
+      chatId: incoming.chatId,
       ...(incoming.threadId === undefined ? {} : { threadId: incoming.threadId }),
       // Il dialetto resta qui. La politica di presentazione (rich-first, con
       // il ripiego legacy a pezzi sotto il limite) è di `present`: `/model
