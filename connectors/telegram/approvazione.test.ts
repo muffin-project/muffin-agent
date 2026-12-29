@@ -491,7 +491,8 @@ describe('un pulsante premuto dall owner', () => {
         expect(keyboards).toHaveLength(1);
         expect(h.approvals.get(approvalId)?.questionMessageIds).toEqual([]);
 
-        const button = keyboards[0]?.[0]?.[0]?.callback_data;
+        const first = keyboards[0]?.[0]?.[0];
+        const button = first && 'callback_data' in first ? first.callback_data : undefined;
         if (button !== `ok:${approvalId}`)
           throw new Error('The original message is missing its approval button');
         const callback = deliver({ ...h, connector }, [

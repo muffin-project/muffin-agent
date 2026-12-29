@@ -129,7 +129,7 @@ it.each(['gmail', 'calendar'] as const)(
                 .find(
                   ({ payload }) =>
                     payload.message_id === id &&
-                    String(payload.text).includes(`${serviceName} · Configurato`),
+                    String(payload.text).includes(`${serviceName} · Collegato (da verificare)`),
                 );
             await until(() => rendered() !== undefined);
             const buttons = rendered()?.payload.reply_markup as {
@@ -185,6 +185,46 @@ it.each(['gmail', 'calendar'] as const)(
           }
           expect(requests).toHaveLength(3);
           expect(new Set(requests).size).toBe(1);
+
+          // Guided disconnect: ticketed ask, explicit confirm, receipt.
+          await card();
+          const detail = tg
+            .sent()
+            .filter(({ payload }) => String(payload.text).includes('Scollega da Muffin'))
+            .at(-1);
+          const detailButtons = detail?.payload.reply_markup as {
+            inline_keyboard: { text: string; callback_data?: string; url?: string }[][];
+          };
+          const ask = detailButtons.inline_keyboard
+            .flat()
+            .find((b) => b.text === 'Scollega da Muffin')?.callback_data;
+          if (!ask) throw new Error('The configured service has no disconnect button');
+          expect(JSON.stringify(detailButtons)).toContain('myaccount.google.com/permissions');
+          expect(await press(ask, id, { id: 333, name: 'Visitor' })).toBeUndefined();
+          expect(observed('Ricevuta')).toBe(0);
+          await press(ask);
+          const confirmMessage = () =>
+            tg
+              .sent()
+              .filter(({ payload }) => String(payload.text).includes(`Scollegare ${serviceName}`))
+              .at(-1);
+          await until(() => confirmMessage()?.messageId !== undefined);
+          const confirmId = confirmMessage()?.messageId;
+          const confirmButtons = confirmMessage()?.payload.reply_markup as {
+            inline_keyboard: { text: string; callback_data?: string }[][];
+          };
+          const confirm = confirmButtons.inline_keyboard
+            .flat()
+            .find((b) => b.text === 'Conferma scollegamento')?.callback_data;
+          if (!confirm || !confirmId) throw new Error('Missing disconnect confirmation');
+          await press(confirm, id);
+          expect(observed('Ricevuta')).toBe(0);
+          await press(confirm, confirmId);
+          await until(() => observed(`Ricevuta · ${serviceName} scollegato`) === 1);
+          const after = await inst.muffin(['connections', '--json']);
+          expect(JSON.parse(after.out).connections).toContainEqual(
+            expect.objectContaining({ provider, state: 'disconnected' }),
+          );
           expect(inst.provider.main()).toEqual([]);
           expect(tg.messages().every((m) => m.chatId === owner.id)).toBe(true);
           const output = JSON.stringify(tg.sent()) + gateway.stderr() + gateway.stdout();

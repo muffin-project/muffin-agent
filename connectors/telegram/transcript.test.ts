@@ -110,7 +110,9 @@ function visibleText(call: Call | undefined): string {
 
 const lastKeyboard = (calls: Call[]) => calls.filter((c) => c.keyboard !== undefined).at(-1);
 const callbacks = (call: Call | undefined) =>
-  call?.keyboard?.flat().map((button) => button.callback_data);
+  call?.keyboard
+    ?.flat()
+    .map((button) => ('callback_data' in button ? button.callback_data : undefined));
 const removeKeyboard = (calls: Call[]) =>
   calls.filter((c) => c.method === 'editMessageReplyMarkup' && c.keyboard?.length === 0);
 // The waiting mark is presentation. The question itself includes the command's newlines.

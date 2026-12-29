@@ -404,13 +404,28 @@ export async function runDoctor(
   }
   ok('home', p.home);
   const github = githubReadStatus(home);
-  if (github.blocked) warn('GitHub read', github.detail, 'run muffin github --help');
+  if (github.blocked)
+    warn(
+      'GitHub read',
+      github.detail,
+      'open /connetti in the owner Telegram DM, or run muffin github --help',
+    );
   else ok('GitHub read', github.detail);
   const calendar = calendarAgendaStatus(home);
-  if (calendar.blocked) warn('Calendar agenda', calendar.detail, 'run muffin calendar --help');
+  if (calendar.blocked)
+    warn(
+      'Calendar agenda',
+      calendar.detail,
+      'open /connetti in the owner Telegram DM, or run muffin calendar --help',
+    );
   else ok('Calendar agenda', calendar.detail);
   const gmail = gmailMetadataStatus(home);
-  if (gmail.blocked) warn('Gmail metadata', gmail.detail, 'run muffin gmail --help');
+  if (gmail.blocked)
+    warn(
+      'Gmail metadata',
+      gmail.detail,
+      'open /connetti in the owner Telegram DM, or run muffin gmail --help',
+    );
   else ok('Gmail metadata', gmail.detail);
 
   let config: Config;

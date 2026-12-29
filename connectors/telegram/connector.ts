@@ -93,9 +93,12 @@ import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
 import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
 import { CHECK_CALLBACK, ConnectionChecks } from './connection-checks.js';
+import { ConnectionDisconnects, DISCONNECT_CALLBACK } from './connection-disconnect.js';
 import {
+  CONNECT_COMMAND,
   CONNECTIONS_CALLBACK,
   CONNECTIONS_COMMAND,
+  CONNECTIONS_COMMANDS,
   type ConnectionStatus,
   connectionProvider,
   connectionView,
@@ -514,7 +517,11 @@ const OWNER_DM_COMMANDS = COMANDI.filter((entry) => entry.soloOwnerDm === true).
   command: entry.nome,
   description: entry.aiuto,
 }));
-const CONNECTION_MENU_ENTRY = { command: CONNECTIONS_COMMAND, description: 'Connettori' };
+const CONNECTION_MENU_ENTRY = {
+  command: CONNECT_COMMAND,
+  description: 'Connettori: collega, verifica, scollega',
+};
+const CONNECTION_MENU_ALIAS = { command: CONNECTIONS_COMMAND, description: 'Connettori' };
 const ACTIVITY_CALLBACK = 'work:';
 
 function activityKeyboard(ids: readonly string[]) {
@@ -1374,6 +1381,7 @@ export class TelegramConnector {
 
   private readonly activityButtons = new Map<string, readonly string[]>();
   private readonly connectionChecks = new ConnectionChecks();
+  private readonly connectionDisconnects = new ConnectionDisconnects();
 
   constructor(private readonly deps: ConnectorDeps) {
     this.port = telegramPort(deps.api, deps.config.ownerChatId);
@@ -1993,7 +2001,8 @@ export class TelegramConnector {
     )
       return false;
     const command = comandoPerNoi(incoming.text, this.meUsername);
-    if (this.deps.connectionStatus !== undefined && command === CONNECTIONS_COMMAND) return false;
+    if (this.deps.connectionStatus !== undefined && CONNECTIONS_COMMANDS.includes(command))
+      return false;
     if (COMANDI.some(({ nome, soloTerminale }) => nome === command && !soloTerminale)) return false;
     const prompt = update.message?.reply_to_message;
     if (
@@ -2297,6 +2306,7 @@ export class TelegramConnector {
       this.moveWakeTimer = null;
     }
     this.abortController.abort();
+    this.connectionDisconnects.drain();
     const checks = this.connectionChecks.drain();
     const deadline = Date.now() + budgetMs;
     let finished = await awaitWithBudget(this.runDone, Math.max(0, deadline - Date.now()));
@@ -2361,7 +2371,9 @@ export class TelegramConnector {
     try {
       await this.deps.api.setMyCommands(
         [
-          ...(this.deps.connectionStatus === undefined ? [] : [CONNECTION_MENU_ENTRY]),
+          ...(this.deps.connectionStatus === undefined
+            ? []
+            : [CONNECTION_MENU_ENTRY, CONNECTION_MENU_ALIAS]),
           ...NATIVE_COMMANDS,
           ...OWNER_DM_COMMANDS,
         ],
@@ -2380,23 +2392,38 @@ export class TelegramConnector {
     const status = this.deps.connectionStatus;
     const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
     if (status === undefined || !canAttempt()) return false;
-    if (editMessageId !== undefined) this.connectionChecks.forget(chatId, editMessageId);
-    const check =
-      provider &&
-      this.deps.serviceConnections?.prepareCheck(
-        { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt },
-        provider,
-      );
+    if (editMessageId !== undefined) {
+      this.connectionChecks.forget(chatId, editMessageId);
+      this.connectionDisconnects.forget(chatId, editMessageId);
+    }
+    const actor = { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt };
+    const check = provider && this.deps.serviceConnections?.prepareCheck(actor, provider);
     const ticket = check ? this.connectionChecks.prepare(chatId, check, editMessageId) : undefined;
-    const { text, keyboard } = connectionView(status, provider, ticket?.button);
+    const disconnect = provider && this.deps.serviceConnections?.prepareDisconnect(actor, provider);
+    const disconnectTicket = disconnect
+      ? this.connectionDisconnects.prepare(chatId, disconnect, editMessageId)
+      : undefined;
+    const { text, keyboard } = connectionView(
+      status,
+      provider,
+      ticket?.button,
+      disconnectTicket?.button,
+    );
+    const confirms = [ticket, disconnectTicket].filter(
+      (entry) => entry && keyboard.some((row) => row.includes(entry.button)),
+    );
     const outcome = await present(
       this.deps.api,
       {
         chatId,
         keyboard,
         canAttempt,
-        ...(ticket && keyboard.some((row) => row.includes(ticket.button))
-          ? { onKeyboardReceipt: ticket.confirm }
+        ...(confirms.length
+          ? {
+              onKeyboardReceipt: (receipt: unknown) => {
+                for (const entry of confirms) entry?.confirm(receipt);
+              },
+            }
           : {}),
         ...(editMessageId === undefined ? {} : { editMessageId }),
       },
@@ -4625,6 +4652,41 @@ export class TelegramConnector {
       );
     }
 
+    if (query.data?.startsWith(DISCONNECT_CALLBACK)) {
+      const message = query.message;
+      if (!message || !(message.date > 0) || this.stopping) return rispondi();
+      const address = messageAddress(message);
+      if (
+        !address?.isPrivate ||
+        address.threadId !== undefined ||
+        address.chatId !== query.from.id ||
+        this.currentOwnerChat() !== address.chatId
+      )
+        return rispondi();
+      const { chatId } = address;
+      const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
+      return rispondi(
+        this.connectionDisconnects.tap(
+          query.data,
+          chatId,
+          message.message_id,
+          canAttempt,
+          async (text, button, confirmReceipt) => {
+            await present(
+              this.deps.api,
+              {
+                chatId,
+                canAttempt,
+                ...(button ? { keyboard: [[button]] } : {}),
+                ...(button && confirmReceipt ? { onKeyboardReceipt: confirmReceipt } : {}),
+              },
+              presentationOfHtml(escapeHtml(text)),
+            );
+          },
+        ),
+      );
+    }
+
     if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
       const messageId = query.message?.message_id;
       const provider = connectionProvider(query.data);
@@ -4650,7 +4712,7 @@ export class TelegramConnector {
       // A reusable verb has no binding to this message or to the current
       // selection. Only issued tickets can perform an access check here.
       if (connection.action.kind === 'verify' || connection.action.kind === 'disconnect')
-        return rispondi('Pulsante scaduto. Riapri la scheda con /connettori.');
+        return rispondi('Pulsante scaduto. Riapri la scheda con /connetti.');
       const result = await this.deps.serviceConnections.handle(
         {
           key: `telegram:${chat.id}`,
@@ -4799,7 +4861,7 @@ export class TelegramConnector {
       }
       return true;
     }
-    if (command === CONNECTIONS_COMMAND && this.deps.connectionStatus !== undefined) {
+    if (CONNECTIONS_COMMANDS.includes(command) && this.deps.connectionStatus !== undefined) {
       if (!incoming.isPrivate) return false;
       if (this.isConnectionOwnerDm(incoming)) await this.showConnectionView(incoming.chatId);
       return true;

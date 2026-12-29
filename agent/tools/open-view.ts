@@ -19,9 +19,9 @@ export function makeOpenViewTool(
     spec: {
       name: OPEN_VIEW_TOOL_NAME,
       description:
-        'Open the native connection view in the current private chat when the owner asks to connect, set up, or inspect the connection to a service. ' +
+        'Open the native connection view in the current private chat when the owner asks to connect, set up, inspect, verify, or disconnect a service connection, in any language (for example: connetti Gmail, collega GitHub, scollega Calendar, che connettori ho, /connetti). ' +
         'Select GitHub, Gmail, Calendar or MCP when named, or omit the provider to open the Connections menu. ' +
-        'This shows local status and any available setup steps. It does not connect an account or read from the service.',
+        'This shows local status, declared permissions, guided setup and revoke controls. It does not itself connect or disconnect an account, accept secrets, or read from the service; only the owner tapping the card controls can act.',
       inputSchema: {
         type: 'object',
         properties: {

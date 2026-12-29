@@ -134,11 +134,18 @@ const REQUEST_TIMEOUT_MS = (POLL_SECONDS + 15) * 1000;
  * verde, `primary`. Un "rifiuta" e un "consenti" che si somigliano sono un
  * pulsante premuto per sbaglio.
  */
-export type InlineButton = {
+export type CallbackButton = {
   text: string;
   callback_data: string;
   style?: 'danger' | 'success' | 'primary';
 };
+export type InlineButton =
+  | CallbackButton
+  | {
+      /** Official provider pages only; callers pass catalog literals, never model text. */
+      text: string;
+      url: string;
+    };
 
 export type SendOptions = {
   replyTo?: number;
