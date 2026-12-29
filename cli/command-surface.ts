@@ -104,6 +104,13 @@ export const COMMANDS: readonly CommandSpec[] = [
     primary: true,
   },
   {
+    name: 'capability',
+    summary: 'capacità aggiuntive (voce locale…): Muffin le installa solo con il tuo sì',
+    audience: 'owner',
+    aliases: ['capacita'],
+    subcommands: ['list', 'status', 'install', 'enable', 'disable', 'remove'],
+  },
+  {
     name: 'help',
     summary: 'mostra questa guida; --all espone il control plane',
     audience: 'owner',

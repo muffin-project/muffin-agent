@@ -46,6 +46,15 @@ import {
   readVoiceOutOutcome,
 } from '../core/audio/voice-stats.js';
 import { calendarAgendaStatus } from '../core/calendar/agenda.js';
+import { SHIPPED_CATALOG } from '../core/capabilities/catalog.js';
+import {
+  assessCapabilities,
+  type DoctorFinding,
+  renderFindingsPlain,
+} from '../core/capabilities/doctor.js';
+import { verifyInstalledFiles } from '../core/capabilities/installer.js';
+import type { Manifest } from '../core/capabilities/manifest.js';
+import { readState } from '../core/capabilities/store.js';
 import { diagnoseAuxiliary } from '../core/config/auxiliary-doctor.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
@@ -132,7 +141,17 @@ export type Check = {
   remedy?: string;
 };
 
-export type DoctorReport = { checks: Check[]; exitCode: 0 | 1 | 2 };
+export type DoctorReport = {
+  checks: Check[];
+  exitCode: 0 | 1 | 2;
+  /**
+   * The plain-words layer (#1323): ready / can-fix / needs-owner, with the
+   * tappable action when Muffin can fix it after one explicit yes. The
+   * technical checks above remain the evidence; this is what the owner
+   * reads first. Present on every report that got past config loading.
+   */
+  findings?: DoctorFinding[];
+};
 
 export type DoctorOptions = {
   online?: boolean;
@@ -209,6 +228,8 @@ export type DoctorOptions = {
    * never calls it either way.
    */
   verifyInference?: (lane?: InferenceLane) => Promise<VerificationResult>;
+  /** Test-only: replaces the shipped capability catalog (#1323). */
+  capabilityCatalog?: readonly Manifest[];
 };
 
 /**
@@ -2001,16 +2022,70 @@ export async function runDoctor(
     warn('traces', `${p.traces} does not exist yet`, 'it is created on the first turn');
   }
 
-  return report(checks);
+  // Capability plugins (#1323): the plain-words layer. Wanted = what the
+  // owner declared (voice out in config); installed plugins always report.
+  // The finding says who can fix it — Muffin after one yes, or the owner
+  // for a real decision — instead of handing the owner a technical remedy.
+  const findings = capabilityFindings(home, config, options.capabilityCatalog);
+  if (findings.length === 0) {
+    ok('capacità', 'nessuna capacità aggiuntiva installata o richiesta');
+  } else {
+    for (const finding of findings) {
+      if (finding.state === 'ready') ok('capacità', finding.plain);
+      else
+        warn(
+          'capacità',
+          finding.plain,
+          finding.action === undefined
+            ? 'muffin capability status'
+            : `${finding.action.label}: muffin capability status`,
+        );
+    }
+  }
+
+  return report(checks, findings);
 }
 
-function report(checks: Check[]): DoctorReport {
+function capabilityFindings(
+  home: string,
+  config: Config,
+  catalog: readonly Manifest[] = SHIPPED_CATALOG,
+): DoctorFinding[] {
+  const read = readState(home);
+  if (!read.ok) {
+    return [
+      {
+        id: 'capability:state',
+        title: 'Capacità',
+        state: 'needs-owner',
+        plain:
+          'Il registro delle capacità è illeggibile: non tocco niente finché non lo guardiamo insieme.',
+        technical: read.detail,
+      },
+    ];
+  }
+  const brokenIds = Object.entries(read.state.plugins)
+    .filter(([id, installed]) => !verifyInstalledFiles(home, id, installed).ok)
+    .map(([id]) => id);
+  return assessCapabilities({
+    catalog,
+    state: read.state,
+    wantedIds: config.audio?.tts !== undefined ? ['piper-voice'] : [],
+    brokenIds,
+  });
+}
+
+function report(checks: Check[], findings?: DoctorFinding[]): DoctorReport {
   const worst: CheckLevel = checks.some((c) => c.level === 'fail')
     ? 'fail'
     : checks.some((c) => c.level === 'warn')
       ? 'warn'
       : 'ok';
-  return { checks, exitCode: worst === 'fail' ? 2 : worst === 'warn' ? 1 : 0 };
+  return {
+    checks,
+    exitCode: worst === 'fail' ? 2 : worst === 'warn' ? 1 : 0,
+    ...(findings === undefined ? {} : { findings }),
+  };
 }
 
 export function formatReport(report: DoctorReport, style: Style = PLAIN): string {
@@ -2031,6 +2106,12 @@ export function formatReport(report: DoctorReport, style: Style = PLAIN): string
     // rumore in un report dove la maggioranza dei check e' verde.
     return c.remedy ? `${head}\n${style.dim(`  → ${c.remedy}`)}` : head;
   });
+  // The plain summary closes the report: after the evidence, what it means
+  // and who acts. Only when there is a finding — an all-quiet home does not
+  // need a section telling it so.
+  if (report.findings !== undefined && report.findings.length > 0) {
+    lines.push('', style.bold('In parole semplici'), renderFindingsPlain(report.findings));
+  }
   return lines.join('\n');
 }
 

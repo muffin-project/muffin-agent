@@ -141,6 +141,34 @@ to the text. `muffin doctor` declares the feature off, names any missing
 piece with its remedy, smoke-tests the real synthesis chain when ready,
 and reports the last spoken reply's timings (no content).
 
+## Capability plugins and `muffin doctor` in plain words
+
+Some abilities are optional pieces Muffin can install into its own home —
+never silently, and never by handing you a list of technical chores.
+`muffin capability list` says what exists and how it stands, in plain
+words; `muffin capability status` groups it as **ready**, **I can fix it**
+(after your explicit yes), or **needs you** (a real decision only you can
+make). `muffin doctor` ends with the same plain summary whenever something
+needs attention.
+
+Installing is a proposal you approve exactly as shown: what you get, how
+much is downloaded and from where, and what it will be allowed to do.
+`muffin capability install <id>` only shows the proposal;
+`muffin capability install <id> --yes` is your yes, bound to that exact
+proposal — if the download, size, or permissions change, Muffin asks
+again. Downloads are verified against a pinned checksum, installed
+atomically inside `~/.muffin/capabilities/`, smoke-tested before they
+count as ready, and recorded in a content-free receipt log. You can turn
+a capability off (`disable`), back on (`enable`), or remove it entirely
+(`remove`) at any time.
+
+The local voice (Piper) is the first declared capability, and it is
+currently **blocked on a license decision**: the Piper engine is GPL-3.0
+and the Italian voice carries its own license, so Muffin will not fetch
+it until that is decided and the package for your machine is verified.
+Until then the manual setup above keeps working, and `muffin doctor`
+says exactly that instead of pretending.
+
 ## Updating an existing installation
 
 `muffin update` installs newly shipped defaults that are missing from your

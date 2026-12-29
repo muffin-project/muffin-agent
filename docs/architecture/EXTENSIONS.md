@@ -339,3 +339,104 @@ La forma riuscita è:
 
 Il catalogo serve a scoprire e mantenere capability. Il kernel continua a
 decidere cosa possono realmente fare su ogni Muffin.
+## 13. Prima fetta implementata: capability installabili + doctor in parole semplici (#1323)
+
+La prima fetta non è il catalogo pubblico né le extension di terzi: è il
+contratto minimo per cui **Muffin installa da solo una capacità dichiarata,
+solo dopo un sì esplicito dell'owner a quella proposta esatta**, e `doctor`
+smette di assegnare compiti tecnici all'owner.
+
+Modello (`core/capabilities/`):
+
+- **Manifest tipizzato** (`manifest.ts`): id, versione, piattaforma,
+  licenza/redistribuzione, artefatti pinnati (URL https senza credenziali,
+  query o fragment — nessun token può viaggiare nell'URL hashato nella
+  proposta — + sha256 + byte),
+  host di rete dichiarati (gli unici contattabili, redirect inclusi),
+  budget disco, autorità richiesta da un vocabolario chiuso. Il manifest è
+  dato, mai istruzioni: niente shell, niente script di installazione,
+  niente codice inventato dal modello. La proposta mostrata all'owner è
+  hashata per intero; il consenso vale solo per quell'hash. Un artefatto
+  eseguibile o uno smoke `run` **esige** l'autorità `exec-local-binary`
+  dichiarata: la validazione rifiuta il manifest che la omette, la
+  proposta deriva comunque l'autorità effettiva (mai «nessun permesso
+  speciale» mentre si esegue codice scaricato) e l'installer rifiuta un
+  manifest costruito a mano che la sottodichiara.
+- **Stato nella home** (`store.ts`): `<home>/capabilities/state.json`
+  (scrittura atomica con tmp imprevedibile creato in esclusiva),
+  ricevute append-only senza contenuti
+  (`receipts.jsonl`: id, versione, hash, host, esito — mai URL completi,
+  mai testo dell'owner), file sotto `plugins/<id>/<versione>-<hash>/`.
+  Sotto la home ogni componente posseduta da Muffin (`capabilities/`,
+  `plugins/`, cartella plugin e versione, genitori degli artefatti,
+  foglie state/receipts) deve essere directory/file reale, mai symlink:
+  controlli componente per componente via `lstat` e aperture
+  `O_NOFOLLOW`, così un link pre-piantato non devia letture, scritture,
+  ricevute o cancellazioni ricorsive fuori dalla home; una version dir
+  symlink viene riparata scollegando il link, senza toccare il target.
+- **Installer** (`installer.ts`): senza consenso non scrive niente e non
+  scarica niente. Con consenso: download in staging dentro la cartella del
+  plugin, tetto di dimensione dichiarato applicato in streaming, verifica
+  sha256, smoke (file integri o esecuzione di un artefatto con argomenti
+  fissi da manifest, mai shell), rename atomico, flip atomico dello stato.
+  Un fallimento lascia la versione precedente intatta; la cartella della
+  vecchia versione resta per il rollback. Enable/disable/remove sono
+  azioni esplicite con ricevuta; enable è tenuto alla stessa barra
+  dell'install (manifest bloccato, piattaforma non supportata, autorità
+  non dichiarata o allargata e non consentita — anche con un update in
+  attesa —, file rotti: rifiuto), mentre disable
+  e remove restano sempre permessi perché riducono l'autorità. Una
+  capacità installata ma uscita dal catalogo resta visibile in `list` e
+  `status` come «Serve te», non si può accendere, ma disable/remove
+  funzionano dal solo stato: mai un plugin acceso senza via d'uscita.
+  Un update che allarga l'autorità è una
+  nuova proposta e richiede un nuovo sì, con il permesso nuovo nominato in
+  parole semplici (§5).
+- **Doctor come conversazione** (`doctor.ts`): ogni finding è `ready` /
+  `can-fix` / `needs-owner` — «Pronto / Posso sistemarlo io / Serve te» —
+  con una frase semplice e, quando Muffin può agire, un'azione tappabile
+  (`label` + id breve da `callback_data` + hash della proposta). Il
+  dettaglio tecnico resta disponibile per log e `--json`, mai come titolo
+  né come rimedio da eseguire a mano. `muffin doctor` chiude con la sezione
+  «In parole semplici»; `muffin capability list|status|install|enable|
+  disable|remove` è la superficie CLI dello stesso contratto. La
+  classificazione usa lo stesso predicato dell'installer
+  (`installBlock`): ciò che l'installer rifiuterebbe non è mai `ready`
+  né `can-fix`, e enable non viene mai proposto per un manifest
+  bloccato o per un'altra piattaforma.
+
+Confini onesti di questa fetta:
+
+- Solo file semplici: archivi (wheel/zip/tar) richiedono una fetta con
+  difese di estrazione dedicate (zip-slip, symlink, path traversal) e non
+  sono installabili finché non esiste.
+- Il catalogo spedito contiene solo `piper-voice`, **bloccata**: motore
+  Piper GPL-3.0, licenza della voce italiana da verificare, pacchetto per
+  piattaforma non ancora pinnato. Nessuna URL o checksum inventati; doctor
+  nomina la decisione dell'owner e l'installer rifiuta. La via manuale in
+  `docs/user/INSTALL.md` resta valida.
+- L'autorità dichiarata è grossolana (vocabolario chiuso di cinque voci),
+  non ancora le grant per-capability del §1: installare non concede
+  autorità runtime oltre quella dichiarata e consentita, e il collegamento
+  al kernel/policy è una fetta successiva.
+- Le azioni tappabili in chat Telegram sono il contratto già pronto
+  (`CapabilityAction`), ma la superficie pulsante è una fetta separata:
+  oggi il sì passa da `muffin capability install <id> --yes`. Scadenza e
+  uso singolo del consenso appartengono a quella fetta chat.
+- Niente lock di concorrenza tra install/toggle simultanei e niente
+  rollback transazionale oltre staging+rename+flip atomico: due azioni
+  concorrenti sulla stessa home restano un residuo dichiarato.
+- `exec-local-binary` è autorità larga: il binario consentito gira come
+  l'owner, senza sandbox in questa fetta. Le difese symlink chiudono i
+  link pre-piantati e le foglie; lo scambio di una directory intermedia
+  a metà operazione da parte di un attore stesso-utente resta un TOCTOU
+  best-effort, come in `private-fs.ts`.
+
+Fette successive proposte, in ordine: (1) superficie chat tappabile
+Telegram sulle azioni doctor, con consenso legato all'hash e scadenza;
+(2) estrazione archivi difesa + ambiente Python isolato nella home, poi
+manifest Piper reale con artefatti verificati per piattaforma e decisione
+licenza dell'owner; (3) doctor completo sul modello finding (classificare
+tutti i check esistenti ready/can-fix/needs-owner con auto-riparazioni
+consentite, non solo le capability); (4) grant per-capability collegate a
+policy/kernel e catalogo oltre il first-party.
