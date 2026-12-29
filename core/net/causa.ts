@@ -105,6 +105,14 @@ export function causaDiRete(error: unknown): string {
   const dichiarato = error.name;
   const nome = FORMA_DI_NOME.test(dichiarato) ? dichiarato : IGNOTA;
 
+  // Il codice puo' stare sull'errore stesso, non solo nella causa: gli
+  // errori di `node:http`/`node:dns` (il trasporto pinnato, non undici)
+  // portano `code` in superficie — `ECONNREFUSED`, `ENOTFOUND`. Stessa
+  // forma imposta: un codice a forma di URL non passa nemmeno da qui.
+  const proprio = (error as { code?: unknown }).code;
+  if (typeof proprio === 'string' && FORMA_DI_CODICE.test(proprio)) {
+    return `${nome} (${proprio})`;
+  }
   const codice = trovaCodice(error, MAX_PROFONDITA_CAUSA);
   if (codice !== undefined) return `${nome} (${codice})`;
   return nome;

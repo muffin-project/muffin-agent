@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   extractMainContent,
+  isCheapExtractionShape,
+  isGenericContentType,
   isHtmlContentType,
+  isSuspectedShell,
+  looksLikeHtml,
   pageTitleFromHtml,
   withPageTitle,
 } from './extract.js';
@@ -184,5 +188,161 @@ any reasonable plausibility floor a caller might apply to the ratio between inpu
     expect(
       pageTitleFromHtml({ querySelector: () => ({ textContent: '  Example Domain  ' }) }, ''),
     ).toBe('Example Domain');
+  });
+});
+
+describe('generic content-type and HTML sniff (C4)', () => {
+  it('generic means absent or the binary bucket, nothing declared', () => {
+    expect(isGenericContentType(null)).toBe(true);
+    expect(isGenericContentType('')).toBe(true);
+    expect(isGenericContentType('application/octet-stream')).toBe(true);
+    expect(isGenericContentType('application/octet-stream; charset=binary')).toBe(true);
+    expect(isGenericContentType('text/plain')).toBe(false);
+    expect(isGenericContentType('application/json')).toBe(false);
+    expect(isGenericContentType('text/html')).toBe(false);
+  });
+
+  it('sniffs only documents that open as HTML', () => {
+    expect(looksLikeHtml('<!doctype html><html>…')).toBe(true);
+    expect(looksLikeHtml('  \n<html lang="it">…')).toBe(true);
+    expect(looksLikeHtml('\uFEFF<head>…')).toBe(true);
+    expect(looksLikeHtml('<!-- generato --><!doctype html>…')).toBe(true);
+    expect(looksLikeHtml('<?xml version="1.0"?><html>…')).toBe(true);
+    expect(looksLikeHtml('{"html": "<html>"}')).toBe(false);
+    expect(looksLikeHtml('testo che cita <html> più avanti')).toBe(false);
+    expect(looksLikeHtml('<htmlx>non è html</htmlx>')).toBe(false);
+    expect(looksLikeHtml('')).toBe(false);
+  });
+});
+
+describe('isSuspectedShell (C4)', () => {
+  const shell =
+    '<!doctype html><html><head><script src="/app.js"></script></head>' +
+    `<body><div id="root"></div><script>${'x'.repeat(3_000)}</script></body></html>`;
+
+  it('scripts, empty mount, no extraction: suspected shell', () => {
+    expect(isSuspectedShell(shell, null)).toBe(true);
+  });
+
+  it('a real extraction is never a shell, however script-heavy', () => {
+    expect(isSuspectedShell(shell, 'contenuto vero '.repeat(40))).toBe(false);
+  });
+
+  it('no scripts, no shell verdict', () => {
+    expect(isSuspectedShell('<html><body></body></html>', null)).toBe(false);
+  });
+
+  it('visible text past the threshold is raw content, not a shell', () => {
+    const page = `<html><head><script src="/a.js"></script></head><body><p>${'parola '.repeat(80)}</p></body></html>`;
+    expect(isSuspectedShell(page, null)).toBe(false);
+  });
+
+  it('an unclosed script does not hang or inflate the visible count', () => {
+    const hostile = `<html><body><script>${'<p>testo nascosto</p>'.repeat(500)}`;
+    expect(isSuspectedShell(hostile, null)).toBe(true);
+  });
+});
+
+describe('extraction shape pre-scan and worker bound (C4 fix)', () => {
+  it('admits a large article behind heavy nav and script inline', () => {
+    const nav = `<nav>${'<a href="/x">link di navigazione lungo</a>'.repeat(2_500)}</nav>`;
+    const script = `<script>${'var x={a:1};'.repeat(8_000)}</script>`;
+    const article =
+      '<main><article><h1>Il titolo vero</h1>' +
+      '<p>Un paragrafo sostanziale con contenuto vero da estrarre.</p>'.repeat(12) +
+      '</article></main>';
+    const html = `<!doctype html><html><head><title>Il titolo vero</title>${script}</head><body>${nav}${article}</body></html>`;
+    expect(isCheapExtractionShape(html)).toBe(true);
+  });
+
+  it('refuses deep nesting, however small the page', () => {
+    const nested = `<html><body>${'<div>'.repeat(500)}testo${'</div>'.repeat(500)}</body></html>`;
+    expect(isCheapExtractionShape(nested)).toBe(false);
+  });
+
+  it('bogus closing tags cannot talk the depth down', () => {
+    // 150 real opens, 150 closes that match nothing, 100 more opens:
+    // true depth 250, whatever the closes claim.
+    const html =
+      `<html><body>${'<div>'.repeat(150)}${'</span>'.repeat(150)}` +
+      `${'<div>'.repeat(100)}testo</body></html>`;
+    expect(isCheapExtractionShape(html)).toBe(false);
+  });
+
+  it('refuses element floods the raw cap would have admitted', () => {
+    expect(
+      isCheapExtractionShape(`<html><body>${'<div>testo</div>'.repeat(6_000)}</body></html>`),
+    ).toBe(false);
+    expect(
+      isCheapExtractionShape(
+        `<html><body>${'<img src="/x.png" alt="testo">'.repeat(3_000)}</body></html>`,
+      ),
+    ).toBe(false);
+  });
+
+  it('refuses an entity flood hiding in one text run (judge round 2)', () => {
+    // ~380,000 `&amp;` at the raw cap scored as one capped text run and
+    // extracted synchronously in ≈6.4s; entity decoding is per-reference
+    // work, so the pre-scan charges every `&`.
+    const entityFlood = `<html><body><p>${'&amp;'.repeat(380_000)}</p></body></html>`;
+    expect(entityFlood.length).toBeGreaterThan(1_900_000);
+    expect(isCheapExtractionShape(entityFlood)).toBe(false);
+    // The same flood wearing an attribute, and in title content where
+    // entities also decode.
+    expect(
+      isCheapExtractionShape(
+        `<html><body><div title="${'&amp;'.repeat(100_000)}">testo</div></body></html>`,
+      ),
+    ).toBe(false);
+    expect(
+      isCheapExtractionShape(
+        `<html><head><title>${'&amp;'.repeat(100_000)}</title></head><body>testo</body></html>`,
+      ),
+    ).toBe(false);
+  });
+
+  it('a long plain-text run stays cheap, and ordinary entities do not condemn a page', () => {
+    const plain = `<html><body><p>${'parola '.repeat(270_000)}</p></body></html>`;
+    expect(plain.length).toBeGreaterThan(1_800_000);
+    expect(isCheapExtractionShape(plain)).toBe(true);
+    const ordinary =
+      `<html><body><main><p>${'pane &amp; vino&nbsp;rosso, caffè &lt;3. '.repeat(1_000)}</p>` +
+      `<a href="/cerca?a=1&amp;b=2">cerca</a></main></body></html>`;
+    expect(isCheapExtractionShape(ordinary)).toBe(true);
+  });
+
+  it('script and comment content does not condemn a cheap page', () => {
+    const script = `<script>${'var s = "<div><div><div>";'.repeat(5_000)}</script>`;
+    const comment = `<!-- ${'<div>'.repeat(5_000)} -->`;
+    const html = `<html><head>${script}</head><body>${comment}<main><p>${'contenuto vero '.repeat(40)}</p></main></body></html>`;
+    expect(isCheapExtractionShape(html)).toBe(true);
+  });
+
+  it('an expensive but legitimate shape still extracts, in the worker', async () => {
+    // Depth 300: refused inline, extracted by the terminable worker.
+    const html =
+      `<html><body>${'<div>'.repeat(300)}<main><article><h1>Titolo profondo</h1>` +
+      `<p>${'Contenuto vero annidato in profondità, abbastanza lungo da essere plausibile. '.repeat(8)}</p>` +
+      `</article></main>${'</div>'.repeat(300)}</body></html>`;
+    expect(isCheapExtractionShape(html)).toBe(false);
+    // Generous deadline: this test proves worker wiring, not the bound
+    // (the hostile test below proves the bound), and worker spawn under
+    // the source loader is the slow part on a throttled host.
+    const content = await extractMainContent(html, 'https://example.com/profondo', {
+      workerTimeoutMs: 15_000,
+    });
+    expect(content).not.toBeNull();
+    expect(content).toContain('Contenuto vero annidato');
+  });
+
+  it('hostile nesting returns null by the worker deadline, not by finishing', async () => {
+    const html = `<html><body>${'<div>'.repeat(380_000)}testo</body></html>`;
+    expect(html.length).toBeGreaterThan(1_900_000);
+    const started = Date.now();
+    const content = await extractMainContent(html, 'https://example.com/ostile', {
+      workerTimeoutMs: 1_000,
+    });
+    expect(content).toBeNull();
+    expect(Date.now() - started).toBeLessThan(3_000);
   });
 });
