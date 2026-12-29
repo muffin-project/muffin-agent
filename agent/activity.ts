@@ -15,7 +15,6 @@ export function activityForTurn(
     turn === null ||
     turn.status !== 'running' ||
     turn.tenant !== 'host' ||
-    turn.sessionId !== OWNER_SESSION_KEY ||
     turn.principal.kind !== 'owner' ||
     turn.jobId !== null ||
     turn.projectSelection !== undefined ||
@@ -26,7 +25,11 @@ export function activityForTurn(
   const owner = turn.principal;
   const now = new Date();
   const excludeTurnId = turn.id;
-  if (owner.connector === 'cli' && owner.externalId === 'local') {
+  if (
+    owner.connector === 'cli' &&
+    owner.externalId === 'local' &&
+    sessionId === OWNER_SESSION_KEY
+  ) {
     const scope = privateHistoryAdmission(
       { workMessageOwner },
       {
@@ -55,7 +58,8 @@ export function activityForTurn(
     (reply?.threadId !== undefined &&
       (threadId === undefined || !Number.isSafeInteger(threadId) || threadId <= 0)) ||
     owner.externalId !== String(chatId) ||
-    reply?.channel !== telegramChannel(chatId, threadId)
+    reply?.channel !== telegramChannel(chatId, threadId) ||
+    (sessionId !== OWNER_SESSION_KEY && sessionId !== `owner:telegram:${chatId}#${threadId}`)
   )
     return null;
   try {
@@ -68,7 +72,9 @@ export function activityForTurn(
     db,
     now,
     {
-      sessionId,
+      // Work overview is owner-scoped, not side-session-scoped: a side
+      // room sees the same owner Work as main, filtered by thread.
+      sessionId: OWNER_SESSION_KEY,
       owner,
       ...(threadId === undefined ? {} : { threadId }),
     },

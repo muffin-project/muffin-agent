@@ -131,6 +131,7 @@ import {
   shellWriteCapability,
 } from './tools/shell.js';
 import { makeSkillTool, skillCapability } from './tools/skill.js';
+import { shareState, stateShareCapability, stateShareSpec } from './tools/state-share.js';
 import { makeTodoTool, todoCapability } from './tools/todo.js';
 import { makeVaultSaveTool, vaultWriteCapability } from './tools/vault-save.js';
 import { makeWaitTool, waitCapability } from './tools/wait.js';
@@ -368,6 +369,7 @@ export function baseToolOrder(input: {
     'memory_why',
     'memory_forget',
     'memory_propose',
+    'state_share',
     'document_read',
     // Accanto a `document_read`, e non in coda: sono le due metà della stessa
     // cosa — si salva per rileggere. In una stanza con grant (ADR-0073) queste
@@ -994,6 +996,25 @@ export function buildRuntime(
       // or honest deferral); only a storage error escapes.
       throwTier: 0,
     },
+    {
+      // Explicit owner sharing of one state dimension to one group
+      // (#1308). Host-only capability + handler room/quote checks: a
+      // member, a group room, or model inference cannot produce a grant.
+      capability: stateShareCapability.id,
+      spec: stateShareSpec,
+      handler: async (args, ctx) =>
+        shareState(
+          memoryStore.state,
+          {
+            tenant: ctx.tenant,
+            turnId: ctx.turnId,
+            room: ctx.room,
+            getSource: () => forgetSource(ctx.turnId),
+          },
+          args,
+        ),
+      throwTier: 0,
+    },
     // The other half of "a document enters whole": the vault stores every page
     // and the model is handed an index, so it needs a door back to the text.
     // An index with no door is a summary with extra steps.
@@ -1143,6 +1164,7 @@ export function buildRuntime(
       // capability the kernel has never heard of is refused `no_capability`
       // on its first call.
       memoryProposeCapability,
+      stateShareCapability,
       documentCapability,
       shellCapability,
       shellWriteCapability,

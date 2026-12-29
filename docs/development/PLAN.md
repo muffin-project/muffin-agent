@@ -388,7 +388,7 @@ produttore circadiano deterministico nel consolidamento.
 
 | Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
 |---|---|---|---|---|---|
-| S1 | Stato owner/sé + dynamic context, fette 0–4: schema/store/proiezione, compilatore e iniezione nel turno, writer detto + gate autorità + correzione, intuito circadiano e propose dimensionato | — | `evals/acceptance/scenarios/c-state.accept.ts`: (a) impegno detto in sessione A modula un turno fresco con query non correlata, (b) intuito marcato ipotesi, (e) conflitto debole-vs-forte visibile e non sovrascritto; (c) correzione con storia in `core/memory/state-ingest.test.ts`; feature map dimensioni×stanze in `core/state/state.test.ts` | proposta | #1304 |
+| S1 | Stato owner/sé + dynamic context, fette 0–4: schema/store/proiezione, compilatore e iniezione nel turno, writer detto + gate autorità + correzione, intuito circadiano e propose dimensionato | — | `evals/acceptance/scenarios/c-state.accept.ts`: (a) impegno detto in sessione A modula un turno fresco con query non correlata, (b) intuito marcato ipotesi, (e) conflitto debole-vs-forte visibile e non sovrascritto; (c) correzione con storia in `core/memory/state-ingest.test.ts`; feature map dimensioni×stanze in `core/state/state.test.ts` | su dev | #1304 |
 
 Stato onesto: L1 come sopra; (d) finestra verbatim ridotta e budget totale
 sono la fetta 5, non in questa PR — la finestra resta 40 messaggi finché lo
@@ -396,6 +396,27 @@ stato non porta la continuità in uso reale. L3 **NOT_RUN**: servono merge su
 `dev`, installazione sul bot di test e tre giorni d'uso (brief mattutino che
 usa lo stato reale, deviazione da routine motivata dallo stato registrata).
 La riga passa a `su dev` solo col merge, come ogni altra riga di questo piano.
+
+| Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
+|---|---|---|---|---|---|
+| S2 | Room/audience risolta una volta all'ingresso (superficie+thread+audience+modalità+ceiling+replyBudget, snapshot sul record), gate privacy pre-contesto per sezione, main+side Telegram veri (sessione `owner:telegram:<chat>#<thread>`, admission thread provato, `/new` per stanza), condivisione esplicita owner-only per-tenant revocabile (`state_share`), budget anti-muro soft/hard misurato su counters/receipt senza troncamento; fette 2a–2e, 2f (creazione side da Muffin) fuori | S1 | `agent/loop/room-leakage.test.ts`: canary stato/pinned/overlay/history presenti in main+side, assenti da transcript provider gruppo/topic/direct-non-verificato/routine-altri, routine→side con stato, share/revoke e muro misurato non tagliato; matrice dimensioni×stanze in `core/state/share.test.ts` (inner/company mai in gruppo anche forzati, place senza detail, availability grossolana solo se condivisa); risoluzione/snapshot/budget in `core/surface/room.test.ts`; producer in `agent/tools/state-share.test.ts` | proposta | #1308 |
+
+Stato onesto S2: L1 come sopra. L3 **NOT_RUN**: servono merge su `dev`,
+installazione sul bot di test e uso vero main+side/gruppo (topic creato
+dall'owner nel client; la creazione da Muffin è la fetta 2f separabile, non
+in questa PR). Residui dichiarati: membri gruppo sconosciuti = pubblico
+(nessuna lista membri), nuovo membro eredita history/recall di gruppo
+precedenti, Discord congelato, voce slice 5, judge gruppi slice 4.
+Residuo `state_share`: il nome detto dall'owner e il tenant risolto
+(`target_tenant`) non sono legati da nessuna fonte autorevole — il binding
+lega le parole dell'owner a dimensione/azione/nome, ma la risoluzione
+nome→tenant resta del modello, e un gruppo omonimo o un id sbagliato non
+vengono intercettati dal codice. La mitigazione in S2 è la card di
+approvazione, che mostra nome e id tenant insieme a dimensione e azione:
+è l'owner a verificare l'id prima di approvare. Un registro dei gruppi
+noti (nome→tenant da ingress verificato) è fuori scope S2 e resta lavoro
+futuro dichiarato, non un meccanismo presente. La riga
+passa a `su dev` solo col merge.
 
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 

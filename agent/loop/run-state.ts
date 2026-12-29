@@ -1,9 +1,10 @@
+import type { ReplyMeasure, Room } from '../../core/surface/room.js';
 import type { TurnCounters, TurnRecord } from '../../core/turns/store.js';
 import type { WaitSpec } from '../../core/turns/wait.js';
 import type { Message } from '../providers/types.js';
 import { rehydrateSensitiveEchoes } from './echo-rehydrate.js';
-import { providerMessages } from './provider-checkpoint.js';
 import { spendeIlBudget } from './permissions.js';
+import { providerMessages } from './provider-checkpoint.js';
 
 /**
  * Ciò che cambia dentro un turno, in un posto solo.
@@ -93,6 +94,10 @@ export class TurnRun {
    * oggetto, e `counters()` ne consegna una copia.
    */
   readonly usage: TurnCounters['usage'];
+  /** Room snapshot from the record counters (#1308), carried through checkpoints. */
+  readonly room: Room | undefined;
+  /** Anti-wall measurement, set by `finish` on the final text (#1308). */
+  replyMeasure: ReplyMeasure | undefined;
 
   /**
    * Il transcript vivo del turno, che parte da quello del record.
@@ -186,6 +191,8 @@ export class TurnRun {
     this.contextBuilt = record.counters.contextBuilt;
     this.activeModelMs = Math.max(0, record.counters.activeModelMs ?? 0);
     this.usage = { ...record.counters.usage };
+    this.room = record.counters.room;
+    this.replyMeasure = record.counters.replyMeasure;
     this.messages = [...providerMessages(record)];
     // Deterministic replay of the live echo collector over durable pairs —
     // without this, any resume (crash or continuation) silently drops the
@@ -194,7 +201,8 @@ export class TurnRun {
     this.sensitiveResourceEchoes.push(...rehydrateSensitiveEchoes(this.messages));
     this.continued = ripresa.continued === true;
     this.#resumes =
-      record.counters.resumes + (this.continued || !spendeIlBudget(ripresa.resumed, ripresa.wokenFromWait) ? 0 : 1);
+      record.counters.resumes +
+      (this.continued || !spendeIlBudget(ripresa.resumed, ripresa.wokenFromWait) ? 0 : 1);
   }
 
   /**
@@ -219,6 +227,8 @@ export class TurnRun {
       resumes: this.resumes,
       contextBuilt: this.contextBuilt,
       activeModelMs: this.activeModelMs,
+      ...(this.room === undefined ? {} : { room: this.room }),
+      ...(this.replyMeasure === undefined ? {} : { replyMeasure: this.replyMeasure }),
     };
   }
 }

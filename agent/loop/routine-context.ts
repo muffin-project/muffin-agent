@@ -1,9 +1,9 @@
 import { recentSignificantEvents, renderRecentEvents } from '../../core/memory/recent-events.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { StateAudience } from '../../core/state/project.js';
+import { type Room, resolveTurnRoom, roomStateAudience } from '../../core/surface/room.js';
 import { redactText } from '../../core/tracing/redact.js';
 import type { TurnRecord } from '../../core/turns/store.js';
-import { tenantClass } from '../context/assemble.js';
 import type { ContentBlock } from '../providers/types.js';
 import { providerMessages } from './provider-checkpoint.js';
 import type { LoopDeps, TurnInput } from './types.js';
@@ -25,29 +25,30 @@ import type { LoopDeps, TurnInput } from './types.js';
  * modello (`renderRecentEvents`).
  */
 
-type Destination = 'owner' | 'others' | 'unknown';
-
 /**
- * A chi parla la routine? `cli` è il terminale dell'owner; `telegram` nudo è la
- * chat privata a cui è legato; `telegram:<id>` è l'owner solo se `<id>` è la sua
- * chat privata (id positivo e uguale a quello legato), altrimenti è **altri**
- * (un gruppo, la chat di un altro, un topic). Ogni altro connector è
- * `unknown`: non si sa, e ciò che non si sa non riceve il blocco (ma non perde
- * il recall che ha sempre avuto — il cambio di comportamento è limitato a ciò
- * che è provabilmente altrui).
+ * The room of a routine turn is its proven destination (#1308): the
+ * room resolved at ingress when present, otherwise resolved here from
+ * surface + delivery channel + paired owner (the more restrictive of
+ * the two channels wins inside `resolveTurnRoom`). A routine to
+ * `telegram:<ownerChat>#<thread>` is the owner's side room; the same
+ * shape on another chat is unknown and projects nothing private.
  */
-function routineDestination(
-  channel: string,
-  owner: { userId?: number | undefined; chatId?: number | undefined } | null,
-): Destination {
-  if (channel === 'cli' || channel === 'telegram') return 'owner';
-  const match = /^telegram:(-?\d+)$/.exec(channel);
-  if (match === null) return channel.startsWith('telegram:') ? 'others' : 'unknown';
-  const chatId = Number(match[1]);
-  const ownerChat = owner?.chatId ?? owner?.userId;
-  // Senza un owner leggibile non si può dire né sì né no: non si sa.
-  if (ownerChat === undefined) return 'unknown';
-  return Number.isSafeInteger(chatId) && chatId > 0 && chatId === ownerChat ? 'owner' : 'others';
+export function roomOf(
+  deps: LoopDeps,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'room'> & {
+    session?: Pick<TurnInput['session'], 'id'>;
+  },
+): Room {
+  if (input.room !== undefined) return input.room;
+  return resolveTurnRoom({
+    principal: input.principal,
+    tenant: input.tenant,
+    surface: input.surface,
+    sessionKey: input.session?.id ?? '',
+    replyTo: input.replyTo,
+    jobId: input.jobId,
+    owner: readOwner(deps),
+  });
 }
 
 function readOwner(deps: LoopDeps): { userId?: number; chatId?: number } | null {
@@ -59,15 +60,69 @@ function readOwner(deps: LoopDeps): { userId?: number; chatId?: number } | null 
 }
 
 /**
- * Il blocco per questo turno, o `null` se non spetta o non c'è niente da dire.
- * Mai lancia: il contesto è un miglioramento, non una precondizione.
+ * Destination trichotomy for the two section gates that predate the
+ * room and keep their own contract (D3): recall and the job clock.
+ * `others` is provably someone else — a Telegram group chat, a chat
+ * that is not the paired owner chat, a malformed Telegram address.
+ * `unknown` is a destination this code cannot classify (an explicit
+ * Discord channel, an unpaired positive Telegram chat): it receives
+ * no events/state/creation context (room gate, owner-private only),
+ * but it does not lose the recall and owner clock a host routine
+ * always had — the tightening is limited to what is provably others.
+ * The most restrictive named channel wins.
  */
-/** Sia la superficie sia l'indirizzo di consegna: il più restrittivo vince. */
-function destinationOf(deps: LoopDeps, input: Pick<TurnInput, 'surface' | 'replyTo'>): Destination {
+type DestinationKind = 'owner' | 'others' | 'unknown';
+
+function channelKind(
+  channel: string,
+  owner: { userId?: number; chatId?: number } | null,
+): DestinationKind {
+  if (channel === 'cli' || channel === 'telegram' || channel === 'discord') return 'owner';
+  const match = /^telegram:(-?\d+)(?:#\d+)?$/.exec(channel);
+  if (match === null) return channel.startsWith('telegram:') ? 'others' : 'unknown';
+  const chatId = Number(match[1]);
+  if (!Number.isSafeInteger(chatId) || chatId <= 0) return 'others';
+  const ownerChat = owner?.chatId ?? owner?.userId;
+  if (ownerChat === undefined) return 'unknown';
+  return chatId === ownerChat ? 'owner' : 'others';
+}
+
+function destinationKind(
+  deps: LoopDeps,
+  input: Pick<TurnInput, 'surface' | 'replyTo' | 'replyChannel'>,
+): DestinationKind {
   const owner = readOwner(deps);
-  const kinds: Destination[] = [routineDestination(input.surface, owner)];
-  const delivery = input.replyTo?.['channel'];
-  if (typeof delivery === 'string') kinds.push(routineDestination(delivery, owner));
+  const channels = [input.surface];
+  if (typeof input.replyTo?.channel === 'string') channels.push(input.replyTo.channel);
+  if (typeof input.replyChannel === 'string') channels.push(input.replyChannel);
+  const kinds = channels.map((channel) => channelKind(channel, owner));
+  // A named reply chat that is provably a group/other chat narrows too,
+  // whatever shape the channel strings take. A string chatId is parsed
+  // and compared to the paired owner exactly like the numeric form: a
+  // positive string naming someone else ("9999") is others, not a
+  // detail to ignore beside a bare owner channel — ignoring it used to
+  // re-widen recall and the owner clock to that chat. A present chatId
+  // that cannot be proven either way is unknown.
+  const chatId = input.replyTo?.chatId;
+  if (chatId !== undefined) {
+    if (typeof chatId === 'number' && Number.isSafeInteger(chatId)) {
+      kinds.push(channelKind(`telegram:${chatId}`, owner));
+    } else if (typeof chatId === 'string' && /^-?\d+$/.test(chatId)) {
+      const parsed = BigInt(chatId);
+      const ownerChat = owner?.chatId ?? owner?.userId;
+      kinds.push(
+        parsed <= 0n
+          ? 'others'
+          : ownerChat === undefined
+            ? 'unknown'
+            : Number.isSafeInteger(ownerChat) && parsed === BigInt(ownerChat)
+              ? 'owner'
+              : 'others',
+      );
+    } else {
+      kinds.push('unknown');
+    }
+  }
   if (kinds.includes('others')) return 'others';
   if (kinds.includes('unknown')) return 'unknown';
   return 'owner';
@@ -81,7 +136,7 @@ const isOwnerRoutine = (input: Pick<TurnInput, 'principal' | 'jobId'>): boolean 
 /** "Today" for a date-bound goal is the date of its cron in the job's zone. */
 export function routineTimeZone(
   deps: LoopDeps,
-  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'room'>,
 ): string | undefined {
   if (!isOwnerRoutine(input) || input.jobId === undefined) return deps.timeZone;
   try {
@@ -119,6 +174,10 @@ function matchesPrivateOrigin(
     return channel === 'cli' && principal.connector === 'cli' && principal.externalId === 'local';
   }
   const userId = owner?.userId;
+  // Creation context is bound to the main owner chat only: a side
+  // thread is a separate room, and neither the excerpt nor the date
+  // block is carried into it (the routine still gets its goal,
+  // recall, events and state there as an owner-private room).
   return (
     surface === 'telegram' &&
     principal.connector === 'telegram' &&
@@ -162,7 +221,7 @@ function creationExcerpt(
 
 function routineCreation(
   deps: LoopDeps,
-  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'room'>,
 ): RoutineCreation | null {
   if (!isOwnerRoutine(input) || input.tenant !== 'host' || input.jobId === undefined) return null;
   try {
@@ -178,7 +237,12 @@ function routineCreation(
       return null;
     const owner = readOwner(deps);
     if (job.channel !== 'cli' && !positiveId(owner?.chatId ?? owner?.userId)) return null;
-    if (routineDestination(job.channel, owner) !== 'owner') return null;
+    // Main destination only, side thread excluded (see
+    // `matchesPrivateOrigin`): the date block does not ride into a
+    // side room either.
+    if (job.channel.includes('#')) return null;
+    if (roomOf(deps, { ...input, surface: job.channel }).audience.kind !== 'owner-private')
+      return null;
 
     const createdAt = job.createdAt.toISOString();
     return {
@@ -194,7 +258,7 @@ function routineCreation(
 /** Historical context for D4. The job still owns the task, authority and delivery. */
 export function routineCreationBlock(
   deps: LoopDeps,
-  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'room'>,
 ): ContentBlock | null {
   const creation = routineCreation(deps, input);
   if (creation === null) return null;
@@ -221,11 +285,64 @@ export function routineCreationBlock(
  */
 export function routineMayRecallOwnerMemory(
   deps: LoopDeps,
-  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+  input: Pick<
+    TurnInput,
+    'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'replyChannel' | 'room'
+  >,
 ): boolean {
-  if (!isOwnerRoutine(input)) return true;
-  if (tenantClass(input.principal, input.tenant) !== 'owner') return true;
-  return destinationOf(deps, input) !== 'others';
+  // A group/direct room recalls its own tenant (tenant isolation),
+  // never host facts. On host, an owner-private room recalls; a host
+  // routine to a destination that is not provably others keeps the
+  // recall it always had (D3: an unrecognised connector loses the
+  // events block, not recall). Every other host turn whose room is
+  // not owner-private — an EI wake or agent turn bound for a group —
+  // recalls nothing of the owner's.
+  const room = roomOf(deps, input);
+  if (room.audience.kind === 'owner-private') return true;
+  if (input.tenant !== 'host') return true;
+  return isOwnerRoutine(input) && destinationKind(deps, input) !== 'others';
+}
+
+/**
+ * The job clock: a host scheduler turn is the owner's own work, and
+ * its reminders/receipts read the owner's clock even when the room
+ * cannot prove the destination owner-private (unpaired positive
+ * chat, explicit Discord channel). A destination provably others
+ * gets UTC, like every shared room. This widens nothing else: prompt
+ * class, state, events and tools stay room-gated.
+ */
+export function ownerClockApplies(
+  deps: LoopDeps,
+  input: Pick<
+    TurnInput,
+    'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'replyChannel' | 'room'
+  >,
+): boolean {
+  if (
+    input.principal.kind !== 'system' ||
+    input.principal.source !== 'scheduler' ||
+    input.tenant !== 'host'
+  )
+    return false;
+  // A once-per-local-day job carries its own proven timezone: that
+  // clock is the job's, not the owner's private clock, and it applies
+  // even when the recipient is someone else (their local date is the
+  // whole point of the job).
+  if (input.jobId !== undefined) {
+    try {
+      const job = deps.jobs?.get(input.jobId);
+      if (
+        job?.oncePerLocalDay &&
+        job.origin.tenant === input.tenant &&
+        job.channel === input.surface &&
+        job.channel === input.replyTo?.channel
+      )
+        return true;
+    } catch {
+      // fall through to the destination gate
+    }
+  }
+  return destinationKind(deps, input) !== 'others';
 }
 
 /**
@@ -234,7 +351,7 @@ export function routineMayRecallOwnerMemory(
  */
 export async function recentEventsBlock(
   deps: LoopDeps,
-  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'room'>,
   now: Date,
   timeZone = deps.timeZone,
 ): Promise<ContentBlock | null> {
@@ -242,8 +359,8 @@ export async function recentEventsBlock(
   // Solo una routine pianificata; il turno interattivo ha il suo recall.
   if (!isOwnerRoutine(input)) return null;
   // Host, mai un gruppo; e il destinatario è provabilmente l'owner e nessun altro.
-  if (tenantClass(input.principal, input.tenant) !== 'owner') return null;
-  if (destinationOf(deps, input) !== 'owner') return null;
+  if (input.tenant !== 'host') return null;
+  if (roomOf(deps, input).audience.kind !== 'owner-private') return null;
   try {
     const events = recentSignificantEvents(deps.memory.store, input.tenant, deps.recentEvents);
     if (events.length === 0) return null;
@@ -259,27 +376,15 @@ export async function recentEventsBlock(
 }
 
 /**
- * Who may see compiled owner state in this turn (#1304), fail-closed.
- *
- * Interactive owner in the host tenant: private. A scheduler routine only
- * when its destination is provably the owner (same gate as recent events);
- * a routine to others or to an unproven destination gets `unknown`, which
- * projects nothing. Everyone else is a group audience scoped to their own
- * tenant, where only explicitly group-visible assertions of that tenant can
- * appear — private host state cannot cross by construction.
+ * Who may see compiled owner state in this turn (#1304, #1308): the
+ * room's audience, 1:1. Owner-private sees host state; a group sees
+ * only its own group-visible rows plus dimensions the owner explicitly
+ * shared to that tenant (projection enforces the ceiling);
+ * direct-unverified and unknown project nothing.
  */
 export function stateAudience(
   deps: LoopDeps,
-  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo' | 'room'>,
 ): StateAudience {
-  if (isOwnerRoutine(input)) {
-    if (input.tenant !== 'host') return { kind: 'group', tenantId: input.tenant };
-    return destinationOf(deps, input) === 'owner'
-      ? { kind: 'owner-private', tenantId: 'host' }
-      : { kind: 'unknown' };
-  }
-  if (input.principal.kind === 'owner' && input.tenant === 'host') {
-    return { kind: 'owner-private', tenantId: 'host' };
-  }
-  return { kind: 'group', tenantId: input.tenant };
+  return roomStateAudience(roomOf(deps, input));
 }

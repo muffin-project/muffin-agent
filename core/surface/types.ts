@@ -1,4 +1,7 @@
 import type { ConnectorId, Principal, TenantId } from '../policy/types.js';
+import { ownerSideSessionKey, type Room, resolveIncomingRoom } from './room.js';
+
+export type { Room } from './room.js';
 
 /**
  * What a surface is, extracted from the one that exists rather than imagined.
@@ -475,6 +478,13 @@ export type SurfaceIdentity = {
    * Vedi ADR-0056 e `docs/evidence/continuita-e-provenienza-2026-09-03.md` §8.
    */
   sessionKey: string;
+  /**
+   * The room this message was spoken in (#1308), resolved here once:
+   * audience, place, modality, sensitivity ceiling and reply budget.
+   * Every downstream gate derives from it instead of recomputing the
+   * audience from strings.
+   */
+  room: Room;
 };
 
 /**
@@ -581,13 +591,29 @@ export function identify(incoming: IncomingIdentity, ownerId: string | undefined
     incoming.authorId === ownerId;
 
   if (isOwner) {
-    return {
-      principal: { kind: 'owner', connector: incoming.connector, externalId: incoming.authorId },
-      tenant: 'host',
-      // Senza connector, e questa è l'unica riga del file che due porte
-      // diverse possono far coincidere. Vedi `SurfaceIdentity.sessionKey`.
-      sessionKey: OWNER_SESSION_KEY,
+    // Main vs side (#1308): a Telegram topic in the owner's DM is a side
+    // room — same host tenant (state and facts are the entity's), its own
+    // session/history, its own `/new`. Main stays `owner` so CLI↔DM
+    // continuity is unchanged. Discord is frozen: no side session there.
+    const sideThread =
+      incoming.connector === 'telegram' &&
+      incoming.threadId !== undefined &&
+      incoming.threadId !== ''
+        ? incoming.threadId
+        : undefined;
+    const identity = {
+      principal: {
+        kind: 'owner',
+        connector: incoming.connector,
+        externalId: incoming.authorId,
+      } as Principal,
+      tenant: 'host' as TenantId,
+      sessionKey:
+        sideThread === undefined
+          ? OWNER_SESSION_KEY
+          : ownerSideSessionKey(incoming.connector, incoming.conversationId, sideThread),
     };
+    return { ...identity, room: resolveIncomingRoom(incoming, identity, ownerId) };
   }
 
   // Topology and authority are independent. A private conversation whose
@@ -597,14 +623,14 @@ export function identify(incoming: IncomingIdentity, ownerId: string | undefined
   const tenant = incoming.direct
     ? `direct:${incoming.connector}:${incoming.conversationId}`
     : `group:${incoming.connector}:${incoming.conversationId}`;
-  return {
+  const identity = {
     principal: {
       kind: 'member',
       connector: incoming.connector,
       tenantId: tenant,
       externalId: incoming.authorId === '' ? incoming.conversationId : incoming.authorId,
-    },
-    tenant,
+    } as Principal,
+    tenant: tenant as TenantId,
     // Invariata quando non c'è un topic: è la stringa che i connector
     // scrivevano a mano, quindi la fusione non tocca nemmeno il nome del file
     // di un gruppo normale. Il suffisso `#<threadId>` arriva solo dove la
@@ -615,6 +641,7 @@ export function identify(incoming: IncomingIdentity, ownerId: string | undefined
         ? `${incoming.connector}:${incoming.conversationId}`
         : `${incoming.connector}:${incoming.conversationId}#${incoming.threadId}`,
   };
+  return { ...identity, room: resolveIncomingRoom(incoming, identity, ownerId) };
 }
 
 /**

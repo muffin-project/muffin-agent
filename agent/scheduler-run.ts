@@ -10,6 +10,7 @@ import type {
   JobOutcome,
   RunJob,
 } from '../core/scheduler/scheduler.js';
+import { resolveRoutineRoom } from '../core/surface/room.js';
 import {
   CAPPED_MODEL,
   type NewTurn,
@@ -649,6 +650,12 @@ function skipForBudget(
     // non aver ancora costruito il contesto è una riga che un boot successivo
     // può decidere di riprendere. Qui non c'è niente da riprendere.
     contextBuilt: true,
+    room: resolveRoutineRoom({
+      channel: job.channel,
+      tenant: fireTenant(job),
+      sessionKey: session.id,
+      owner: deps.workMessageOwner?.() ?? null,
+    }),
   };
   const breve = job.id.slice(0, 8);
   const testo =
@@ -740,6 +747,12 @@ async function runScript(
     spentUsd: 0,
     resumes: 0,
     contextBuilt: true,
+    room: resolveRoutineRoom({
+      channel: job.channel,
+      tenant: fireTenant(job),
+      sessionKey: session.id,
+      owner: deps.workMessageOwner?.() ?? null,
+    }),
   };
 
   const comando = job.script ?? '';

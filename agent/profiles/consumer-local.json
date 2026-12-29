@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "consumer-local",
   "match": ["*gemma*", "*gpt-oss*", "*mistral-small*", "*glm-*"],
-  "maxToolsExposed": 23,
+  "maxToolsExposed": 24,
   "maxToolCallsPerTurn": null,
   "thinking": "adaptive",
   "sampling": "deterministic",

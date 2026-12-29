@@ -16,6 +16,7 @@ import type { ProjectSelection } from '../../core/projects/registry.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { StateStore } from '../../core/state/store.js';
+import type { Room } from '../../core/surface/room.js';
 import type { Tracer } from '../../core/tracing/types.js';
 import type { TurnRecord, TurnStopped, TurnStore } from '../../core/turns/store.js';
 import type { TodoStore } from '../../core/turns/todo.js';
@@ -60,6 +61,8 @@ export type ToolContext = {
   signal?: AbortSignal | undefined;
   tenant: string;
   principal: Principal;
+  /** The room this turn is spoken in (#1308); audience gates read it. */
+  room?: Room | undefined;
   /**
    * The row this call belongs to — `TurnResult.turnId`, and the trace id of the
    * turn that created it. A handler that wants durable state attached to the
@@ -857,6 +860,13 @@ export type TurnInput = {
   tenant: TenantId;
   surface: string;
   session: SessionRef;
+  /**
+   * Room resolved once at ingress (#1308). Production surface callers
+   * pass `identity.room`; absent, the entry funnel resolves a
+   * conservative room once and snapshots it on the turn record, so no
+   * downstream gate recomputes the audience from strings.
+   */
+  room?: Room | undefined;
   text: string;
   /**
    * What `text` carries **beyond** the principal's own tier — content a

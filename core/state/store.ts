@@ -72,7 +72,35 @@ CREATE INDEX IF NOT EXISTS idx_state_active
   ON state_assertions(tenant_id, subject, dimension, superseded_at);
 CREATE INDEX IF NOT EXISTS idx_state_valid_to
   ON state_assertions(tenant_id, valid_to);
+-- Explicit owner sharing grants (#1308): one dimension, one named group
+-- tenant, revocable, optionally expiring. A grant is an authority
+-- widening over data, so it is a row with provenance (who/when/quote
+-- episode), never a flag a producer flips by inference. Revocation
+-- closes the row; history stays.
+CREATE TABLE IF NOT EXISTS state_shares (
+  id               INTEGER PRIMARY KEY,
+  subject          TEXT NOT NULL CHECK (subject IN ('owner','self')),
+  dimension        TEXT NOT NULL,
+  target_tenant_id TEXT NOT NULL,
+  granted_by       TEXT NOT NULL,
+  granted_at       TEXT NOT NULL,
+  expires_at       TEXT,
+  revoked_at       TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_state_shares_target
+  ON state_shares(target_tenant_id, revoked_at);
 `;
+
+export type StateShareRow = {
+  id: number;
+  subject: 'owner' | 'self';
+  dimension: StateDimension;
+  targetTenantId: string;
+  grantedBy: string;
+  grantedAt: string;
+  expiresAt: string | null;
+  revokedAt: string | null;
+};
 
 export type StateAssertion = {
   id: number;
@@ -515,6 +543,104 @@ export class StateStore {
       const a = hydrate(r);
       return a === null ? [] : [a];
     });
+  }
+
+  /**
+   * Grant (or refresh) an explicit share. Sensitive dimensions that
+   * never enter a group (`inner_state`, `company`) are refused here as
+   * well as in projection: two locks, because this row is the authority
+   * widening and projection is the gate that must hold even if a row
+   * was forced in by hand.
+   */
+  grantShare(
+    input: {
+      subject: 'owner' | 'self';
+      dimension: StateDimension;
+      targetTenantId: string;
+      grantedBy: string;
+      expiresAt?: string | null;
+    },
+    now: Date,
+  ): StateShareRow {
+    if (input.dimension === 'inner_state' || input.dimension === 'company') {
+      throw new Error(`state: dimension ${input.dimension} is never shared to a group`);
+    }
+    if (!input.targetTenantId.startsWith('group:')) {
+      throw new Error('state: share target must be a group tenant');
+    }
+    const at = now.toISOString();
+    const write = this.db.transaction((): StateShareRow => {
+      this.db
+        .prepare(
+          `UPDATE state_shares SET revoked_at = ?
+            WHERE subject = ? AND dimension = ? AND target_tenant_id = ? AND revoked_at IS NULL`,
+        )
+        .run(at, input.subject, input.dimension, input.targetTenantId);
+      const info = this.db
+        .prepare(
+          `INSERT INTO state_shares
+             (subject, dimension, target_tenant_id, granted_by, granted_at, expires_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.subject,
+          input.dimension,
+          input.targetTenantId,
+          input.grantedBy,
+          at,
+          input.expiresAt ?? null,
+        );
+      return {
+        id: Number(info.lastInsertRowid),
+        subject: input.subject,
+        dimension: input.dimension,
+        targetTenantId: input.targetTenantId,
+        grantedBy: input.grantedBy,
+        grantedAt: at,
+        expiresAt: input.expiresAt ?? null,
+        revokedAt: null,
+      };
+    });
+    return write();
+  }
+
+  /** Revoke a share: future contexts stop seeing it; history stays. */
+  revokeShare(
+    input: { subject: 'owner' | 'self'; dimension: StateDimension; targetTenantId: string },
+    now: Date,
+  ): number {
+    return this.db
+      .prepare(
+        `UPDATE state_shares SET revoked_at = ?
+          WHERE subject = ? AND dimension = ? AND target_tenant_id = ? AND revoked_at IS NULL`,
+      )
+      .run(now.toISOString(), input.subject, input.dimension, input.targetTenantId).changes;
+  }
+
+  /** Active (unrevoked) shares for one group tenant; expiry is projection's job. */
+  sharesFor(targetTenantId: string): StateShareRow[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM state_shares WHERE target_tenant_id = ? AND revoked_at IS NULL
+          ORDER BY granted_at, id`,
+      )
+      .all(targetTenantId) as Array<Record<string, unknown>>;
+    return rows.flatMap((r) =>
+      isStateDimension(r['dimension'])
+        ? [
+            {
+              id: Number(r['id']),
+              subject: r['subject'] === 'self' ? ('self' as const) : ('owner' as const),
+              dimension: r['dimension'],
+              targetTenantId: String(r['target_tenant_id']),
+              grantedBy: String(r['granted_by']),
+              grantedAt: String(r['granted_at']),
+              expiresAt: typeof r['expires_at'] === 'string' ? r['expires_at'] : null,
+              revokedAt: null,
+            },
+          ]
+        : [],
+    );
   }
 
   /**

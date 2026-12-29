@@ -1,4 +1,5 @@
 import type { SessionMessage } from '../../core/session/store.js';
+import { isOwnerSideSession } from '../../core/surface/room.js';
 import { OWNER_SESSION_KEY } from '../../core/surface/types.js';
 import type { Message } from '../providers/types.js';
 import { projectContinuationDescription } from './continuation-descriptions.js';
@@ -6,8 +7,10 @@ import type { LoopDeps, TurnInput } from './types.js';
 
 type HistoryInput = Pick<
   TurnInput,
-  'principal' | 'tenant' | 'surface' | 'jobId' | 'promptMode' | 'inputOrigin' | 'replyTo'
+  'principal' | 'tenant' | 'surface' | 'jobId' | 'promptMode' | 'inputOrigin' | 'replyTo' | 'room'
 > & { session: Pick<TurnInput['session'], 'id'> };
+
+const isOwnerSession = (id: string): boolean => id === OWNER_SESSION_KEY || isOwnerSideSession(id);
 type HistoryDependencies = Pick<LoopDeps, 'workMessageOwner'>;
 
 /** The canonical owner session name is shared, including across pairing changes. */
@@ -16,7 +19,8 @@ function privateHistoryScope(deps: HistoryDependencies, input: HistoryInput): st
   if (
     principal.kind !== 'owner' ||
     input.tenant !== 'host' ||
-    input.session.id !== OWNER_SESSION_KEY ||
+    !isOwnerSession(input.session.id) ||
+    (input.room !== undefined && input.room.audience.kind !== 'owner-private') ||
     input.jobId !== undefined ||
     input.promptMode === 'minimal' ||
     input.inputOrigin === 'external'
@@ -37,20 +41,30 @@ function privateHistoryScope(deps: HistoryDependencies, input: HistoryInput): st
       if (paired) return `telegram:${userId}`;
       return userId === undefined && chatId === undefined ? 'local' : undefined;
     }
+    // Main and side (#1308): the thread is admitted only when chat and
+    // uid are the paired owner ones and the session is that side's own
+    // (`owner:telegram:<chat>#<thread>`). A thread on any other chat, or
+    // a side thread arriving on the main session, stays unproven (null).
+    const threadId =
+      typeof replyTo?.threadId === 'number' && Number.isSafeInteger(replyTo.threadId)
+        ? replyTo.threadId
+        : undefined;
     if (
       paired &&
       input.surface === 'telegram' &&
       principal.connector === 'telegram' &&
       principal.externalId === String(userId) &&
       replyTo?.chatId === chatId &&
-      replyTo?.channel === `telegram:${chatId}` &&
-      replyTo.threadId === undefined &&
       replyTo.scheduledDeliveryVersion === undefined &&
       typeof replyTo.messageId === 'number' &&
       Number.isSafeInteger(replyTo.messageId) &&
-      replyTo.messageId > 0
+      replyTo.messageId > 0 &&
+      (threadId === undefined
+        ? replyTo.channel === `telegram:${chatId}` && input.session.id === OWNER_SESSION_KEY
+        : replyTo.channel === `telegram:${chatId}#${threadId}` &&
+          input.session.id === `owner:telegram:${chatId}#${threadId}`)
     )
-      return `telegram:${userId}`;
+      return threadId === undefined ? `telegram:${userId}` : `telegram:${userId}#${threadId}`;
   } catch {
     // A binding read can fail while configuration is changing.
   }
@@ -62,7 +76,7 @@ export function privateHistoryAdmission(
   deps: HistoryDependencies,
   input: HistoryInput,
 ): string | null | undefined {
-  if (input.session.id !== OWNER_SESSION_KEY) return undefined;
+  if (!isOwnerSession(input.session.id)) return undefined;
   return privateHistoryScope(deps, input) ?? null;
 }
 

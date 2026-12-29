@@ -1,5 +1,6 @@
 import type { Principal } from '../../core/policy/types.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
+import { type Room, resolveTurnRoom } from '../../core/surface/room.js';
 import { tierOf } from '../../core/surface/types.js';
 import type { TurnCounters, TurnRecord, TurnStore } from '../../core/turns/store.js';
 import type { Message } from '../providers/types.js';
@@ -323,6 +324,7 @@ export async function askWhichContinuation(
     session: SessionRef;
     text: string;
     replyTo?: Record<string, unknown>;
+    room?: Room;
     candidateIds: readonly string[];
   },
 ): Promise<TurnResult> {
@@ -391,6 +393,16 @@ export async function askWhichContinuation(
         // nothing and the open lease-0 audit row stays open-ended.
         contextBuilt: false,
         activeModelMs: 0,
+        room:
+          opts.room ??
+          resolveTurnRoom({
+            principal: opts.principal,
+            tenant: opts.tenant,
+            surface: opts.surface,
+            sessionKey: sessionId,
+            replyTo: opts.replyTo,
+            owner: deps.workMessageOwner?.() ?? null,
+          }),
       },
       ...(opts.replyTo === undefined ? {} : { replyTo: opts.replyTo }),
     },

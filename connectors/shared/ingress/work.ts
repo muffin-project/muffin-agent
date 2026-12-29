@@ -214,6 +214,7 @@ async function runAgentWork(
       enqueueTurn(deps.loop, {
         principal: req.identity.principal,
         tenant: req.identity.tenant,
+        room: req.identity.room,
         surface: port.surface.id,
         session,
         text: req.text,
@@ -280,6 +281,7 @@ async function runAgentWork(
           session,
           text: req.text,
           replyTo: req.replyTo,
+          room: req.identity.room,
           candidateIds: match.candidateIds,
         },
       );
@@ -355,6 +357,7 @@ async function runAgentWork(
       steer: req.steer,
       principal: req.identity.principal,
       tenant: req.identity.tenant,
+      room: req.identity.room,
       // §4 invariant 1: the durable routing key, and the one place it is
       // written. `port.surface.id` rather than a literal, so it cannot disagree
       // with the key the door was registered under.

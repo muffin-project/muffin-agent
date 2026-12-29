@@ -8,6 +8,7 @@ import { PROJECT_UNAVAILABLE } from '../../core/projects/registry.js';
 import type { SessionRef } from '../../core/session/store.js';
 import { compileStateBlock } from '../../core/state/compile.js';
 import { projectState } from '../../core/state/project.js';
+import { resolveTurnRoom, roomPromptClass } from '../../core/surface/room.js';
 import type { SpanHandle } from '../../core/tracing/types.js';
 import { ATTR } from '../../core/tracing/types.js';
 import type { TurnRecord } from '../../core/turns/store.js';
@@ -26,7 +27,7 @@ import {
   preloadCapabilitiesForTask,
   SessionToolMenus,
 } from '../capability-exposure.js';
-import { tenantClass, visibleTools } from '../context/assemble.js';
+import { visibleTools } from '../context/assemble.js';
 import { historyTaint, reinjectedHistory } from '../context/history-taint.js';
 import { DEFAULT_EXECUTION } from '../profiles/profile.js';
 import {
@@ -65,6 +66,7 @@ import { providerMessages } from './provider-checkpoint.js';
 import { markProviderErrorReplyForRecovery, providerErrorReply } from './provider-error-reply.js';
 import { type RoundScope, runRounds } from './round.js';
 import {
+  ownerClockApplies,
   recentEventsBlock,
   routineCreationBlock,
   routineMayRecallOwnerMemory,
@@ -341,6 +343,42 @@ async function runClaimedTurn(
     ...(options.onDelta ? { onDelta: options.onDelta } : {}),
     ...(options.onProgress ? { onProgress: options.onProgress } : {}),
     ...(options.steer ? { steer: options.steer } : {}),
+    // Room snapshot from the record (#1308): a resume never recomputes
+    // the audience with today's pairing. The snapshot is trusted only
+    // when it still names this tenant/session; otherwise a conservative
+    // room is resolved from the record fields.
+    room: (() => {
+      let owner = null;
+      try {
+        owner = deps.workMessageOwner?.() ?? null;
+      } catch {
+        owner = null;
+      }
+      const fallback = () =>
+        resolveTurnRoom({
+          principal: record.principal,
+          tenant: record.tenant,
+          surface: record.surface,
+          sessionKey: record.sessionId,
+          replyTo: record.replyTo ?? undefined,
+          jobId: record.jobId ?? undefined,
+          owner,
+        });
+      const snap = record.counters.room;
+      if (
+        snap !== undefined &&
+        snap.tenant === record.tenant &&
+        snap.sessionKey === record.sessionId &&
+        // A legacy snapshot written by the old host-widening fallback
+        // cannot keep a system/agent turn owner-private when its
+        // recorded destination does not prove owner.
+        (snap.audience.kind !== 'owner-private' ||
+          record.principal.kind === 'owner' ||
+          fallback().audience.kind === 'owner-private')
+      )
+        return snap;
+      return fallback();
+    })(),
   };
 
   // ---- Pre-loop: deterministic, no model call. ------------------------------
@@ -355,7 +393,7 @@ async function runClaimedTurn(
   const snapshot = makeSnapshot(deps.decide, input.principal, input.tenant, record.taint);
   const inputOrigin = input.inputOrigin ?? 'owner';
   snapshot.recordInput(input.authoredText ?? '', undefined, inputOrigin);
-  const turnClass = tenantClass(input.principal, input.tenant);
+  const turnClass = roomPromptClass(input.room!);
   const shareConversationMemory = allowsSharedConversationMemory(
     deps,
     input,
@@ -483,6 +521,7 @@ async function runClaimedTurn(
     input.principal,
     deps.capabilities,
     deps.grants?.get(input.tenant),
+    input.room,
   ).filter(
     (tool) =>
       (tool.spec.name !== WORK_MESSAGE_TOOL_NAME || canWorkMessage) &&
@@ -608,6 +647,7 @@ async function runClaimedTurn(
   const toolContext: ToolContext = {
     tenant: input.tenant,
     principal: input.principal,
+    room: input.room,
     turnId: record.id,
     // The job, when this turn is one of its fires: a handler that pays for a
     // model call on the job's behalf (the reranker behind `memory_search` /
@@ -951,10 +991,18 @@ async function runClaimedTurn(
       try {
         const audience = stateAudience(deps, input);
         if (audience.kind !== 'unknown') {
+          const assertions =
+            audience.kind === 'group'
+              ? [
+                  ...deps.state.activeAssertions(audience.tenantId),
+                  ...deps.state.activeAssertions('host'),
+                ]
+              : deps.state.activeAssertions(audience.tenantId);
           const compiled = compileStateBlock(
-            projectState(deps.state.activeAssertions(audience.tenantId), {
+            projectState(assertions, {
               now: now(),
               audience,
+              shares: audience.kind === 'group' ? deps.state.sharesFor(audience.tenantId) : [],
             }),
             { now: now() },
           );
@@ -985,6 +1033,7 @@ async function runClaimedTurn(
         spoken.kept.length === 0,
       { stops: historyStops, scopes: privateHistory.scopes, sourceScope: sourceHistoryScope },
       stateBlock,
+      ownerClockApplies(deps, input),
     );
 
     if (initialProjection.pressured) {

@@ -1,3 +1,4 @@
+import { roomPromptClass } from '../../core/surface/room.js';
 import type { HistoryTurnStop } from '../../core/turns/store.js';
 import {
   ambienteSection,
@@ -135,6 +136,8 @@ export type SemanticArgs = {
   timeZone: string | undefined;
   undoneTraceIds: ReadonlySet<string>;
   firstEncounter?: boolean;
+  /** Host scheduler clock gate, resolved by the engine with pairing. */
+  ownerClock?: boolean;
   /** Pre-rendered compiled state block from the engine, or null/absent. */
   stateBlock?: string | null;
   privateHistory?: {
@@ -200,6 +203,7 @@ export function buildContext(
   firstEncounter = false,
   privateHistory?: SemanticArgs['privateHistory'],
   stateBlock?: string | null,
+  ownerClock = false,
 ): Message[] {
   return flattenSemantic(
     assembleSemantic({
@@ -215,6 +219,7 @@ export function buildContext(
       firstEncounter,
       ...(privateHistory === undefined ? {} : { privateHistory }),
       ...(stateBlock === undefined ? {} : { stateBlock }),
+      ...(ownerClock ? { ownerClock } : {}),
     }),
   );
 }
@@ -303,7 +308,10 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
    * current owner input — which is exactly what a replayed line is.
    */
   const history: Message[] = [];
-  const classe = tenantClass(input.principal, input.tenant);
+  const classe =
+    input.room === undefined
+      ? tenantClass(input.principal, input.tenant)
+      : roomPromptClass(input.room);
   const historyZone = conversationTimeZone(classe, timeZone);
   const dayFormat = new Intl.DateTimeFormat('it-IT', {
     timeZone: historyZone,
@@ -407,6 +415,8 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     ...(istanza ? { istanza } : {}),
     ...(timeZone !== undefined ? { timeZone } : {}),
     ...(firstEncounter ? { firstEncounter } : {}),
+    ...(input.room === undefined ? {} : { room: input.room }),
+    ...(args.ownerClock === true ? { ownerClock: true } : {}),
   });
 
   // Recalled memory rides in the same turn as the message it is context for, not

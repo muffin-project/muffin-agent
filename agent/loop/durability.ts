@@ -1,4 +1,5 @@
 import type { PermissionSnapshot } from '../../core/policy/types.js';
+import { measureReply } from '../../core/surface/room.js';
 import { ATTR, type SpanHandle } from '../../core/tracing/types.js';
 import type {
   ContinuableClass,
@@ -718,6 +719,19 @@ export function finish(
   reason?: string,
 ): TurnResult {
   const { record, run, snapshot, turn: span } = scope;
+  // Anti-wall measurement (#1308): counted on the counters/receipt,
+  // never truncated. Messages = ceil(chars / surface message cap) is
+  // delivery's fact; here one final text is one reply, split count is
+  // derived from the room's hard budget only as overHard evidence.
+  if (scope.input.room !== undefined) {
+    run.replyMeasure = measureReply(scope.input.room, text);
+    span.setAttributes({
+      'muffin.reply.room': run.replyMeasure.roomId,
+      'muffin.reply.chars': run.replyMeasure.chars,
+      'muffin.reply.over_soft': run.replyMeasure.overSoft,
+      'muffin.reply.over_hard': run.replyMeasure.overHard,
+    });
+  }
   span.setAttributes({ [ATTR.stopReason]: stopped, [ATTR.turnIteration]: run.iterations });
   if (reason !== undefined) span.setAttributes({ 'muffin.turn.stop_reason': reason });
   // Nessun drain di `/steer` qui, ed è la differenza fra questa versione e
