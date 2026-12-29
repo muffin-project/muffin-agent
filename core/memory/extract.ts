@@ -1,9 +1,10 @@
 import { z } from 'zod';
-import { fence } from './spotlight.js';
-import { IMPORTANCE_CHARGED, IMPORTANCE_NOTABLE, IMPORTANCE_ROUTINE } from './schema.js';
-import { REASONING_HEADROOM } from '../../agent/providers/types.js';
 import type { Provider } from '../../agent/providers/types.js';
+import { REASONING_HEADROOM } from '../../agent/providers/types.js';
 import type { TrustTier } from '../policy/types.js';
+import { isStateDimension, STATE_DIMENSIONS, validateStateValue } from '../state/dimensions.js';
+import { IMPORTANCE_CHARGED, IMPORTANCE_NOTABLE, IMPORTANCE_ROUTINE } from './schema.js';
+import { fence } from './spotlight.js';
 
 /**
  * Turning evidence into facts.
@@ -71,6 +72,18 @@ const ExtractedFact = z.object({
    * Defaulting false keeps omission from discarding the rest of the fact.
    */
   pinned: z.boolean().default(false),
+  /**
+   * Current-state classification (#1304): only when the text explicitly
+   * states the owner's (or Muffin's) current value of a registry dimension.
+   * Classification of what is said, never a licence to infer — rule 2 still
+   * governs, and `intuited` state enters only through memory_propose and
+   * the circadian producer, marked as such. An unknown dimension degrades
+   * to null (`.catch`) rather than discarding the fact beside it, the same
+   * reasoning as `subjectKind` above.
+   */
+  dimension: z.enum(STATE_DIMENSIONS).nullable().catch(null).default(null),
+  stateLabel: z.string().max(120).nullable().catch(null).default(null),
+  stateDetail: z.string().max(300).nullable().catch(null).default(null),
 });
 
 /**
@@ -128,6 +141,9 @@ export const PROMPT_EXAMPLE: z.input<typeof ExtractedFact> = {
   matters: true,
   charged: false,
   pinned: false,
+  dimension: null,
+  stateLabel: null,
+  stateDetail: null,
 };
 
 export const SYSTEM = `Estrai fatti dichiarativi dal testo che ti viene dato.
@@ -182,6 +198,21 @@ REGOLE, in ordine di importanza:
 
 9. "pinned" — sempre false. Produci interpretazioni del testo; il fissaggio
    permanente nel profilo è un'operazione distinta.
+
+10. STATO CORRENTE — "dimension" solo se il testo dice esplicitamente com'è
+   l'owner (o Muffin) ADESSO o nel futuro prossimo, in una di queste
+   dimensioni: activity (sleeping|awake|working|in_call|travelling|
+   exercising|resting|socialising|other), place, company,
+   inner_state (well|tired|stressed|low|focused|unwell|other),
+   commitments, projects, self. "stateLabel" è il valore (per activity e
+   inner_state uno dei valori elencati; per le altre una frase breve),
+   "stateDetail" il dettaglio nelle parole del testo. Esempi:
+   "domani ho l'esame di analisi" → dimension "commitments",
+   stateLabel "esame di analisi", stateDetail "domani".
+   "sono a pezzi" → dimension "inner_state", stateLabel "tired".
+   "sono a Milano fino a venerdì" → dimension "place", stateLabel "Milano".
+   Nel dubbio, dimension null: classificare è facoltativo, inventare no.
+   Mai dedurre uno stato che il testo non dice.
 
 Rispondi SOLO con JSON, di questa forma esatta — "confidence" numero,
 gli ultimi tre booleani, "subjectKind" uno di
@@ -387,8 +418,25 @@ export async function extractFacts(
       continue;
     }
     const raw = one.data;
+    // A dimension whose label is not a value of that dimension (an invented
+    // activity label, a missing label) loses only the state routing; the
+    // durable fact beside it stands on its own evidence.
+    const dimension =
+      raw.dimension !== null &&
+      raw.dimension !== 'availability' &&
+      isStateDimension(raw.dimension) &&
+      raw.stateLabel !== null &&
+      validateStateValue(raw.dimension, {
+        label: raw.stateLabel,
+        ...(raw.stateDetail === null ? {} : { detail: raw.stateDetail }),
+      }) !== null
+        ? raw.dimension
+        : null;
     const f = {
       ...raw,
+      dimension,
+      stateLabel: dimension === null ? null : raw.stateLabel,
+      stateDetail: dimension === null ? null : raw.stateDetail,
       predicate: canonicalPredicate(raw.predicate),
       importance: deriveImportance(raw),
     };

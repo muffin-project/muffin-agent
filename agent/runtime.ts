@@ -57,6 +57,7 @@ import type { QuietHours } from '../core/scheduler/proactivity.js';
 import { SessionStore } from '../core/session/store.js';
 import { promptNonce } from '../core/skills/nonce.js';
 import { discoverSkills, skillsPromptSection } from '../core/skills/skills.js';
+import { produceCircadianAssertion } from '../core/state/circadian.js';
 import { JsonlExporter, SimpleTracer } from '../core/tracing/tracer.js';
 import { describeInterrupted, TurnStore } from '../core/turns/store.js';
 import { TodoStore } from '../core/turns/todo.js';
@@ -1292,6 +1293,17 @@ export function buildRuntime(
     // rows the batch just wrote — so there is no install for which switching it
     // off would be the right default.
     sweep: (at) => sweepDuplicates(memoryStore, CONSOLIDATION_TENANT, at),
+    // Circadian state producer (#1304), bound here beside the sweep for the
+    // same reason: a producer some callers wire and others do not is how a
+    // mechanism ends up declared and connected to nothing. Owner timezone
+    // from the sealed budgets, never the host's.
+    circadian: (at) =>
+      produceCircadianAssertion(
+        memoryStore.state,
+        CONSOLIDATION_TENANT,
+        at,
+        budgets.quietHours.timezone,
+      ),
     log: opts.log ?? ((line) => process.stderr.write(`${line}\n`)),
   });
 
@@ -1714,6 +1726,9 @@ export function buildRuntime(
       // `quietHours` poco sopra, mai una seconda. Vedi `LoopDeps.timeZone`.
       timeZone: budgets.quietHours.timezone,
       memory: { store: memoryStore, recall: recallDeps },
+      // Compiled current state (#1304): the same store the semantic writer
+      // and the circadian producer write, read by the loop every turn.
+      state: memoryStore.state,
     },
     close: () => {
       // First, and before the database goes: a trailing edge that fires after

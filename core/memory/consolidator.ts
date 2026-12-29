@@ -486,6 +486,14 @@ export type ConsolidatorDeps = {
    * second place a shutdown can catch the lane mid-write.
    */
   sweep?: ((now: Date) => { merges: unknown[]; busy?: boolean }) | undefined;
+  /**
+   * The circadian producer (#1304): deterministic, model-free, writes
+   * tonight's intuited sleep window from owner message rhythm. Unlike the
+   * sweep it runs on every successful batch, not only fact-adding ones —
+   * a quiet day is exactly when the estimate must refresh. Optional like
+   * `sweep`; production binds it beside `ingest` in runtime.ts.
+   */
+  circadian?: ((now: Date) => unknown) | undefined;
   /** Where a refusal or an error is said out loud. stderr, in every surface. */
   log?: ((line: string) => void) | undefined;
   now?: (() => Date) | undefined;
@@ -738,6 +746,15 @@ export class Consolidator {
     // running it anyway would be scanning the graph to rediscover that on every
     // quiet fire — which, at the measured yield of one fact per thirty turns,
     // is almost all of them.
+    if (this.deps.circadian) {
+      try {
+        this.deps.circadian(this.now());
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        report.errors.push(`circadiano: ${message}`);
+      }
+    }
+
     let merged = 0;
     if (report.factsAdded > 0 && this.deps.sweep) {
       try {

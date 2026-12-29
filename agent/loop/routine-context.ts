@@ -1,5 +1,6 @@
 import { recentSignificantEvents, renderRecentEvents } from '../../core/memory/recent-events.js';
 import { fence } from '../../core/memory/spotlight.js';
+import type { StateAudience } from '../../core/state/project.js';
 import { redactText } from '../../core/tracing/redact.js';
 import type { TurnRecord } from '../../core/turns/store.js';
 import { tenantClass } from '../context/assemble.js';
@@ -255,4 +256,30 @@ export async function recentEventsBlock(
   } catch {
     return null;
   }
+}
+
+/**
+ * Who may see compiled owner state in this turn (#1304), fail-closed.
+ *
+ * Interactive owner in the host tenant: private. A scheduler routine only
+ * when its destination is provably the owner (same gate as recent events);
+ * a routine to others or to an unproven destination gets `unknown`, which
+ * projects nothing. Everyone else is a group audience scoped to their own
+ * tenant, where only explicitly group-visible assertions of that tenant can
+ * appear — private host state cannot cross by construction.
+ */
+export function stateAudience(
+  deps: LoopDeps,
+  input: Pick<TurnInput, 'principal' | 'tenant' | 'surface' | 'jobId' | 'replyTo'>,
+): StateAudience {
+  if (isOwnerRoutine(input)) {
+    if (input.tenant !== 'host') return { kind: 'group', tenantId: input.tenant };
+    return destinationOf(deps, input) === 'owner'
+      ? { kind: 'owner-private', tenantId: 'host' }
+      : { kind: 'unknown' };
+  }
+  if (input.principal.kind === 'owner' && input.tenant === 'host') {
+    return { kind: 'owner-private', tenantId: 'host' };
+  }
+  return { kind: 'group', tenantId: input.tenant };
 }

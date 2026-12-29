@@ -15,6 +15,7 @@ import type {
 import type { ProjectSelection } from '../../core/projects/registry.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
+import type { StateStore } from '../../core/state/store.js';
 import type { Tracer } from '../../core/tracing/types.js';
 import type { TurnRecord, TurnStopped, TurnStore } from '../../core/turns/store.js';
 import type { TodoStore } from '../../core/turns/todo.js';
@@ -761,6 +762,14 @@ export type LoopDeps = {
    * taint of whatever it recalled.
    */
   memory?: { store: MemoryStore; recall: RecallDeps } | undefined;
+  /**
+   * Current owner/self state (#1304), compiled into every turn for its
+   * audience. Optional-degrading like `memory`: absent in minimal tests,
+   * wired in production from the same store the semantic writer writes —
+   * and that wiring is proved by acceptance, not by making every fixture
+   * construct it.
+   */
+  state?: StateStore | undefined;
   /**
    * The capability declarations, so the resource handed to the kernel comes
    * from `resourceKind`/`policyArgs` instead of a hardcoded argument name, and

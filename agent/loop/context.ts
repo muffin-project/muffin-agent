@@ -86,7 +86,13 @@ export function userAudios(messages: Message[]): AudioBlock[] {
  * Provider `role` is never the source of truth for what a section is — see
  * `MessageOrigin` and the per-provider compiler (`agent/providers/compile.ts`).
  */
-export type SemanticSectionKey = 'announcement' | 'history' | 'memory' | 'runtime' | 'owner';
+export type SemanticSectionKey =
+  | 'announcement'
+  | 'history'
+  | 'memory'
+  | 'state'
+  | 'runtime'
+  | 'owner';
 
 /**
  * One turn's context as typed sections, stable first, volatile last.
@@ -104,6 +110,14 @@ export type SemanticContext = {
   history: Message[];
   /** Rendered recall, or null when recall returned nothing. */
   memory: Message | null;
+  /**
+   * Compiled current owner/self state (#1304), or null when nothing is
+   * projected for this audience. Between memory and runtime: volatile, so
+   * it never precedes stable content or history, and the owner input stays
+   * last. Origin reuses `memory` — it is retrieved evidence with
+   * provenance, and a new origin would touch every exhaustive switch.
+   */
+  state: Message | null;
   /** Per-turn facts: clock, surface, model, instance. Always present. */
   runtime: Message;
   /** The current owner input: surface bytes and media ONLY. Always last. */
@@ -121,6 +135,8 @@ export type SemanticArgs = {
   timeZone: string | undefined;
   undoneTraceIds: ReadonlySet<string>;
   firstEncounter?: boolean;
+  /** Pre-rendered compiled state block from the engine, or null/absent. */
+  stateBlock?: string | null;
   privateHistory?: {
     stops: ReadonlyMap<string, HistoryTurnStop>;
     scopes: ReadonlyMap<string, string>;
@@ -183,6 +199,7 @@ export function buildContext(
   undoneTraceIds: ReadonlySet<string>,
   firstEncounter = false,
   privateHistory?: SemanticArgs['privateHistory'],
+  stateBlock?: string | null,
 ): Message[] {
   return flattenSemantic(
     assembleSemantic({
@@ -197,6 +214,7 @@ export function buildContext(
       undoneTraceIds,
       firstEncounter,
       ...(privateHistory === undefined ? {} : { privateHistory }),
+      ...(stateBlock === undefined ? {} : { stateBlock }),
     }),
   );
 }
@@ -207,6 +225,7 @@ export function flattenSemantic(ctx: SemanticContext): Message[] {
     ...(ctx.announcement === null ? [] : [ctx.announcement]),
     ...ctx.history,
     ...(ctx.memory === null ? [] : [ctx.memory]),
+    ...(ctx.state === null ? [] : [ctx.state]),
     ctx.runtime,
     ctx.owner,
   ];
@@ -401,6 +420,14 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     memory.privateHistoryScope = args.privateHistory.sourceScope;
   }
 
+  const state: Message | null =
+    args.stateBlock != null && args.stateBlock !== ''
+      ? provenanceMessage('user', 'memory', [{ type: 'text', text: args.stateBlock }])
+      : null;
+  if (state !== null && typeof args.privateHistory?.sourceScope === 'string') {
+    state.privateHistoryScope = args.privateHistory.sourceScope;
+  }
+
   const runtime = provenanceMessage('user', 'runtime', [{ type: 'text' as const, text: ambiente }]);
 
   // Le immagini stanno **qui**, non nel record.
@@ -430,7 +457,7 @@ export function assembleSemantic(args: SemanticArgs): SemanticContext {
     owner.privateHistoryAdmission = args.privateHistory.sourceScope;
   }
 
-  return { announcement, history, memory, runtime, owner };
+  return { announcement, history, memory, state, runtime, owner };
 }
 
 /**
@@ -456,6 +483,7 @@ export type AssemblySectionDescriptor = {
     | 'history-truncated-notice'
     | 'session-replay'
     | 'recall-rendered'
+    | 'state-compiled'
     | 'turn-facts'
     | 'surface-input';
   /** Every section here is volatile: the stable prefix lives outside this structure. */
@@ -469,6 +497,7 @@ const SECTION_REASON: Record<SemanticSectionKey, AssemblySectionDescriptor['reas
   announcement: 'history-truncated-notice',
   history: 'session-replay',
   memory: 'recall-rendered',
+  state: 'state-compiled',
   runtime: 'turn-facts',
   owner: 'surface-input',
 };
@@ -497,6 +526,7 @@ export function describeAssembly(ctx: SemanticContext): AssemblySectionDescripto
       : [{ key: 'announcement' as const, message: ctx.announcement }]),
     ...ctx.history.map((message) => ({ key: 'history' as const, message })),
     ...(ctx.memory === null ? [] : [{ key: 'memory' as const, message: ctx.memory }]),
+    ...(ctx.state === null ? [] : [{ key: 'state' as const, message: ctx.state }]),
     { key: 'runtime' as const, message: ctx.runtime },
     { key: 'owner' as const, message: ctx.owner },
   ];

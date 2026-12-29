@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import { ensureColumn } from '../lock/durable.js';
 import type { TrustTier } from '../policy/types.js';
+import { StateStore } from '../state/store.js';
 import { redactText } from '../tracing/redact.js';
 import { IngestLock, type LockOutcome } from './ingest-lock.js';
 import {
@@ -209,6 +210,9 @@ export type MemoryProposalRecord = {
   status: string;
   resultingFactIds: number[];
   detail: string | null;
+  /** Current-state dimension this proposal also routes to (#1304), or null. */
+  stateDimension: string | null;
+  stateValueJson: string | null;
   proposedAt: string;
   decidedAt: string | null;
 };
@@ -234,6 +238,8 @@ type ProposalRow = {
   status: string;
   resulting_fact_ids: string | null;
   detail: string | null;
+  state_dimension: string | null;
+  state_value_json: string | null;
   proposed_at: string;
   decided_at: string | null;
 };
@@ -241,7 +247,7 @@ type ProposalRow = {
 const PROPOSAL_SELECT = `SELECT id, tenant_id, identity_key, subject, subject_kind, predicate,
     object_value, valid_from, producer, source_episodes, owner_ingress_episode_id, content, trust_tier,
     confidence, origin, importance, pinned_request, status, resulting_fact_ids,
-    detail, proposed_at, decided_at
+    detail, state_dimension, state_value_json, proposed_at, decided_at
   FROM memory_proposals`;
 
 const PENDING_EXTRACTION_WHERE =
@@ -269,9 +275,17 @@ export const OPEN_CONTRADICTION_FROM = `FROM memory_review r
 
 export class MemoryStore {
   private readonly ingestLock: IngestLock;
+  /**
+   * Current owner/self state (#1304), on the same connection. Owned here so
+   * every semantic-writer path that already holds the memory store can route
+   * dimensioned candidates without a second wiring seam to forget; the loop
+   * still receives it explicitly through `LoopDeps.state`.
+   */
+  readonly state: StateStore;
 
   constructor(private readonly db: Database.Database) {
     db.exec(MEMORY_SCHEMA);
+    this.state = new StateStore(db);
     this.ingestLock = new IngestLock(db);
     // `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists,
     // so a new column in the schema above would never reach an existing
@@ -283,6 +297,11 @@ export class MemoryStore {
       'owner_ingress_episode_id',
       'owner_ingress_episode_id INTEGER REFERENCES episodes(id)',
     );
+    // Slice 1 (#1304) dimensioned proposals. Migration 15 carries existing
+    // installs that boot through the runner; this is the same net for direct
+    // openers, and nullable/no-backfill for the reason migration 15 states.
+    ensureColumn(db, 'memory_proposals', 'state_dimension', 'state_dimension TEXT');
+    ensureColumn(db, 'memory_proposals', 'state_value_json', 'state_value_json TEXT');
     // Both carry a non-null default so the existing rows migrate in place: an
     // ALTER that adds NOT NULL without one is rejected outright. `said` is the
     // honest backfill rather than a convenient one — extraction has never been
@@ -1652,6 +1671,8 @@ export class MemoryStore {
     origin: string;
     importance: number;
     pinnedRequest: boolean;
+    stateDimension?: string | null | undefined;
+    stateValueJson?: string | null | undefined;
     proposedAt: string;
   }): { id: number; duplicate: boolean } {
     // OR IGNORE on the UNIQUE(tenant_id, identity_key): a repeated propose —
@@ -1667,10 +1688,10 @@ export class MemoryStore {
           `INSERT OR IGNORE INTO memory_proposals
              (tenant_id, identity_key, subject, subject_kind, predicate, object_value,
               valid_from, producer, source_episodes, owner_ingress_episode_id, content, trust_tier, confidence,
-              origin, importance, pinned_request, status, proposed_at)
+              origin, importance, pinned_request, status, state_dimension, state_value_json, proposed_at)
            VALUES (@tenantId, @identityKey, @subject, @subjectKind, @predicate, @objectValue,
               @validFrom, @producer, @sourceEpisodes, @ownerIngressEpisodeId, @content, @trustTier, @confidence,
-              @origin, @importance, @pinnedRequest, 'pending', @proposedAt)`,
+              @origin, @importance, @pinnedRequest, 'pending', @stateDimension, @stateValueJson, @proposedAt)`,
         )
         .run({
           ...input,
@@ -1678,6 +1699,8 @@ export class MemoryStore {
           sourceEpisodes: JSON.stringify(input.sourceEpisodeIds),
           ownerIngressEpisodeId: input.ownerIngressEpisodeId ?? null,
           pinnedRequest: input.pinnedRequest ? 1 : 0,
+          stateDimension: input.stateDimension ?? null,
+          stateValueJson: input.stateValueJson ?? null,
         });
       const row = this.db
         .prepare(`SELECT id FROM memory_proposals WHERE tenant_id = ? AND identity_key = ?`)
@@ -1727,6 +1750,8 @@ export class MemoryStore {
       resultingFactIds:
         row.resulting_fact_ids === null ? [] : (JSON.parse(row.resulting_fact_ids) as number[]),
       detail: row.detail,
+      stateDimension: row.state_dimension ?? null,
+      stateValueJson: row.state_value_json ?? null,
       proposedAt: row.proposed_at,
       decidedAt: row.decided_at,
     };
@@ -1736,6 +1761,59 @@ export class MemoryStore {
     const row = this.db
       .prepare(`${PROPOSAL_SELECT} WHERE tenant_id = ? AND id = ?`)
       .get(tenantId, id) as ProposalRow | undefined;
+    return row ? MemoryStore.proposalFromRow(row) : null;
+  }
+
+  /**
+   * The review-held proposal that produced a fact, if any. A `review`
+   * outcome wrote the belief but held its state routing (the verdict was
+   * "not decided"); when the owner later resolves the contradiction for
+   * that fact, this row is where the held payload still lives. Only
+   * `review` rows qualify — an accepted proposal already applied its
+   * state at reconcile, and re-applying it at resolution would refresh
+   * decay the owner never re-asserted.
+   */
+  reviewProposalByResultingFactId(tenantId: string, factId: number): MemoryProposalRecord | null {
+    return this.proposalByResultingFactIdIn(tenantId, factId, ['review']);
+  }
+
+  /**
+   * The decided proposal that produced a fact, whatever its outcome.
+   * Review resolution reads the *dropped* side through this: its
+   * persisted state routing names the dimension (and, set-valued, the
+   * value) the owner just decided against, and that routing was
+   * persisted whether the proposal was accepted and applied or held
+   * for review. The kept side must not use this — see
+   * `reviewProposalByResultingFactId` for why only held payloads apply.
+   */
+  proposalByResultingFactId(tenantId: string, factId: number): MemoryProposalRecord | null {
+    return this.proposalByResultingFactIdIn(tenantId, factId, [
+      'accepted',
+      'merged',
+      'superseded',
+      'review',
+    ]);
+  }
+
+  private proposalByResultingFactIdIn(
+    tenantId: string,
+    factId: number,
+    statuses: readonly string[],
+  ): MemoryProposalRecord | null {
+    const row = this.db
+      .prepare(
+        `${PROPOSAL_SELECT}
+          WHERE tenant_id = ? AND status IN (${statuses.map(() => '?').join(', ')})
+            AND EXISTS (
+              SELECT 1
+                FROM json_each(
+                  CASE WHEN json_valid(resulting_fact_ids) THEN resulting_fact_ids END
+                )
+               WHERE value = ?
+            )
+          ORDER BY id DESC LIMIT 1`,
+      )
+      .get(tenantId, ...statuses, factId) as ProposalRow | undefined;
     return row ? MemoryStore.proposalFromRow(row) : null;
   }
 

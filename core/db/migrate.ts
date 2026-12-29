@@ -4,6 +4,7 @@ import type Database from 'better-sqlite3';
 import DatabaseCtor from 'better-sqlite3';
 import { ensurePrivateDir, tightenPrivateFile } from '../config/private-fs.js';
 import { ensureColumn } from '../lock/durable.js';
+import { STATE_SCHEMA } from '../state/store.js';
 import { TURN_TABLE_SCHEMA } from '../turns/schema.js';
 
 /**
@@ -423,6 +424,31 @@ const MIGRATIONS: Migration[] = [
     up: (db) => {
       if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'").get())
         ensureColumn(db, 'turns', 'artifact_workspace', 'artifact_workspace TEXT');
+    },
+  },
+  {
+    version: 15,
+    description:
+      'state_assertions + memory_proposals.state_dimension/state_value_json — owner/self current state (#1304)',
+    up: (db) => {
+      // New narrow table, created here so an existing install gains it at
+      // boot with a validated backup behind it; fresh installs get the same
+      // DDL from StateStore's constructor. Old code on this database is
+      // refused by the schema-ahead guard rather than ignoring state rows
+      // it does not know how to honour.
+      db.exec(STATE_SCHEMA);
+      // Dimensioned proposals stage through the existing proposal table.
+      // Nullable with no backfill: a proposal written before today named no
+      // dimension, and inventing one for it would be a classification
+      // nobody made. Guarded like every migration touching a module table.
+      if (
+        db
+          .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_proposals'")
+          .get()
+      ) {
+        ensureColumn(db, 'memory_proposals', 'state_dimension', 'state_dimension TEXT');
+        ensureColumn(db, 'memory_proposals', 'state_value_json', 'state_value_json TEXT');
+      }
     },
   },
 ];

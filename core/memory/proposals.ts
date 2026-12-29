@@ -1,4 +1,12 @@
 import type { TrustTier } from '../policy/types.js';
+import {
+  DIMENSION_REGISTRY,
+  isStateDimension,
+  type SourceKind,
+  type StateDimension,
+  type StateValue,
+  validateStateValue,
+} from '../state/dimensions.js';
 import type { FactOrigin } from './schema.js';
 import type { MemoryStore } from './store.js';
 
@@ -62,6 +70,9 @@ export type ProposeInput = {
   importance?: number;
   /** Requested pin. Honoured only through `addFact`'s own gate at reconcile. */
   pinned?: boolean;
+  /** Optional current-state routing (#1304), validated against the registry. */
+  dimension?: StateDimension | undefined;
+  stateValue?: StateValue | undefined;
   proposedAt?: string;
 };
 
@@ -83,6 +94,8 @@ export type MemoryProposal = {
   origin: FactOrigin;
   importance: number;
   pinnedRequest: boolean;
+  stateDimension: string | null;
+  stateValueJson: string | null;
   status: ProposalStatus;
   resultingFactIds: number[];
   detail: string | null;
@@ -106,6 +119,8 @@ export function proposalIdentityKey(input: {
   producer: ProposalProducer;
   sourceEpisodeIds: number[];
   ownerIngressEpisodeId?: number | undefined;
+  dimension?: string | undefined;
+  stateValue?: StateValue | undefined;
 }): string {
   const norm = (s: string): string => s.trim().toLowerCase().replace(/\s+/g, ' ');
   const episodes = [...new Set(input.sourceEpisodeIds)].sort((a, b) => a - b);
@@ -120,6 +135,12 @@ export function proposalIdentityKey(input: {
     input.producer,
     episodes,
     ...(input.ownerIngressEpisodeId === undefined ? [] : [input.ownerIngressEpisodeId]),
+    // A dimensioned proposal is a different intent from the same tuple
+    // without state routing; without this the second propose would merge
+    // into the first and the state write would silently never happen.
+    ...(input.dimension === undefined
+      ? []
+      : [input.dimension, input.stateValue?.label ?? null, input.stateValue?.detail ?? null]),
   ]);
 }
 
@@ -138,6 +159,143 @@ export function originForProducer(producer: ProposalProducer): FactOrigin {
     case 'import':
       return 'imported';
   }
+}
+
+/**
+ * Current-state routing derived for a candidate (#1304): the dimension
+ * value it also asserts, with the source kind its provenance earns. Pure
+ * derivation, no write — the canonical writer (`ingest.ts`) applies it at
+ * reconcile, and review resolution (`maintenance.ts`) applies the held
+ * routing of a proposal the judge left undecided, so both paths must
+ * derive it identically from the persisted row.
+ */
+export type StateRouting = {
+  subject: 'owner' | 'self';
+  dimension: StateDimension;
+  value: StateValue;
+  sourceKind: SourceKind;
+  assertedBy: string;
+  sourceEpisodeIds: number[];
+  /**
+   * When the evidence was asserted (episode time for extraction, staging
+   * time for a proposal), as opposed to when the writer happens to run.
+   * Decay anchors on assertion, so a delayed extraction of an old episode
+   * must not resurrect its state as current — the writer checks this
+   * against the dimension TTL before writing.
+   */
+  evidenceAt: string;
+};
+
+const WORD_CHAR = /[\p{L}\p{M}\p{N}_]/u;
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Whether `phrase` occurs in `content` at a word/token boundary: the
+ * whole phrase, not a substring of a longer word. Byte containment was
+ * the round-2 bug — "low" sits inside "follow" and "Mari" inside
+ * "Mario", so an invented payload could borrow the owner's verified
+ * words and land as `said`, strong enough to retire a real value.
+ * Whitespace between tokens is flexible (the validated payload collapses
+ * it, the quote may not); case is not — coverage is of the words as
+ * written, and a differently-cased label is the model's classification.
+ */
+export function containsWholePhrase(content: string, phrase: string): boolean {
+  const tokens = phrase.trim().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const first = [...tokens[0]!][0]!;
+  const last = [...tokens[tokens.length - 1]!].at(-1)!;
+  const before = WORD_CHAR.test(first) ? String.raw`(?<![\p{L}\p{M}\p{N}_])` : '';
+  const after = WORD_CHAR.test(last) ? String.raw`(?![\p{L}\p{M}\p{N}_])` : '';
+  const pattern = new RegExp(
+    `${before}${tokens.map(escapeRegExp).join(String.raw`\s+`)}${after}`,
+    'u',
+  );
+  return pattern.test(content);
+}
+
+/**
+ * State routing for a staged proposal: producer decides source kind, never
+ * the caller — with one coverage check the producer cannot waive.
+ *
+ * An owner-stated proposal earned that producer from a verified quote
+ * covering subject+object (`memory-propose.ts`); the state payload
+ * (label/detail) was not part of that verification. Mapping the producer
+ * straight to `said` would let a valid quote about Mario launder an
+ * invented `place=Cagliari` into owner-said state strong enough to retire
+ * a real one. So `said` requires the whole state payload to sit inside
+ * the verified wording the proposal carries as `content`: label, and
+ * detail when present, at a word boundary (`containsWholePhrase`).
+ * Anything else is the model's classification — `intuited`, asserted by
+ * muffin, unable to retire a strong value. The dimension itself is
+ * routing, like the fact predicate: interpretation the kernel does not
+ * verify, over a payload it does.
+ *
+ * Extraction proposals follow the extraction rule: `said` only at tier 0,
+ * otherwise `read` — forwarded words are not the owner's.
+ */
+export function proposalStateRouting(
+  proposal: {
+    subject: string;
+    producer: string;
+    content: string;
+    trustTier: 0 | 1 | 2 | 3;
+    stateDimension: string | null;
+    stateValueJson: string | null;
+    proposedAt: string;
+  },
+  usableEpisodeIds: number[],
+): StateRouting | undefined {
+  if (
+    proposal.stateDimension === null ||
+    proposal.stateValueJson === null ||
+    !isStateDimension(proposal.stateDimension) ||
+    DIMENSION_REGISTRY[proposal.stateDimension].derivedOnly === true
+  ) {
+    return undefined;
+  }
+  const subjectName = proposal.subject.trim().toLowerCase();
+  const subject =
+    subjectName === 'owner'
+      ? 'owner'
+      : subjectName === 'self' || subjectName === 'muffin'
+        ? 'self'
+        : null;
+  if (subject === null) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(proposal.stateValueJson) as unknown;
+  } catch {
+    return undefined;
+  }
+  const value = validateStateValue(proposal.stateDimension, raw);
+  if (value === null) return undefined;
+  const payloadCovered =
+    containsWholePhrase(proposal.content, value.label) &&
+    (value.detail === undefined || containsWholePhrase(proposal.content, value.detail));
+  const ownerSaid = proposal.producer === 'owner-stated' && payloadCovered;
+  const sourceKind: SourceKind = ownerSaid
+    ? 'said'
+    : proposal.producer === 'owner-stated'
+      ? 'intuited'
+      : proposal.producer === 'import'
+        ? 'read'
+        : proposal.producer === 'extraction'
+          ? proposal.trustTier === 0
+            ? 'said'
+            : 'read'
+          : 'intuited';
+  return {
+    subject,
+    dimension: proposal.stateDimension,
+    value,
+    sourceKind,
+    assertedBy: ownerSaid ? 'owner' : 'muffin',
+    sourceEpisodeIds: usableEpisodeIds,
+    evidenceAt: proposal.proposedAt,
+  };
 }
 
 /**
@@ -195,6 +353,20 @@ export function proposeMemoryRecord(
     if (ep.trustTier > tier) tier = ep.trustTier;
   }
   if (input.contextTier !== undefined && input.contextTier > tier) tier = input.contextTier;
+  let stateValue: StateValue | null = null;
+  if (input.dimension !== undefined) {
+    if (
+      !isStateDimension(input.dimension) ||
+      DIMENSION_REGISTRY[input.dimension].derivedOnly === true ||
+      input.stateValue === undefined
+    ) {
+      throw new Error('memory_propose: dimension requires a valid state value.');
+    }
+    stateValue = validateStateValue(input.dimension, input.stateValue);
+    if (stateValue === null) {
+      throw new Error(`memory_propose: invalid value for dimension ${input.dimension}.`);
+    }
+  }
   return store.insertProposal({
     tenantId: input.tenantId,
     identityKey: proposalIdentityKey({
@@ -205,6 +377,8 @@ export function proposeMemoryRecord(
       producer: input.producer,
       sourceEpisodeIds: episodeIds,
       ownerIngressEpisodeId: input.ownerIngressEpisodeId,
+      dimension: input.dimension,
+      stateValue: stateValue ?? undefined,
     }),
     subject,
     subjectKind: input.subjectKind?.trim() || 'person',
@@ -220,6 +394,8 @@ export function proposeMemoryRecord(
     origin: originForProducer(input.producer),
     importance: input.importance ?? 0,
     pinnedRequest: input.pinned === true,
+    stateDimension: input.dimension ?? null,
+    stateValueJson: stateValue === null ? null : JSON.stringify(stateValue),
     proposedAt: input.proposedAt ?? new Date().toISOString(),
   });
 }

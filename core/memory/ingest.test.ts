@@ -1,12 +1,17 @@
-import DatabaseCtor from 'better-sqlite3';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it } from 'vitest';
 import type { ChatCall, ChatResult, Provider } from '../../agent/providers/types.js';
 import { JsonlExporter, SimpleTracer } from '../tracing/tracer.js';
-import { EmbedderUnavailable, type Embedder } from './embed.js';
-import { formatConsolidationLines, IngestFailed, ingestPending, type IngestReport } from './ingest.js';
+import { type Embedder, EmbedderUnavailable } from './embed.js';
+import {
+  formatConsolidationLines,
+  IngestFailed,
+  type IngestReport,
+  ingestPending,
+} from './ingest.js';
 import { SUPERSEDE_THRESHOLD } from './judge.js';
 import { MemoryStore } from './store.js';
 import { VectorIndex } from './vectors.js';
@@ -33,7 +38,9 @@ class CountingEmbedder implements Embedder {
   readonly id = 'counting:v1';
   readonly dimensions = 8;
   async embed(texts: string[]): Promise<Float32Array[]> {
-    return texts.map((t) => Float32Array.from({ length: 8 }, (_, i) => ((t.charCodeAt(i) || 0) % 7) / 7));
+    return texts.map((t) =>
+      Float32Array.from({ length: 8 }, (_, i) => ((t.charCodeAt(i) || 0) % 7) / 7),
+    );
   }
 }
 
@@ -75,7 +82,12 @@ const episode = (s: MemoryStore, content: string, tier: 0 | 1 | 2 | 3 = 0) =>
   });
 
 const facts = (...items: Record<string, unknown>[]) => JSON.stringify({ facts: items });
-const fact = (subject: string, predicate: string, object: string, extra: Record<string, unknown> = {}) => ({
+const fact = (
+  subject: string,
+  predicate: string,
+  object: string,
+  extra: Record<string, unknown> = {},
+) => ({
   subject,
   predicate,
   object,
@@ -102,7 +114,10 @@ describe('memory ingestion', () => {
         fact('Giusto', 'ate', 'una piadina', { matters: false, charged: false }),
       ),
     ]);
-    episode(store, 'a marzo ho avuto un infarto; il commercialista è Marco; oggi ho mangiato una piadina');
+    episode(
+      store,
+      'a marzo ho avuto un infarto; il commercialista è Marco; oggi ho mangiato una piadina',
+    );
     await ingestPending(deps, HOST);
 
     const me = store.findEntity(HOST, 'Giusto')!;
@@ -130,10 +145,27 @@ describe('memory ingestion', () => {
     ]);
     const me = store.upsertEntity(HOST, 'Giusto', 'person', '2026-05-01T10:00:00Z');
     const ep = episode(store, 'vecchia nota');
-    const base = { tenantId: HOST, subjectId: me, predicate: 'accountant', episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1 };
+    const base = {
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+    };
     // The charged one is OLDER; the plain one is the current belief.
-    store.addFact({ ...base, objectValue: 'Marco', importance: 2, recordedAt: '2026-05-01T10:00:00Z' });
-    const current = store.addFact({ ...base, objectValue: 'Anna', recordedAt: '2026-07-01T10:00:00Z' });
+    store.addFact({
+      ...base,
+      objectValue: 'Marco',
+      importance: 2,
+      recordedAt: '2026-05-01T10:00:00Z',
+    });
+    const current = store.addFact({
+      ...base,
+      objectValue: 'Anna',
+      recordedAt: '2026-07-01T10:00:00Z',
+    });
 
     episode(store, 'ho cambiato commercialista: ora è Lucia');
     await ingestPending(deps, HOST);
@@ -184,8 +216,14 @@ describe('memory ingestion', () => {
     const { store, deps } = harness([facts(fact('Giusto', 'lives_in', 'Cagliari')), 'non è JSON']);
     const mk = (content: string, role: 'user' | 'agent', createdAt: string) =>
       store.addEpisode({
-        tenantId: HOST, connector: 'cli', threadKey: 't', role, kind: 'message',
-        content, trustTier: 0, createdAt,
+        tenantId: HOST,
+        connector: 'cli',
+        threadKey: 't',
+        role,
+        kind: 'message',
+        content,
+        trustTier: 0,
+        createdAt,
       });
     mk('abito a Cagliari', 'user', '2026-08-04T11:00:00Z');
     mk('capito', 'agent', '2026-08-04T11:01:00Z');
@@ -228,8 +266,14 @@ describe('memory ingestion', () => {
 
     episode(store, 'Marco è il mio commercialista');
     store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'agent',
-      kind: 'message', content: 'segnato, Marco', trustTier: 0, createdAt: '2026-08-04T11:01:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'agent',
+      kind: 'message',
+      content: 'segnato, Marco',
+      trustTier: 0,
+      createdAt: '2026-08-04T11:01:00Z',
     });
 
     const report = await ingestPending(deps, HOST);
@@ -319,7 +363,9 @@ describe('memory ingestion', () => {
     // Kept apart from `errors` — see `IngestReport.judgeUnavailable` — so a
     // reader can fold it by (subject, predicate) instead of printing one
     // line per candidate.
-    expect(report.judgeUnavailable).toEqual([{ subject: 'owner', predicate: 'accountant', reason: 'non-json' }]);
+    expect(report.judgeUnavailable).toEqual([
+      { subject: 'owner', predicate: 'accountant', reason: 'non-json' },
+    ]);
     expect(report.errors.join(' ')).not.toContain('giudice non disponibile');
   });
 
@@ -346,37 +392,40 @@ describe('memory ingestion', () => {
       },
     ];
 
-    it.each(scenarios)('$name → typed reason and raw response on an actionable contradiction', async ({ reply, reason, rawResponse }) => {
-      const { store, deps } = harness([
-        facts(fact('owner', 'interest', 'vela')),
-        facts(fact('owner', 'interest', 'windsurf')),
-        reply,
-      ]);
-      episode(store, 'mi piace la vela');
-      episode(store, 'mi piace anche il windsurf');
-      const report = await ingestPending(deps, HOST);
+    it.each(scenarios)(
+      '$name → typed reason and raw response on an actionable contradiction',
+      async ({ reply, reason, rawResponse }) => {
+        const { store, deps } = harness([
+          facts(fact('owner', 'interest', 'vela')),
+          facts(fact('owner', 'interest', 'windsurf')),
+          reply,
+        ]);
+        episode(store, 'mi piace la vela');
+        episode(store, 'mi piace anche il windsurf');
+        const report = await ingestPending(deps, HOST);
 
-      expect(report.judgeUnavailable).toHaveLength(1);
-      // `reason` is a prefix match for the schema case: the full label also
-      // carries zod's own message, which this test does not pin to wording.
-      expect(report.judgeUnavailable[0]?.reason.startsWith(reason)).toBe(true);
+        expect(report.judgeUnavailable).toHaveLength(1);
+        // `reason` is a prefix match for the schema case: the full label also
+        // carries zod's own message, which this test does not pin to wording.
+        expect(report.judgeUnavailable[0]?.reason.startsWith(reason)).toBe(true);
 
-      const persisted = store.pendingReview(HOST);
-      expect(persisted).toHaveLength(1);
-      expect(persisted[0]?.kind).toBe('contradiction');
-      expect(persisted[0]?.subject).toBe('owner');
-      expect(persisted[0]?.predicate).toBe('interest');
-      expect(store.openContradictions(HOST)).toHaveLength(1);
-      expect(report.needsReview).toHaveLength(1);
-      expect(report.needsReview[0]?.why).toContain(`[${reason}`);
-      expect(report.needsReview[0]?.why).not.toContain('giudice non disponibile');
-      if (rawResponse) expect(report.needsReview[0]?.why).not.toContain(rawResponse);
-      // Mutation this kills: removing the raw-response line from `detail`.
-      // The typed reason and explicit owner action stay visible even when the
-      // judge's raw response is withheld from ordinary output.
-      expect(persisted[0]?.detail).toContain(rawResponse === '' ? '(vuota)' : rawResponse);
-      expect(persisted[0]?.detail).toContain(`[${reason}`);
-    });
+        const persisted = store.pendingReview(HOST);
+        expect(persisted).toHaveLength(1);
+        expect(persisted[0]?.kind).toBe('contradiction');
+        expect(persisted[0]?.subject).toBe('owner');
+        expect(persisted[0]?.predicate).toBe('interest');
+        expect(store.openContradictions(HOST)).toHaveLength(1);
+        expect(report.needsReview).toHaveLength(1);
+        expect(report.needsReview[0]?.why).toContain(`[${reason}`);
+        expect(report.needsReview[0]?.why).not.toContain('giudice non disponibile');
+        if (rawResponse) expect(report.needsReview[0]?.why).not.toContain(rawResponse);
+        // Mutation this kills: removing the raw-response line from `detail`.
+        // The typed reason and explicit owner action stay visible even when the
+        // judge's raw response is withheld from ordinary output.
+        expect(persisted[0]?.detail).toContain(rawResponse === '' ? '(vuota)' : rawResponse);
+        expect(persisted[0]?.detail).toContain(`[${reason}`);
+      },
+    );
   });
 
   describe('the judge tolerates innocuous formatting instead of failing on it', () => {
@@ -389,7 +438,11 @@ describe('memory ingestion', () => {
       const { store, deps } = harness([
         facts(fact('Giusto', 'accountant', 'Marco')),
         facts(fact('Giusto', 'accountant', 'Lucia')),
-        JSON.stringify({ reasoning: 'cambio dichiarato', verdict: 'supersede', confidence: '0.95' }),
+        JSON.stringify({
+          reasoning: 'cambio dichiarato',
+          verdict: 'supersede',
+          confidence: '0.95',
+        }),
       ]);
       episode(store, 'Marco è il mio commercialista');
       episode(store, 'ho cambiato commercialista, ora è Lucia');
@@ -403,7 +456,11 @@ describe('memory ingestion', () => {
       const { store, deps } = harness([
         facts(fact('Giusto', 'interest', 'fotografia')),
         facts(fact('Giusto', 'interest', 'vela')),
-        JSON.stringify({ Reasoning: 'due interessi non si escludono', Verdict: 'COEXIST', Confidence: 0.9 }),
+        JSON.stringify({
+          Reasoning: 'due interessi non si escludono',
+          Verdict: 'COEXIST',
+          Confidence: 0.9,
+        }),
       ]);
       episode(store, 'mi piace la fotografia');
       episode(store, 'mi piace anche la vela');
@@ -411,17 +468,23 @@ describe('memory ingestion', () => {
 
       expect(report.judgeUnavailable).toEqual([]);
       const me = store.findEntity(HOST, 'Giusto')!;
-      expect(store.activeFacts(HOST, me, 'interest').map((f) => f.objectValue).sort()).toEqual([
-        'fotografia',
-        'vela',
-      ]);
+      expect(
+        store
+          .activeFacts(HOST, me, 'interest')
+          .map((f) => f.objectValue)
+          .sort(),
+      ).toEqual(['fotografia', 'vela']);
     });
 
     it('accepts a verdict with surrounding spaces and mixed case', async () => {
       const { store, deps } = harness([
         facts(fact('Giusto', 'accountant', 'Marco')),
         facts(fact('Giusto', 'accountant', 'Lucia')),
-        JSON.stringify({ reasoning: 'cambio dichiarato', verdict: '  Supersede  ', confidence: 0.9 }),
+        JSON.stringify({
+          reasoning: 'cambio dichiarato',
+          verdict: '  Supersede  ',
+          confidence: 0.9,
+        }),
       ]);
       episode(store, 'Marco è il mio commercialista');
       episode(store, 'ho cambiato commercialista, ora è Lucia');
@@ -496,7 +559,11 @@ describe('memory ingestion', () => {
     const { store, deps } = harness([
       facts(fact('Giusto', 'date_of_birth', '1997-04-02')),
       facts(fact('Giusto', 'date_of_birth', '1998-04-02')),
-      JSON.stringify({ reasoning: 'non sono sicuro di niente', verdict: 'supersede', confidence: 0 }),
+      JSON.stringify({
+        reasoning: 'non sono sicuro di niente',
+        verdict: 'supersede',
+        confidence: 0,
+      }),
     ]);
     episode(store, 'sono del 1997');
     episode(store, 'forse sono del 1998');
@@ -525,10 +592,12 @@ describe('memory ingestion', () => {
     const me = store.findEntity(HOST, 'Giusto')!;
     // The old system's regression: the second interest must not retire the first.
     expect(report.superseded).toBe(0);
-    expect(store.activeFacts(HOST, me, 'interest').map((f) => f.objectValue).sort()).toEqual([
-      'fotografia',
-      'vela',
-    ]);
+    expect(
+      store
+        .activeFacts(HOST, me, 'interest')
+        .map((f) => f.objectValue)
+        .sort(),
+    ).toEqual(['fotografia', 'vela']);
   });
 
   it('retires a set-valued predicate too, when the judge is sure it was a change', async () => {
@@ -574,7 +643,9 @@ describe('memory ingestion', () => {
 
     const me = store.findEntity(HOST, 'Giusto')!;
     expect(report.superseded).toBe(1);
-    expect(store.activeFacts(HOST, me, 'date_of_birth').map((f) => f.objectValue)).toEqual(['1997-04-03']);
+    expect(store.activeFacts(HOST, me, 'date_of_birth').map((f) => f.objectValue)).toEqual([
+      '1997-04-03',
+    ]);
     // The retired belief is still on record, not deleted.
     expect(store.factHistory(HOST, me, 'date_of_birth')).toHaveLength(2);
   });
@@ -677,8 +748,14 @@ describe('memory ingestion', () => {
     // marking it — so it came back on every future run, forever.
     const { store, deps } = harness([]);
     const empty = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user', kind: 'message',
-      content: '', trustTier: 0, createdAt: '2026-08-04T11:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: '',
+      trustTier: 0,
+      createdAt: '2026-08-04T11:00:00Z',
     });
     const report = await ingestPending(deps, HOST);
 
@@ -696,8 +773,14 @@ describe('memory ingestion', () => {
     const { store, deps } = harness([facts(fact('Giusto', 'lives_in', 'Cagliari'))]);
     const mk = (content: string, createdAt: string) =>
       store.addEpisode({
-        tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user', kind: 'message',
-        content, trustTier: 0, createdAt,
+        tenantId: HOST,
+        connector: 'cli',
+        threadKey: 't',
+        role: 'user',
+        kind: 'message',
+        content,
+        trustTier: 0,
+        createdAt,
       });
     mk('', '2026-08-04T11:00:00Z');
     mk('', '2026-08-04T11:01:00Z');
@@ -751,12 +834,24 @@ describe('memory ingestion', () => {
       now: () => new Date('2026-08-04T12:00:00Z'),
     };
     const e1 = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user', kind: 'message',
-      content: 'abito a Cagliari', trustTier: 0, createdAt: '2026-08-04T11:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'abito a Cagliari',
+      trustTier: 0,
+      createdAt: '2026-08-04T11:00:00Z',
     });
     const e2 = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user', kind: 'message',
-      content: 'sto lavorando al progetto', trustTier: 0, createdAt: '2026-08-04T11:01:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'sto lavorando al progetto',
+      trustTier: 0,
+      createdAt: '2026-08-04T11:01:00Z',
     });
 
     await expect(ingestPending(deps, HOST)).rejects.toThrow('provider caduto a metà batch');
@@ -788,8 +883,13 @@ describe('memory ingestion', () => {
     const ep0 = episode(store, 'nota storica');
     store.markExtracted(HOST, [ep0], 1); // already-processed backstory, not part of this run
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'accountant', episodeId: ep0,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      episodeId: ep0,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
     };
     // Marco is the OLDER active fact; Lucia is the CURRENT belief.
     store.addFact({ ...base, objectValue: 'Marco', recordedAt: '2026-01-01T10:00:00Z' });
@@ -814,8 +914,14 @@ describe('memory ingestion', () => {
     ]);
     const mk = (content: string, createdAt: string) =>
       store.addEpisode({
-        tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user', kind: 'message',
-        content, trustTier: 0, createdAt,
+        tenantId: HOST,
+        connector: 'cli',
+        threadKey: 't',
+        role: 'user',
+        kind: 'message',
+        content,
+        trustTier: 0,
+        createdAt,
       });
     mk('Marco è il mio commercialista', '2026-08-04T11:00:00Z');
     mk('ancora Marco, il commercialista', '2026-08-04T11:01:00Z');
@@ -892,11 +998,18 @@ describe('what the agent said is evidence, not proof', () => {
     // 68% of the corpus being migrated is Muffin talking. Mining it means the
     // system turns its own inferences into facts about the owner, then recalls
     // them as things it knows.
-    const { store, deps } = harness([facts(fact('Giusto', 'mood', 'sotto pressione per il lancio'))]);
+    const { store, deps } = harness([
+      facts(fact('Giusto', 'mood', 'sotto pressione per il lancio')),
+    ]);
     store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'agent',
-      kind: 'message', content: 'mi sembri sotto pressione per il lancio',
-      trustTier: 0, createdAt: '2026-08-04T11:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'agent',
+      kind: 'message',
+      content: 'mi sembri sotto pressione per il lancio',
+      trustTier: 0,
+      createdAt: '2026-08-04T11:00:00Z',
     });
 
     const report = await ingestPending(deps, HOST);
@@ -913,8 +1026,14 @@ describe('what the agent said is evidence, not proof', () => {
   it('still mines what the owner said in the same batch', async () => {
     const { store, deps } = harness([facts(fact('Giusto', 'works_on', 'il lancio di maggio'))]);
     store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'agent',
-      kind: 'message', content: 'come va il lancio?', trustTier: 0, createdAt: '2026-08-04T11:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'agent',
+      kind: 'message',
+      content: 'come va il lancio?',
+      trustTier: 0,
+      createdAt: '2026-08-04T11:00:00Z',
     });
     episode(store, 'sto lavorando al lancio di maggio');
 
@@ -948,7 +1067,9 @@ describe('memory ingestion — pinned', () => {
     // The coordinator's own named case: the model can be talked into asking
     // for a pin by a group chat or a forwarded message, and the gate that
     // actually matters is in `addFact`, not in `extract.ts`'s SYSTEM prompt.
-    const { store, deps } = harness([facts(fact('owner', 'preferred_name', 'Bob', { pinned: true }))]);
+    const { store, deps } = harness([
+      facts(fact('owner', 'preferred_name', 'Bob', { pinned: true })),
+    ]);
     episode(store, 'chiamalo Bob da ora in poi', 2); // tier 2: group/unknown
     await ingestPending(deps, HOST);
 
@@ -985,7 +1106,11 @@ describe('memory ingestion — pinned', () => {
     const { store, deps } = harness([
       facts(fact('owner', 'preferred_name', 'Giusto')),
       facts(fact('owner', 'preferred_name', 'Impostore')),
-      JSON.stringify({ reasoning: 'un estraneo prova a correggere', verdict: 'supersede', confidence: 0.95 }),
+      JSON.stringify({
+        reasoning: 'un estraneo prova a correggere',
+        verdict: 'supersede',
+        confidence: 0.95,
+      }),
     ]);
     episode(store, 'chiamami Giusto', 0);
     await ingestPending(deps, HOST);
@@ -996,9 +1121,13 @@ describe('memory ingestion — pinned', () => {
     episode(store, 'anzi chiamalo Impostore', 2); // tier 2: not the owner
     await ingestPending(deps, HOST);
 
-    const active = store.activeFacts(HOST, me, 'preferred_name')[0]!;
-    expect(active.objectValue).toBe('Impostore'); // the pre-existing judge/trust behaviour is unchanged by this slice
-    expect(active.pinned).toBe(0); // but it does not inherit the old belief's pin
+    // Slice 1 (#1304) authority gate: a tier-2 correction no longer retires
+    // the tier-0 belief on the judge's word alone. Both stay active, the
+    // owner's pinned value stands, and the weak one inherits no pin.
+    const active = store.activeFacts(HOST, me, 'preferred_name');
+    expect(active.map((f) => f.objectValue).sort()).toEqual(['Giusto', 'Impostore']);
+    expect(active.find((f) => f.objectValue === 'Giusto')!.pinned).toBe(1);
+    expect(active.find((f) => f.objectValue === 'Impostore')!.pinned).toBe(0);
   });
 });
 
@@ -1039,7 +1168,9 @@ describe('formatConsolidationLines — what a human reads at the end of a round'
     // The mutation this kills: reverting to `report.errors` verbatim (no
     // grouping at all) would print three separate lines here, never one
     // with "×3" — this is exactly what the owner saw.
-    expect(lines).toEqual(['giudice non disponibile su owner/interest ×3 — vedi muffin memory review']);
+    expect(lines).toEqual([
+      'giudice non disponibile su owner/interest ×3 — vedi muffin memory review',
+    ]);
   });
 
   it('keeps two different pairs apart, and omits the multiplier for a singleton', () => {
@@ -1052,15 +1183,22 @@ describe('formatConsolidationLines — what a human reads at the end of a round'
     };
     const lines = formatConsolidationLines(report);
     expect(lines).toHaveLength(2);
-    expect(lines).toContain('giudice non disponibile su owner/interest — vedi muffin memory review');
-    expect(lines).toContain('giudice non disponibile su owner/asked_to — vedi muffin memory review');
+    expect(lines).toContain(
+      'giudice non disponibile su owner/interest — vedi muffin memory review',
+    );
+    expect(lines).toContain(
+      'giudice non disponibile su owner/asked_to — vedi muffin memory review',
+    );
   });
 
   it('passes every other error through unchanged, after the grouped judge lines', () => {
     const report: IngestReport = {
       ...blank,
       judgeUnavailable: [{ subject: 'owner', predicate: 'interest', reason: 'vuota' }],
-      errors: ['estrazione fallita su episodio 7: risposta non parsabile', 'indice vettoriale: connessione rifiutata'],
+      errors: [
+        'estrazione fallita su episodio 7: risposta non parsabile',
+        'indice vettoriale: connessione rifiutata',
+      ],
     };
     const lines = formatConsolidationLines(report);
     expect(lines).toEqual([
@@ -1087,7 +1225,10 @@ describe('lo span del giudice dice quanto è costato', () => {
   class Costoso extends Scripted {
     override async chat(request?: ChatCall): Promise<ChatResult> {
       const base = await super.chat(request);
-      return { ...base, usage: { inputTokens: 137, outputTokens: 42, cacheReadTokens: 9, cacheWriteTokens: 0 } };
+      return {
+        ...base,
+        usage: { inputTokens: 137, outputTokens: 42, cacheReadTokens: 9, cacheWriteTokens: 0 },
+      };
     }
   }
 
@@ -1099,7 +1240,10 @@ describe('lo span del giudice dice quanto è costato', () => {
       .flatMap((f) => readFileSync(join(dir, f), 'utf8').trim().split('\n'))
       .filter((l) => l.trim() !== '')
       .map((l) => JSON.parse(l) as { name: string; attributes: Record<string, unknown> })
-      .filter((s) => s.name === 'muffin.chat_call' && s.attributes['gen_ai.operation.name'] === 'memory.judge');
+      .filter(
+        (s) =>
+          s.name === 'muffin.chat_call' && s.attributes['gen_ai.operation.name'] === 'memory.judge',
+      );
   }
 
   async function judged(replies: string[]): Promise<{ attributes: Record<string, unknown> }[]> {
@@ -1151,7 +1295,6 @@ describe('lo span del giudice dice quanto è costato', () => {
   });
 });
 
-
 /**
  * Il passo che costa di più era il solo che non si vedeva.
  *
@@ -1168,13 +1311,19 @@ describe("l'estrazione ha il suo span, come il giudice", () => {
     override async chat(request: ChatCall): Promise<ChatResult> {
       this.requests.push(request);
       const base = await super.chat(request);
-      return { ...base, usage: { inputTokens: 611, outputTokens: 73, cacheReadTokens: 4, cacheWriteTokens: 0 } };
+      return {
+        ...base,
+        usage: { inputTokens: 611, outputTokens: 73, cacheReadTokens: 4, cacheWriteTokens: 0 },
+      };
     }
   }
 
   type Span = { name: string; attributes: Record<string, unknown>; status?: string };
 
-  async function ingest(replies: string[], contenuti: string[]): Promise<{ spans: Span[]; provider: Contato }> {
+  async function ingest(
+    replies: string[],
+    contenuti: string[],
+  ): Promise<{ spans: Span[]; provider: Contato }> {
     const store = new MemoryStore(new DatabaseCtor(':memory:'));
     const home = mkdtempSync(join(tmpdir(), 'muffin-extract-span-'));
     const provider = new Contato(replies);
@@ -1191,7 +1340,11 @@ describe("l'estrazione ha il suo span, come il giudice", () => {
     );
     const spans = readdirSync(join(home, 'traces'))
       .filter((f) => f.endsWith('.jsonl'))
-      .flatMap((f) => readFileSync(join(home, 'traces', f), 'utf8').trim().split('\n'))
+      .flatMap((f) =>
+        readFileSync(join(home, 'traces', f), 'utf8')
+          .trim()
+          .split('\n'),
+      )
       .filter((l) => l.trim() !== '')
       .map((l) => JSON.parse(l) as Span)
       .filter((s) => s.attributes['gen_ai.operation.name'] === 'memory.extract');
@@ -1199,7 +1352,10 @@ describe("l'estrazione ha il suo span, come il giudice", () => {
   }
 
   it('porta i token di una estrazione riuscita', async () => {
-    const { spans } = await ingest([facts(fact('owner', 'works_as', 'freelancer'))], ['faccio il freelance']);
+    const { spans } = await ingest(
+      [facts(fact('owner', 'works_as', 'freelancer'))],
+      ['faccio il freelance'],
+    );
     expect(spans).toHaveLength(1);
     expect(spans[0]?.attributes).toMatchObject({
       'gen_ai.usage.input_tokens': 611,

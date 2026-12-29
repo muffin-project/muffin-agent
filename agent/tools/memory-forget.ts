@@ -280,7 +280,7 @@ export async function forgetMemory(
     });
   });
   return {
-    content: `ritirati ${result.facts.length} fatti: ${result.facts.map((id) => `#${id}`).join(', ')}\nritirati ${result.episodes.length} episodi dal recall: ${result.episodes.map((id) => `#${id}`).join(', ')}\nLa storia e la provenienza restano consultabili con memory why e search --history.`,
+    content: `ritirati ${result.facts.length} fatti: ${result.facts.map((id) => `#${id}`).join(', ')}\nritirati ${result.episodes.length} episodi dal recall: ${result.episodes.map((id) => `#${id}`).join(', ')}\nritirate ${result.stateAssertions.length} asserzioni di stato corrente: ${result.stateAssertions.map((id) => `#${id}`).join(', ')}\nLa storia e la provenienza restano consultabili con memory why e search --history.`,
     tier: resolutionTier,
   };
 }
