@@ -666,6 +666,10 @@ export const MANIFEST: readonly ScenarioEntry[] = [
     'F7',
     "room capabilities: the same group cannot save before a sealed policy.json names it and can after — the member saves with no approval asked, the bytes land in that room's vault tenant and `host` cannot read them, and `shell_run` stays denied in that same room (ADR-0073)",
   ),
+  verde(
+    'F8',
+    'group intervention judge (#1315): incidental mention silenced with a recorded verdict, private topic moved to the paired owner DM with a fenced tier-2 quote and only the light deflection in the room (no canary, no move announcement), command never silenced; ingress denominator counts addressed/ignored in aggregate',
+  ),
 ] as const;
 
 export function entry(row: string): ScenarioEntry {

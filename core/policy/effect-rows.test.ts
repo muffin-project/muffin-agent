@@ -10,6 +10,7 @@ import { effectsCapability } from '../../agent/tools/effects.js';
 import { fsCapabilities } from '../../agent/tools/fs.js';
 import { githubReadCapability } from '../../agent/tools/github-read.js';
 import { gmailMetadataCapability } from '../../agent/tools/gmail-metadata.js';
+import { groupFeedbackCapability } from '../../agent/tools/group-feedback.js';
 import { httpCapability } from '../../agent/tools/http.js';
 import { inspectCapability } from '../../agent/tools/inspect.js';
 import { mcpCapabilityFor } from '../../agent/tools/mcp.js';
@@ -89,6 +90,7 @@ const ALL: readonly CapabilityDecl[] = [
   waitCapability,
   scheduleCapability,
   routineFeedbackCapability,
+  groupFeedbackCapability,
   vaultWriteCapability,
   mcpCapabilityFor('esempio', {
     name: 'scrivi',
@@ -352,6 +354,7 @@ describe('la matrice normativa è eseguibile', () => {
         'wait.ts:waitCapability',
         'schedule.ts:scheduleCapability',
         'routine-feedback.ts:routineFeedbackCapability',
+        'group-feedback.ts:groupFeedbackCapability',
       ].sort(),
     );
   });

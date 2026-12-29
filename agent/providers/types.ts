@@ -131,7 +131,16 @@ export type ContentBlock =
       /** Durable harness link. Provider adapters only render the tool result. */
       deferredApprovalId?: string;
     }
-  | { type: 'tool_use'; id: string; name: string; input: unknown }
+  | {
+      type: 'tool_use';
+      id: string;
+      name: string;
+      input: unknown;
+      /** Checkpoint-only marker (#1315): an addressed group turn's
+       * pre-verdict durable projection withheld `input` ({}), so a
+       * resume must never execute this call as if {} were its args. */
+      groupRedacted?: true;
+    }
   | ThinkingBlock;
 
 /** Opaque provider-owned continuation data; never rendered or interpreted by the loop. */

@@ -56,7 +56,13 @@ export function interimDestination(input: {
   promptMode?: 'interactive' | 'minimal' | undefined;
   jobId?: string | undefined;
   hasLiveSink: boolean;
+  /** #1315: a group room gets no durable preamble — it would speak in
+   * the room before the intervention verdict (silence/move-private)
+   * exists, and the room budget is one message. Typing presence is
+   * the only interim signal a group turn emits. */
+  roomAudience?: string | undefined;
 }): InterimDestination {
+  if (input.roomAudience === 'group') return 'none';
   if (input.jobId !== undefined || input.promptMode === 'minimal') return 'none';
   if (input.surface === 'telegram') return 'telegram';
   if (input.surface === 'cli' && input.hasLiveSink) return 'repl';

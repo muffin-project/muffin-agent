@@ -15,6 +15,10 @@ import { decideProactive } from '../core/scheduler/proactivity.js';
 import { type OwnerVerdict, RoutineJudgmentStore } from '../core/scheduler/routine-judgment.js';
 import type { Deliver } from '../core/scheduler/scheduler.js';
 import { SendLock } from '../core/scheduler/sendlock.js';
+import {
+  type GroupFeedbackVerdict,
+  GroupInterventionStore,
+} from '../core/surface/group-intervention.js';
 import type { SurfaceRegistry } from '../core/surface/registry.js';
 import { ModelLane } from '../core/turns/model-lane.js';
 import { connectSurfaces } from './surface.js';
@@ -44,6 +48,8 @@ export const OBSERVE_USAGE = `usage:
                               falsi allarmi, costo/giorno, ancore (7 giorni)
   muffin observe --feedback accepted|false-alarm|should-have-told [--job <id>]
                               verdetto dell'owner sull'ultima occorrenza
+  muffin observe --group-feedback too-much|should-have-spoken|move-right|move-wrong [--room <id>]
+                              verdetto dell'owner sull'ultimo intervento di gruppo
 `;
 
 export type ObserveOverrides = {
@@ -131,6 +137,29 @@ function verdict(obs: Observation, fires: FireLog, sent: Map<string, string>): s
   return sent.get(obs.anchor) ?? 'parlerebbe';
 }
 
+/** #1315 group intervention counters, from the ledger only. */
+function groupMetricsLines(store: GroupInterventionStore): string[] {
+  const g = store.metrics(7);
+  const addressed = g.addressed.command + g.addressed.reply + g.addressed.mention;
+  return [
+    `gruppi, ultimi ${g.windowDays} giorni`,
+    `indirizzati ${addressed} (comandi ${g.addressed.command}, reply ${g.addressed.reply}, menzioni ${g.addressed.mention}) · ignorati dal gate ${g.ignored}`,
+    `verdetti: speak ${g.verdicts.speak} · silence ${g.verdicts.silence} · move-private ${g.verdicts.move_private} (${g.dmMovesPerDay.toFixed(2)} DM/giorno)`,
+    `risposte in gruppo: mediana ${g.replyCharsMedian ?? 'n/d'} char · p90 ${g.replyCharsP90 ?? 'n/d'} char · cooldown ${g.cooldowns} · rate-cap ${g.rateCaps}`,
+    `feedback owner: troppo ${g.feedback.too_much} · dovevi parlare ${g.feedback.should_have_spoken} · spostamento giusto ${g.feedback.move_right} · sbagliato ${g.feedback.move_wrong}`,
+    ...g.rooms.map(
+      (r) =>
+        `  ${r.roomId}: speak ${r.speak} · silence ${r.silence} · move ${r.movePrivate} · ignorati ${r.ignored}`,
+    ),
+    ...store
+      .listRecent(7)
+      .map(
+        (r) =>
+          `  intervento ${r.roomId} ${r.addressKind} ${r.verdict} ${r.reason} dm=${r.dmStatus}${r.ownerVerdict ? ` verdetto=${r.ownerVerdict}` : ''}`,
+      ),
+  ];
+}
+
 export async function cmdObserve(
   home: string,
   argv: string[],
@@ -142,6 +171,8 @@ export async function cmdObserve(
     metrics?: boolean;
     feedback?: string;
     job?: string;
+    'group-feedback'?: string;
+    room?: string;
   };
   try {
     ({ values } = parseArgs({
@@ -152,6 +183,8 @@ export async function cmdObserve(
         metrics: { type: 'boolean' },
         feedback: { type: 'string' },
         job: { type: 'string' },
+        'group-feedback': { type: 'string' },
+        room: { type: 'string' },
       },
       allowPositionals: false,
     }));
@@ -192,6 +225,7 @@ export async function cmdObserve(
     // never record — same table the commitment lane writes, one history.
     const decisions = new DecisionLog(db);
     const judgment = new RoutineJudgmentStore(db);
+    const groupJudgment = new GroupInterventionStore(db);
     if (values.feedback !== undefined) {
       const map: Record<string, OwnerVerdict> = {
         accepted: 'accepted',
@@ -212,6 +246,32 @@ export async function cmdObserve(
       }
       process.stdout.write(
         `feedback registrato: ${row.ownerVerdict} su routine ${row.jobId.slice(0, 8)} (${row.outcome}, ${row.scheduledFor})\n`,
+      );
+      return 0;
+    }
+    if (values['group-feedback'] !== undefined) {
+      const map: Record<string, GroupFeedbackVerdict> = {
+        'too-much': 'too_much',
+        too_much: 'too_much',
+        'should-have-spoken': 'should_have_spoken',
+        should_have_spoken: 'should_have_spoken',
+        'move-right': 'move_right',
+        move_right: 'move_right',
+        'move-wrong': 'move_wrong',
+        move_wrong: 'move_wrong',
+      };
+      const verdict = map[values['group-feedback']];
+      if (verdict === undefined) {
+        process.stderr.write(OBSERVE_USAGE);
+        return 78;
+      }
+      const row = groupJudgment.recordFeedback(verdict, { roomId: values.room });
+      if (row === null) {
+        process.stdout.write('nessun intervento di gruppo compatibile: niente registrato.\n');
+        return 1;
+      }
+      process.stdout.write(
+        `feedback registrato: ${row.ownerVerdict} su intervento ${row.verdict} in ${row.roomId} (${row.reason}, ${row.decidedAt})\n`,
       );
       return 0;
     }
@@ -238,6 +298,7 @@ export async function cmdObserve(
               (d) =>
                 `  deviazione ${d.jobId.slice(0, 8)} ${d.outcome} ${d.reasonCode} segnali=[${d.signalIds.join(',')}]${d.ownerVerdict ? ` verdetto=${d.ownerVerdict}` : ''}`,
             ),
+          ...groupMetricsLines(groupJudgment),
         ].join('\n') + '\n',
       );
       return 0;

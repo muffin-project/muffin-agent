@@ -10,6 +10,7 @@ import type {
 } from '../../core/turns/store.js';
 import type { TodoItem } from '../../core/turns/todo.js';
 import { encodeWaitFor, type WaitSpec } from '../../core/turns/wait.js';
+import { durableGroupMessages } from '../group-intervention-settle.js';
 import type { ContentBlock, Message } from '../providers/types.js';
 import { isWorkQuestion, WORK_MESSAGE_TOOL_NAME } from '../tools/work-message.js';
 import { resumeApprovedInvocations } from './approval-resume.js';
@@ -117,7 +118,11 @@ export function checkpoint(scope: TurnScope): boolean {
   try {
     return deps.turns.checkpoint(
       record.id,
-      { messages: run.messages, taint: snapshot.currentTaint(), counters: run.counters() },
+      {
+        messages: durableGroupMessages(record, run.messages),
+        taint: snapshot.currentTaint(),
+        counters: run.counters(),
+      },
       record.claimToken,
     );
   } catch (error) {
@@ -183,7 +188,7 @@ export function suspendHere(scope: TurnScope, spec: WaitSpec): TurnResult {
       return deps.turns.suspend(
         record.id,
         {
-          messages: conCorrezioni,
+          messages: durableGroupMessages(record, conCorrezioni),
           taint: snapshot.currentTaint(),
           counters: run.counters(),
           wakeAt: spec.wakeAt,
@@ -357,6 +362,25 @@ export async function reconcile(scope: TurnScope): Promise<TurnResult | null> {
       continue;
     }
 
+    // #1315: the durable projection withheld this call's arguments
+    // before any verdict existed. Executing {} would be a different
+    // call wearing this call's id — declare it not re-run and let
+    // the model re-issue it with args it can still see in context.
+    // (A recorded outcome or a non-rerunnable uncertain intent
+    // above already took their honest doors.)
+    if (block.groupRedacted === true) {
+      repaired.push({
+        type: 'tool_result',
+        toolCallId: block.id,
+        content:
+          `Questa chiamata a ${block.name} non è stata rieseguita alla ripresa: ` +
+          `i suoi argomenti non sono stati conservati nel checkpoint di un turno di gruppo ` +
+          `prima del verdetto. Se serve ancora, riformulala.`,
+        isError: true,
+      });
+      continue;
+    }
+
     // Either re-runnable and uncertain, or never started at all. Both go
     // through `runTool`, so the kernel rules on them again and the intent row
     // is written again — `ON CONFLICT DO NOTHING` absorbs the second write.
@@ -442,7 +466,7 @@ export function closeRecord(scope: TurnScope, outcome: TurnOutcome): boolean {
       record.id,
       {
         outcome,
-        messages: run.messages,
+        messages: durableGroupMessages(record, run.messages),
         harnessMessages: harnessMessages(run.messages),
         taint: snapshot.currentTaint(),
         counters: run.counters(),
@@ -678,7 +702,7 @@ export function releaseContinuable(
     deps.turns.releaseContinuable(
       record.id,
       {
-        messages: run.messages,
+        messages: durableGroupMessages(record, run.messages),
         harnessMessages: harnessMessages(run.messages),
         taint: snapshot.currentTaint(),
         counters: run.counters(),
@@ -828,7 +852,7 @@ export function closeRow(
         outcome,
         // Harness control (a refusal report, not model output): marked so no
         // future reader mistakes it for something the model said.
-        messages: closed,
+        messages: durableGroupMessages(record, closed),
         harnessMessages: harnessMessages(closed),
         taint: record.taint,
         counters: record.counters,

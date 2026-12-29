@@ -122,6 +122,7 @@ export async function promoteQualifiedPreamble(input: {
     promptMode: input.turnInput.promptMode,
     jobId: input.turnInput.jobId,
     hasLiveSink: input.turnInput.onDelta !== undefined,
+    roomAudience: input.turnInput.room?.audience.kind,
   });
   const budget = deliveredInterimBudget(
     input.deps.sessions,

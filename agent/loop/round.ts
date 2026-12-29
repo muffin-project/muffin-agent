@@ -13,6 +13,10 @@ import type {
 } from '../../core/policy/types.js';
 import { PROJECT_UNAVAILABLE, ProjectUnavailableError } from '../../core/projects/registry.js';
 import type { SessionMessage } from '../../core/session/store.js';
+import {
+  parseGroupDeclaration,
+  stripGroupDecision,
+} from '../../core/surface/group-intervention.js';
 import { redactText, scrubResourceEchoes } from '../../core/tracing/redact.js';
 import { ATTR, type AttributeValue } from '../../core/tracing/types.js';
 import type { ContinuableClass } from '../../core/turns/store.js';
@@ -21,6 +25,7 @@ import { checkCompletion } from '../completion.js';
 import { minimalSystemPrompt, type TenantClass } from '../context/assemble.js';
 import { placeCacheBreakpoints } from '../context/cache-breakpoints.js';
 import { compactToolResults } from '../context/compact.js';
+import { settleAddressedGroupAnswer } from '../group-intervention-settle.js';
 import { type RecoveryFailure, recoveryStep } from '../profiles/recovery.js';
 import {
   ReasoningConfigurationError,
@@ -1401,12 +1406,80 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
         currentRaw,
       );
       const fullRaw = prefixSoFar + suffix;
-      const text = scrubResourceEchoes(redactText(fullRaw), run.sensitiveResourceEchoes);
+      let text = scrubResourceEchoes(redactText(fullRaw), run.sensitiveResourceEchoes);
+      // The completion gate (#811) runs BEFORE the group settle and
+      // before any append below: a resumed turn that would settle
+      // `answered` with granted plan work still open yields
+      // `continuable` instead — a query on rows, never prose in
+      // context. Settling first would freeze a group verdict (and
+      // journal a move-private DM the drain then sends) for a lease
+      // that never answered, and appending first would put a
+      // deflection/speak body in session+memory for a yield; the
+      // next lease must re-judge its own final text. Fresh turns
+      // (lease 0) own nothing and settle as before, so multi-turn
+      // plans written for later are unaffected. The refusal site
+      // above is deliberately excluded: a refused reply is already a
+      // terminal signal about the model, not work silently dropped.
+      if (!projectWork && record.leaseIndex > 0) {
+        const leaseStartedAt = deps.turns.leaseStartedAt(record.id, record.leaseIndex);
+        if (leaseStartedAt !== null) {
+          const owned = ownedOpenRows({
+            open: deps.todos.open(input.tenant, input.session.id),
+            turnCreatedAt: record.createdAt,
+            leaseStartedAt,
+          });
+          if (owned.length > 0)
+            return releaseContinuable(scope, 'plan_open', 0, { openRows: owned });
+        }
+      }
+      // #1315: an addressed group turn settles its intervention
+      // verdict HERE, before the live emit, the session append and
+      // the memory episode below — only the replacement text (''
+      // silence, the deflection move-private, the stripped body
+      // speak) is ever persisted or shown. A silence/move body
+      // appended first and suppressed at delivery would already be
+      // durable history the room's next turn replays. The journaled
+      // DM attempt stays with delivery/drain; settle is idempotent.
+      // A declaration that only arrives in the continuation chunk
+      // (the truncated prefix carried none) still governs: settle on
+      // the chunk alone and discard the pre-verdict prefix whole,
+      // instead of stitching prefix+declaration into an invalid
+      // declaration that defaults to speak and leaks both.
+      const chunkText = scrubResourceEchoes(redactText(suffix), run.sensitiveResourceEchoes);
+      const settleText =
+        prefixSoFar !== '' && parseGroupDeclaration(chunkText) !== null ? chunkText : text;
+      const groupSettled = projectWork
+        ? null
+        : settleAddressedGroupAnswer(deps, record, settleText);
+      if (groupSettled !== null) {
+        text = groupSettled.text;
+        // Checkpointed partial prefixes / tool-round assistant text
+        // are durable too: silence/move scrub them whole (thinking
+        // included), speak only loses the declaration machinery.
+        for (const m of run.messages) {
+          if (m.role !== 'assistant') continue;
+          m.content = m.content.flatMap((block): ContentBlock[] => {
+            if (block.type === 'thinking' && groupSettled.verdict !== 'speak') return [];
+            if (block.type !== 'text') return [block];
+            return [
+              {
+                ...block,
+                text: groupSettled.verdict === 'speak' ? stripGroupDecision(block.text) : '',
+              },
+            ];
+          });
+          if (groupSettled.verdict !== 'speak') delete m.providerMetadata;
+        }
+      } else if (input.jobId !== undefined || input.room?.audience.kind === 'group') {
+        // Not judged (job, system wake in a group): the declaration
+        // machinery still never persists or lands.
+        text = stripGroupDecision(text);
+      }
       // Live fallback emission below must append, not duplicate: in streaming
       // mode the prefix was already shown via deltas, so a `chat()` fallback
       // for the final chunk owes only the new suffix. Durable `text` above
       // stays the scrubbed full concatenation either way.
-      const currentText = scrubResourceEchoes(redactText(suffix), run.sensitiveResourceEchoes);
+      const currentText = chunkText;
 
       // Simple-loop: the answer stands on the first text, even when it names
       // a tool this turn never called. The gate detects and records (span
@@ -1453,11 +1526,11 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
       // fallback for the final chunk owes only that chunk — emitting the full
       // concatenation here would duplicate the visible prefix on the surface.
       if (input.onDelta && call.stream && !emittedLive && text !== '') {
-        const emitText = prefixSoFar.length > 0 ? currentText : text;
+        const emitText = groupSettled !== null ? text : prefixSoFar.length > 0 ? currentText : text;
         if (emitText !== '') input.onDelta({ type: 'text', text: emitText });
       }
 
-      if (!projectWork) {
+      if (!projectWork && !(groupSettled?.verdict === 'silence')) {
         // A stitched reply has no single producer. The receipt is evidence only;
         // routing and the provider's opaque continuation have separate contracts.
         const providerReceipt =
@@ -1484,13 +1557,18 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           // turn can hand it back (xAI Responses, ADR-0110). Only when the stored
           // text IS what this response wrote: after a truncation the answer is a
           // concatenation of several responses, and no single reasoning is its own.
-          ...(prefixSoFar === '' && result.providerMetadata?.reasoning !== undefined
+          // Group-settled text is a replacement, not this response's
+          // own words: its reasoning (which may carry the private
+          // detail the verdict withheld) never persists with it.
+          ...(groupSettled === null &&
+          prefixSoFar === '' &&
+          result.providerMetadata?.reasoning !== undefined
             ? { providerMetadata: result.providerMetadata }
             : {}),
           ...(providerReceipt === undefined ? {} : { providerReceipt }),
         });
       }
-      if (deps.memory && memoryDoorOpen()) {
+      if (deps.memory && memoryDoorOpen() && groupSettled?.verdict !== 'silence') {
         deps.memory.store.addEpisode({
           tenantId: input.tenant,
           connector: input.surface,
@@ -1546,29 +1624,6 @@ export async function runRounds(scope: RoundScope): Promise<TurnResult> {
           // risposta invece di un confronto di stringhe.
           turnId: record.id,
         });
-      }
-      // The completion gate (#811): a resumed turn that would settle
-      // `answered` with granted plan work still open settles `continuable`
-      // instead — a query on rows, never prose in context. Fresh turns
-      // (lease 0) own nothing and settle as before, so multi-turn plans
-      // written for later are unaffected. The refusal site above is
-      // deliberately excluded: a refused reply is already a terminal signal
-      // about the model, not work silently dropped.
-      if (!projectWork && scope.record.leaseIndex > 0) {
-        const leaseStartedAt = scope.deps.turns.leaseStartedAt(
-          scope.record.id,
-          scope.record.leaseIndex,
-        );
-        if (leaseStartedAt !== null) {
-          const open = scope.deps.todos.open(scope.input.tenant, scope.input.session.id);
-          const owned = ownedOpenRows({
-            open,
-            turnCreatedAt: scope.record.createdAt,
-            leaseStartedAt,
-          });
-          if (owned.length > 0)
-            return releaseContinuable(scope, 'plan_open', 0, { openRows: owned });
-        }
       }
       return finishAnswer(text);
     }

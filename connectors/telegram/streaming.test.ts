@@ -248,7 +248,10 @@ describe('ordinary Telegram replies', () => {
     { name: 'a group', threadId: undefined },
     { name: 'a forum topic', threadId: TOPIC },
   ])(
-    'sends a qualified preamble in $name, keeps typing, then lands the answer as a new message',
+    // #1315: even a qualified preamble stays out of the room — a durable
+    // interim would speak before the intervention verdict
+    // (silence/move-private) exists. Typing is the only interim signal.
+    'withholds a qualified preamble in $name, keeps typing, then lands only the answer',
     async ({ threadId }) => {
       const { provider, release, atFinalPrefix } = gatedProvider(true);
       const { api, calls } = recordingApi();
@@ -258,7 +261,8 @@ describe('ordinary Telegram replies', () => {
       try {
         await vi.waitFor(() => expect(atFinalPrefix).toHaveBeenCalledOnce(), { timeout: 3_000 });
         expect(calls.length).toBeGreaterThan(0);
-        expect(calls.filter(durable).map(textOf)).toEqual([PREAMBLE]);
+        expect(calls.filter(durable)).toEqual([]);
+        expect(JSON.stringify(calls)).not.toContain(PREAMBLE);
         for (const c of calls.filter(typing)) {
           expect(c).toMatchObject({
             method: 'sendChatAction',
@@ -273,7 +277,8 @@ describe('ordinary Telegram replies', () => {
         await draining;
 
         expect(calls.filter(draft)).toEqual([]);
-        expectInterimThenAnswer(calls, GROUP, threadId);
+        expectOnlyAnswer(calls, GROUP, threadId);
+        expect(JSON.stringify(calls)).not.toContain(PREAMBLE);
         expect(calls.filter(typing).length).toBeGreaterThan(0);
       } finally {
         release();
