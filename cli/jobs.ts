@@ -5,6 +5,7 @@ import { loadConfig, paths } from '../core/config/config.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
 import {
   type DeliveryPolicy,
+  type DeviationPolicy,
   type Job,
   JobError,
   JobStore,
@@ -60,6 +61,13 @@ export const JOBS_USAGE = `usage:
                                  il tetto di spesa di QUESTO job, al mese.
                                  Raggiunto il tetto il job non parte e non
                                  chiama il modello: "none" lo toglie.
+  muffin jobs add --cron "<expr>" --family morning-brief [--channel <surface>]
+                                 brief mattutino: fonti pre-raccolte, una volta
+                                 per giorno locale, adapt_or_skip di default.
+                  [--deviation never|adapt|adapt-or-skip]
+                                 giudizio sulla routine (#1311): never è il
+                                 default; adapt/adapt-or-skip solo su scelta
+                                 esplicita dell'owner, deviazioni registrate.
   muffin jobs remove <id>
 `;
 
@@ -125,7 +133,13 @@ function fmt(job: Job, spesoUsd: number): string {
   const legacy = job.delegation === 'manual' ? '' : ', delega precedente inattiva';
   const silent = job.delivery === 'silent' ? ', silent' : '';
   const daily = job.oncePerLocalDay ? ', una volta per giorno locale' : '';
-  return `${job.id.slice(0, 8)}  ${quando} →${job.channel.padEnd(9)} prossima ${next}${legacy}${silent}${daily}\n            ${che}${jobPayload(job)}${tetto}`;
+  const judgment =
+    job.routineFamily === 'morning_brief'
+      ? `, brief mattutino (${job.deviationPolicy})`
+      : job.deviationPolicy !== 'never'
+        ? `, deviation ${job.deviationPolicy}`
+        : '';
+  return `${job.id.slice(0, 8)}  ${quando} →${job.channel.padEnd(9)} prossima ${next}${legacy}${silent}${daily}${judgment}\n            ${che}${jobPayload(job)}${tetto}`;
 }
 
 export function cmdJobsList(home: string): number {
@@ -160,6 +174,8 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
           'once-per-local-day': { type: 'boolean', default: false },
           delegation: { type: 'string' },
           silent: { type: 'boolean', default: false },
+          deviation: { type: 'string' },
+          family: { type: 'string' },
         },
       });
     } catch (error) {
@@ -191,14 +207,40 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
       return 78;
     }
   }
-  if ((!values.cron && !once) || (goal === '' && script === '')) {
+  const family = values.family;
+  if (family !== undefined && family !== 'morning-brief' && family !== 'standard') {
+    process.stderr.write(`--family vuole morning-brief|standard, non "${family}"\n`);
+    return 78;
+  }
+  const deviationRaw = values.deviation;
+  const deviation: DeviationPolicy | undefined =
+    deviationRaw === undefined
+      ? family === 'morning-brief'
+        ? 'adapt_or_skip'
+        : undefined
+      : deviationRaw === 'never'
+        ? 'never'
+        : deviationRaw === 'adapt'
+          ? 'adapt'
+          : deviationRaw === 'adapt-or-skip' || deviationRaw === 'adapt_or_skip'
+            ? 'adapt_or_skip'
+            : undefined;
+  if (deviationRaw !== undefined && deviation === undefined) {
+    process.stderr.write(`--deviation vuole never|adapt|adapt-or-skip, non "${deviationRaw}"\n`);
+    return 78;
+  }
+  const effectiveGoal =
+    goal === '' && family === 'morning-brief'
+      ? 'Brief mattutino: componi dalle fonti pre-raccolte, breve, dichiara le fonti non disponibili.'
+      : goal;
+  if ((!values.cron && !once) || (effectiveGoal === '' && script === '')) {
     process.stderr.write(JOBS_USAGE);
     return 78;
   }
   // I due non si mescolano. Un obiettivo passato accanto a `--script` sarebbe
   // ambiguo proprio dove l'ambiguità costa: uno dei due finirebbe in una shell
   // o davanti a un modello senza che nessuno abbia deciso quale.
-  if (script !== '' && goal !== '') {
+  if (script !== '' && effectiveGoal !== '') {
     process.stderr.write(`--script e un obiettivo sono due job diversi: passane uno solo\n`);
     return 78;
   }
@@ -226,11 +268,20 @@ export function cmdJobsAdd(home: string, argv: string[]): number {
       channel: values.channel ?? config.surfaces.default,
       perJobUsd,
       delivery,
-      oncePerLocalDay: values['once-per-local-day'],
+      oncePerLocalDay: values['once-per-local-day'] === true || family === 'morning-brief',
+      ...(deviation !== undefined ? { deviationPolicy: deviation } : {}),
+      ...(family !== undefined
+        ? {
+            routineFamily:
+              family === 'morning-brief' ? ('morning_brief' as const) : ('standard' as const),
+          }
+        : {}),
       ...(once ? { once: true as const } : {}),
     };
     const job = store.add(
-      script !== '' ? { ...comune, kind: 'script' as const, script } : { ...comune, goal },
+      script !== ''
+        ? { ...comune, kind: 'script' as const, script }
+        : { ...comune, goal: effectiveGoal },
     );
     const next = job.nextFireAt.toLocaleString('it-IT', {
       timeZone: job.timezone,

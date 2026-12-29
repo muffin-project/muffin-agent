@@ -65,6 +65,7 @@ const TOOL_PHRASE: Readonly<Record<string, string>> = {
   skill_read: 'leggo una skill',
   sys_inspect: 'mi guardo dentro',
   gmail_metadata: 'leggo i metadati della posta',
+  routine_feedback: 'registro il tuo verdetto sulla routine',
   sys_effects: 'rileggo cosa ho fatto',
   todo: 'aggiorno il piano',
   wait: 'mi metto in attesa',

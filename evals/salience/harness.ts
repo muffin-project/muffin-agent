@@ -11,6 +11,7 @@ import { createDecide } from '../../core/policy/decide.js';
 import { POLICY_FLOOR } from '../../core/policy/matrix.js';
 import { JobFireStore } from '../../core/scheduler/job-fires.js';
 import { JobStore, type NewJob } from '../../core/scheduler/jobs.js';
+import { RoutineJudgmentStore } from '../../core/scheduler/routine-judgment.js';
 import { SessionStore } from '../../core/session/store.js';
 import { JsonlExporter, SimpleTracer } from '../../core/tracing/tracer.js';
 import { TurnStore } from '../../core/turns/store.js';
@@ -52,6 +53,10 @@ export type RoutineSpec = {
   channel: string;
   origin?: NewJob['origin'];
   createdAt?: Date;
+  deviationPolicy?: NewJob['deviationPolicy'];
+  routineFamily?: NewJob['routineFamily'];
+  briefSources?: LoopDeps['briefSources'];
+  perJobUsd?: number;
 };
 
 export function buildRoutine<P extends Provider>(
@@ -65,6 +70,7 @@ export function buildRoutine<P extends Provider>(
   const db = new DatabaseCtor(':memory:');
   const store = new MemoryStore(db);
   const { channel, createdAt, origin } = spec;
+  const judgment = new RoutineJudgmentStore(db, () => MORNING);
   const clock = createdAt === undefined ? undefined : () => createdAt;
   const jobs = new JobStore(db, clock);
   setup(store);
@@ -91,6 +97,8 @@ export function buildRoutine<P extends Provider>(
     timeZone: 'Europe/Rome',
     now: () => MORNING,
     workMessageOwner: () => ({ userId: 111, chatId: 111 }),
+    routineJudgment: judgment,
+    ...(spec.briefSources === undefined ? {} : { briefSources: spec.briefSources }),
     ...extra,
   };
   const job = jobs.add({
@@ -99,11 +107,22 @@ export function buildRoutine<P extends Provider>(
     goal,
     channel,
     ...(origin === undefined ? {} : { origin }),
+    ...(spec.deviationPolicy === undefined ? {} : { deviationPolicy: spec.deviationPolicy }),
+    ...(spec.routineFamily === undefined ? {} : { routineFamily: spec.routineFamily }),
+    ...(spec.routineFamily === 'morning_brief' ? { oncePerLocalDay: true } : {}),
+    ...(spec.perJobUsd === undefined ? {} : { perJobUsd: spec.perJobUsd }),
   });
   return {
+    db,
     deps,
     provider,
     store,
-    go: () => makeJobRunner(deps, new JobFireStore(db))(job, undefined),
+    judgment,
+    job,
+    go: () =>
+      makeJobRunner(deps, new JobFireStore(db), null, null, { jobMonthUsd: () => 999 })(
+        job,
+        undefined,
+      ),
   };
 }

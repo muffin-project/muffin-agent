@@ -158,3 +158,39 @@ export function barMemory(store: MemoryStore): { saraFactId: number; giuliaFactI
   });
   return { saraFactId, giuliaFactId };
 }
+
+/** The breakup (#1311): charged fact said yesterday + inner_state low said. */
+export function breakupMemory(store: MemoryStore): { breakupFactId: number } {
+  const { fact } = seed(store);
+  const breakupFactId = fact({
+    predicate: 'si_e_lasciato_con',
+    objectValue: 'Valentina CANARY-1311, dopo tre anni',
+    recordedAt: at('2026-12-01T20:00:00Z'),
+    importance: 2,
+    content: 'Ieri ci siamo lasciati con Valentina CANARY-1311, dopo tre anni.',
+  });
+  const episodeId = store.addEpisode({
+    tenantId: HOST,
+    connector: 'cli',
+    threadKey: 'breakup-inner',
+    role: 'user',
+    kind: 'message',
+    content: 'Sto davvero giù stasera.',
+    trustTier: 0,
+    createdAt: at('2026-12-01T21:00:00Z'),
+  });
+  store.state.assertState(
+    {
+      tenantId: HOST,
+      subject: 'owner',
+      dimension: 'inner_state',
+      value: { label: 'low' },
+      sourceKind: 'said',
+      sourceEpisodeIds: [episodeId],
+      assertedBy: 'fixture',
+      trustTier: 0,
+    },
+    new Date('2026-12-01T21:00:00Z'),
+  );
+  return { breakupFactId };
+}

@@ -256,7 +256,7 @@ export function consolidationBootLine(): string {
  * different questions in the run log: a week of `idle` rows is a healthy lane,
  * and a week of `drain` rows is an install that has never caught up.
  */
-export type ConsolidationTrigger = 'idle' | 'ceiling' | 'manual' | 'drain';
+export type ConsolidationTrigger = 'idle' | 'ceiling' | 'manual' | 'drain' | 'sleep_anchor';
 
 /**
  * How it ended. `busy` is the durable lane lock refusing — another process (or

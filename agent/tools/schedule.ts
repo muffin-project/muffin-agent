@@ -135,6 +135,18 @@ const scheduleSpec: ToolSpec = {
         description:
           'Only when the owner wants one routine per local date and no past-day catch-up. Omit for ordinary reminders, even daily ones.',
       },
+      deviation_policy: {
+        type: 'string',
+        enum: ['never', 'adapt', 'adapt_or_skip'],
+        description:
+          'Only when the owner explicitly grants judgment: "never" (default, explicit reminders), "adapt" (may reshape on compiled state), "adapt_or_skip" (optional ritual/brief may also stay silent, recorded). Never infer this from the goal text.',
+      },
+      routine_family: {
+        type: 'string',
+        enum: ['standard', 'morning_brief'],
+        description:
+          '"morning_brief" only when the owner asks for a morning brief: sources are pre-collected by code, one per local day, adapt_or_skip unless the owner says otherwise.',
+      },
     },
     required: ['cron', 'goal'],
   },
@@ -145,6 +157,8 @@ const scheduleArgs = z.object({
   goal: z.string().min(1).max(500),
   timezone: z.string().min(1).max(60).optional(),
   once_per_local_day: z.boolean().optional(),
+  deviation_policy: z.enum(['never', 'adapt', 'adapt_or_skip']).optional(),
+  routine_family: z.enum(['standard', 'morning_brief']).optional(),
 });
 
 const onceSpec: ToolSpec = {
@@ -172,6 +186,8 @@ const onceArgs = z.strictObject({ goal: scheduleArgs.shape.goal }).transform(({ 
   cron: undefined,
   timezone: undefined,
   once_per_local_day: undefined,
+  deviation_policy: undefined,
+  routine_family: undefined,
 }));
 
 export function makeScheduleTool(
@@ -242,6 +258,18 @@ export function makeScheduleTool(
           tier: CLEAN,
         };
       }
+      if (
+        (parsed.data.deviation_policy !== undefined && parsed.data.deviation_policy !== 'never') ||
+        parsed.data.routine_family === 'morning_brief'
+      ) {
+        if (principal.kind !== 'owner') {
+          return {
+            content: 'deviation policy / morning brief are owner-granted only; no job created',
+            isError: true,
+            tier: CLEAN,
+          };
+        }
+      }
       const surface = channel.split(':', 1)[0] ?? channel;
       const timezone = parsed.data.timezone?.trim() || deps.defaultTimezone;
       const jobInput = {
@@ -255,7 +283,16 @@ export function makeScheduleTool(
         job =
           cron === undefined
             ? deps.jobs.addOnce(jobInput)
-            : deps.jobs.add({ ...jobInput, cron, oncePerLocalDay: parsed.data.once_per_local_day });
+            : deps.jobs.add({
+                ...jobInput,
+                cron,
+                oncePerLocalDay:
+                  parsed.data.once_per_local_day ?? parsed.data.routine_family === 'morning_brief',
+                deviationPolicy:
+                  parsed.data.deviation_policy ??
+                  (parsed.data.routine_family === 'morning_brief' ? 'adapt_or_skip' : undefined),
+                routineFamily: parsed.data.routine_family,
+              });
       } catch (error) {
         if (error instanceof JobError) {
           return { content: `promemoria non creato: ${error.message}`, isError: true, tier: CLEAN };

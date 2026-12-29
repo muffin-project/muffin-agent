@@ -712,6 +712,46 @@ export class MemoryStore {
   }
 
   /**
+   * The routine-deviation detector's own query (#1311): eligibility
+   * BEFORE the cap. `recentSignificantFacts` is a prompt section — its
+   * charged cap keeps the newest five importance-2 facts whatever
+   * their origin or validity, so five newer ineligible rows (read/
+   * observed origin, expired window, stale) starved the one eligible
+   * owner-said fact the detector exists to see. Here every detector
+   * predicate — importance, tier, origin, 72h freshness, validity
+   * window — is in the WHERE, per origin so inferred rows cannot
+   * crowd out said ones either; the cap only bounds signal ids.
+   */
+  routineDeviationFacts(tenantId: string, now: Date): Fact[] {
+    const since = new Date(now.getTime() - 72 * 60 * 60 * 1000).toISOString();
+    const at = now.toISOString();
+    const select = (origin: string): Fact[] =>
+      this.db
+        .prepare(
+          `SELECT f.id, f.subject_id AS subjectId, s.name AS subjectName, f.predicate,
+                  f.object_value AS objectValue, f.object_id AS objectId, o.name AS objectName,
+                  f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
+                  f.expired_at AS expiredAt, f.episode_id AS episodeId,
+                  f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
+                  f.superseded_by AS supersededBy
+           FROM facts f
+           JOIN entities s ON s.id = f.subject_id
+           LEFT JOIN entities o ON o.id = f.object_id
+           WHERE f.tenant_id = ? AND f.expired_at IS NULL AND f.superseded_by IS NULL
+             AND f.trust_tier <= 1 AND f.importance >= 2 AND f.origin = ?
+             AND f.recorded_at >= ? AND f.recorded_at <= ?
+             AND (f.valid_from IS NULL OR f.valid_from <= ?)
+             AND (f.valid_to IS NULL OR f.valid_to > ?)
+           ORDER BY f.recorded_at DESC, f.id DESC
+           LIMIT 5`,
+        )
+        .all(tenantId, origin, since, at, at, at) as Fact[];
+    return [...select('said'), ...select('inferred')].sort(
+      (a, b) => b.recordedAt.localeCompare(a.recordedAt) || b.id - a.id,
+    );
+  }
+
+  /**
    * What the owner's life looked like **before** a fact: how many other beliefs
    * share its subject and predicate, or its object entity, and when the first
    * one was recorded. It is the baseline a "routine or singular?" judgment is

@@ -22,6 +22,20 @@ import { JobFireStore } from './job-fires.js';
 export type DeliveryPolicy = 'deliver' | 'silent';
 
 /**
+ * Whether a scheduled owner routine may deviate from its goal because the
+ * compiled owner state changed (#1311). `never` is every legacy row and
+ * every add that does not name it: an explicit reminder is delivered as
+ * written. `adapt` may change tone/length/content; `adapt_or_skip` may
+ * also close the occurrence without a message. Only the owner sets this
+ * (CLI or an owner turn); a fire can never widen its own policy, and the
+ * gate in `agent/scheduler-run.ts` enforces it in code, not in a prompt.
+ */
+export type DeviationPolicy = 'never' | 'adapt' | 'adapt_or_skip';
+
+/** Declared routine family. `morning_brief` pre-collects its sources. */
+export type RoutineFamily = 'standard' | 'morning_brief';
+
+/**
  * The durable core of M5: jobs that survive a restart, and a next-fire that is
  * correct across a DST change.
  *
@@ -88,7 +102,11 @@ CREATE TABLE IF NOT EXISTS jobs (
   -- opt-in riga per riga, mai un default che zittisce lavoro esistente
   -- (stessa disciplina di run_once/delegation: additiva via ensureColumn).
   delivery         TEXT NOT NULL DEFAULT 'deliver' CHECK (delivery IN ('deliver','silent')),
-  once_per_local_day INTEGER NOT NULL DEFAULT 0 CHECK (once_per_local_day IN (0,1))
+  once_per_local_day INTEGER NOT NULL DEFAULT 0 CHECK (once_per_local_day IN (0,1)),
+  deviation_policy TEXT NOT NULL DEFAULT 'never'
+    CHECK (deviation_policy IN ('never','adapt','adapt_or_skip')),
+  routine_family   TEXT NOT NULL DEFAULT 'standard'
+    CHECK (routine_family IN ('standard','morning_brief'))
 );
 CREATE INDEX IF NOT EXISTS idx_jobs_due ON jobs(active, next_fire_at);
 `;
@@ -154,6 +172,10 @@ type JobCommon = {
    * `answered` può tacere; `ask`/errori/budget parlano sempre.
    */
   delivery: DeliveryPolicy;
+  /** #1311: may this routine deviate from its goal on compiled state? */
+  deviationPolicy: DeviationPolicy;
+  /** #1311: declared family; the morning brief pre-collects sources. */
+  routineFamily: RoutineFamily;
 };
 
 /**
@@ -207,6 +229,10 @@ export type NewJob = {
    * Consegna dell'esito di routine (#598 S4). Omessa = deliver, come oggi.
    */
   delivery?: DeliveryPolicy | undefined;
+  /** #1311. Omitted = `never`, exactly today's behavior. Owner-set only. */
+  deviationPolicy?: DeviationPolicy | undefined;
+  /** #1311. Omitted = `standard`. `morning_brief` requires a recurring goal. */
+  routineFamily?: RoutineFamily | undefined;
   /**
    * Chi ha chiesto la ricorrenza. La CLI passa l'owner al terminale; il tool
    * conversazionale passa il turno che ha ricevuto l'intento. Assente = riga
@@ -330,6 +356,8 @@ type Row = {
   once_per_local_day?: number | null;
   delegation?: string | null;
   delivery?: string | null;
+  deviation_policy?: string | null;
+  routine_family?: string | null;
 };
 
 function asTier(v: unknown): TrustTier {
@@ -348,6 +376,15 @@ function asDelegation(v: unknown): DelegationMode {
  */
 function asDeliveryPolicy(v: unknown): DeliveryPolicy {
   return v === 'silent' ? 'silent' : 'deliver';
+}
+
+/** Anything not exactly an opt-in reads `never`: deviation is owner-granted. */
+function asDeviationPolicy(v: unknown): DeviationPolicy {
+  return v === 'adapt' || v === 'adapt_or_skip' ? v : 'never';
+}
+
+function asRoutineFamily(v: unknown): RoutineFamily {
+  return v === 'morning_brief' ? 'morning_brief' : 'standard';
 }
 
 function toJob(row: Row): Job {
@@ -390,6 +427,8 @@ function toJob(row: Row): Job {
     // Legacy senza colonna S4: parla come oggi. Il silenzio si sceglie riga
     // per riga, mai per default di migrazione.
     delivery: asDeliveryPolicy(row.delivery),
+    deviationPolicy: asDeviationPolicy(row.deviation_policy),
+    routineFamily: asRoutineFamily(row.routine_family),
   };
   // Anything that is not exactly 'script' is a goal. A row with a `kind` this
   // build does not know must not become an executable script by accident —
@@ -460,11 +499,26 @@ export class JobStore {
       'once_per_local_day',
       'once_per_local_day INTEGER NOT NULL DEFAULT 0 CHECK (once_per_local_day IN (0,1))',
     );
+    // #1311 deviation policy + routine family: same net, same reason.
+    // Defaults are today's behavior (`never`/`standard`), so a legacy row
+    // is never silently granted permission to skip itself.
+    ensureColumn(
+      db,
+      'jobs',
+      'deviation_policy',
+      `deviation_policy TEXT NOT NULL DEFAULT 'never' CHECK (deviation_policy IN ('never','adapt','adapt_or_skip'))`,
+    );
+    ensureColumn(
+      db,
+      'jobs',
+      'routine_family',
+      `routine_family TEXT NOT NULL DEFAULT 'standard' CHECK (routine_family IN ('standard','morning_brief'))`,
+    );
     this.insertStmt = db.prepare(
       `INSERT INTO jobs (id, cron, timezone, goal, channel, kind, per_job_usd, created_at, next_fire_at, last_run_at, active,
-                         origin_tenant, origin_surface, origin_principal, origin_turn, tier, run_once, delegation, delivery, once_per_local_day)
+                         origin_tenant, origin_surface, origin_principal, origin_turn, tier, run_once, delegation, delivery, once_per_local_day, deviation_policy, routine_family)
        VALUES (@id, @cron, @timezone, @goal, @channel, @kind, @perJobUsd, @createdAt, @nextFireAt, NULL, 1,
-               @originTenant, @originSurface, @originPrincipal, @originTurn, @tier, @runOnce, @delegation, @delivery, @oncePerLocalDay)`,
+               @originTenant, @originSurface, @originPrincipal, @originTurn, @tier, @runOnce, @delegation, @delivery, @oncePerLocalDay, @deviationPolicy, @routineFamily)`,
     );
     this.listStmt = db.prepare(`SELECT * FROM jobs WHERE active = 1 ORDER BY next_fire_at`);
     this.dueStmt = db.prepare(
@@ -511,6 +565,29 @@ export class JobStore {
     if (spec.delivery !== undefined && spec.delivery !== 'deliver' && spec.delivery !== 'silent') {
       throw new JobError(`consegna non valida: "${spec.delivery}" (attese deliver|silent)`);
     }
+    if (
+      spec.deviationPolicy !== undefined &&
+      spec.deviationPolicy !== 'never' &&
+      spec.deviationPolicy !== 'adapt' &&
+      spec.deviationPolicy !== 'adapt_or_skip'
+    ) {
+      throw new JobError(
+        `deviation policy non valida: "${spec.deviationPolicy}" (attese never|adapt|adapt_or_skip)`,
+      );
+    }
+    if (
+      spec.routineFamily !== undefined &&
+      spec.routineFamily !== 'standard' &&
+      spec.routineFamily !== 'morning_brief'
+    ) {
+      throw new JobError(`routine family non valida: "${spec.routineFamily}"`);
+    }
+    if (spec.kind === 'script' && (spec.deviationPolicy ?? 'never') !== 'never') {
+      throw new JobError('deviation policy applies to goal routines, not scripts');
+    }
+    if (spec.routineFamily === 'morning_brief' && (spec.kind === 'script' || spec.once === true)) {
+      throw new JobError('morning_brief requires a recurring goal routine');
+    }
     // Il sentinella `once`: un armato-immediato senza cadenza. Non passa da
     // `nextFire` — un cron reale non lo descrive — e la prima (unica) fire è
     // adesso, cioè dovuta al prossimo tick. `markRan` non lo interpreta mai
@@ -555,6 +632,8 @@ export class JobStore {
       oncePerLocalDay,
       delegation: spec.delegation ?? 'manual',
       delivery: spec.delivery ?? 'deliver',
+      deviationPolicy: spec.deviationPolicy ?? 'never',
+      routineFamily: spec.routineFamily ?? 'standard',
     };
     const job: Job =
       spec.kind === 'script'
@@ -579,6 +658,8 @@ export class JobStore {
       oncePerLocalDay: job.oncePerLocalDay ? 1 : 0,
       delegation: job.delegation,
       delivery: job.delivery,
+      deviationPolicy: job.deviationPolicy,
+      routineFamily: job.routineFamily,
     });
     return job;
   }
@@ -597,6 +678,7 @@ export class JobStore {
       perJobUsd?: number | null;
       delegation?: DelegationMode | undefined;
       delivery?: DeliveryPolicy | undefined;
+      deviationPolicy?: DeviationPolicy | undefined;
       origin?: NewJob['origin'];
     } & ({ kind?: 'goal'; goal: string } | { kind: 'script'; script: string }),
   ): Job {
@@ -609,6 +691,7 @@ export class JobStore {
       ...(spec.perJobUsd !== undefined ? { perJobUsd: spec.perJobUsd } : {}),
       ...(spec.delegation !== undefined ? { delegation: spec.delegation } : {}),
       ...(spec.delivery !== undefined ? { delivery: spec.delivery } : {}),
+      ...(spec.deviationPolicy !== undefined ? { deviationPolicy: spec.deviationPolicy } : {}),
       ...(spec.origin !== undefined ? { origin: spec.origin } : {}),
     };
     if (spec.kind === 'script') {

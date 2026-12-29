@@ -648,6 +648,53 @@ describe('Scheduler.tick — B7 sentinels', () => {
     expect(ran).toMatchObject({ kind: 'ran', stopped: 'answered', delivered: false });
   });
 
+  it('a settleOnly outcome with delivered:null (possibly_sent/deferred) never writes the routine ledger', async () => {
+    const { store, job, clock, set } = storeWith();
+    set(AFTER_FIRE);
+    const deliver = vi.fn(async () => DELIVERED);
+    const runJob = vi.fn(
+      async (): Promise<FireSettleOnly> => ({
+        settleOnly: true,
+        turnId: TURN,
+        outcome: 'answered',
+        delivered: null,
+      }),
+    );
+    const events: SchedulerEvent[] = [];
+    const settled: string[] = [];
+    const routineMarks: boolean[] = [];
+    const sched = new Scheduler(
+      store,
+      runJob,
+      deliver,
+      undefined,
+      (e) => events.push(e),
+      clock,
+      undefined,
+      undefined,
+      new ModelLane(),
+      undefined,
+      (j) => settled.push(j.id),
+      undefined,
+      null,
+      null,
+      null,
+      (_j, _turnId, delivered) => routineMarks.push(delivered),
+    );
+
+    sched.tick();
+    await flush();
+
+    // The occurrence still settles and advances — only the delivery fact
+    // stays unresolved: no ledger mark, and the event says null, not false.
+    expect(deliver).not.toHaveBeenCalled();
+    expect(settled).toEqual([job.id]);
+    expect(store.get(job.id)!.lastRunAt).not.toBeNull();
+    expect(routineMarks).toEqual([]);
+    const ran = events.find((e) => e.kind === 'ran');
+    expect(ran).toMatchObject({ kind: 'ran', stopped: 'answered', delivered: null });
+  });
+
   /**
    * Fault point 7, "solo dopo il settlement avanza la schedule" — proved as an
    * ordering, and spied directly on `store.markRan` rather than inferred from

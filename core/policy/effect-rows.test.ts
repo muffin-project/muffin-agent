@@ -17,6 +17,7 @@ import { memoryCapability } from '../../agent/tools/memory.js';
 import { memoryForgetCapability } from '../../agent/tools/memory-forget.js';
 import { memoryProposeCapability } from '../../agent/tools/memory-propose.js';
 import { processCapabilities } from '../../agent/tools/process.js';
+import { routineFeedbackCapability } from '../../agent/tools/routine-feedback.js';
 import { scheduleCapability } from '../../agent/tools/schedule.js';
 import { searchCapability } from '../../agent/tools/search.js';
 import { shellCapability, shellWriteCapability } from '../../agent/tools/shell.js';
@@ -87,6 +88,7 @@ const ALL: readonly CapabilityDecl[] = [
   todoCapability,
   waitCapability,
   scheduleCapability,
+  routineFeedbackCapability,
   vaultWriteCapability,
   mcpCapabilityFor('esempio', {
     name: 'scrivi',
@@ -349,6 +351,7 @@ describe('la matrice normativa è eseguibile', () => {
         'vault-save.ts:vaultWriteCapability',
         'wait.ts:waitCapability',
         'schedule.ts:scheduleCapability',
+        'routine-feedback.ts:routineFeedbackCapability',
       ].sort(),
     );
   });

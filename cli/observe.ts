@@ -7,10 +7,12 @@ import { type Config, ConfigError, loadConfig, paths } from '../core/config/conf
 import { detectAbsences, formatP } from '../core/memory/absence.js';
 import { MemoryStore } from '../core/memory/store.js';
 import { loadSealedBudgets } from '../core/rot/budgets.js';
+import { AnchorStore } from '../core/scheduler/anchors.js';
 import { DecisionLog } from '../core/scheduler/decisions.js';
 import { FireLog } from '../core/scheduler/firelog.js';
 import { type Observation, observe, recordFired } from '../core/scheduler/observe.js';
 import { decideProactive } from '../core/scheduler/proactivity.js';
+import { type OwnerVerdict, RoutineJudgmentStore } from '../core/scheduler/routine-judgment.js';
 import type { Deliver } from '../core/scheduler/scheduler.js';
 import { SendLock } from '../core/scheduler/sendlock.js';
 import type { SurfaceRegistry } from '../core/surface/registry.js';
@@ -38,6 +40,10 @@ export const OBSERVE_USAGE = `usage:
   muffin observe              cosa è diventato silenzioso, e cosa ne farebbe il gate
   muffin observe --send       compone e consegna quello che il gate consente
   muffin observe --decisions  cosa ha deciso il gate di recente, e perché
+  muffin observe --metrics    routine con giudizio: wakes/giorno, accepted %,
+                              falsi allarmi, costo/giorno, ancore (7 giorni)
+  muffin observe --feedback accepted|false-alarm|should-have-told [--job <id>]
+                              verdetto dell'owner sull'ultima occorrenza
 `;
 
 export type ObserveOverrides = {
@@ -130,11 +136,23 @@ export async function cmdObserve(
   argv: string[],
   over: ObserveOverrides = {},
 ): Promise<number> {
-  let values: { send?: boolean; decisions?: boolean };
+  let values: {
+    send?: boolean;
+    decisions?: boolean;
+    metrics?: boolean;
+    feedback?: string;
+    job?: string;
+  };
   try {
     ({ values } = parseArgs({
       args: argv,
-      options: { send: { type: 'boolean' }, decisions: { type: 'boolean' } },
+      options: {
+        send: { type: 'boolean' },
+        decisions: { type: 'boolean' },
+        metrics: { type: 'boolean' },
+        feedback: { type: 'string' },
+        job: { type: 'string' },
+      },
       allowPositionals: false,
     }));
   } catch {
@@ -173,6 +191,57 @@ export async function cmdObserve(
     // evaluation below is appended here, including the defers `FireLog` must
     // never record — same table the commitment lane writes, one history.
     const decisions = new DecisionLog(db);
+    const judgment = new RoutineJudgmentStore(db);
+    if (values.feedback !== undefined) {
+      const map: Record<string, OwnerVerdict> = {
+        accepted: 'accepted',
+        'false-alarm': 'false_alarm',
+        false_alarm: 'false_alarm',
+        'should-have-told': 'should_have_told',
+        should_have_told: 'should_have_told',
+      };
+      const verdict = map[values.feedback];
+      if (verdict === undefined) {
+        process.stderr.write(OBSERVE_USAGE);
+        return 78;
+      }
+      const row = judgment.recordFeedback(verdict, { jobId: values.job });
+      if (row === null) {
+        process.stdout.write('nessuna occorrenza routine compatibile: niente registrato.\n');
+        return 1;
+      }
+      process.stdout.write(
+        `feedback registrato: ${row.ownerVerdict} su routine ${row.jobId.slice(0, 8)} (${row.outcome}, ${row.scheduledFor})\n`,
+      );
+      return 0;
+    }
+    if (values.metrics === true) {
+      const m = judgment.metrics(7);
+      const anchors = new AnchorStore(db).listRecent(9);
+      const pct =
+        m.acceptedPct === null
+          ? 'n/d (nessun verdetto)'
+          : `${Math.round(m.acceptedPct * 100)}% (n=${m.verdicts})`;
+      process.stdout.write(
+        [
+          `routine con giudizio, ultimi ${m.windowDays} giorni`,
+          `wakes/giorno ${m.wakesPerDay.toFixed(2)} (${m.wakes} occorrenze: ${m.executed} eseguite, ${m.adapted} adattate, ${m.skipped} saltate)`,
+          `accepted ${pct} · falsi allarmi ${m.falseAlarms} · dovevi dirmelo ${m.shouldHaveTold}`,
+          `costo $${m.costPerDayUsd.toFixed(4)}/giorno`,
+          `ancore: risveglio ${m.anchors.wake} · sera ${m.anchors.evening} · sonno ${m.anchors.sleep}`,
+          ...anchors.map(
+            (a) => `  ${a.kind} ${a.localDate} ${a.status} (${a.source}, ${a.scheduledFor})`,
+          ),
+          ...judgment
+            .listRecent(7)
+            .map(
+              (d) =>
+                `  deviazione ${d.jobId.slice(0, 8)} ${d.outcome} ${d.reasonCode} segnali=[${d.signalIds.join(',')}]${d.ownerVerdict ? ` verdetto=${d.ownerVerdict}` : ''}`,
+            ),
+        ].join('\n') + '\n',
+      );
+      return 0;
+    }
     if (values.decisions === true) {
       const rows = decisions.list(20);
       if (rows.length === 0) {

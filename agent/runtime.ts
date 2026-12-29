@@ -6,6 +6,7 @@ import { listRunStatuses } from '../core/autonomy/run-status.js';
 import { BackgroundTaskStore } from '../core/background/tasks.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
+import { readCalendarAgenda } from '../core/calendar/agenda.js';
 import { makeCheckpointer } from '../core/checkpoint/checkpointer.js';
 import { CheckpointStore } from '../core/checkpoint/shadow.js';
 import { AuxiliaryHealth } from '../core/config/auxiliary.js';
@@ -22,6 +23,7 @@ import { formatIdentityLine } from '../core/config/status.js';
 import { requestedWorkspace, resolveWorkspace } from '../core/config/workspace.js';
 import { migrate } from '../core/db/migrate.js';
 import { openDb } from '../core/db/open.js';
+import { readGmailMetadata } from '../core/gmail/metadata.js';
 import { buildJudgmentPort } from '../core/judgment/build.js';
 import { makeShadowJudge, type ShadowJudge } from '../core/judgment/shadow.js';
 import { JudgmentStore } from '../core/judgment/store.js';
@@ -54,6 +56,7 @@ import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
 import type { JobFireStore } from '../core/scheduler/job-fires.js';
 import { JobStore } from '../core/scheduler/jobs.js';
 import type { QuietHours } from '../core/scheduler/proactivity.js';
+import { RoutineJudgmentStore } from '../core/scheduler/routine-judgment.js';
 import { SessionStore } from '../core/session/store.js';
 import { promptNonce } from '../core/skills/nonce.js';
 import { discoverSkills, skillsPromptSection } from '../core/skills/skills.js';
@@ -122,6 +125,7 @@ import {
   proposeMemory,
 } from './tools/memory-propose.js';
 import { makeProcessTools, processCapabilities } from './tools/process.js';
+import { makeRoutineFeedbackTool, routineFeedbackCapability } from './tools/routine-feedback.js';
 import { makeScheduleTool, scheduleCapability } from './tools/schedule.js';
 import { makeSearchTool, searchCapability } from './tools/search.js';
 import {
@@ -408,6 +412,7 @@ export function baseToolOrder(input: {
     'github_read',
     'calendar_agenda',
     'gmail_metadata',
+    'routine_feedback',
   ];
 }
 
@@ -568,6 +573,8 @@ export function buildRuntime(
   // (B7, ADR-0035 emendamento №5). Same connection as `jobs`/`turns`, same
   // `CREATE TABLE IF NOT EXISTS` additivity as every other store here.
   const jobFires = jobs.fires;
+  // #1311 routine judgment ledger on the shared connection.
+  const routineJudgment = new RoutineJudgmentStore(db);
   // The plan, on the same connection as everything else (ADR-0022). Built here
   // rather than inside the loop because two things read it — the tool that
   // writes rows and `buildContext`, which shows them back on every turn — and a
@@ -1150,6 +1157,7 @@ export function buildRuntime(
     makeEffectsTool(turns, budgets.quietHours.timezone),
     makeScheduleTool(scheduleToolDeps),
     makeScheduleTool(scheduleToolDeps, 'once'),
+    makeRoutineFeedbackTool(routineJudgment),
   );
 
   const capabilities = new Map<string, CapabilityDecl>(
@@ -1183,6 +1191,7 @@ export function buildRuntime(
       waitCapability,
       todoCapability,
       scheduleCapability,
+      routineFeedbackCapability,
       effectsCapability,
       vaultWriteCapability,
       // Declared only when the tool exists. A capability the kernel knows about
@@ -1751,6 +1760,59 @@ export function buildRuntime(
       // Compiled current state (#1304): the same store the semantic writer
       // and the circadian producer write, read by the loop every turn.
       state: memoryStore.state,
+      routineJudgment,
+      // #1311 morning brief: sources pre-collected by code before the
+      // fire; a disconnected/failed source is a declared line, never
+      // filled in by the model. Commitments are today's due todos.
+      briefSources: async () => {
+        const [calendar, gmail] = await Promise.all([
+          readCalendarAgenda(home).catch(() => ({
+            ok: false as const,
+            error: 'unavailable' as const,
+            message: 'calendario non disponibile',
+          })),
+          readGmailMetadata(home).catch(() => ({
+            ok: false as const,
+            error: 'unavailable' as const,
+            message: 'mail non disponibile',
+          })),
+        ]);
+        const due = todos.dueCommitments('host', new Date());
+        // Tiers match the tools that read the same bytes interactively:
+        // calendar/gmail content is third-party text (tier 3); a declared
+        // degradation is code's own sentence (tier 0); commitments carry
+        // the worst tier of the todos they quote.
+        return [
+          calendar.ok
+            ? { source: 'calendar', ok: true, content: calendar.content, tier: 3 as const }
+            : {
+                source: 'calendar',
+                ok: false,
+                content: `calendario non collegato (${calendar.error})`,
+                tier: 0 as const,
+              },
+          gmail.ok
+            ? { source: 'gmail', ok: true, content: gmail.content, tier: 3 as const }
+            : {
+                source: 'gmail',
+                ok: false,
+                content: `mail non collegata (${gmail.error})`,
+                tier: 0 as const,
+              },
+          {
+            source: 'commitments',
+            ok: true,
+            tier: due.reduce<0 | 1 | 2 | 3>(
+              (worst, t) => (t.tier > worst ? (t.tier as 0 | 1 | 2 | 3) : worst),
+              0,
+            ),
+            content:
+              due.length === 0
+                ? 'nessun impegno scaduto o in scadenza'
+                : due.map((t) => `${t.text} (scadenza ${t.dueAt.toISOString()})`).join('; '),
+          },
+        ];
+      },
     },
     close: () => {
       // First, and before the database goes: a trailing edge that fires after

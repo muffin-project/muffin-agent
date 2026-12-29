@@ -14,6 +14,7 @@ import type {
 } from '../../core/policy/types.js';
 import type { ProjectSelection } from '../../core/projects/registry.js';
 import type { JobStore } from '../../core/scheduler/jobs.js';
+import type { RoutineJudgmentStore } from '../../core/scheduler/routine-judgment.js';
 import type { SessionRef, SessionStore } from '../../core/session/store.js';
 import type { StateStore } from '../../core/state/store.js';
 import type { Room } from '../../core/surface/room.js';
@@ -773,6 +774,24 @@ export type LoopDeps = {
    * construct it.
    */
   state?: StateStore | undefined;
+  /**
+   * Routine judgment ledger (#1311): deviation decisions, owner feedback,
+   * anchors, metrics. Wired in production on the shared connection; a
+   * policy routine without it executes unmodified (no unrecorded skip).
+   */
+  routineJudgment?: RoutineJudgmentStore | undefined;
+  /**
+   * Pre-collected morning-brief sources (#1311): deterministic reads
+   * (calendar, mail metadata, commitments) done by code before the brief
+   * turn, each carrying provenance, a declared degradation, and the
+   * trust tier of its bytes — calendar/mail content is third-party text
+   * (tier 3, same as their tools), so the brief turn's taint rises to
+   * the worst source instead of laundering it through pre-collection.
+   * The model composes from these; it does not go fetching during the fire.
+   */
+  briefSources?:
+    | (() => Promise<Array<{ source: string; ok: boolean; content: string; tier: TrustTier }>>)
+    | undefined;
   /**
    * The capability declarations, so the resource handed to the kernel comes
    * from `resourceKind`/`policyArgs` instead of a hardcoded argument name, and

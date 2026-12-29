@@ -90,17 +90,23 @@ export type FireDeferred = { readonly deferred: true };
  * or definitively failed to deliver it" — the other half of recovering a
  * `done` turn found on a later tick (B7's fault point 5, "turno `done` prima
  * di `markRan`"). The turn's own `delivery` column is already terminal
- * (`sent` / `failed:…` / `undeliverable`), so calling `Deliver` again would
- * send the answer a second time. `Scheduler` skips straight to marking the
- * fire settled and calling `markRan` — advancing the schedule without ever
- * touching the channel.
+ * (`sent` / `possibly_sent` / `failed:…` / `undeliverable`), so calling
+ * `Deliver` again would send the answer a second time. `Scheduler` skips
+ * straight to marking the fire settled and calling `markRan` — advancing
+ * the schedule without ever touching the channel.
  */
 export type FireSettleOnly = {
   readonly settleOnly: true;
   turnId: string;
   outcome: TurnOutcome;
-  /** Whether the *other* mechanism's delivery attempt succeeded. */
-  delivered: boolean;
+  /**
+   * Whether the *other* mechanism's delivery attempt succeeded — tri-state:
+   * `null` is uncertainty (`possibly_sent`, or a deferred attempt whose
+   * outcome never resolved), never collapsed to a guessed `false`. The
+   * routine ledger's `delivered` stays null for it, exactly as on the
+   * live settle path.
+   */
+  delivered: boolean | null;
 };
 
 /**
@@ -176,8 +182,10 @@ export type SchedulerEvent =
    * The fire completed. `delivered` is on the same event as `stopped` on
    * purpose: an observer that reports "job eseguito" without it is reporting
    * half the outcome, which is the sentence this whole slice exists to stop.
+   * Tri-state like the ledger: `null` is an unresolved uncertainty
+   * (`possibly_sent` / deferred), never a guessed `false`.
    */
-  | { kind: 'ran'; job: Job; stopped: JobOutcome['stopped']; delivered: boolean }
+  | { kind: 'ran'; job: Job; stopped: JobOutcome['stopped']; delivered: boolean | null }
   // 'bound_turn_pending' is `FireDeferred`: the fire's turn exists and is not
   // `done` yet, which belongs to the turn lane's own resume machinery.
   | {
@@ -311,7 +319,34 @@ export class Scheduler {
      * is untouched.
      */
     private readonly traceRetention: { tick(now: Date): void } | null = null,
+    /**
+     * Temporal anchors (#1311) on this same beat: wake/evening/sleep
+     * occurrences, deterministic and model-free, silenced by handover
+     * and `/pause` exactly like commitments. A no-op by default.
+     */
+    private readonly anchors: { tick(now: Date): unknown } | null = null,
+    /**
+     * The routine-deviation ledger's delivery fact (#1311): called only
+     * after a real delivery attempt resolved for a FINAL outcome —
+     * never at settle time, never for ask/aborted/suspended, never on
+     * a deferred/possibly-sent uncertainty. A no-op by default.
+     */
+    private readonly recordRoutineDelivery: (
+      job: Job,
+      turnId: string | null,
+      delivered: boolean,
+    ) => void = () => {},
   ) {}
+
+  private routineDelivered(job: Job, stopped: string, turnId: string | null, delivered: boolean) {
+    if (stopped !== 'answered' && stopped !== 'error' && stopped !== 'cap' && stopped !== 'budget')
+      return;
+    try {
+      this.recordRoutineDelivery(job, turnId, delivered);
+    } catch {
+      this.onEvent({ kind: 'not_recorded', job, error: 'routine delivery mark failed' });
+    }
+  }
 
   /**
    * Process at most one due job. Returns immediately; the run happens in the
@@ -357,6 +392,9 @@ export class Scheduler {
     // hygiene, not a model call, so a busy lane or an active foreground must
     // not delay it — while a handover or a `/pause` still silences it above.
     this.traceRetention?.tick(now);
+    // Beside commitments/retention: anchors never call the model, so a
+    // busy lane must not delay them; handover/pause above still silence.
+    this.anchors?.tick(now);
     // Asked of the shared lane, not of a flag of our own: the thing that must
     // not happen twice is a *model call*, and the turn lane makes them too.
     if (this.modelLane.busy()) {
@@ -437,6 +475,10 @@ export class Scheduler {
      * bookkeeping: settle the fire, advance the schedule.
      */
     if ('settleOnly' in outcome) {
+      // Uncertainty (`possibly_sent` / deferred, `delivered: null`) writes
+      // nothing: the ledger's `delivered` stays null, never a guessed false.
+      if (outcome.delivered !== null)
+        this.routineDelivered(job, outcome.outcome, outcome.turnId, outcome.delivered);
       try {
         this.settleFire(job);
         this.store.markRan(job.id, job.nextFireAt);
@@ -567,6 +609,7 @@ export class Scheduler {
      * sito era su. Il silenzio è una risposta; un guasto silenzioso no.
      */
     if (outcome.text.trim() === '' && outcome.stopped !== 'error') {
+      this.routineDelivered(job, outcome.stopped, outcome.turnId, false);
       try {
         this.settleFire(job);
         this.store.markRan(job.id, job.nextFireAt);
@@ -668,6 +711,15 @@ export class Scheduler {
       }
     }
 
+    // The attempt has resolved: now — and only now — the routine
+    // ledger learns whether the text reached the owner. Uncertainty
+    // (possibly_sent/deferred) leaves it null, not a guessed boolean.
+    if (delivery.delivered) {
+      this.routineDelivered(job, outcome.stopped, outcome.turnId, true);
+    } else if (delivery.status !== 'possibly_sent' && delivery.status !== 'deferred') {
+      this.routineDelivered(job, outcome.stopped, outcome.turnId, false);
+    }
+
     if (!silent && !delivery.delivered) {
       this.onEvent({
         kind: delivery.status === 'possibly_sent' ? 'delivery_uncertain' : 'delivery_failed',
@@ -691,7 +743,17 @@ export class Scheduler {
     try {
       this.settleFire(job, silent ? { silent: true } : undefined);
       this.store.markRan(job.id, job.nextFireAt);
-      this.onEvent({ kind: 'ran', job, stopped: outcome.stopped, delivered: delivery.delivered });
+      this.onEvent({
+        kind: 'ran',
+        job,
+        stopped: outcome.stopped,
+        // Same tri-state as the ledger: uncertainty is null, never false.
+        delivered:
+          !delivery.delivered &&
+          (delivery.status === 'possibly_sent' || delivery.status === 'deferred')
+            ? null
+            : delivery.delivered,
+      });
     } catch (error) {
       this.onEvent({
         kind: 'not_recorded',
