@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { TelegramApi } from '../connectors/telegram/api.js';
 import { escapeHtml } from '../connectors/telegram/render.js';
 import { loadConfig, readSecret } from '../core/config/config.js';
+import { loadSealedOwner, telegramOwner } from '../core/rot/owner.js';
 
 /**
  * Live status for `/riavvia` and `/aggiorna` (#1333, commodity C8).
@@ -105,23 +106,39 @@ function isPhase(value: unknown): value is SystemPhase {
 export function readSystemStatus(home: string): SystemStatusState | null {
   try {
     const raw: unknown = JSON.parse(readFileSync(systemStatusPath(home), 'utf8'));
-    const s = raw as Partial<SystemStatusState> | null;
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const s = raw as Record<string, unknown>;
+    const finite = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+    const optString = (v: unknown): boolean => v === undefined || typeof v === 'string';
+    const optBool = (v: unknown): boolean => v === undefined || typeof v === 'boolean';
     if (
-      s === null ||
       s.v !== 1 ||
       typeof s.id !== 'string' ||
+      s.id === '' ||
       (s.kind !== 'restart' && s.kind !== 'update') ||
       !isPhase(s.phase) ||
-      typeof s.startedAt !== 'number' ||
-      typeof s.updatedAt !== 'number' ||
-      typeof s.deadlineAt !== 'number' ||
-      typeof s.chatId !== 'number' ||
+      !finite(s.startedAt) ||
+      !finite(s.updatedAt) ||
+      !finite(s.deadlineAt) ||
+      !finite(s.chatId) ||
       !Number.isSafeInteger(s.chatId) ||
-      s.chatId <= 0 ||
-      !(s.messageId === null || (typeof s.messageId === 'number' && s.messageId > 0))
+      (s.chatId as number) <= 0 ||
+      !(
+        s.messageId === null ||
+        (finite(s.messageId) && Number.isSafeInteger(s.messageId) && (s.messageId as number) > 0)
+      ) ||
+      !optString(s.versionBefore) ||
+      !optString(s.targetVersion) ||
+      !optString(s.versionAfter) ||
+      !optString(s.note) ||
+      !optString(s.reason) ||
+      !optString(s.remedy) ||
+      !optBool(s.editFailed) ||
+      !optBool(s.finalDelivered) ||
+      !(s.lastEditAt === undefined || finite(s.lastEditAt))
     )
       return null;
-    return s as SystemStatusState;
+    return s as unknown as SystemStatusState;
   } catch {
     return null;
   }
@@ -146,15 +163,50 @@ export function writeSystemStatus(home: string, state: SystemStatusState): void 
   chmodSync(tmp, 0o600);
   renameSync(tmp, path);
   chmodSync(path, 0o600);
-  // A final state releases the one-at-a-time interlock the old gateway may
-  // no longer be alive to release itself.
-  if (isFinalPhase(state.phase)) rmSync(join(home, 'system-command.inflight'), { force: true });
+  // Done/failed release the one-at-a-time interlock the old gateway may
+  // no longer be alive to release itself. Timeout does NOT: the producer
+  // may still be alive past the deadline (a long install), and releasing
+  // would let a second command race it. The inflight file goes stale on
+  // its own, and a later done/failed (or boot resume) releases it.
+  if (state.phase === 'done' || state.phase === 'failed')
+    rmSync(join(home, 'system-command.inflight'), { force: true });
+}
+
+export function systemInflightPath(home: string): string {
+  return join(home, 'system-command.inflight');
+}
+
+const INFLIGHT_STALE_MS = 30 * 60_000;
+
+/**
+ * One system command at a time: a live state inside its deadline, or a
+ * fresh inflight marker (written synchronously by `begin`, before any
+ * network, and by the detached spawn). A timeout state with a fresh
+ * inflight marker is still busy — the producer may be alive.
+ */
+export function systemCommandBusy(home: string, now: number = Date.now()): boolean {
+  const state = readSystemStatus(home);
+  if (state !== null && !isFinalPhase(state.phase) && now <= state.deadlineAt) return true;
+  try {
+    return now - statSync(systemInflightPath(home)).mtimeMs < INFLIGHT_STALE_MS;
+  } catch {
+    return false;
+  }
 }
 
 /** Strip anything secret-shaped and keep the reason short enough to read. */
 export function sanitizeReason(text: string): string {
   const cleaned = text
     .replace(/(?:bot)?\d{6,}:[A-Za-z0-9_-]{20,}/g, '[nascosto]')
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [nascosto]')
+    .replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g, '[nascosto]')
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, '[nascosto]')
+    .replace(/\bsk-[A-Za-z0-9_-]{16,}\b/g, '[nascosto]')
+    .replace(
+      /\b(password|passwd|pwd|token|api[_-]?key|secret|auth|authorization)\s*[:=]\s*[^\s&,;]+/gi,
+      '$1=[nascosto]',
+    )
+    .replace(/([?&](?:token|api[_-]?key|secret|auth|password)=)[^&\s]+/gi, '$1[nascosto]')
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/gi, '$1[nascosto]@')
     .replace(/\s+/g, ' ')
     .trim();
@@ -289,10 +341,8 @@ const DELIVER_LOCK_STALE_MS = 30_000;
  * timeout when the deadline passes with nobody back.
  */
 export class SystemStatusReporter {
-  private lastEditAt = 0;
   private lastText = '';
   private timer: ReturnType<typeof setInterval> | null = null;
-  private delivering = false;
 
   constructor(
     private readonly home: string,
@@ -301,7 +351,11 @@ export class SystemStatusReporter {
       now?: () => number;
       throttleMs?: number;
       pollMs?: number;
-      /** Live owner binding: delivery only to the chat that is still the owner's DM. */
+      /**
+       * Live owner binding. When provided, delivery happens only while it
+       * still resolves to the state's chat: `undefined` (binding gone or
+       * refused) blocks delivery, it never bypasses the check.
+       */
       ownerChat?: () => number | undefined;
     } = {},
   ) {}
@@ -311,21 +365,24 @@ export class SystemStatusReporter {
   }
 
   private chatStillOwner(state: SystemStatusState): boolean {
-    const owner = this.opts.ownerChat?.();
-    return owner === undefined || owner === state.chatId;
+    if (this.opts.ownerChat === undefined) return true;
+    return this.opts.ownerChat() === state.chatId;
   }
 
   /**
-   * Persist first, then send the one message. `sent:false` means the
-   * caller must tell the owner in its reply that live edits are not
-   * available and the final outcome will arrive as a new message.
+   * Persist state + inflight synchronously, before any network, then send
+   * the one message. A live command is never overwritten: `refused:true`
+   * means the caller must not spawn a second one. `sent:false` (without
+   * refusal) means the caller declares that the final outcome will arrive
+   * as a new message instead of live edits.
    */
   async begin(
     kind: SystemCommandKind,
     chatId: number,
     patch: SystemStatusPatch = {},
-  ): Promise<{ sent: boolean }> {
+  ): Promise<{ sent: boolean; refused?: boolean }> {
     const now = this.now();
+    if (systemCommandBusy(this.home, now)) return { sent: false, refused: true };
     const state: SystemStatusState = {
       v: 1,
       id: randomUUID(),
@@ -339,12 +396,22 @@ export class SystemStatusReporter {
       ...patch,
     };
     writeSystemStatus(this.home, state);
+    // Interlock before the network: a second confirmation racing the send
+    // sees busy state/inflight and is refused, never a second spawn.
+    writeFileSync(systemInflightPath(this.home), String(now), { mode: 0o600 });
     if (this.api === null || !this.chatStillOwner(state)) return { sent: false };
     try {
       const text = renderSystemStatus(state, now);
       const sent = await this.api.sendMessage(chatId, escapeHtml(text));
-      writeSystemStatus(this.home, { ...state, messageId: sent.message_id, lastEditAt: now });
-      this.lastEditAt = now;
+      // Merge onto the current state: phases may have moved while the
+      // send was in flight; never resurrect the begin-time snapshot.
+      const current = readSystemStatus(this.home);
+      if (current === null || current.id !== state.id) return { sent: false };
+      writeSystemStatus(this.home, {
+        ...current,
+        messageId: sent.message_id,
+        lastEditAt: this.now(),
+      });
       this.lastText = text;
       return { sent: true };
     } catch {
@@ -392,10 +459,12 @@ export class SystemStatusReporter {
   }
 
   /**
-   * The new gateway is up: that is the real signal the restart/update
-   * landed. Resume the same message and close it — or, if it already
-   * closed as timeout/failed inside the window, correct it to pronto.
-   * A state older than the window is history, not resumed.
+   * The new gateway is up. For a restart, the boot itself is the evidence
+   * and closes the message. For an update, boot alone proves nothing
+   * about which build came back: it closes `pronto` only when the running
+   * build is exactly the target version (`versionAfter === target`);
+   * unknown or different version leaves the state untouched. A state
+   * older than the resume window is history, not resumed.
    */
   async resumeOnBoot(versionAfter?: string): Promise<boolean> {
     const state = readSystemStatus(this.home);
@@ -406,9 +475,9 @@ export class SystemStatusReporter {
       await this.deliver(state, true);
       return true;
     }
-    // Only a state that had reached the restart (or timed out waiting for
-    // it) is closed by a boot; a boot during download/install is the old
-    // gateway still serving, not evidence the update landed.
+    // Only a state that had reached the restart (or timed out/failed
+    // waiting for it) can be closed by a boot; a boot during
+    // download/install is the old gateway still serving.
     if (
       state.phase !== 'restarting' &&
       state.phase !== 'verifying' &&
@@ -418,9 +487,21 @@ export class SystemStatusReporter {
       await this.deliver(state, false);
       return false;
     }
+    if (
+      state.kind === 'update' &&
+      (versionAfter === undefined ||
+        state.targetVersion === undefined ||
+        versionAfter !== state.targetVersion)
+    ) {
+      // Not evidence the update landed: show the current state as-is.
+      await this.deliver(state, isFinalPhase(state.phase));
+      return false;
+    }
     const verifying = transitionSystemStatus(this.home, 'verifying', {}, { now });
-    if (verifying !== null && state.phase !== 'failed' && state.phase !== 'timeout')
-      await this.deliver(verifying, false);
+    if (verifying !== null)
+      // Forced edit: `verifico` is a real, observable phase on this path,
+      // not a transition nobody ever sees.
+      await this.deliver(verifying, false, true);
     const done = transitionSystemStatus(
       this.home,
       'done',
@@ -452,75 +533,122 @@ export class SystemStatusReporter {
     this.timer = null;
   }
 
-  private acquireDeliverLock(): boolean {
+  /**
+   * Cross-process delivery lock with ownership token. Final delivery
+   * waits for the lock (a stale non-final edit may hold it briefly);
+   * non-final delivery skips instead of queueing spam. A lock older than
+   * the stale window is stolen; release only removes our own lock.
+   */
+  private async acquireDeliverLock(waitMs: number): Promise<string | null> {
+    const lock = join(this.home, 'system-command-status.deliver.lock');
+    const token = randomUUID();
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      try {
+        const fd = openSync(lock, 'wx', 0o600);
+        writeFileSync(fd, `${token} ${process.pid} ${Date.now()}\n`);
+        closeSync(fd);
+        return token;
+      } catch {
+        try {
+          if (Date.now() - statSync(lock).mtimeMs > DELIVER_LOCK_STALE_MS) {
+            rmSync(lock, { force: true });
+            continue;
+          }
+        } catch {
+          continue; // lock vanished: retry immediately
+        }
+        if (Date.now() >= deadline) return null;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    }
+  }
+
+  private releaseDeliverLock(token: string): void {
     const lock = join(this.home, 'system-command-status.deliver.lock');
     try {
-      const fd = openSync(lock, 'wx', 0o600);
-      writeFileSync(fd, `${process.pid}\n`);
-      closeSync(fd);
-      return true;
+      if (readFileSync(lock, 'utf8').startsWith(token)) rmSync(lock, { force: true });
     } catch {
-      try {
-        if (Date.now() - statSync(lock).mtimeMs > DELIVER_LOCK_STALE_MS) {
-          rmSync(lock, { force: true });
-          return this.acquireDeliverLock();
-        }
-      } catch {
-        /* lock vanished: another deliverer finished */
-      }
-      return false;
+      /* already gone or stolen after the stale window */
     }
   }
 
-  private releaseDeliverLock(): void {
-    rmSync(join(this.home, 'system-command-status.deliver.lock'), { force: true });
+  /** Merge delivery bookkeeping onto the current state, never a snapshot. */
+  private mergeDelivery(
+    id: string,
+    patch: Partial<Pick<SystemStatusState, 'lastEditAt' | 'editFailed' | 'finalDelivered'>>,
+    onlyIfPhase?: SystemPhase,
+  ): void {
+    const current = readSystemStatus(this.home);
+    if (current === null || current.id !== id) return;
+    if (onlyIfPhase !== undefined && current.phase !== onlyIfPhase) {
+      // Phase moved while we were on the network: keep the newer state,
+      // record only the edit time; the newer final stays undelivered and
+      // its deliverer (or the watcher tick) will land it after us.
+      if (patch.lastEditAt !== undefined)
+        writeSystemStatus(this.home, { ...current, lastEditAt: patch.lastEditAt });
+      return;
+    }
+    writeSystemStatus(this.home, { ...current, ...patch });
   }
 
-  private async deliver(state: SystemStatusState, final: boolean): Promise<void> {
-    if (this.api === null || this.delivering) return;
-    if (!this.chatStillOwner(state)) return;
-    if (final && state.finalDelivered === true) return;
-    const now = this.now();
-    const text = renderSystemStatus(state, now);
-    if (!final) {
-      if (state.messageId === null || state.editFailed === true) return;
-      if (text === this.lastText) return;
-      if (now - Math.max(this.lastEditAt, state.lastEditAt ?? 0) < (this.opts.throttleMs ?? 4_000))
-        return;
-    }
-    if (final && !this.acquireDeliverLock()) return;
-    this.delivering = true;
+  private async deliver(state: SystemStatusState, final: boolean, force = false): Promise<void> {
+    if (this.api === null) return;
+    // Every delivery is serialized: a slow non-final edit can never land
+    // after (and overwrite) the final text, because the final deliverer
+    // waits for the same lock and then re-reads the newest state.
+    const token = await this.acquireDeliverLock(final ? 10_000 : 0);
+    if (token === null) return;
     try {
-      // Re-read under the lock: another process may have delivered, or a
-      // newer phase may have superseded the text we were about to send.
-      const fresh = readSystemStatus(this.home) ?? state;
-      if (fresh.id !== state.id) return;
-      if (final && fresh.finalDelivered === true) return;
-      const freshText = renderSystemStatus(fresh, this.now());
-      // Final delivery retries the edit once even after an earlier edit
-      // failure: the failure may have been the network, not the message.
+      const fresh = readSystemStatus(this.home);
+      if (fresh === null || fresh.id !== state.id) return;
+      if (!this.chatStillOwner(fresh)) return;
+      // The persisted phase decides, not the caller's snapshot: a stale
+      // non-final caller delivers the final text, never resurrects it.
+      const effectiveFinal = isFinalPhase(fresh.phase);
+      if (effectiveFinal && fresh.finalDelivered === true) return;
+      const now = this.now();
+      const text = renderSystemStatus(fresh, now);
+      if (!effectiveFinal && !force) {
+        if (fresh.messageId === null || fresh.editFailed === true) return;
+        if (text === this.lastText) return;
+        if (now - (fresh.lastEditAt ?? 0) < (this.opts.throttleMs ?? 4_000)) return;
+      }
       if (fresh.messageId !== null) {
         try {
-          await this.api.editMessageText(fresh.chatId, fresh.messageId, escapeHtml(freshText));
-          this.lastEditAt = this.now();
-          this.lastText = freshText;
-          writeSystemStatus(this.home, {
-            ...fresh,
-            lastEditAt: this.lastEditAt,
-            ...(final ? { finalDelivered: true } : {}),
-          });
+          await this.api.editMessageText(fresh.chatId, fresh.messageId, escapeHtml(text));
+          this.lastText = text;
+          this.mergeDelivery(
+            fresh.id,
+            {
+              lastEditAt: this.now(),
+              ...(effectiveFinal ? { finalDelivered: true } : {}),
+            },
+            fresh.phase,
+          );
           return;
         } catch (error) {
           if (error instanceof Error && /not modified/i.test(error.message)) {
-            this.lastText = freshText;
-            if (final) writeSystemStatus(this.home, { ...fresh, finalDelivered: true });
+            this.lastText = text;
+            this.mergeDelivery(
+              fresh.id,
+              {
+                lastEditAt: this.now(),
+                ...(effectiveFinal ? { finalDelivered: true } : {}),
+              },
+              fresh.phase,
+            );
             return;
           }
-          writeSystemStatus(this.home, { ...fresh, editFailed: true });
-          if (!final) return;
+          this.mergeDelivery(fresh.id, { editFailed: true });
+          if (!effectiveFinal) return;
+          // If the phase moved during the failed edit, the fallback text
+          // would be stale: leave the newer final to its deliverer/tick.
+          const current = readSystemStatus(this.home);
+          if (current === null || current.id !== fresh.id || current.phase !== fresh.phase) return;
         }
       }
-      if (!final) return;
+      if (!effectiveFinal) return;
       // Declared fallback: exactly one new message, only for the final
       // outcome, saying why it is a new message.
       const prefix =
@@ -528,15 +656,17 @@ export class SystemStatusReporter {
           ? 'Non sono riuscito a mandare il messaggio di stato: ecco l’esito.\n'
           : 'Non riesco più ad aggiornare il messaggio di stato qui sopra: ecco l’esito.\n';
       try {
-        await this.api.sendMessage(fresh.chatId, escapeHtml(prefix + freshText));
-        const after = readSystemStatus(this.home) ?? fresh;
-        writeSystemStatus(this.home, { ...after, editFailed: true, finalDelivered: true });
+        await this.api.sendMessage(fresh.chatId, escapeHtml(prefix + text));
+        this.mergeDelivery(
+          fresh.id,
+          { editFailed: true, finalDelivered: true, lastEditAt: this.now() },
+          fresh.phase,
+        );
       } catch {
         /* stays undelivered: the next boot/watcher retries the final once */
       }
     } finally {
-      this.delivering = false;
-      if (final) this.releaseDeliverLock();
+      this.releaseDeliverLock(token);
     }
   }
 }
@@ -551,11 +681,28 @@ export function detachedSystemStatusReporter(home: string): SystemStatusReporter
   // The token is read from the home's secret store and never logged; if
   // Telegram is not configured the reporter is state-only and the living
   // gateway's watcher (or the next boot) delivers the final outcome.
+  // The owner binding is re-read live from the sealed owner (legacy
+  // config only when the seal says nothing): a detached process delivers
+  // only while the state's chat is still the owner's private DM.
+  const ownerChat = (): number | undefined => {
+    try {
+      const owner = telegramOwner(loadSealedOwner(home), loadConfig(home).surfaces.telegram);
+      return owner.userId !== undefined &&
+        Number.isSafeInteger(owner.userId) &&
+        owner.userId > 0 &&
+        (owner.chatId ?? owner.userId) === owner.userId
+        ? owner.userId
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   try {
     const token = readSecret('secret://telegram_token', home);
     const apiBase = loadConfig(home).surfaces.telegram?.apiBase;
-    return new SystemStatusReporter(home, new TelegramApi(token, apiBase));
+    const api = new TelegramApi(token, apiBase, (chatId) => ownerChat() === chatId);
+    return new SystemStatusReporter(home, api, { ownerChat });
   } catch {
-    return new SystemStatusReporter(home, null);
+    return new SystemStatusReporter(home, null, { ownerChat });
   }
 }

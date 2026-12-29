@@ -1689,7 +1689,14 @@ export function runningInContainerImage(): boolean {
   return process.env.MUFFIN_CONTAINER === '1';
 }
 
-export async function cmdUpdate(argv: string[]): Promise<number> {
+export async function cmdUpdate(
+  argv: string[],
+  deps: {
+    home?: string;
+    runUpdateFn?: typeof runUpdate;
+    offerRestartFn?: typeof offerGatewayRestart;
+  } = {},
+): Promise<number> {
   let values: {
     'dry-run'?: boolean;
     yes?: boolean;
@@ -1748,7 +1755,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
     return 78;
   }
 
-  const home = paths().home;
+  const home = deps.home ?? paths().home;
   /**
    * Lo stesso oggetto del REPL, e per la stessa ragione: `npm ci` dentro la
    * release nuova prende decine di secondi durante i quali questo comando non
@@ -1784,7 +1791,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
         ? 'installing'
         : null;
   const failure: { last: { name: string; detail: string } | null } = { last: null };
-  const result = runUpdate({
+  const result = (deps.runUpdateFn ?? runUpdate)({
     home,
     channel: requested,
     ...(expectedTargetSha === undefined ? {} : { expectedTargetSha }),
@@ -1853,7 +1860,7 @@ export async function cmdUpdate(argv: string[]): Promise<number> {
       { versionAfter: result.installedSha },
       { kind: 'update', id: live.id },
     );
-  const restart = await offerGatewayRestart(home, {
+  const restart = await (deps.offerRestartFn ?? offerGatewayRestart)(home, {
     yes: values.yes ?? false,
     platform: process.platform,
     expectedSha: result.installedSha,

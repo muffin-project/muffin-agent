@@ -104,7 +104,7 @@ import { decidiVista, type Vista } from '../core/vista/vista.js';
 import { runDoctor } from './doctor.js';
 import { cmdModel } from './model.js';
 import { secretStoreHint } from './prompt.js';
-import { SystemStatusReporter } from './system-status.js';
+import { SystemStatusReporter, systemCommandBusy } from './system-status.js';
 
 /**
  * Surfaces are enabled, not launched.
@@ -1030,15 +1030,6 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * stesso motivo per cui lo fa il REPL: senza, il turno dopo continuerebbe a
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
-function systemCommandInFlight(home: string): boolean {
-  const flag = join(home, 'system-command.inflight');
-  try {
-    return existsSync(flag) && Date.now() - statSync(flag).mtimeMs < 30 * 60_000;
-  } catch {
-    return false;
-  }
-}
-
 function spawnDetached(
   home: string,
   args: string[],
@@ -1103,10 +1094,26 @@ function spawnDetached(
   child.unref();
 }
 
-function comandiPerTelegram(
+/**
+ * Boot wiring for the live status message (#1333): only the gateway
+ * process resumes and watches it; a REPL/observe window sharing the home
+ * must not double-edit or close it on its own boot.
+ */
+export function startSystemStatusOnBoot(
+  reporter: Pick<SystemStatusReporter, 'resumeOnBoot' | 'startWatching'>,
+  isGateway: boolean,
+  versionAfter?: string,
+): void {
+  if (!isGateway) return;
+  void reporter.resumeOnBoot(versionAfter).catch(() => {});
+  reporter.startWatching();
+}
+
+export function comandiPerTelegram(
   runtime: Runtime,
   home: string,
   statusReporter?: SystemStatusReporter,
+  spawnFn: typeof spawnDetached = spawnDetached,
 ): NonNullable<ConnectorDeps['comandi']> {
   // Commodity C2 (#1312): one pending confirmation per runtime, bound to
   // the previewed SHA. Execution is a detached child of this same
@@ -1146,7 +1153,7 @@ function comandiPerTelegram(
           resolve({ ok: true as const, canale: 'dev', sha, dettaglio });
         });
       }),
-    inCorso: () => systemCommandInFlight(home),
+    inCorso: () => systemCommandBusy(home),
     // #1333: open the one live status message before spawning, so the
     // detached process and the next gateway resume the same message.
     // '' = status message sent, no second reply; a declared fallback
@@ -1158,7 +1165,9 @@ function comandiPerTelegram(
         statusReporter !== undefined && chatId !== undefined
           ? await statusReporter.begin('restart', chatId, { versionBefore })
           : { sent: false };
-      spawnDetached(home, ['gateway', 'restart'], (reason) => {
+      if (begun.refused === true)
+        return 'un aggiornamento/riavvio è già in corso: aspetta che finisca.';
+      spawnFn(home, ['gateway', 'restart'], (reason) => {
         void statusReporter?.advance(
           'failed',
           { reason, remedy: 'riprova con /riavvia, o controlla con `muffin gateway status`' },
@@ -1180,17 +1189,15 @@ function comandiPerTelegram(
               targetVersion: sha,
             })
           : { sent: false };
-      spawnDetached(
-        home,
-        ['update', '--channel', 'dev', '--expect-sha', sha, '--yes'],
-        (reason) => {
-          void statusReporter?.advance(
-            'failed',
-            { reason, remedy: 'riprova con /aggiorna, o controlla con `muffin gateway status`' },
-            { kind: 'update', targetVersion: sha },
-          );
-        },
-      );
+      if (begun.refused === true)
+        return 'un aggiornamento/riavvio è già in corso: aspetta che finisca.';
+      spawnFn(home, ['update', '--channel', 'dev', '--expect-sha', sha, '--yes'], (reason) => {
+        void statusReporter?.advance(
+          'failed',
+          { reason, remedy: 'riprova con /aggiorna, o controlla con `muffin gateway status`' },
+          { kind: 'update', targetVersion: sha },
+        );
+      });
       return begun.sent
         ? ''
         : `aggiornamento a dev ${sha.slice(0, 12)} avviato. Non sono riuscito a mandare ` +
@@ -2173,14 +2180,11 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
   // stata nemmeno tentata».
   const avvia = (): void => {
     salute.inAvvio(TELEGRAM_ID, adesso());
-    if (gatewayAtBoot === null && onWork !== undefined) {
-      // Resume the status message a restart/update left behind, then keep
-      // editing it while phases land in the persisted state.
-      void statusReporter
-        .resumeOnBoot(readInstalledBuildSha(dirname(fileURLToPath(import.meta.url))) ?? undefined)
-        .catch(() => {});
-      statusReporter.startWatching();
-    }
+    startSystemStatusOnBoot(
+      statusReporter,
+      gatewayAtBoot === null && onWork !== undefined,
+      readInstalledBuildSha(dirname(fileURLToPath(import.meta.url))) ?? undefined,
+    );
     void connector.run().catch((error: unknown) => {
       const causa = error instanceof Error ? error.message : String(error);
       salute.caduta(TELEGRAM_ID, causa, adesso());
