@@ -418,6 +418,21 @@ noti (nome→tenant da ingress verificato) è fuori scope S2 e resta lavoro
 futuro dichiarato, non un meccanismo presente. La riga
 passa a `su dev` solo col merge.
 
+| Slice | Che cosa | Dipende da | Dimostra (L1) | Stato | Claim |
+|---|---|---|---|---|---|
+| S3 | Routine con giudizio + ancore + brief mattutino: `deviation_policy` tipizzata su jobs (default `never`, solo owner), candidato deterministico da stato compilato/fatti carichi detti (intuito solo adapt, mai skip), deliberazione nel turno con dichiarazione strutturata applicata dal codice, ledger `routine_deviations` con motivo+id segnali, feedback owner accepted/false-alarm/should-have-told (tool + CLI), metriche wakes/giorno·accepted%·falsi allarmi·costo/giorno (`muffin observe --metrics`), ancore risveglio/sera/sonno stimato deterministiche idempotenti sul tick esistente (sonno → consolidamento `sleep_anchor`), brief come famiglia routine con fonti pre-raccolte e degradazione dichiarata, consegna solo owner-private | S1, S2 | `evals/salience/routine-deviation.test.ts`: mattina dopo rottura → skip senza messaggio + riga ledger, adapt senza canary, controlli never/giorno ordinario/gruppo/adapt-non-salta, brief con fonti e degradazione, brief a gruppo senza fonti; `core/scheduler/routine-judgment.test.ts`: detector, ledger/feedback/metriche, ancore idempotenti/missed, wiring tick+pausa | proposta | #1311 |
+
+Stato onesto S3: L1 come sopra; falsificazione wiring verificata (gate
+spento → scenario rottura rosso, routine gira non modificata). L3
+**NOT_RUN**: servono merge su `dev`, installazione sul bot di test e uso
+vero (brief mattutino reale, deviazione motivata dallo stato registrata,
+feedback owner). Residui dichiarati: il brief resta agganciato al cron
+owner (fallback), l'ancora risveglio registra ma non fa partire il brief
+in anticipo; sera è l'ancora più debole (quiet-start −2h senza ora
+owner); nessuna calibrazione soglie finché i verdetti veri non esistono;
+consolidamento notturno = passaggio bounded esistente, niente dreaming
+generativo. La riga passa a `su dev` solo col merge.
+
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,

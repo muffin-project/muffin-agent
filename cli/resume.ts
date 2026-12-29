@@ -1,6 +1,7 @@
 import { continueTurn, explicitResumeMessage, type TurnResult } from '../agent/loop.js';
 import { buildRuntime } from '../agent/runtime.js';
 import { paths } from '../core/config/config.js';
+import { stripRoutineDecision } from '../core/scheduler/routine-judgment.js';
 
 /**
  * `muffin resume <turn-id>` — the explicit command half of continuation.
@@ -54,13 +55,18 @@ export async function runResume(options: ResumeOptions): Promise<0 | 1 | 3 | 4 |
   }
 
   if ('why' in result) {
-    process.stderr.write(`non continuato (${result.why}): ${result.detail}\n`);
+    process.stderr.write(
+      `non continuato (${result.why}): ${stripRoutineDecision(result.detail)}\n`,
+    );
     return 1;
   }
+  // A resumed routine turn may carry the ROUTINE_DECISION machinery
+  // line; it is code's contract, never owner-facing text — here too.
+  const shown = { ...result, text: stripRoutineDecision(result.text) };
   if (options.json) {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify(shown, null, 2)}\n`);
   } else {
-    process.stdout.write(`${result.text}\n`);
+    process.stdout.write(`${shown.text}\n`);
   }
   switch (result.stopped) {
     case 'answered':

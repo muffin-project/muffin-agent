@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type Database from 'better-sqlite3';
+import { makeAnchorLane } from '../agent/anchor-run.js';
 import type { Controlli, Verbosity } from '../agent/comandi.js';
 import {
   aiuto,
@@ -1009,6 +1010,18 @@ export async function runRepl(
       // altro processo possiede lo store. Stessa policy del boot, solo un
       // secondo chiamante.
       makeTraceRetentionTick(home, runtime.config.traces.retentionDays),
+      // #1311 anchors on the same beat, same silencing as commitments.
+      makeAnchorLane(runtime),
+      // #1311: the deviation ledger's delivered fact, after the real attempt.
+      (job, turnId, delivered) => {
+        if (turnId !== null) runtime.deps.routineJudgment?.markDeliveredForTurn(turnId, delivered);
+        else
+          runtime.deps.routineJudgment?.markDelivered(
+            job.id,
+            job.nextFireAt.toISOString(),
+            delivered,
+          );
+      },
     );
   }
   let ticker: ReturnType<typeof setInterval> | null = null;

@@ -669,6 +669,43 @@ describe('makeJobRunner — B7 identity resolution', () => {
     expect(outcome.delivered).toBe(false);
   });
 
+  it('a turn already done but possibly_sent settles with delivered:null — uncertainty is never false', async () => {
+    const { deps, jobs, fires, provider } = fixture([answer('non deve mai essere chiamato')]);
+    const job = jobs.add(SPEC);
+    const scheduledFor = job.nextFireAt.toISOString();
+    fires.claim(job.id, scheduledFor);
+    const turnId = fires.bind(job.id, scheduledFor, 'turn-possibly-sent');
+    const rec = deps.turns.create(
+      {
+        id: turnId,
+        principal: { kind: 'system', source: 'scheduler' },
+        tenant: 'host',
+        surface: 'cli',
+        sessionId: 'sess-possibly-sent',
+        model: 'test-model',
+        messages: [{ role: 'user', content: [{ type: 'text', text: jobPayload(job) }] }],
+        taint: 0,
+        counters: counters(),
+        replyTo: { channel: 'cli' },
+      },
+      99999,
+    );
+    deps.turns.finish(
+      rec.id,
+      { outcome: 'answered', messages: providerMessages(rec), taint: 0, counters: rec.counters },
+      rec.claimToken,
+    );
+    // The other mechanism's attempt may have landed; its response was lost.
+    deps.turns.delivered(rec.id, 'possibly_sent');
+
+    const outcome = await makeJobRunner(deps, fires)(job, undefined);
+
+    expect(provider.calls).toBe(0);
+    if (!('settleOnly' in outcome))
+      throw new Error(`atteso settleOnly, ricevuto ${JSON.stringify(outcome)}`);
+    expect(outcome.delivered).toBeNull();
+  });
+
   it('a turn already done but not yet delivered recovers the text from the session file — fault point 5', async () => {
     const { deps, jobs, fires, provider } = fixture([answer('non deve mai essere chiamato')]);
     const job = jobs.add(SPEC);

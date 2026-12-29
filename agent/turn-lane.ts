@@ -1,4 +1,5 @@
 import { isSoftwareUpdateSummary } from '../core/gateway/software-update.js';
+import { EMPTY_BODY_FALLBACK, stripRoutineDecision } from '../core/scheduler/routine-judgment.js';
 import type { RoutineReceipt } from '../core/scheduler/scheduler.js';
 import { isOwnerActivityAutonomous } from '../core/turns/activity-allowance.js';
 import type { LaneEvent, LaneRun } from '../core/turns/lane.js';
@@ -135,6 +136,65 @@ function isSilentResume(
   }
 }
 
+/**
+ * Routine judgment on the lane path (#1311): a policy routine that
+ * finishes here — resumed, continued, or recovered done-pending — settles
+ * its deviation ledger against the gate persisted before the model ran,
+ * exactly as the scheduler path does. Non-final endings (ask, aborted)
+ * only get the unconditional ROUTINE_DECISION strip — no ledger row, no
+ * delivered mark, until the true final outcome; suspended/continuable
+ * never reach delivery at all. Without a persisted gate the store
+ * settles candidate-null (no retroactive skip, fallback + ledger), and
+ * even with no ledger wired a policy routine never goes silent here.
+ * Non-job turns are untouched.
+ */
+function settleLaneText(
+  deps: LoopDeps,
+  record: TurnRecord,
+  text: string,
+  stopped: string,
+  deliverable = true,
+): string {
+  if (record.jobId === null) return text;
+  if (
+    stopped === 'ask' ||
+    stopped === 'aborted' ||
+    stopped === 'suspended' ||
+    stopped === 'continuable'
+  ) {
+    return stripRoutineDecision(text);
+  }
+  const settled = deps.routineJudgment?.settleByTurn({
+    jobId: record.jobId,
+    turnId: record.id,
+    text,
+    final: stopped === 'answered' ? 'answered' : stopped === 'budget' ? 'budget' : 'non_answer',
+    deliverable,
+    // The turn's own room snapshot can only narrow the gate, never widen it.
+    ...(record.counters.room === undefined
+      ? {}
+      : { ownerPrivate: record.counters.room.audience.kind === 'owner-private' }),
+  });
+  if (settled !== undefined && settled !== null) return settled;
+  const body = stripRoutineDecision(text);
+  if (body !== '') return body;
+  // Empty after stripping and nothing settled it: a policy routine
+  // speaks the fallback instead of vanishing; a never/script job
+  // keeps its legacy silence.
+  try {
+    const job = deps.jobs?.get(record.jobId);
+    if (job?.kind === 'goal' && job.deviationPolicy !== 'never') return EMPTY_BODY_FALLBACK;
+  } catch {
+    /* unreadable job row: legacy silence stands */
+  }
+  return body;
+}
+
+/** Whether this ending closes the occurrence (ledger + delivered apply). */
+function isFinalStop(stopped: string): boolean {
+  return stopped === 'answered' || stopped === 'error' || stopped === 'cap' || stopped === 'budget';
+}
+
 export function makeLaneRunner(
   deps: LoopDeps,
   deliver: LaneDeliver = NO_SURFACE,
@@ -184,10 +244,17 @@ export function makeLaneRunner(
           // transcript is unreadable. Give it the chance to reconcile it.
           text = 'Il turno è concluso, ma non ho potuto recuperare il testo della risposta.';
         }
+        text = settleLaneText(
+          deps,
+          before,
+          text,
+          stopped,
+          !isSilentResume(deps, auto, before, stopped),
+        );
         // A marked final always reaches the connector's journal, even when
         // there is no recovered text. Only the connector knows if a plan exists.
         if (!ownerFinal && text.trim() === '') mark(deps, turnId, null);
-        else await sendAndRecord(deps, before, text, true);
+        else await sendAndRecord(deps, before, text, true, isFinalStop(stopped));
       } catch (error) {
         mark(deps, turnId, `failed:${error instanceof Error ? error.message : String(error)}`);
       }
@@ -204,7 +271,8 @@ export function makeLaneRunner(
         return await runAutonomous(
           deps,
           before,
-          (record, text) => sendAndRecord(deps, record, text),
+          (record, text, stopped) =>
+            sendAndRecord(deps, record, text, undefined, isFinalStop(stopped)),
           onUndeliverable,
           auto,
           stream,
@@ -232,7 +300,21 @@ export function makeLaneRunner(
        * there is an address, the reason goes there.
        */
       const record = deps.turns.get(turnId);
-      if (record?.replyTo != null) await sendAndRecord(deps, record, outcome.detail);
+      if (record?.replyTo != null) {
+        const detail =
+          record.status === 'done'
+            ? settleLaneText(deps, record, outcome.detail, record.outcome ?? 'error')
+            : record.jobId !== null
+              ? stripRoutineDecision(outcome.detail)
+              : outcome.detail;
+        await sendAndRecord(
+          deps,
+          record,
+          detail,
+          undefined,
+          record.status === 'done' && isFinalStop(record.outcome ?? 'error'),
+        );
+      }
       return { refused: outcome.detail };
     }
 
@@ -242,6 +324,16 @@ export function makeLaneRunner(
     if (outcome.stopped === 'suspended') return { stopped: outcome.stopped };
 
     const record = deps.turns.get(turnId);
+    const finalText =
+      record === null
+        ? outcome.text
+        : settleLaneText(
+            deps,
+            record,
+            outcome.text,
+            outcome.stopped,
+            !isSilentResume(deps, auto, record, outcome.stopped),
+          );
     // A silent-policy job turn that answered stays silent here too, leaving
     // `delivery` pending so the next scheduler tick flows into the existing S4
     // silent branch (settle with receipt, no conversational message). Only
@@ -249,13 +341,13 @@ export function makeLaneRunner(
     // default (no job, `deliver` policy, unreadable row) sends as today.
     if (
       record !== null &&
-      outcome.text !== '' &&
+      finalText !== '' &&
       isSilentResume(deps, auto, record, outcome.stopped)
     ) {
       return { stopped: outcome.stopped };
     }
-    if (record?.replyTo != null && outcome.text !== '') {
-      await sendAndRecord(deps, record, outcome.text);
+    if (record?.replyTo != null && finalText !== '') {
+      await sendAndRecord(deps, record, finalText, undefined, isFinalStop(outcome.stopped));
       return { stopped: outcome.stopped };
     }
     /**
@@ -277,15 +369,18 @@ export function makeLaneRunner(
      * reason `sendAndRecord`'s own write is: a bookkeeping write must not turn
      * a turn that already produced its answer into an unhandled rejection.
      */
-    if (record !== null && outcome.text !== '') {
+    if (record !== null && finalText !== '') {
       onUndeliverable({
         kind: 'undeliverable',
         turnId,
         surface: record.surface,
-        text: outcome.text,
+        text: finalText,
       });
       try {
         deps.turns.delivered(turnId, 'undeliverable');
+        if (isFinalStop(outcome.stopped)) {
+          deps.routineJudgment?.markDeliveredForTurn(turnId, false);
+        }
       } catch {
         /* the answer was already produced; a bookkeeping write may not undo that */
       }
@@ -311,18 +406,41 @@ export function makeLaneRunner(
     record: TurnRecord,
     text: string,
     recovered?: true,
+    routineFinal = false,
   ): Promise<void> {
+    // The routine ledger's `delivered` is written here, after the real
+    // attempt resolves — never at settle time. Only a final outcome
+    // marks it: an ask/aborted text going out closes nothing.
+    const markRoutine = (delivered: boolean): void => {
+      if (!routineFinal || record.jobId === null) return;
+      try {
+        d.routineJudgment?.markDeliveredForTurn(record.id, delivered);
+      } catch {
+        /* bookkeeping may not undo a delivery that already happened */
+      }
+    };
     try {
       const outcome = await deliver(record, text, recovered);
       if (typeof outcome === 'object') {
-        outcome.commitReceipt();
+        const receipt = outcome.commitReceipt();
+        if (receipt !== undefined) {
+          if (receipt.delivered) markRoutine(true);
+          else if (receipt.status !== 'possibly_sent' && receipt.status !== 'deferred') {
+            markRoutine(false);
+          }
+        }
         return;
       }
-      // A deliberate non-send or conditional refusal has its own receipt.
-      if (outcome === 'deferred' || outcome === 'silent' || outcome === 'failure_recorded') return;
+      if (outcome === 'deferred') return; // unresolved: delivered stays null
+      if (outcome === 'silent' || outcome === 'failure_recorded') {
+        markRoutine(false);
+        return;
+      }
       mark(d, record.id, outcome === 'possibly_sent' ? 'possibly_sent' : 'sent');
+      if (outcome !== 'possibly_sent') markRoutine(true);
     } catch (error) {
       mark(d, record.id, `failed:${error instanceof Error ? error.message : String(error)}`);
+      markRoutine(false);
     }
   }
 
@@ -407,7 +525,7 @@ function autonomousGrantMessage(record: TurnRecord): Message {
 async function runAutonomous(
   deps: LoopDeps,
   record: TurnRecord,
-  send: (record: TurnRecord, text: string) => Promise<void>,
+  send: (record: TurnRecord, text: string, stopped: string) => Promise<void>,
   onUndeliverable: (event: Extract<LaneEvent, { kind: 'undeliverable' }>) => void,
   auto: AutonomousBudget | undefined,
   stream: (ResumeStream & { stop?: () => Promise<void> }) | undefined,
@@ -467,6 +585,16 @@ async function runAutonomous(
     return { stopped: outcome.stopped };
   }
   const current = deps.turns.get(record.id);
+  const finalText =
+    current === null
+      ? outcome.text
+      : settleLaneText(
+          deps,
+          current,
+          outcome.text,
+          outcome.stopped,
+          !isSilentResume(deps, auto, current, outcome.stopped),
+        );
   // A silent-policy turn stays silent across resume: no conversational
   // message here, `delivery` left pending, and the flow continues into the
   // existing S4 silent branch on the next tick (which settles the fire with
@@ -476,24 +604,27 @@ async function runAutonomous(
   // byte-for-byte as today.
   if (
     current !== null &&
-    outcome.text !== '' &&
+    finalText !== '' &&
     isSilentResume(deps, auto, current, outcome.stopped)
   ) {
     return { stopped: outcome.stopped };
   }
-  if (current?.replyTo != null && outcome.text !== '') {
-    await send(current, outcome.text);
+  if (current?.replyTo != null && finalText !== '') {
+    await send(current, finalText, outcome.stopped);
     return { stopped: outcome.stopped };
   }
-  if (current !== null && outcome.text !== '') {
+  if (current !== null && finalText !== '') {
     onUndeliverable({
       kind: 'undeliverable',
       turnId: record.id,
       surface: current.surface,
-      text: outcome.text,
+      text: finalText,
     });
     try {
       deps.turns.delivered(record.id, 'undeliverable');
+      if (isFinalStop(outcome.stopped)) {
+        deps.routineJudgment?.markDeliveredForTurn(record.id, false);
+      }
     } catch {
       /* the answer was already produced; a bookkeeping write may not undo that */
     }

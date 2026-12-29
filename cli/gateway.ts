@@ -13,6 +13,7 @@ import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import DatabaseCtor from 'better-sqlite3';
+import { makeAnchorLane } from '../agent/anchor-run.js';
 import { makeCommitmentLane } from '../agent/commitment-run.js';
 import { runTurn } from '../agent/loop.js';
 import { buildRuntime, readMcpStartup } from '../agent/runtime.js';
@@ -1295,6 +1296,18 @@ export async function cmdGatewayRun(
     // alcun riavvio. Stesse condizioni di `commitments` qui sopra: nessun
     // cambio di policy, solo un secondo chiamante accanto a quello del boot.
     makeTraceRetentionTick(home, runtime.config.traces.retentionDays),
+    // #1311 anchors on the same beat, same silencing as commitments.
+    makeAnchorLane(runtime),
+    // #1311: the deviation ledger's delivered fact, after the real attempt.
+    (job, turnId, delivered) => {
+      if (turnId !== null) runtime.deps.routineJudgment?.markDeliveredForTurn(turnId, delivered);
+      else
+        runtime.deps.routineJudgment?.markDelivered(
+          job.id,
+          job.nextFireAt.toISOString(),
+          delivered,
+        );
+    },
   );
 
   /**
