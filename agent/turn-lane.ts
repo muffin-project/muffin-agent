@@ -343,21 +343,26 @@ export function makeLaneRunner(
        * there is an address, the reason goes there.
        */
       const record = deps.turns.get(turnId);
+      // `claimed` is not a refusal this process owns: another process
+      // holds the turn and its final settles the diary and the
+      // delivery. The loser delivers nothing — the claimed detail
+      // would land as a duplicate diagnostic next to the winner's
+      // real final — and marks nothing: `mark(turnId, null)` closes
+      // a still-pending delivery as "no separate reply", reconciling
+      // the winner's share away undelivered. Same rule the
+      // autonomous grant race already keeps in `runAutonomous`.
+      if (outcome.why === 'claimed') return { refused: outcome.detail };
       // #1329: a refused resume of an initiative preparation is
       // recorded silence and never delivers the refusal detail —
       // unsolicited diagnostics are exactly what the gate exists to
-      // prevent, with or without a reply address. The one exception
-      // is `claimed`: another process owns the turn and its final
-      // will settle the diary, so this loser only stays silent.
+      // prevent, with or without a reply address.
       if (
         record !== null &&
         record.jobId !== null &&
         deps.initiative?.getByJobId(record.jobId)?.role === 'prepare'
       ) {
-        if (outcome.why !== 'claimed') {
-          const channel = deps.jobs?.get(record.jobId)?.channel ?? record.surface;
-          settleInitiativeFinal(deps, record.jobId, channel, '', 'error');
-        }
+        const channel = deps.jobs?.get(record.jobId)?.channel ?? record.surface;
+        settleInitiativeFinal(deps, record.jobId, channel, '', 'error');
         if (record.replyTo != null) mark(deps, turnId, null);
         return { refused: outcome.detail };
       }
