@@ -8,6 +8,30 @@ workstream grandi, e da cosa dipendono**. Decisione dell'owner del 2026-12-01
 Prima di questo file, in una sessione nuova: [STATO.md](STATO.md) (dove vedere lo
 stato corrente) e [WORKING-METHOD.md](WORKING-METHOD.md) (come si lavora).
 
+## Direzione ratificata dall'owner (2026-12-29)
+
+Muffin è un'entità compagna continua per il suo owner, non un harness né un
+assistente di produttività. Criterio unico: l'owner lo usa ogni giorno; gate:
+14 giorni di uso vero. Stato prima della cronologia (ogni turno parte da una
+realtà compilata, mai da N turni verbatim); ogni dato porta fonte
+(detto/letto/osservato/intuito/derivato), provenienza, confidenza calcolata,
+scadenza, sensibilità e visibilità per stanza; fatti e stato strutturati,
+significato e istruzioni in testo nelle parole dell'owner. Giudizio misurato
+(routine come impegni con gate di deviazione), dissenso strutturale
+anti-sycophancy, autonomia dentro confini per area, controllo come
+leggibilità e reversibilità. Harness sottile, modelli intercambiabili,
+standard aperti (MCP, SKILL.md), locale a lane quando l'hardware c'è.
+
+Ordine delle slice sotto questa direzione: (1) stato owner/sé e contesto
+dinamico; (2) stanze/pubblico e gate privacy pre-contesto, main+side
+Telegram; (3) routine con giudizio, ancore risveglio/sera/sonno,
+consolidamento, brief mattutino vero L3; (4) intervention judge nei gruppi;
+(5) voce; (6) mani quotidiane (mail/calendario in scrittura, browser minimo,
+subagenti delegati); (7) lab di auto-miglioramento con metriche. Discord WIP,
+homelab/voce hardware e fondamenta F oltre il necessario quotidiano sono
+congelati. I workstream sotto restano la mappa storica e di dettaglio; in
+caso di conflitto di priorità vince questa sezione.
+
 ## Cosa è e cosa non è
 
 Una fonte, un posto ([docs/README.md](../README.md)):
@@ -91,7 +115,7 @@ consegna sul bot installato richiedono ancora una prova separata.
 | A11 | Menu tool stabile per sessione: nucleo fisso più unione in coda, mai riordinata né azzerata a fine turno (rottura di cache principale: ~32% di hit nei turni con menu diverso) | A13 (traccia del menu) | E12 | su dev | #1058 |
 | A12 | Cronologia a gradini e annuncio senza contatore | A13 (traccia del menu) | E13 | su dev | #1059 |
 | A14 | Budget di 3 s sulle fasi asincrone di `memory_search` e ripiego FTS dichiarato | — | oltre il tetto → risposta parziale dichiarata | su dev | #1061 |
-| A0 | Livelli di test e istanze. Su Linux il secondo servizio ha un nome persistente per Home. Restano gli scenari E1…E11 e la verifica su un gestore reale | — | `legacy-and-second-gateway-install.accept.ts` verifica l'isolamento tra Home, il recupero e il rifiuto di associazioni ambigue con systemd simulato | proposta | #1259 |
+| A0 | Livelli di test e istanze. Su Linux il secondo servizio ha un nome persistente per Home. Restano gli scenari E1…E11 e la verifica su un gestore reale (PR companion #1262/#1258/#1255 chiuse 2026-12-29: evidenza di PR già mergiate, verifica reale mai avvenuta) | — | `legacy-and-second-gateway-install.accept.ts` verifica l'isolamento tra Home, il recupero e il rifiuto di associazioni ambigue con systemd simulato | proposta | #1259 |
 | A1 | Esiti e tempo nella storia: separatori di data, esiti datati (inclusi i Work in pausa), taglio a confine di turno ed estratti vocali locali confinati alla cronologia privata associata | A12 | E1, E2 | proposta | #1074 |
 | A1, vocali | Verifica del destinatario per audio anche nei video, trascrizioni locali e risposte dopo `/new`. Esclusione della trascrizione dal richiamo automatico tramite embedder e dal giudizio facoltativo | A1, estratti privati | C8, cambio di destinazione dopo il riavvio e rotazione durante la risposta | su dev | #1275 |
 | A2 | Filo append-only, annotazione salvata, provider fissato; prova di `prompt_cache_key` su ChatGPT plan (niente più lavoro sulla chiave xAI) (**Slice 2 della cache**, con A11–A13) | A1, A11, A13 | E9, E11 | proposta | — |
@@ -145,7 +169,7 @@ sono in [proattività e salienza](../design/proactivity-salience-design.md#decis
 
 | Slice | Che cosa | Dipende da | Stato | Claim |
 |---|---|---|---|---|
-| C1 | Eval harness con gli scenari di proattività e la baseline della fondazione v3 *prima* del meccanismo | A0 | proposta | — |
+| C1 | Eval harness con gli scenari di proattività e la baseline della fondazione v3 *prima* del meccanismo. PR #1294 chiusa 2026-12-29: superficie senza uso quotidiano dimostrato, baseline #1089 ancora aperta | A0 | proposta | — |
 | C2 | Segnali tipizzati per evento (routine/singolare, peso, delicato, filo aperto) in **shadow**, con la calibrazione per famiglia | C1; D1 dell'owner | proposta | #1090 |
 | C3 | Routine personali che leggono i segnali: anteprima locale del buongiorno su Muffin Test, poi una routine reale | C2, A5; D8 | proposta | #1091 |
 | C4 | Considerazione proattiva con diario delle iniziative; emendamento ADR-0028 | C3; applica D6 e D9 | proposta | — |
@@ -218,15 +242,15 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
 | F2 follow-up | [Costo dei checkpoint su workspace sintetici](../evidence/checkpoint-cost-1122.md) | F2 | misurato su Cloud, L3 aperto | [#1122](https://github.com/muffin-project/muffin-agent/issues/1122) |
 | F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
-| F4 | Rete per progetto | F3 | deciso | #1148 |
+| F4 | Rete per progetto. Congelata 2026-12-29: PR #1148 chiusa (gamba positiva mai funzionata, rimuoveva un lucchetto globale); riaprire solo dopo spike sul proxy | F3 | proposta | — |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
 | F6 | Contesto isolato e nota esplicita alla ripresa di un Work di progetto dal terminale. Gli appunti condivisi tra Work richiedono una decisione su lettura, identità e concessione. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. La modalità piano dipende dal passaggio autorizzato da sola lettura a esecuzione (F3) | F1 | proposta | #1101 |
 | F7 | Git host e worktree. I Work conversazionali selezionano un checkout già concesso e rifiutano i depositi Git bare riconoscibili. La creazione per Work resta aperta. L'esecuzione sullo scratch richiede il confine F3. [Evidenza](../evidence/f7-worktree-boundary-2026-12-04.md) | F1, F3 per esecuzione | deciso | #1102 |
 | F8 | Processi in background | F3 | proposta | — |
-| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. | F1 | proposta | #1104 |
-| F10 | Pubblica: push e PR (#665) | F7 | deciso | #1150 |
+| F9 | Il proprietario può registrare o rileggere una ricevuta di un Work privato terminato dal terminale, indicando Work e sessione. Può confrontare il file corrente con la ricevuta e leggerne una coda limitata quando corrisponde alla versione registrata. Restano aperti la creazione guidata dal modello, i Work su progetto, l’acquisizione da MCP, l’esportazione e la consegna. PR #1290 chiusa 2026-12-29: nessun produttore MCP reale, retention da decidere prima. | F1 | proposta | #1104 |
+| F10 | Pubblica: push e PR (#665). Congelata 2026-12-29: PR #1150 chiusa (dipende da F7 inesistente); design e test restano sul branch | F7 | proposta | — |
 | F11 | Coding end-to-end con una PR vera (#970) | F10 | proposta | — |
-| F12 | Subagent e harness esterno (#1171) | F11 | deciso | #1153 |
+| F12 | Subagent e harness esterno (#1171). Congelata 2026-12-29: PR #1153 chiusa (wrap di CLI complete mai provato live); delega futura su interfacce stabili con spike L3 | F11 | proposta | — |
 | F13 | Linux / homelab: sandbox e nodo remoto | F3 | proposta | — |
 | F2, seguito | [Copertura dei repository Git annidati](../architecture/MUFFIN-HOME.md#h-effect-recovery--undo). La verifica con fixture sintetica controlla il gitlink, l'omissione e il ripristino dei soli percorsi dichiarati. L3 resta da verificare | F2 | aperto | #1121 |
 
@@ -303,7 +327,7 @@ Le scelte di deployment, integrazione e autorizzazione della voce sono in
 
 ## Aggiornamenti dalle superfici
 
-1. [#664](https://github.com/muffin-project/muffin-agent/issues/664) porta lo
+1. [#664](https://github.com/muffin-project/muffin-agent/issues/664) (congelato 2026-12-29 in attesa di decisione owner su #1195: update da DM non provato live, terminale già su dev) porta lo
    stesso updater su terminale, Telegram privato e Discord privato. Una
    richiesta esplicita del proprietario autenticato usa il canale configurato
    o indicato nella richiesta. Registra un solo aggiornamento in corso e
