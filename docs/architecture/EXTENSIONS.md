@@ -349,7 +349,9 @@ smette di assegnare compiti tecnici all'owner.
 Modello (`core/capabilities/`):
 
 - **Manifest tipizzato** (`manifest.ts`): id, versione, piattaforma,
-  licenza/redistribuzione, artefatti pinnati (URL https + sha256 + byte),
+  licenza/redistribuzione, artefatti pinnati (URL https senza credenziali,
+  query o fragment — nessun token può viaggiare nell'URL hashato nella
+  proposta — + sha256 + byte),
   host di rete dichiarati (gli unici contattabili, redirect inclusi),
   budget disco, autorità richiesta da un vocabolario chiuso. Il manifest è
   dato, mai istruzioni: niente shell, niente script di installazione,
@@ -381,8 +383,13 @@ Modello (`core/capabilities/`):
   vecchia versione resta per il rollback. Enable/disable/remove sono
   azioni esplicite con ricevuta; enable è tenuto alla stessa barra
   dell'install (manifest bloccato, piattaforma non supportata, autorità
-  non dichiarata o non consentita, file rotti: rifiuto), mentre disable
-  e remove restano sempre permessi perché riducono l'autorità. Un update che allarga l'autorità è una
+  non dichiarata o allargata e non consentita — anche con un update in
+  attesa —, file rotti: rifiuto), mentre disable
+  e remove restano sempre permessi perché riducono l'autorità. Una
+  capacità installata ma uscita dal catalogo resta visibile in `list` e
+  `status` come «Serve te», non si può accendere, ma disable/remove
+  funzionano dal solo stato: mai un plugin acceso senza via d'uscita.
+  Un update che allarga l'autorità è una
   nuova proposta e richiede un nuovo sì, con il permesso nuovo nominato in
   parole semplici (§5).
 - **Doctor come conversazione** (`doctor.ts`): ogni finding è `ready` /

@@ -117,6 +117,56 @@ describe('muffin capability', () => {
     }
   });
 
+  it('installed but out of catalog: list shows it needs-owner, enable refuses, disable/remove work', async () => {
+    const dir = home();
+    const lines: string[] = [];
+    const healthy = { out: (l: string) => lines.push(l), catalog: [manifest], fetchArtifact };
+    expect(await cmdCapability(dir, ['install', 'fixture-voice', '--yes'], healthy)).toBe(0);
+
+    // The catalog no longer knows it (removed/renamed upstream): list must
+    // not hide it, status puts it under Serve te, and the owner is never
+    // stuck with an enabled plugin they cannot turn off or remove.
+    const orphan = { out: (l: string) => lines.push(l), catalog: [], fetchArtifact };
+    lines.length = 0;
+    expect(await cmdCapability(dir, ['list'], orphan)).toBe(0);
+    const listed = lines.join('\n');
+    expect(listed).toContain('fixture-voice');
+    expect(listed).toMatch(/non è pronta: serve te/);
+    expect(listed).not.toMatch(/pronta \(versione/);
+
+    lines.length = 0;
+    expect(await cmdCapability(dir, ['status'], orphan)).toBe(1);
+    expect(lines.join('\n')).toContain('Serve te:');
+    expect(lines.join('\n')).not.toContain('Pronto:');
+
+    lines.length = 0;
+    expect(await cmdCapability(dir, ['enable', 'fixture-voice'], orphan)).toBe(1);
+    expect(lines.join('\n')).toMatch(/non è più nel catalogo: non la accendo/);
+
+    lines.length = 0;
+    expect(await cmdCapability(dir, ['disable', 'fixture-voice'], orphan)).toBe(0);
+    expect(lines.join('\n')).toMatch(/è spenta/);
+    expect(lines.join('\n')).toMatch(/non posso riaccenderla/);
+    let read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']?.enabled).toBe(false);
+
+    // Still cannot be enabled while out of catalog, and stays off.
+    expect(await cmdCapability(dir, ['enable', 'fixture-voice'], orphan)).toBe(1);
+    read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']?.enabled).toBe(false);
+
+    lines.length = 0;
+    expect(await cmdCapability(dir, ['remove', 'fixture-voice'], orphan)).toBe(0);
+    expect(lines.join('\n')).toMatch(/è rimossa/);
+    read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']).toBeUndefined();
+    expect(existsSync(capabilityPaths(dir).pluginDir('fixture-voice'))).toBe(false);
+
+    // Once gone, it is simply unknown again.
+    expect(await cmdCapability(dir, ['disable', 'fixture-voice'], orphan)).toBe(1);
+    expect(lines.join('\n')).toMatch(/Non conosco nessuna capacità/);
+  });
+
   it('shipped catalog: list names the Piper decision, install refuses plainly', async () => {
     const dir = home();
     const lines: string[] = [];

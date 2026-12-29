@@ -64,7 +64,8 @@ export function assessCapabilities(input: {
         id: `capability:${id}`,
         title: id,
         state: 'needs-owner',
-        plain: 'È installata una capacità che non conosco più: non la tocco, decidiamo insieme.',
+        plain:
+          'È installata una capacità che non conosco più: non la accendo, ma posso spegnerla o rimuoverla se vuoi.',
         technical: `installed plugin ${id} is not in the catalog`,
       });
       continue;

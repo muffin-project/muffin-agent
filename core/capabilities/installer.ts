@@ -458,6 +458,7 @@ export type ToggleResult =
       ok: false;
       code:
         | 'unknown-plugin'
+        | 'not-in-catalog'
         | 'not-installed'
         | 'state-corrupt'
         | 'blocked'
@@ -479,12 +480,6 @@ function toggle(
 ): ToggleResult {
   const now = deps.now ?? (() => new Date());
   const manifest = catalog.find((m) => m.id === id);
-  if (manifest === undefined)
-    return {
-      ok: false,
-      code: 'unknown-plugin',
-      plain: `Non conosco nessuna capacità chiamata «${id}».`,
-    };
   const read = readState(home);
   if (!read.ok)
     return {
@@ -494,19 +489,41 @@ function toggle(
         'Il registro delle capacità è illeggibile: non tocco niente finché non lo guardiamo insieme.',
     };
   const installed = read.state.plugins[id];
-  if (installed === undefined)
+  if (installed === undefined) {
+    if (manifest === undefined)
+      return {
+        ok: false,
+        code: 'unknown-plugin',
+        plain: `Non conosco nessuna capacità chiamata «${id}».`,
+      };
     return { ok: false, code: 'not-installed', plain: `${manifest.title} non è installata.` };
+  }
+  // Installed but no longer in the catalog: state alone is enough to turn
+  // it off or remove it (both only reduce authority, and the state key's
+  // validated shape is what makes the plugin-dir join below safe), but
+  // never to turn it on — there is no current declaration to consent to.
+  // Doctor/list classify it needs-owner; this is the remedy they name.
+  if (manifest === undefined && action === 'enable')
+    return {
+      ok: false,
+      code: 'not-in-catalog',
+      plain: `«${id}» è installata ma non è più nel catalogo: non la accendo. Puoi spegnerla o rimuoverla.`,
+    };
 
   // Turning something on is held to the same bar as installing it: a
   // manifest that became blocked, does not support this platform, or
   // under-declares its exec authority must not be enabled — doctor
   // classifies by this same predicate and will not propose it. Turning
   // off and removing stay always allowed: they only reduce authority.
-  if (action === 'enable') {
+  if (action === 'enable' && manifest !== undefined) {
     const block = installBlock(manifest, deps.platform);
     if (block !== null) return { ok: false, code: block.code, plain: block.plain };
     const proposal = proposalFor(manifest, { consentedAuthority: installed.consentedAuthority });
-    if (installed.proposalHash === proposal.proposalHash && proposal.expandedAuthority.length > 0)
+    // Expanded authority the owner never consented to refuses enable
+    // outright, whether it arrived as an update proposal or the consent
+    // on record never covered the installed one: the way in is the
+    // consent proposal (install --yes), never a bare enable.
+    if (proposal.expandedAuthority.length > 0)
       return {
         ok: false,
         code: 'consent-required',

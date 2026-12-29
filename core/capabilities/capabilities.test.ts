@@ -122,6 +122,21 @@ describe('manifest validation', () => {
         ],
       },
       { ...base, license: { name: 'GPL-3.0', redistribution: 'owner-decision' } },
+      // Query/fragment could carry a signed token into the hashed proposal.
+      {
+        ...base,
+        artifacts: [
+          { ...base.artifacts[0], url: 'https://fixtures.example.test/x?token=secret' },
+          base.artifacts[1],
+        ],
+      },
+      {
+        ...base,
+        artifacts: [
+          { ...base.artifacts[0], url: 'https://fixtures.example.test/x#fragment' },
+          base.artifacts[1],
+        ],
+      },
       { ...base, artifacts: [] },
       { ...base, smoke: { kind: 'run', path: 'bin/not-an-artifact', args: [] } },
     ];
@@ -329,6 +344,64 @@ describe('install / smoke / toggle / remove', () => {
       'enable',
       'remove',
     ]);
+  });
+
+  it('installed out of catalog: enable refuses, disable/remove work from state alone', async () => {
+    const dir = home();
+    const manifest = fixtureManifest();
+    const { fetchArtifact } = fixtureFetcher();
+    await installCapability(
+      dir,
+      [manifest],
+      'fixture-voice',
+      consentFor(proposalFor(manifest), 'test'),
+      { fetchArtifact },
+    );
+
+    const enable = enableCapability(dir, [], 'fixture-voice');
+    expect(enable.ok).toBe(false);
+    if (!enable.ok) expect(enable.code).toBe('not-in-catalog');
+
+    expect(disableCapability(dir, [], 'fixture-voice')).toEqual({ ok: true });
+    let read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']?.enabled).toBe(false);
+    expect(enableCapability(dir, [], 'fixture-voice').ok).toBe(false);
+
+    expect(removeCapability(dir, [], 'fixture-voice')).toEqual({ ok: true });
+    read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']).toBeUndefined();
+    expect(existsSync(capabilityPaths(dir).pluginDir('fixture-voice'))).toBe(false);
+
+    // Not installed and not in catalog: plain unknown, no state touched.
+    const unknown = disableCapability(dir, [], 'fixture-voice');
+    expect(unknown.ok).toBe(false);
+    if (!unknown.ok) expect(unknown.code).toBe('unknown-plugin');
+  });
+
+  it('enable refuses expanded authority never consented to, update pending or not', async () => {
+    const dir = home();
+    const v1 = fixtureManifest();
+    const { fetchArtifact } = fixtureFetcher();
+    await installCapability(dir, [v1], 'fixture-voice', consentFor(proposalFor(v1), 'test'), {
+      fetchArtifact,
+    });
+    expect(disableCapability(dir, [v1], 'fixture-voice')).toEqual({ ok: true });
+
+    // Catalog now proposes v2 with a permission the owner never consented
+    // to: a bare enable must not wave it through — consent proposal only.
+    const v2 = fixtureManifest({
+      version: '2.0.0',
+      permissions: {
+        networkHosts: ['fixtures.example.test'],
+        diskBytes: 1024 * 1024,
+        authority: ['exec-local-binary', 'network-runtime'],
+      },
+    });
+    const enable = enableCapability(dir, [v2], 'fixture-voice');
+    expect(enable.ok).toBe(false);
+    if (!enable.ok) expect(enable.code).toBe('consent-required');
+    const read = readState(dir);
+    expect(read.ok && read.state.plugins['fixture-voice']?.enabled).toBe(false);
   });
 });
 

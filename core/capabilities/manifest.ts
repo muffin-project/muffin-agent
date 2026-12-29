@@ -74,7 +74,7 @@ export const ArtifactSchema = z
   .object({
     /** Where the file lands inside the plugin directory. */
     path: SafeRelativePath,
-    /** Pinned download URL. https only; host must be declared in permissions. */
+    /** Pinned download URL. https only, no credentials/query/fragment; host must be declared. */
     url: z.string().url(),
     sha256: z.string().regex(/^[0-9a-f]{64}$/, 'lowercase hex sha256'),
     bytes: z.number().int().positive(),
@@ -194,6 +194,17 @@ export const ManifestSchema = z
           code: 'custom',
           path: ['artifacts', i, 'url'],
           message: 'no credentials in URL',
+        });
+      // No query or fragment: a pinned artifact URL is a public address,
+      // never a signed/token-carrying one — the proposal fingerprint
+      // hashes this URL, and receipts/hosts stay content-free only if
+      // nothing secret can ride in it. Raw-string check, so a trailing
+      // bare `?`/`#` (empty search/hash after parsing) also refuses.
+      if (artifact.url.includes('?') || artifact.url.includes('#'))
+        ctx.addIssue({
+          code: 'custom',
+          path: ['artifacts', i, 'url'],
+          message: 'no query or fragment in URL',
         });
       if (!m.permissions.networkHosts.includes(url.hostname))
         ctx.addIssue({
@@ -356,7 +367,8 @@ function canonical(value: unknown): string {
 /**
  * Fingerprint of the public proposal the owner consents to. The hashed
  * record is an explicit allowlist of the manifest's public declaration —
- * identity, artifacts (pinned URLs are credential-free by schema), hosts,
+ * identity, artifacts (pinned URLs are credential-, query- and
+ * fragment-free by schema, so no token can ride in one), hosts,
  * disk budget, declared permissions, license, smoke. No credential, token
  * or owner content ever enters a manifest, so this is a content
  * fingerprint for consent binding, not a credential digest: a fast hash

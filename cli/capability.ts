@@ -92,6 +92,19 @@ export async function cmdCapability(
         deps.out(`${manifest.title} — ${manifest.summary}`);
         deps.out(`  ${how}  [${manifest.id}]`);
       }
+      // Installed but no longer in the catalog: still listed, needs-owner
+      // exactly as status/doctor classify it — never hidden, never ready.
+      // Disable/remove work from state alone; enable refuses.
+      const catalogIds = new Set(catalog.map((m) => m.id));
+      for (const id of Object.keys(state.plugins).sort()) {
+        if (catalogIds.has(id)) continue;
+        const installed = state.plugins[id];
+        if (installed === undefined) continue;
+        deps.out(`${id} — capacità installata che non conosco più`);
+        deps.out(
+          `  installata${installed.enabled ? ' e accesa' : ' ma spenta'} (versione ${installed.version}), ma non è pronta: serve te (dettagli con muffin capability status; puoi spegnerla o rimuoverla)  [${id}]`,
+        );
+      }
       return 0;
     }
     case 'status': {
@@ -160,7 +173,9 @@ export async function cmdCapability(
         sub === 'enable'
           ? `${title} è accesa.`
           : sub === 'disable'
-            ? `${title} è spenta. Resta installata, puoi riaccenderla quando vuoi.`
+            ? manifest === undefined
+              ? `${title} è spenta. Resta installata, ma non è più nel catalogo: non posso riaccenderla, posso solo rimuoverla.`
+              : `${title} è spenta. Resta installata, puoi riaccenderla quando vuoi.`
             : `${title} è rimossa.`,
       );
       return 0;
