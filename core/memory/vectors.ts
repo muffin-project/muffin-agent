@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
-import { effectiveAudience, encodeAudience } from './audience.js';
+import { type AudienceVisibility, effectiveAudience, encodeAudience } from './audience.js';
 import { type Embedder, type EmbeddingBudget, toVectorBlob } from './embed.js';
 import { requestPredicateSql } from './schema.js';
 
@@ -385,7 +385,7 @@ export class VectorIndex {
     query: string,
     limit = 10,
     budget?: EmbeddingBudget,
-    visibleAudiences?: readonly string[],
+    audienceVisibility?: AudienceVisibility,
   ): Promise<
     { chunkId: number; kind: ChunkSource; sourceId: number; text: string; distance: number }[]
   > {
@@ -397,10 +397,24 @@ export class VectorIndex {
     // One kNN per visible partition, merged by distance. The partition
     // condition is inside vec0, so other audiences' vectors are never
     // candidates; the tenant join stays as the storage-scope lock.
+    // anyGroup (owner-private room) enumerates the group partitions
+    // actually present in this tenant: still one kNN per partition,
+    // still never a candidate from a direct or another tenant.
+    const groupPartitions =
+      audienceVisibility?.anyGroup === true
+        ? (
+            this.db
+              .prepare(
+                `SELECT DISTINCT audience AS a FROM chunks
+                 WHERE tenant_id = ? AND audience LIKE 'group:%'`,
+              )
+              .all(tenantId) as { a: string }[]
+          ).map((row) => row.a)
+        : [];
     const partitions =
-      visibleAudiences === undefined || visibleAudiences.length === 0
+      audienceVisibility === undefined
         ? [encodeAudience(effectiveAudience(null, tenantId))]
-        : [...new Set(visibleAudiences)];
+        : [...new Set([...audienceVisibility.exact, ...groupPartitions])];
     const stmt = this.db.prepare(
       `SELECT c.id AS chunkId, c.source_kind AS kind, c.source_id AS sourceId, c.text, v.distance
        FROM chunks_vec v

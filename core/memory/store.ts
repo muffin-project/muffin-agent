@@ -3,7 +3,12 @@ import { ensureColumn } from '../lock/durable.js';
 import type { TrustTier } from '../policy/types.js';
 import { StateStore } from '../state/store.js';
 import { redactText } from '../tracing/redact.js';
-import { audienceSql, encodeAudience, type RecordAudience } from './audience.js';
+import {
+  type AudienceVisibility,
+  audienceSql,
+  encodeAudience,
+  type RecordAudience,
+} from './audience.js';
 import { IngestLock, type LockOutcome } from './ingest-lock.js';
 import {
   DEFAULT_FUNCTIONAL_PREDICATES,
@@ -173,12 +178,12 @@ export type EpisodeFilter = {
    */
   excludeTurnIds?: readonly string[] | undefined;
   /**
-   * Encoded record audiences the room may see (audience.ts
-   * visibleAudiences). Filtered inside the query, before LIMIT/rank:
+   * Record audiences the room may see (audience.ts
+   * audienceVisibility). Filtered inside the query, before LIMIT/rank:
    * a row excluded downstream already consumed a slot and already
    * weighed in fusion. Absent = legacy tenant derivation only.
    */
-  visibleAudiences?: readonly string[] | undefined;
+  audienceVisibility?: AudienceVisibility | undefined;
 };
 
 export type ReviewItemInput = {
@@ -726,7 +731,8 @@ export class MemoryStore {
            JOIN entities s ON s.id = f.subject_id
            LEFT JOIN entities o ON o.id = f.object_id
            WHERE f.tenant_id = ? AND f.expired_at IS NULL AND f.superseded_by IS NULL
-             AND COALESCE(f.audience, 'owner-private') IN ('owner-private', 'public')
+             AND (COALESCE(f.audience, 'owner-private') IN ('owner-private', 'public')
+                  OR COALESCE(f.audience, 'owner-private') LIKE 'group:%')
              AND f.trust_tier <= 1 AND f.importance ${importance}
            ORDER BY f.recorded_at DESC, f.id DESC
            LIMIT ?`,
@@ -766,7 +772,8 @@ export class MemoryStore {
            JOIN entities s ON s.id = f.subject_id
            LEFT JOIN entities o ON o.id = f.object_id
            WHERE f.tenant_id = ? AND f.expired_at IS NULL AND f.superseded_by IS NULL
-             AND COALESCE(f.audience, 'owner-private') IN ('owner-private', 'public')
+             AND (COALESCE(f.audience, 'owner-private') IN ('owner-private', 'public')
+                  OR COALESCE(f.audience, 'owner-private') LIKE 'group:%')
              AND f.trust_tier <= 1 AND f.importance >= 2 AND f.origin = ?
              AND f.recorded_at >= ? AND f.recorded_at <= ?
              AND (f.valid_from IS NULL OR f.valid_from <= ?)
@@ -1201,9 +1208,9 @@ export class MemoryStore {
     const esclusi = filter.excludeTurnIds ?? [];
     const buco = esclusi.map(() => '?').join(',');
     const aud =
-      filter.visibleAudiences === undefined
+      filter.audienceVisibility === undefined
         ? null
-        : audienceSql('e.audience', 'e.tenant_id', filter.visibleAudiences);
+        : audienceSql('e.audience', 'e.tenant_id', filter.audienceVisibility);
     return this.db
       .prepare(
         `SELECT e.id, e.content, e.created_at AS createdAt, e.trust_tier AS trustTier,
@@ -1273,7 +1280,7 @@ export class MemoryStore {
     k: number,
     includeSuperseded = false,
     excludeTurnIds: readonly string[] = [],
-    visibleAudiences?: readonly string[],
+    audienceVisibility?: AudienceVisibility,
   ): EpisodeHit[] {
     if (k <= 0) return [];
     const anchor = this.episodeWindow(tenantId, episodeId);
@@ -1282,9 +1289,9 @@ export class MemoryStore {
     // testuale: `k` righe escluse dopo sono `k` vicini che non arrivano.
     const buco = excludeTurnIds.map(() => '?').join(',');
     const aud =
-      visibleAudiences === undefined
+      audienceVisibility === undefined
         ? null
-        : audienceSql('e.audience', 'e.tenant_id', visibleAudiences);
+        : audienceSql('e.audience', 'e.tenant_id', audienceVisibility);
     const sql = (comparison: string, order: string): string =>
       `SELECT e.id, e.content, e.created_at AS createdAt, e.trust_tier AS trustTier,
               e.connector, e.thread_key AS threadKey, e.superseded_at AS supersededAt,

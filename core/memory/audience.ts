@@ -18,10 +18,12 @@ import type { RoomAudience } from '../surface/room.js';
  * column existed. A non-NULL value that does not parse fails closed to
  * owner-private — never to the tenant derivation, which could widen.
  *
- * Owner-private does NOT see group records in this slice. Whether
- * group material is visible to the owner in private is an open owner
- * decision (import goal, decision 1); fail-closed is the reversible
- * direction, widening later is a decision, un-leaking is not.
+ * Owner decision 2026-12-30 (import goal, decision 1): group material
+ * IS visible in the owner's private room — the owner was in the room
+ * it came from, and private recall is where they ask about it. The
+ * widening is exactly that one direction: direct records of other
+ * people stay out of the owner room, and no group ever sees another
+ * group's or the owner's private records.
  */
 export type RecordAudience =
   | { kind: 'owner-private' }
@@ -84,22 +86,36 @@ export function importAudience(origin: RecordAudience | null | undefined): Recor
   return origin ?? OWNER_PRIVATE;
 }
 
-/** Encoded record audiences a room may see. Unknown rooms see public only. */
-export function visibleAudiences(room: RoomAudience): string[] {
+/**
+ * What a room may see: exact encoded audiences, plus — owner-private
+ * only — any group audience (decision above; the group set cannot be
+ * enumerated ahead of the records, so it is a predicate, not a list).
+ * Unknown rooms see public only.
+ */
+export type AudienceVisibility = {
+  exact: readonly string[];
+  anyGroup: boolean;
+};
+
+export function audienceVisibility(room: RoomAudience): AudienceVisibility {
   switch (room.kind) {
     case 'owner-private':
-      return ['owner-private', 'public'];
+      return { exact: ['owner-private', 'public'], anyGroup: true };
     case 'group':
     case 'direct-unverified':
-      return [room.tenantId, 'public'];
+      return { exact: [room.tenantId, 'public'], anyGroup: false };
     case 'unknown':
-      return ['public'];
+      return { exact: ['public'], anyGroup: false };
   }
 }
 
 /** The pre-context gate: may this record enter this room at all? */
 export function canRoomSee(audience: RecordAudience, room: RoomAudience): boolean {
-  return visibleAudiences(room).includes(encodeAudience(audience));
+  const visible = audienceVisibility(room);
+  return (
+    visible.exact.includes(encodeAudience(audience)) ||
+    (visible.anyGroup && audience.kind === 'group')
+  );
 }
 
 /**
@@ -162,9 +178,12 @@ export function sensitivityOf(audience: RecordAudience): 'private' | 'personal' 
 export function audienceSql(
   column: string,
   tenantColumn: string,
-  visible: readonly string[],
+  visible: AudienceVisibility,
 ): { clause: string; params: string[] } {
-  const holes = visible.map(() => '?').join(',');
-  const clause = `COALESCE(${column}, CASE WHEN ${tenantColumn} LIKE 'group:%' OR ${tenantColumn} LIKE 'direct:%' THEN ${tenantColumn} ELSE 'owner-private' END) IN (${holes})`;
-  return { clause, params: [...visible] };
+  const effective = `COALESCE(${column}, CASE WHEN ${tenantColumn} LIKE 'group:%' OR ${tenantColumn} LIKE 'direct:%' THEN ${tenantColumn} ELSE 'owner-private' END)`;
+  const holes = visible.exact.map(() => '?').join(',');
+  const clause = visible.anyGroup
+    ? `(${effective} IN (${holes}) OR ${effective} LIKE 'group:%')`
+    : `${effective} IN (${holes})`;
+  return { clause, params: [...visible.exact] };
 }

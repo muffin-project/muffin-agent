@@ -20,11 +20,12 @@ const GROUP = { kind: 'group', tenantId: 'group:telegram:-100' } as const;
 
 class FakeEmbedder implements Embedder {
   readonly id = 'fake:audience-v1';
-  readonly dimensions = 8;
+  readonly dimensions = 9;
   private readonly vocab = [
     'canary',
     'private',
     'group',
+    'direct',
     'public',
     'marco',
     'tasse',
@@ -47,7 +48,11 @@ async function seeded() {
   const vectors = new VectorIndex(db, new FakeEmbedder());
   const mk = async (
     content: string,
-    audience: typeof GROUP | { kind: 'owner-private' } | { kind: 'public' },
+    audience:
+      | typeof GROUP
+      | { kind: 'owner-private' }
+      | { kind: 'public' }
+      | { kind: 'direct'; tenantId: string },
     threadKey = 'main',
   ) => {
     const id = store.addEpisode({
@@ -68,6 +73,10 @@ async function seeded() {
   // across audiences either.
   await mk('CANARY-PRIVATE Marco tasse segrete', { kind: 'owner-private' });
   await mk('CANARY-GROUP Marco tasse del gruppo', GROUP);
+  await mk('CANARY-DIRECT Marco tasse dirette', {
+    kind: 'direct',
+    tenantId: 'direct:telegram:9',
+  });
   await mk('CANARY-PUBLIC Marco tasse pubbliche', { kind: 'public' });
 
   const entity = store.upsertEntity('host', 'Marco', 'person', NOW);
@@ -84,6 +93,7 @@ async function seeded() {
   for (const [value, audience] of [
     ['CANARY-PRIVATE-FACT', { kind: 'owner-private' } as const],
     ['CANARY-GROUP-FACT', GROUP],
+    ['CANARY-DIRECT-FACT', { kind: 'direct', tenantId: 'direct:telegram:9' } as const],
   ] as const) {
     const fact = store.addFact({
       tenantId: 'host',
@@ -123,11 +133,13 @@ const rooms: Record<string, RoomAudience> = {
 
 describe('audience leak canary (import S1)', () => {
   it.each([
-    ['owner', ['CANARY-PRIVATE', 'CANARY-PUBLIC'], ['CANARY-GROUP']],
-    ['group', ['CANARY-GROUP', 'CANARY-PUBLIC'], ['CANARY-PRIVATE']],
-    ['otherGroup', ['CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-GROUP']],
-    ['direct', ['CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-GROUP']],
-    ['unknown', ['CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-GROUP']],
+    // Owner decision 2026-12-30: group material visible in owner
+    // private; direct material of others is not.
+    ['owner', ['CANARY-PRIVATE', 'CANARY-GROUP', 'CANARY-PUBLIC'], ['CANARY-DIRECT']],
+    ['group', ['CANARY-GROUP', 'CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-DIRECT']],
+    ['otherGroup', ['CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-GROUP', 'CANARY-DIRECT']],
+    ['direct', ['CANARY-DIRECT', 'CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-GROUP']],
+    ['unknown', ['CANARY-PUBLIC'], ['CANARY-PRIVATE', 'CANARY-GROUP', 'CANARY-DIRECT']],
   ] as const)('%s room sees only its audience, every channel', async (name, seen, unseen) => {
     const { store, vectors } = await seeded();
     const result = await recall({ store, vectors }, 'host', 'Marco tasse canary', {

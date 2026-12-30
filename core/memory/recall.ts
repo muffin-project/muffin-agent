@@ -1,6 +1,6 @@
 import type { TrustTier } from '../policy/types.js';
 import type { RoomAudience } from '../surface/room.js';
-import { effectiveAudience, encodeAudience, visibleAudiences } from './audience.js';
+import { audienceVisibility, canRoomSee, effectiveAudience } from './audience.js';
 import { EmbedderUnavailable, type EmbeddingBudget } from './embed.js';
 import type { Reranker } from './rerank.js';
 import { type FactOrigin, isRequestPredicate } from './schema.js';
@@ -613,9 +613,9 @@ export async function recall(
         : tenantId.startsWith('direct:')
           ? { kind: 'direct-unverified', tenantId }
           : { kind: 'unknown' });
-  const visible = visibleAudiences(room);
+  const visible = audienceVisibility(room);
   const canSee = (stored: string | null | undefined): boolean =>
-    visible.includes(encodeAudience(effectiveAudience(stored, tenantId)));
+    canRoomSee(effectiveAudience(stored, tenantId), room);
 
   // `role` and `undone_at` live on the durable episode row. Do not duplicate
   // them into every retrieval projection just to render provenance: FTS,
@@ -656,7 +656,7 @@ export async function recall(
   const escludi = options.excludeTurnIds ?? [];
   const esclusiSet = new Set(escludi);
   const episodeFilter = {
-    visibleAudiences: visible,
+    audienceVisibility: visible,
     includeSuperseded,
     excludeTurnIds: escludi,
     surface: options.surface,

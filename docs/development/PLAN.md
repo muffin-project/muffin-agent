@@ -497,14 +497,16 @@ giorni di test vecchio/nuovo con latenza reale e eval dai fallimenti
 veri prima di promuovere soglie o dichiarare L3. La riga passa a
 `su dev` solo col merge.
 
-Import S1 + shadow prep (slice/import-audience-gate, proposta): audience
+Import S1 + shadow prep (slice/import-audience-gate, su dev con #1338): audience
 per-record su episodi/fatti/chunk (NULL legacy deriva da tenant, ambiguo =
 privato-owner, derivati = più restrittiva, import solo restringe), gate
 pre-contesto/pre-ranking in recall (FTS in SQL, partizioni vettoriali per
 audience, grafo/pinned/vicinato/successor), canary cross-audience stesso
-tenant in `core/memory/audience-leak.test.ts`. Materiale di gruppo NON
-visibile in privato owner in questa slice: decisione owner aperta,
-fail-closed. Nessun contenuto importato: censimento S0 e slice contenuto
+tenant in `core/memory/audience-leak.test.ts`. Materiale di gruppo
+visibile nella DM privata owner (decisione owner 2026-12-30, ogni
+gruppo, tutti i canali inclusi recent-events/deviation); materiale
+direct di altri resta fuori dalla stanza owner e nessun gruppo vede
+privato o altri gruppi. Nessun contenuto importato: censimento S0 e slice contenuto
 restano fuori. Ledger shadow System 1 congelato coi costi ratificati
 (proattivo 5:2 p*≈0,71, gruppo 10:2 p*≈0,83, baseline 0,5) in
 `core/scheduler/system1-shadow.ts`: registra candidati anche soppressi,
