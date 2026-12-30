@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from 'node:fs';
@@ -157,6 +158,14 @@ export function isNonPublicIp(raw: string): boolean {
     if (hextets !== undefined) {
       const embedded = (hi: number, lo: number) =>
         isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+      // IPv4-compatible ::/96: the first six hextets are zero and the
+      // last 32 bits ARE an IPv4 address — in hex (::7f00:1 is
+      // 127.0.0.1, which is also how a URL parser normalizes
+      // [::127.0.0.1]), expanded, or from a DNS answer. Judge the
+      // embedded address; a public embedding stays public.
+      if (hextets.slice(0, 6).every((h) => h === 0)) {
+        return embedded(hextets[6] as number, hextets[7] as number);
+      }
       // Transition forms embed an IPv4 a translator/tunnel will reach:
       // judge the embedded address, or the private target wears a
       // public-looking coat. A public embedding stays public.
@@ -268,7 +277,7 @@ export function validateRemoteUrl(raw: string): URL {
 
 export type GitRun = (
   args: string[],
-  opts: { cwd: string; timeoutMs: number },
+  opts: { cwd: string; timeoutMs: number; env?: Record<string, string> },
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
 
 /**
@@ -283,7 +292,10 @@ export type GitRun = (
  * is emptied for the checkout, so the checkout is the raw blob,
  * filter-free. Enumerating in the source checkout would miss conditional
  * includes (`includeIf gitdir:`/`onbranch:`) that only match the new
- * worktree's gitdir and branch.
+ * worktree's gitdir and branch. The per-driver overrides travel in the
+ * environment (`GIT_CONFIG_COUNT`/`KEY_n`/`VALUE_n`), never as
+ * `-c key=value`: a driver named `a=b` would split at its own `=` and
+ * the override would land on `filter.a`, leaving the real smudge armed.
  */
 const HOST_GIT_NEUTRAL = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'] as const;
 
@@ -310,6 +322,10 @@ const realGit: GitRun = (args, opts) =>
           // instead of reaching for the owner's stored secrets.
           GIT_ASKPASS: '/bin/false',
           SSH_ASKPASS: '/bin/false',
+          // Internal overrides only (filter neutralization): key and
+          // value travel separately, so a driver name containing `=`
+          // cannot be mis-split the way `-c key=value` would split it.
+          ...opts.env,
         },
       },
       (error, stdout, stderr) => {
@@ -655,17 +671,21 @@ export class RepoRegistry {
   }
 
   /**
-   * `-c` overrides emptying every filter driver the config defines as
-   * seen from inside `worktree` (includes followed, as git itself would).
-   * The view from inside is the one the checkout will use: a conditional
-   * include (`includeIf "gitdir:…/.git/worktrees/**"`, `onbranch:muffin/…`)
-   * can define a `filter.<name>.smudge/process` that the source checkout
-   * never sees, and a `.gitattributes` naming it would execute it on the
-   * host during checkout; emptied, the checkout writes the raw blob — no
-   * filter runs. Fail closed: if the drivers cannot be enumerated, the
-   * checkout does not happen.
+   * Environment overrides emptying every filter driver the config
+   * defines as seen from inside `worktree` (includes followed, as git
+   * itself would). The view from inside is the one the checkout will
+   * use: a conditional include (`includeIf "gitdir:…/.git/worktrees/**"`,
+   * `onbranch:muffin/…`) can define a `filter.<name>.smudge/process`
+   * that the source checkout never sees, and a `.gitattributes` naming
+   * it would execute it on the host during checkout; emptied, the
+   * checkout writes the raw blob — no filter runs. The overrides use
+   * `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, where
+   * key and value are separate variables: `-c filter.a=b.smudge=` is
+   * parsed as key `filter.a`, value `b.smudge=`, so a driver named
+   * `a=b` would keep its smudge armed under the `-c` form. Fail closed:
+   * if the drivers cannot be enumerated, the checkout does not happen.
    */
-  private async filterNeutralArgs(worktree: string): Promise<string[]> {
+  private async filterNeutralEnv(worktree: string): Promise<Record<string, string>> {
     const listed = await this.git(
       [...HOST_GIT_NEUTRAL, 'config', '--null', '--get-regexp', '^filter\\.'],
       { cwd: worktree, timeoutMs: 30_000 },
@@ -681,16 +701,56 @@ export class RepoRegistry {
       const match = key.match(/^filter\.(.+)\.(?:smudge|clean|process|required)$/i);
       if (match !== null) drivers.add(match[1] as string);
     }
-    return [...drivers].flatMap((driver) => [
-      '-c',
-      `filter.${driver}.smudge=`,
-      '-c',
-      `filter.${driver}.clean=`,
-      '-c',
-      `filter.${driver}.process=`,
-      '-c',
-      `filter.${driver}.required=false`,
-    ]);
+    const entries = [...drivers].flatMap(
+      (driver) =>
+        [
+          [`filter.${driver}.smudge`, ''],
+          [`filter.${driver}.clean`, ''],
+          [`filter.${driver}.process`, ''],
+          [`filter.${driver}.required`, 'false'],
+        ] as const,
+    );
+    const env: Record<string, string> = { GIT_CONFIG_COUNT: String(entries.length) };
+    entries.forEach(([key, value], i) => {
+      env[`GIT_CONFIG_KEY_${i}`] = key;
+      env[`GIT_CONFIG_VALUE_${i}`] = value;
+    });
+    return env;
+  }
+
+  /**
+   * Undo a `worktree add` that already succeeded when a later step
+   * fails: remove the worktree (forced — a partial checkout is dirty by
+   * construction) and delete its `muffin/<task>` branch, so no orphan
+   * blocks the next attempt at the same task. Returns false when any
+   * piece survives; the caller declares that instead of hiding it.
+   * Removal runs under the same host-git neutralization, and a path
+   * swapped for a symlink is unlinked as a link, never followed.
+   */
+  private async discardWorktree(checkout: string, path: string, branch: string): Promise<boolean> {
+    const removed = await this.git([...HOST_GIT_NEUTRAL, 'worktree', 'remove', '--force', path], {
+      cwd: checkout,
+      timeoutMs: 120_000,
+    });
+    if (removed.code !== 0) {
+      const st = lstatSync(path, { throwIfNoEntry: false });
+      if (st !== undefined) {
+        if (st.isSymbolicLink()) {
+          rmSync(path, { force: true }); // the link itself, never its target
+        } else if (realpathSync(path) === path) {
+          rmSync(path, { recursive: true, force: true });
+        }
+      }
+      await this.git([...HOST_GIT_NEUTRAL, 'worktree', 'prune'], {
+        cwd: checkout,
+        timeoutMs: 30_000,
+      });
+    }
+    const branchDeleted = await this.git([...HOST_GIT_NEUTRAL, 'branch', '-D', branch], {
+      cwd: checkout,
+      timeoutMs: 30_000,
+    });
+    return lstatSync(path, { throwIfNoEntry: false }) === undefined && branchDeleted.code === 0;
   }
 
   /**
@@ -765,35 +825,47 @@ export class RepoRegistry {
         `worktree fallito: ${redactGitStderr(added.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
       );
     }
-    const realPath = realpathSync(path);
-    if (realPath !== path || !inside(this.workspaceReal(), realPath)) {
-      throw new RepoError(
-        `worktree rifiutato: è finito fuori dal workspace (${realPath}). Non lo registro né lo concedo.`,
-      );
-    }
-    const filterArgs = await this.filterNeutralArgs(realPath);
-    const checkedOut = await this.git(
-      [...HOST_GIT_NEUTRAL, ...filterArgs, 'checkout', '-f', branch],
-      {
+    // Past this point the worktree and its branch exist: any failure
+    // removes both before refusing, so an orphan never blocks the next
+    // attempt at this task (and a half-checked-out tree is never left
+    // looking usable). A cleanup that itself fails is declared.
+    try {
+      const realPath = realpathSync(path);
+      if (realPath !== path || !inside(this.workspaceReal(), realPath)) {
+        throw new RepoError(
+          `worktree rifiutato: è finito fuori dal workspace (${realPath}). Non lo registro né lo concedo.`,
+        );
+      }
+      const filterEnv = await this.filterNeutralEnv(realPath);
+      const checkedOut = await this.git([...HOST_GIT_NEUTRAL, 'checkout', '-f', branch], {
         cwd: realPath,
         timeoutMs: 120_000,
-      },
-    );
-    if (checkedOut.code !== 0) {
+        env: filterEnv,
+      });
+      if (checkedOut.code !== 0) {
+        throw new RepoError(
+          `worktree fallito (checkout): ${redactGitStderr(checkedOut.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
+        );
+      }
+      return {
+        repo,
+        worktree: {
+          task,
+          path: realPath,
+          branch,
+          base: resolved,
+          createdAt: new Date().toISOString(),
+        },
+      };
+    } catch (error) {
+      const cleaned = await this.discardWorktree(checkout, path, branch).catch(() => false);
+      const message = error instanceof Error ? error.message : String(error);
       throw new RepoError(
-        `worktree fallito (checkout): ${redactGitStderr(checkedOut.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
+        cleaned
+          ? message
+          : `${message} Attenzione: non sono riuscito a rimuovere il worktree orfano ${path} e/o il branch ${branch}: vanno rimossi a mano.`,
       );
     }
-    return {
-      repo,
-      worktree: {
-        task,
-        path: realPath,
-        branch,
-        base: resolved,
-        createdAt: new Date().toISOString(),
-      },
-    };
   }
 
   /** Attach the project grant id once the caller has granted the exact root. */

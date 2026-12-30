@@ -711,6 +711,154 @@ describe('coding harness: regressioni giudice round 3', () => {
   });
 });
 
+describe('coding harness: regressioni giudice round 4', () => {
+  it('worktree: filter con nome a=b non gira, checkout byte-identico', async () => {
+    const f = fixture();
+    const src = join(f.base, 'src');
+    mkdirSync(src);
+    const git = (args: string[]) =>
+      execFileSync('git', args, {
+        cwd: src,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      });
+    git(['init', '-b', 'dev']);
+    git(['config', 'user.email', 't@t.invalid']);
+    git(['config', 'user.name', 't']);
+    // The driver name itself contains `=`: `-c filter.a=b.smudge=` is
+    // parsed as key `filter.a`, value `b.smudge=`, so the `-c` form
+    // leaves this smudge armed; only the GIT_CONFIG_KEY/VALUE env form
+    // names the key unambiguously.
+    writeFileSync(join(src, '.gitattributes'), '*.txt filter=a=b\n');
+    writeFileSync(join(src, 'a.txt'), 'grezzo\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    const marker = join(f.base, 'filter-eq-ran');
+    git(['config', 'filter.a=b.smudge', `touch ${marker}; cat`]);
+    git(['config', 'filter.a=b.clean', `touch ${marker}; cat`]);
+    git(['config', 'filter.a=b.process', `touch ${marker}`]);
+    git(['config', 'filter.a=b.required', 'true']);
+    f.projects.add({ path: src, access: 'write' });
+    const tools = makeCodingTools(f.deps);
+    const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const wtArgs = { repo: src, task: 'fix-x', description: 'worktree' };
+    const out = await worktree?.handler(
+      wtArgs,
+      ctx('s1', worktree?.approvalScope?.(wtArgs, ctx('s1')).binding),
+    );
+    expect(out?.isError).not.toBe(true);
+    const wt = join(f.workspace, 'worktrees', 'src', 'fix-x');
+    expect(readFileSync(join(wt, 'a.txt'))).toEqual(Buffer.from('grezzo\n'));
+    expect(existsSync(marker)).toBe(false);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('worktree: fallimento post-add rimuove worktree e branch orfani, retry ok', async () => {
+    const f = fixture();
+    const src = join(f.base, 'src');
+    mkdirSync(src);
+    const git = (args: string[]) =>
+      execFileSync('git', args, {
+        cwd: src,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+        encoding: 'utf8',
+      });
+    git(['init', '-b', 'dev']);
+    git(['config', 'user.email', 't@t.invalid']);
+    git(['config', 'user.name', 't']);
+    writeFileSync(join(src, 'a.txt'), 'grezzo\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    const reposFile = join(f.home, 'repos.json');
+    const opts = { muffinHome: f.home, userHome: f.base };
+    const good = new RepoRegistry(reposFile, f.workspace, undefined, opts);
+    const repo = good.registerLocal(src);
+    // Real git for everything except the checkout step, which fails
+    // after `worktree add --no-checkout` already created the worktree
+    // and the muffin/fix-x branch.
+    const failingCheckout: GitRun = async (args, runOpts) => {
+      if (args.includes('checkout')) return { code: 1, stdout: '', stderr: 'boom checkout' };
+      try {
+        const stdout = execFileSync('git', args, {
+          cwd: runOpts.cwd,
+          env: {
+            ...process.env,
+            GIT_CONFIG_GLOBAL: '/dev/null',
+            GIT_CONFIG_SYSTEM: '/dev/null',
+            ...runOpts.env,
+          },
+          encoding: 'utf8',
+        });
+        return { code: 0, stdout, stderr: '' };
+      } catch (error) {
+        const err = error as { status?: number; stdout?: unknown; stderr?: unknown };
+        return {
+          code: err.status ?? 1,
+          stdout: String(err.stdout ?? ''),
+          stderr: String(err.stderr ?? ''),
+        };
+      }
+    };
+    const bad = new RepoRegistry(reposFile, f.workspace, failingCheckout, opts);
+    await expect(bad.createWorktree(repo.id, 'fix-x')).rejects.toThrow(/boom checkout/);
+    const wt = join(f.workspace, 'worktrees', repo.id, 'fix-x');
+    expect(existsSync(wt)).toBe(false);
+    expect(git(['branch', '--list', 'muffin/fix-x']).trim()).toBe('');
+    expect(git(['worktree', 'list', '--porcelain'])).not.toContain(wt);
+    // No orphan blocks the same task: the retry succeeds end to end.
+    const retry = await good.createWorktree(repo.id, 'fix-x');
+    expect(readFileSync(join(retry.worktree.path, 'a.txt'), 'utf8')).toBe('grezzo\n');
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('clone: IPv4-compatible ::/96 decodificato (hex, espanso, URL, DNS)', async () => {
+    for (const ip of [
+      '::7f00:1', // 127.0.0.1 in hex
+      '0:0:0:0:0:0:7f00:0001', // expanded
+      '0000:0000:0000:0000:0000:0000:7f00:0001',
+      '::a00:5', // 10.0.0.5
+      '::c0a8:101', // 192.168.1.1
+      '::127.0.0.1', // dotted tail
+      '::10.0.0.5',
+      '::', // embedded 0.0.0.0
+      '::1', // embedded 0.0.0.1
+    ]) {
+      expect(isNonPublicIp(ip), ip).toBe(true);
+      expect(() => validateRemoteUrl(`https://[${ip}]/owner/repo`), ip).toThrow();
+    }
+    // A URL parser normalizes [::127.0.0.1] to the hex form ::7f00:1;
+    // that normalized host is what must be refused.
+    expect(new URL('https://[::127.0.0.1]/owner/repo').hostname).toBe('[::7f00:1]');
+    expect(() => validateRemoteUrl('https://[::127.0.0.1]/owner/repo')).toThrow();
+    // A public embedding stays public, hex, expanded and dotted.
+    for (const ip of ['::5db8:d822', '0:0:0:0:0:0:5db8:d822', '::93.184.216.34', '::808:808']) {
+      expect(isNonPublicIp(ip), ip).toBe(false);
+      expect(() => validateRemoteUrl(`https://[${ip}]/owner/repo`), ip).not.toThrow();
+    }
+    // A public name resolving to a ::/96-private answer refuses pre-git.
+    const f = fixture();
+    const gitCalls: string[][] = [];
+    const gitStub: GitRun = async (args) => {
+      gitCalls.push(args);
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    for (const [name, answer] of [
+      ['repos-compat.json', '::7f00:1'],
+      ['repos-compat-expanded.json', '0:0:0:0:0:0:7f00:0001'],
+    ] as const) {
+      const evil = new RepoRegistry(join(f.home, name), f.workspace, gitStub, {
+        muffinHome: f.home,
+        userHome: f.base,
+        resolveHost: async () => [answer],
+      });
+      await expect(evil.clone('https://evil.example.com/owner/repo.git')).rejects.toThrow(
+        /non pubblico/,
+      );
+    }
+    expect(gitCalls).toHaveLength(0);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+});
+
 class Scripted implements Provider {
   readonly kind = 'openai-compat' as const;
   private i = 0;
