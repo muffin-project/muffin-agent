@@ -242,6 +242,17 @@ export type TelegramConfig = {
 
 export type ConnectorDeps = {
   connectionStatus?: ConnectionStatus;
+  /**
+   * Interactive browser control (#1336): `/browser` in the owner DM only.
+   * Status text is code-written plain words; control is deterministic and
+   * never model-mediated. Absent = command does not exist here.
+   */
+  browserControl?:
+    | {
+        status: () => string;
+        control: (command: 'pausa' | 'riprendi' | 'controllo' | 'vai' | 'stop') => Promise<string>;
+      }
+    | undefined;
   loop: LoopDeps;
   /**
    * Which messages ring the phone, read **at each send** so `/config set`
@@ -1397,6 +1408,15 @@ export class TelegramConnector {
       this.currentOwnerChat() === incoming.chatId
     );
   }
+
+  /** Real-time browser status to the owner DM only (#1336). */
+  sendBrowserStatus = async (text: string): Promise<void> => {
+    const chatId = this.currentOwnerChat();
+    if (chatId === null || this.stopping) return;
+    const html = escapeHtml(redactText(text)).slice(0, 4096);
+    if (html === '') return;
+    await this.deps.api.sendMessage(chatId, html, {}).catch(() => {});
+  };
 
   private activityAudience(
     chatId: number,
@@ -4864,6 +4884,27 @@ export class TelegramConnector {
     if (CONNECTIONS_COMMANDS.includes(command) && this.deps.connectionStatus !== undefined) {
       if (!incoming.isPrivate) return false;
       if (this.isConnectionOwnerDm(incoming)) await this.showConnectionView(incoming.chatId);
+      return true;
+    }
+    // Interactive browser (#1336): status/control only from the owner's
+    // own DM, never group/topic/forwarded. Silent refusal elsewhere.
+    if (command === 'browser' && this.deps.browserControl !== undefined) {
+      if (!this.isConnectionOwnerDm(incoming) || incoming.originalDirectMessage !== true)
+        return false;
+      const arg = incoming.text
+        .trim()
+        .replace(/^\S+\s*/, '')
+        .trim()
+        .toLowerCase();
+      const control = ['pausa', 'riprendi', 'controllo', 'vai', 'stop'] as const;
+      const reply = (control as readonly string[]).includes(arg)
+        ? await this.deps.browserControl.control(arg as (typeof control)[number])
+        : this.deps.browserControl.status();
+      await present(
+        this.deps.api,
+        { chatId: incoming.chatId, replyTo: incoming.messageId },
+        presentationOf(reply),
+      );
       return true;
     }
     // Commodity C2 (#1312): restart/update only from the owner's own DM,
