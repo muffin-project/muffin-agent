@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { appendFileSync, existsSync, openSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import DatabaseCtor from 'better-sqlite3';
 import { loadAudio } from '../agent/audio.js';
 import { aiuto, eseguiComando } from '../agent/comandi.js';
@@ -70,6 +71,7 @@ import { createConnectionController } from '../core/connections/controller.js';
 import { prepareConnectionDisconnect } from '../core/connections/disconnect.js';
 import { localConnectionStatus } from '../core/connections/status.js';
 import { openDb } from '../core/db/open.js';
+import { readInstalledBuildSha } from '../core/gateway/installed-build.js';
 import { HEARTBEAT_MS } from '../core/gateway/lock.js';
 import { localExecAllowed } from '../core/gateway/ownership.js';
 import { DRAIN_BUDGET_MS } from '../core/gateway/service.js';
@@ -102,6 +104,7 @@ import { decidiVista, type Vista } from '../core/vista/vista.js';
 import { runDoctor } from './doctor.js';
 import { cmdModel } from './model.js';
 import { secretStoreHint } from './prompt.js';
+import { SystemStatusReporter, systemCommandBusy } from './system-status.js';
 
 /**
  * Surfaces are enabled, not launched.
@@ -1027,16 +1030,11 @@ export function vistaFor(runtime: Runtime): (percorso: string) => Promise<Vista>
  * stesso motivo per cui lo fa il REPL: senza, il turno dopo continuerebbe a
  * leggere la config di prima, e la manopola sembrerebbe non aver fatto niente.
  */
-function systemCommandInFlight(home: string): boolean {
-  const flag = join(home, 'system-command.inflight');
-  try {
-    return existsSync(flag) && Date.now() - statSync(flag).mtimeMs < 30 * 60_000;
-  } catch {
-    return false;
-  }
-}
-
-function spawnDetached(home: string, args: string[]): void {
+function spawnDetached(
+  home: string,
+  args: string[],
+  onLaunchFailure?: (reason: string) => void,
+): void {
   // Outcome is logged, never silent: system-commands.log in the home.
   // On systemd the child must leave the gateway cgroup (KillMode=mixed
   // would SIGKILL it when the main process exits): transient user unit.
@@ -1074,6 +1072,7 @@ function spawnDetached(home: string, args: string[]): void {
   child.on('error', (e) => {
     appendFileSync(log, `spawn error: ${e.message}\n`);
     rmSync(join(home, 'system-command.inflight'), { force: true });
+    onLaunchFailure?.(`non sono riuscito ad avviare il processo: ${e.message}`);
   });
   if (useSystemd) {
     // systemd-run exits after starting the transient unit: non-zero =
@@ -1082,15 +1081,40 @@ function spawnDetached(home: string, args: string[]): void {
       if (code !== 0 && code !== null) {
         appendFileSync(log, `systemd-run exit ${code}: lancio fallito\n`);
         rmSync(join(home, 'system-command.inflight'), { force: true });
+        onLaunchFailure?.(`il lancio fuori dal gateway è fallito (codice ${code})`);
       }
     });
   } else {
-    child.on('exit', () => rmSync(join(home, 'system-command.inflight'), { force: true }));
+    child.on('exit', (code) => {
+      rmSync(join(home, 'system-command.inflight'), { force: true });
+      if (code !== 0 && code !== null)
+        onLaunchFailure?.(`il processo è uscito con codice ${code} senza confermare l’esito`);
+    });
   }
   child.unref();
 }
 
-function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<ConnectorDeps['comandi']> {
+/**
+ * Boot wiring for the live status message (#1333): only the gateway
+ * process resumes and watches it; a REPL/observe window sharing the home
+ * must not double-edit or close it on its own boot.
+ */
+export function startSystemStatusOnBoot(
+  reporter: Pick<SystemStatusReporter, 'resumeOnBoot' | 'startWatching'>,
+  isGateway: boolean,
+  versionAfter?: string,
+): void {
+  if (!isGateway) return;
+  void reporter.resumeOnBoot(versionAfter).catch(() => {});
+  reporter.startWatching();
+}
+
+export function comandiPerTelegram(
+  runtime: Runtime,
+  home: string,
+  statusReporter?: SystemStatusReporter,
+  spawnFn: typeof spawnDetached = spawnDetached,
+): NonNullable<ConnectorDeps['comandi']> {
   // Commodity C2 (#1312): one pending confirmation per runtime, bound to
   // the previewed SHA. Execution is a detached child of this same
   // launcher, outside the gateway process, so restart/update survive it.
@@ -1129,12 +1153,58 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
           resolve({ ok: true as const, canale: 'dev', sha, dettaglio });
         });
       }),
-    inCorso: () => systemCommandInFlight(home),
-    riavvia: () => spawnDetached(home, ['gateway', 'restart']),
-    aggiorna: (sha) =>
-      spawnDetached(home, ['update', '--channel', 'dev', '--expect-sha', sha, '--yes']),
+    inCorso: () => systemCommandBusy(home),
+    // #1333: open the one live status message before spawning, so the
+    // detached process and the next gateway resume the same message.
+    // '' = status message sent, no second reply; a declared fallback
+    // text when the status message itself could not be sent.
+    riavvia: async (chatId) => {
+      const versionBefore =
+        readInstalledBuildSha(dirname(fileURLToPath(import.meta.url))) ?? undefined;
+      const begun =
+        statusReporter !== undefined && chatId !== undefined
+          ? await statusReporter.begin('restart', chatId, { versionBefore })
+          : { sent: false };
+      if (begun.refused === true)
+        return 'un aggiornamento/riavvio è già in corso: aspetta che finisca.';
+      spawnFn(home, ['gateway', 'restart'], (reason) => {
+        void statusReporter?.advance(
+          'failed',
+          { reason, remedy: 'riprova con /riavvia, o controlla con `muffin gateway status`' },
+          { kind: 'restart' },
+        );
+      });
+      return begun.sent
+        ? ''
+        : 'riavvio avviato. Non sono riuscito a mandare il messaggio di stato live: ' +
+            'l’esito ti arriverà come nuovo messaggio.';
+    },
+    aggiorna: async (sha, chatId) => {
+      const versionBefore =
+        readInstalledBuildSha(dirname(fileURLToPath(import.meta.url))) ?? undefined;
+      const begun =
+        statusReporter !== undefined && chatId !== undefined
+          ? await statusReporter.begin('update', chatId, {
+              versionBefore,
+              targetVersion: sha,
+            })
+          : { sent: false };
+      if (begun.refused === true)
+        return 'un aggiornamento/riavvio è già in corso: aspetta che finisca.';
+      spawnFn(home, ['update', '--channel', 'dev', '--expect-sha', sha, '--yes'], (reason) => {
+        void statusReporter?.advance(
+          'failed',
+          { reason, remedy: 'riprova con /aggiorna, o controlla con `muffin gateway status`' },
+          { kind: 'update', targetVersion: sha },
+        );
+      });
+      return begun.sent
+        ? ''
+        : `aggiornamento a dev ${sha.slice(0, 12)} avviato. Non sono riuscito a mandare ` +
+            'il messaggio di stato live: l’esito ti arriverà come nuovo messaggio.';
+    },
   };
-  return async (riga, sessionId, controlli) => {
+  return async (riga, sessionId, controlli, _owner, _threadId, chatId) => {
     const esito = await eseguiComando(riga, {
       home,
       // Le leve sul turno vivo le tiene il connettore, che sa quale chat è
@@ -1158,6 +1228,7 @@ function comandiPerTelegram(runtime: Runtime, home: string): NonNullable<Connect
       puoiUscire: false,
       model: (argv, out) => cmdModel(home, argv, { out }),
       sistema,
+      ...(chatId === undefined ? {} : { chatId }),
       // /debug (#1325): live dispatch facts + offline doctor. The
       // connector gates this to the owner DM before it can run;
       // doctor details are check names/details/remedies only — the
@@ -1997,6 +2068,12 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       return false;
     }
   };
+  // #1333: one live status message for /riavvia and /aggiorna. Only the
+  // gateway process watches/resumes it; a REPL window sharing the home
+  // must not double-edit or close it on its own boot.
+  const statusReporter = new SystemStatusReporter(home, api, {
+    ownerChat: pairedPrivateChat,
+  });
   const connector = new TelegramConnector({
     loop: runtime.deps,
     sessions: runtime.deps.sessions,
@@ -2009,7 +2086,7 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     voce: voceFor(runtime, home),
     voceUscita: voceUscitaFor(runtime, home),
     vista: vistaFor(runtime),
-    comandi: comandiPerTelegram(runtime, home),
+    comandi: comandiPerTelegram(runtime, home, statusReporter),
     activity: {
       overview: (audience) => readActivityOverview(runtime.db, new Date(), audience),
       detail: (audience, id) => readActivityDetail(runtime.db, new Date(), audience, id),
@@ -2111,6 +2188,11 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
   // stata nemmeno tentata».
   const avvia = (): void => {
     salute.inAvvio(TELEGRAM_ID, adesso());
+    startSystemStatusOnBoot(
+      statusReporter,
+      gatewayAtBoot === null && onWork !== undefined,
+      readInstalledBuildSha(dirname(fileURLToPath(import.meta.url))) ?? undefined,
+    );
     void connector.run().catch((error: unknown) => {
       const causa = error instanceof Error ? error.message : String(error);
       salute.caduta(TELEGRAM_ID, causa, adesso());
@@ -2242,8 +2324,14 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
     // Fire-and-forget on purpose here: the mouth handoff is not a shutdown,
     // nothing downstream is about to close the database, and the interval
     // callback that calls this must not block on it.
-    stopPoller: () => void connector.stop(),
-    stop: (budgetMs) => connector.stop(budgetMs).then(() => undefined),
+    stopPoller: () => {
+      statusReporter.stopWatching();
+      void connector.stop();
+    },
+    stop: (budgetMs) => {
+      statusReporter.stopWatching();
+      return connector.stop(budgetMs).then(() => undefined);
+    },
     // The door for the lane. Returned next to the connector that owns it, so a
     // surface that did not come up simply has none — the honest state, rather
     // than a door onto a dead poller.

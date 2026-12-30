@@ -37,6 +37,7 @@ import {
 } from './gateway.js';
 import { runInit } from './init.js';
 import { gatewayStandDown } from './repl.js';
+import { readSystemStatus, SystemStatusReporter } from './system-status.js';
 
 /**
  * The wiring, from the command line the owner actually types.
@@ -1212,6 +1213,30 @@ describe('muffin gateway restart', () => {
     expect(code).not.toBe(0);
     expect(err.join('')).toMatch(/nessun gateway supervisionato/);
     expect(err.join('')).toContain('muffin gateway install');
+  });
+
+  it('#1333: un /riavvia con stato live senza supervisore chiude lo stato come fallito con rimedio', async () => {
+    const h = home();
+    const reporter = new SystemStatusReporter(h, {
+      sendMessage: async () => ({ message_id: 7 }),
+      editMessageText: async () => true,
+    });
+    await reporter.begin('restart', 555001);
+    const spy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    let code: number;
+    try {
+      code = await cmdGatewayRestart(h, {
+        platform: 'linux',
+        supervisorProbes: { unitFileExists: () => false },
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(code).not.toBe(0);
+    const state = readSystemStatus(h);
+    expect(state?.phase).toBe('failed');
+    expect(state?.reason).toContain('nessun gateway supervisionato');
+    expect(state?.remedy).toContain('muffin gateway install');
   });
 
   it('riavviato e verificato: pid diverso dopo, esce 0 — anche se il comando avesse detto altro', async () => {

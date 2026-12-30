@@ -564,6 +564,20 @@ vocale. L3 **NOT_RUN**: servono merge su `dev`, licenza chiarita o decisione
 owner, artefatti verificati per piattaforma e benchmark sui vocali veri
 dell'owner con la scheda prova. La riga passa a `su dev` solo col merge.
 
+| C8 | Stato tempo reale `/riavvia`/`/aggiorna` (#1333, sopra C2): un solo messaggio nella DM owner editato in tempo reale (controllo/scarico/installo/riavvio/pronto/fallito con motivo+rimedio, tempo trascorso, versione prima→dopo se nota, nessuna percentuale inventata; `verifico` è editato e osservabile sulla ripresa al boot, mentre sul percorso updater la verifica è dentro il verdetto di riavvio e si passa da riavvio a pronto/fallito), edit serializzati da lock con ownership e throttle persistito condiviso fra processi (un edit lento non sovrascrive mai il finale, un caller stale consegna il finale e non lo resuscita), stato privato in home (`system-command-status.json`, 0600, chat id mai renderizzato/loggato, tipi validati, motivi sanitizzati inclusi Bearer/ghp/sk/password/token/auth) che sopravvive al riavvio: `begin` scrive stato+inflight sincroni prima della rete e rifiuta un secondo comando live senza spawn, l'updater/`gateway restart` staccati scrivono le fasi reali (step updater, esito verifica) e consegnano solo se il binding owner sigillato coincide ancora, il gateway vivo edita, il nuovo gateway riprende lo stesso messaggio e chiude pronto — per un update solo se la build in esecuzione è esattamente il target (versione ignota/diversa non chiude, anche da timeout/fallito), per un riavvio il boot stesso è l'evidenza — timeout onesto a scadenza (riavvio 5m, update 20m) che non rilascia l'inflight mentre il producer può essere vivo, fallback dichiarato con un solo messaggio finale se l'edit è impossibile, gate DM owner e nessun percorso dal modello invariati | C2 | `cli/system-status.test.ts` (23): sequenza edit un solo messaggio, throttle/bypass e concorrenza watcher, edit lento vs finale, caller stale, begin race/inflight sincrono/rifiuto, persistenza+ripresa, gate versione resume update vs riavvio, timeout con inflight trattenuto e correzione a pronto, fallback edit/send, sanitizzazione estesa, stato corrotto senza throw, lock stale/ownership, binding sigillato detached via HTTP locale; `cli/system-status-wiring.test.ts` (4): surface begin prima dello spawn e secondo comando bloccato senza spawn, boot helper resume/watch solo gateway, producer `cmdUpdate` fasi fetch→scarico/release+npm-ci→installo/flip/riavvio→pronto e step fallito→fallito con rimedio; `agent/comandi.test.ts`, `connectors/telegram/comandi-telegram.test.ts` (canary), `cli/gateway.test.ts` producer restart senza supervisore | proposta | #1333 |
+
+Stato onesto C8: L1 come sopra, API Telegram finta e restart simulato —
+nessun edit vero su Telegram, nessun update/riavvio vero della macchina
+dell'owner. L3 **NOT_RUN**: servono merge su `dev`, installazione sul bot
+di test e `/riavvia` + `/aggiorna` veri dalla DM owner osservando lo
+stesso messaggio dall'inizio a pronto, più un caso fallito/timeout vero.
+Residui dichiarati: se muoiono sia il gateway sia il processo staccato,
+nessun processo vivo può editare il timeout finché qualcosa non riparte
+(la ripresa al boot chiude allora); in una finestra REPL senza gateway le
+fasi intermedie non vengono editate finché il gateway non torna o il
+processo staccato non chiude l'esito. La riga passa a `su dev` solo col
+merge.
+
 ## Il resto del lavoro
 
 Per gli inviti Telegram, F4 verifica l’uscita dal gruppo e l’avviso privato.

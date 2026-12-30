@@ -105,6 +105,8 @@ export type ContestoComandi = {
    * comandi (nessun tool li espone).
    */
   sistema?: SistemaComandi | undefined;
+  /** Chat di origine (DM owner Telegram): dove vive il messaggio di stato di /riavvia e /aggiorna. */
+  chatId?: number | undefined;
   /**
    * `/debug` report (#1325): plain words by default, technical detail
    * when `dettaglio`. Injected by the surface, which owns the runtime
@@ -120,9 +122,14 @@ export type SistemaComandi = {
   anteprimaAggiornamento: () => Promise<
     { ok: true; canale: string; sha: string; dettaglio: string } | { ok: false; testo: string }
   >;
-  /** Esegue fuori dal gateway (processo staccato). */
-  riavvia: () => void;
-  aggiorna: (sha: string) => void;
+  /**
+   * Esegue fuori dal gateway (processo staccato) e apre il messaggio di
+   * stato live nella DM owner (#1333). Torna il testo da rispondere:
+   * `''` vuol dire che il messaggio di stato è già stato mandato e sarà
+   * editato in tempo reale — nessuna seconda risposta.
+   */
+  riavvia: (chatId?: number) => Promise<string>;
+  aggiorna: (sha: string, chatId?: number) => Promise<string>;
   /** Conferma in attesa, legata allo SHA, con scadenza. */
   pending?: { sha: string; canale: string; scadeAt: number } | undefined;
   pendingRiavvia?: { scadeAt: number } | undefined;
@@ -306,8 +313,7 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
       if (ctx.sistema.inCorso?.() === true)
         return { testo: 'un aggiornamento/riavvio è già in corso: aspetta che finisca.' };
       ctx.sistema.pendingRiavvia = undefined;
-      ctx.sistema.riavvia();
-      return { testo: 'riavvio in corso: torno tra pochi secondi.' };
+      return { testo: await ctx.sistema.riavvia(ctx.chatId) };
     }
 
     case 'aggiorna': {
@@ -328,10 +334,7 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
         if (sistema.inCorso?.() === true)
           return { testo: 'un aggiornamento/riavvio è già in corso: aspetta che finisca.' };
         sistema.pending = undefined;
-        sistema.aggiorna(pending.sha);
-        return {
-          testo: `aggiornamento a ${pending.canale} ${pending.sha.slice(0, 12)} avviato fuori dal gateway; il riavvio è incluso.`,
-        };
+        return { testo: await sistema.aggiorna(pending.sha, ctx.chatId) };
       }
       if (verbo !== undefined)
         return { testo: '/aggiorna — anteprima; /aggiorna conferma <sha> — esegue.' };

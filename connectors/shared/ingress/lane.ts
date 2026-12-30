@@ -236,6 +236,8 @@ export type EseguiComando = (
   controlli: Controlli,
   owner: Extract<Principal, { kind: 'owner' }>,
   threadId?: number,
+  /** Origin chat: where the /riavvia//aggiorna live status message lives (#1333). */
+  chatId?: number,
 ) => Promise<Pick<EsitoComando, 'testo'> | null>;
 
 export type ControlCommandRequest = {
@@ -245,6 +247,7 @@ export type ControlCommandRequest = {
   /** The conversation `/new` must archive — the same `sessionKey` the turn would use, resolved by the port. */
   readonly sessionId: string;
   readonly threadId?: number;
+  readonly chatId?: number;
   readonly controlli: Controlli;
   /** Absent where the installation wired no commands: the text goes on to the model, unchanged. */
   readonly esegui: EseguiComando | undefined;
@@ -272,8 +275,11 @@ export async function tryControlCommand(req: ControlCommandRequest): Promise<boo
     req.controlli,
     req.principal,
     req.threadId,
+    req.chatId,
   );
   if (esito === null) return false;
-  await req.rispondi(esito.testo);
+  // Empty text means the command already put its one live status message
+  // in the chat (#1333): a second reply would be the spam it replaces.
+  if (esito.testo !== '') await req.rispondi(esito.testo);
   return true;
 }

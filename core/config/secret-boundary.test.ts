@@ -37,6 +37,8 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
     'turns config.judgment into a System One port — the key resolved here is passed straight into the TypeSafePort/LocalJudgePort constructor (same shape as agent/runtime.ts, which used to do this inline); no intermediate structure holds it',
   'cli/surface.ts':
     'builds TelegramApi/DiscordApi at pairing/setup time, and one existence check (hasSecret) that discards the value',
+  'cli/system-status.ts':
+    'detached /riavvia//aggiorna reporter (#1333): the Telegram token goes straight into TelegramApi, gated live on the sealed owner DM, never logged, rendered or persisted — the state file holds only the chat id, phases and sanitized reasons',
   'cli/doctor.ts':
     'diagnostic: reports backend, path and byte length only — never a character of the value (see doctor.test.ts)',
   'evals/character/con-la-chiave.ts':

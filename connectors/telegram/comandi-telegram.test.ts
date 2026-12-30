@@ -69,7 +69,16 @@ const msg = (
     },
   }) as unknown as Update;
 
-function harness(comandi?: (riga: string, sessionId: string) => Promise<{ testo: string } | null>) {
+function harness(
+  comandi?: (
+    riga: string,
+    sessionId: string,
+    controlli?: object,
+    owner?: object,
+    threadId?: number,
+    chatId?: number,
+  ) => Promise<{ testo: string } | null>,
+) {
   const home = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-'));
   const workspace = mkdtempSync(join(tmpdir(), 'muffin-cmd-tg-ws-'));
   runInit({ home, apiKey: 'sk-comandi-never-called' });
@@ -380,5 +389,38 @@ describe('/debug è solo DM owner (#1325)', () => {
     ]);
     expect(chiamato).toBe(false);
     expect(h2.sent.some((s) => s.text.includes('segreto-debug'))).toBe(false);
+  });
+});
+
+describe('/riavvia live status (#1333)', () => {
+  it('owner DM: chat id reaches the command and an empty reply sends no second message', async () => {
+    const visti: (number | undefined)[] = [];
+    const h = harness(async (_riga, _session, _controlli, _owner, _thread, chatId) => {
+      visti.push(chatId);
+      // The live status message was already sent by the surface.
+      return { testo: '' };
+    });
+    await deliver(h, [msg(1, { chatId: OWNER, fromId: OWNER, text: '/riavvia conferma' })]);
+    expect(visti).toEqual([OWNER]);
+    expect(h.sent).toEqual([]);
+    expect(h.turns).toEqual([]);
+  });
+
+  it('canary: group and non-owner DM never reach the restart command', async () => {
+    let chiamato = false;
+    const comando = async () => {
+      chiamato = true;
+      return { testo: '' };
+    };
+    const h = harness(comando);
+    await deliver(h, [
+      msg(1, { chatId: -900, fromId: OWNER, text: '/riavvia conferma', type: 'supergroup' }),
+    ]);
+    expect(chiamato).toBe(false);
+    const h2 = harness(comando);
+    await deliver(h2, [
+      msg(1, { chatId: STRANGER, fromId: STRANGER, text: '/aggiorna conferma aaaaaaa' }),
+    ]);
+    expect(chiamato).toBe(false);
   });
 });
