@@ -236,7 +236,7 @@ describe('live status message (#1333)', () => {
     await reporter.advance(
       'failed',
       {
-        reason: `fetch https://user:secret@github.com/x fallito, bot123456:AAEabcdefghijklmnopqrstuvwxyz012345`,
+        reason: `fetch https://user:secret@example.com/x fallito, bot123456:AAEabcdefghijklmnopqrstuvwxyz012345`,
         remedy: 'controlla la deploy key',
       },
       { kind: 'update' },
