@@ -106,8 +106,8 @@ export function makeSkillTool(skills: readonly SkillInfo[]): RegisteredTool {
       } catch {
         return { content: `file non trovato: ${requested}`, isError: true, tier: 0 };
       }
-      const escape = relative(realRoot, real);
-      if (relativePathEscapes(escape) || isAbsolute(escape)) {
+      const rel = relative(realRoot, real);
+      if (relativePathEscapes(rel) || isAbsolute(rel)) {
         return { content: `il percorso esce dalla skill: ${requested}`, isError: true, tier: 0 };
       }
       if (!existsSync(real)) {
