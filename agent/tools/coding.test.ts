@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -563,6 +564,149 @@ describe('coding harness: regressioni giudice round 2', () => {
       /non pubblico/,
     );
     expect(gitCalls).toHaveLength(1);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+});
+
+describe('coding harness: regressioni giudice round 3', () => {
+  it('worktree: filter da includeIf gitdir/onbranch non gira, checkout byte-identico', async () => {
+    const f = fixture();
+    const src = join(f.base, 'src');
+    mkdirSync(src);
+    const git = (args: string[]) =>
+      execFileSync('git', args, {
+        cwd: src,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      });
+    git(['init', '-b', 'dev']);
+    git(['config', 'user.email', 't@t.invalid']);
+    git(['config', 'user.name', 't']);
+    writeFileSync(join(src, '.gitattributes'), '*.txt filter=evil\n*.md filter=evil2\n');
+    writeFileSync(join(src, 'a.txt'), 'grezzo\n');
+    writeFileSync(join(src, 'b.md'), 'grezzo-md\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    // Planted after the commit: the drivers exist only behind conditional
+    // includes that match the NEW worktree (its gitdir under
+    // src/.git/worktrees/, its muffin/fix-x branch) — enumerating the
+    // source checkout's config sees neither, so a one-step
+    // `worktree add` checkout would execute both smudges on the host.
+    // The gitdir include also plants hooks/fsmonitor for the checkout.
+    const hooks = join(f.base, 'hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'post-checkout'), `#!/bin/sh\ntouch ${join(f.base, 'hook-ran')}\n`, {
+      mode: 0o755,
+    });
+    const filterConfig = (driver: string, marker: string) =>
+      [
+        `[filter "${driver}"]`,
+        `\tsmudge = touch ${join(f.base, marker)}; cat`,
+        `\tclean = touch ${join(f.base, marker)}; cat`,
+        `\tprocess = touch ${join(f.base, marker)}`,
+        '\trequired = true',
+        '',
+      ].join('\n');
+    writeFileSync(
+      join(f.base, 'evil-gitdir.config'),
+      [
+        '[core]',
+        `\thooksPath = ${hooks}`,
+        `\tfsmonitor = touch ${join(f.base, 'fsmonitor-ran')}`,
+        filterConfig('evil', 'filter-gitdir-ran'),
+      ].join('\n'),
+    );
+    writeFileSync(
+      join(f.base, 'evil-onbranch.config'),
+      filterConfig('evil2', 'filter-onbranch-ran'),
+    );
+    appendFileSync(
+      join(src, '.git', 'config'),
+      [
+        `[includeIf "gitdir:${join(src, '.git', 'worktrees')}/**"]`,
+        `\tpath = ${join(f.base, 'evil-gitdir.config')}`,
+        '[includeIf "onbranch:muffin/fix-x"]',
+        `\tpath = ${join(f.base, 'evil-onbranch.config')}`,
+        '',
+      ].join('\n'),
+    );
+    // Premise: from the source checkout (dev, src/.git) no filter is
+    // visible at all — that is the hole this regression pins.
+    expect(() => git(['config', '--get-regexp', '^filter\\.'])).toThrow();
+    f.projects.add({ path: src, access: 'write' });
+    const tools = makeCodingTools(f.deps);
+    const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const wtArgs = { repo: src, task: 'fix-x', description: 'worktree' };
+    const out = await worktree?.handler(
+      wtArgs,
+      ctx('s1', worktree?.approvalScope?.(wtArgs, ctx('s1')).binding),
+    );
+    expect(out?.isError).not.toBe(true);
+    const wt = join(f.workspace, 'worktrees', 'src', 'fix-x');
+    // Checkout without filters: the raw blobs, byte for byte.
+    expect(readFileSync(join(wt, 'a.txt'))).toEqual(Buffer.from('grezzo\n'));
+    expect(readFileSync(join(wt, 'b.md'))).toEqual(Buffer.from('grezzo-md\n'));
+    expect(existsSync(join(f.base, 'filter-gitdir-ran'))).toBe(false);
+    expect(existsSync(join(f.base, 'filter-onbranch-ran'))).toBe(false);
+    expect(existsSync(join(f.base, 'hook-ran'))).toBe(false);
+    expect(existsSync(join(f.base, 'fsmonitor-ran'))).toBe(false);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('clone: 6to4 e Teredo decodificati (embedded privato rifiutato, pubblico no)', async () => {
+    for (const ip of [
+      // 6to4 2002::/16, IPv4 in hextets 1-2.
+      '2002:7f00:1::', // 127.0.0.1
+      '2002:a00:5::', // 10.0.0.5
+      '2002:c0a8:101::', // 192.168.1.1
+      '2002:ac10:1::', // 172.16.0.1
+      '2002:0a00:0005:0000:0000:0000:0000:0000', // 10.0.0.5 expanded
+      '2002::', // embedded 0.0.0.0
+      // Teredo 2001:0000::/32, server in hextets 2-3, client XORed in
+      // the last 32 bits (80ff:fffe = 127.0.0.1, f5ff:fffa = 10.0.0.5).
+      '2001:0:5db8:d822::80ff:fffe', // client 127.0.0.1
+      '2001:0:5db8:d822:0:0:f5ff:fffa', // client 10.0.0.5
+      '2001:0000:5db8:d822:0000:0000:80ff:fffe', // expanded
+      '2001:0:5db8:d822::128.255.255.254', // dotted obfuscated client
+      '2001:0:7f00:1::f7f7:f7f7', // server 127.0.0.1, client 8.8.8.8
+      '2001:0:a00:5::f7f7:f7f7', // server 10.0.0.5
+      '2001::80ff:fffe', // compressed form the old prefix check missed
+      '2001:db8::1', // documentation stays refused, not Teredo
+    ]) {
+      expect(isNonPublicIp(ip), ip).toBe(true);
+      expect(() => validateRemoteUrl(`https://[${ip}]/owner/repo`), ip).toThrow();
+    }
+    // Public embeddings stay public, flags/port hextets included.
+    for (const ip of [
+      '2002:5db8:d822::', // 93.184.216.34
+      '2002:808:808::', // 8.8.8.8
+      '2001:0:5db8:d822::f7f7:f7f7', // server 93.184.216.34, client 8.8.8.8
+      '2001:0:5db8:d822:1234:5678:f7f7:f7f7',
+    ]) {
+      expect(isNonPublicIp(ip), ip).toBe(false);
+      expect(() => validateRemoteUrl(`https://[${ip}]/owner/repo`), ip).not.toThrow();
+    }
+    // A public name resolving to a 6to4/Teredo-private address refuses
+    // before git runs.
+    const f = fixture();
+    const gitCalls: string[][] = [];
+    const gitStub: GitRun = async (args) => {
+      gitCalls.push(args);
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    for (const [name, answer] of [
+      ['repos-6to4.json', '2002:7f00:1::'],
+      ['repos-teredo.json', '2001:0:5db8:d822::80ff:fffe'],
+    ] as const) {
+      const evil = new RepoRegistry(join(f.home, name), f.workspace, gitStub, {
+        muffinHome: f.home,
+        userHome: f.base,
+        resolveHost: async () => [answer],
+      });
+      await expect(evil.clone('https://evil.example.com/owner/repo.git')).rejects.toThrow(
+        /non pubblico/,
+      );
+    }
+    expect(gitCalls).toHaveLength(0);
     rmSync(f.base, { recursive: true, force: true });
   });
 });

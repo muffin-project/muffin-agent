@@ -153,25 +153,48 @@ export function isNonPublicIp(raw: string): boolean {
       const lo = parseInt(hexMapped[2] as string, 16);
       return isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
     }
-    // NAT64 embeds an IPv4 a translator will reach: judge the embedded
-    // address, or 64:ff9b::7f00:1 is loopback in a public-looking coat.
-    // 64:ff9b::/96 (well-known, RFC 6052) carries it in the last 32 bits;
-    // 64:ff9b:1::/48 (local-use) splits it around the reserved u octet:
-    // high 16 bits in hextet 3, third octet in hextet 4's low byte,
-    // fourth octet in hextet 5's high byte.
     const hextets = parseIpv6(ip);
-    if (hextets !== undefined && hextets[0] === 0x64 && hextets[1] === 0xff9b) {
-      if (hextets.slice(2, 6).every((h) => h === 0)) {
-        const hi = hextets[6] as number;
-        const lo = hextets[7] as number;
-        return isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    if (hextets !== undefined) {
+      const embedded = (hi: number, lo: number) =>
+        isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+      // Transition forms embed an IPv4 a translator/tunnel will reach:
+      // judge the embedded address, or the private target wears a
+      // public-looking coat. A public embedding stays public.
+      // NAT64 64:ff9b::/96 (well-known, RFC 6052) carries it in the last
+      // 32 bits; 64:ff9b:1::/48 (local-use) splits it around the
+      // reserved u octet: high 16 bits in hextet 3, third octet in
+      // hextet 4's low byte, fourth octet in hextet 5's high byte.
+      if (hextets[0] === 0x64 && hextets[1] === 0xff9b) {
+        if (hextets.slice(2, 6).every((h) => h === 0)) {
+          return embedded(hextets[6] as number, hextets[7] as number);
+        }
+        if (hextets[2] === 1) {
+          return isNonPublicIp(
+            `${(hextets[3] as number) >> 8}.${(hextets[3] as number) & 0xff}.${(hextets[4] as number) & 0xff}.${(hextets[5] as number) >> 8}`,
+          );
+        }
       }
-      if (hextets[2] === 1) {
-        const hi = hextets[3] as number;
-        return isNonPublicIp(
-          `${hi >> 8}.${hi & 0xff}.${(hextets[4] as number) & 0xff}.${(hextets[5] as number) >> 8}`,
+      // 6to4 2002::/16 carries the IPv4 in hextets 1-2:
+      // 2002:7f00:1:: is 127.0.0.1.
+      if (hextets[0] === 0x2002) {
+        return embedded(hextets[1] as number, hextets[2] as number);
+      }
+      // Teredo 2001:0000::/32 carries the server IPv4 in hextets 2-3
+      // and the client's external IPv4 XORed with 0xffffffff in the
+      // last 32 bits; either one private refuses the whole address.
+      if (hextets[0] === 0x2001 && hextets[1] === 0) {
+        return (
+          embedded(hextets[2] as number, hextets[3] as number) ||
+          embedded(~(hextets[6] as number) & 0xffff, ~(hextets[7] as number) & 0xffff)
         );
       }
+      const first = hextets[0] as number;
+      return (
+        (first & 0xfe00) === 0xfc00 || // fc00::/7 unique local
+        (first & 0xffc0) === 0xfe80 || // fe80::/10 link local
+        (first & 0xff00) === 0xff00 || // ff00::/8 multicast
+        (first === 0x2001 && hextets[1] === 0x0db8) // 2001:db8::/32 documentation
+      );
     }
     const head = ip.split(':')[0] ?? '';
     const first = head === '' ? 0 : parseInt(head, 16);
@@ -179,8 +202,7 @@ export function isNonPublicIp(raw: string): boolean {
       (first & 0xfe00) === 0xfc00 || // fc00::/7 unique local
       (first & 0xffc0) === 0xfe80 || // fe80::/10 link local
       (first & 0xff00) === 0xff00 || // ff00::/8 multicast
-      ip.startsWith('2001:db8:') || // documentation
-      ip.startsWith('2001:0:') // Teredo embeds an IPv4 we do not vet
+      ip.startsWith('2001:db8:') // documentation
     );
   }
   return false;
@@ -255,9 +277,13 @@ export type GitRun = (
  * a worktree from it. `core.hooksPath=/dev/null` keeps post-checkout (and
  * any other) hooks from running, `core.fsmonitor=false` keeps a planted
  * fsmonitor command from running. Checkout filters are neutralized per
- * driver in `createWorktree` (there is no wildcard override): the drivers
- * the source config defines are enumerated and each smudge/clean/process
- * is emptied, so the worktree checkout is the raw blob, filter-free.
+ * driver in `createWorktree` (there is no wildcard override): the worktree
+ * is created `--no-checkout`, the drivers the config *as seen inside the
+ * new worktree* defines are enumerated there and each smudge/clean/process
+ * is emptied for the checkout, so the checkout is the raw blob,
+ * filter-free. Enumerating in the source checkout would miss conditional
+ * includes (`includeIf gitdir:`/`onbranch:`) that only match the new
+ * worktree's gitdir and branch.
  */
 const HOST_GIT_NEUTRAL = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'] as const;
 
@@ -629,21 +655,24 @@ export class RepoRegistry {
   }
 
   /**
-   * `-c` overrides emptying every filter driver the source checkout's
-   * config defines (includes followed, as git itself would). A planted
-   * `filter.<name>.smudge/process` plus a `.gitattributes` naming it would
-   * otherwise execute on the host during the worktree checkout; emptied,
-   * the checkout writes the raw blob — no filter runs. Fail closed: if
-   * the drivers cannot be enumerated, no worktree is created.
+   * `-c` overrides emptying every filter driver the config defines as
+   * seen from inside `worktree` (includes followed, as git itself would).
+   * The view from inside is the one the checkout will use: a conditional
+   * include (`includeIf "gitdir:…/.git/worktrees/**"`, `onbranch:muffin/…`)
+   * can define a `filter.<name>.smudge/process` that the source checkout
+   * never sees, and a `.gitattributes` naming it would execute it on the
+   * host during checkout; emptied, the checkout writes the raw blob — no
+   * filter runs. Fail closed: if the drivers cannot be enumerated, the
+   * checkout does not happen.
    */
-  private async filterNeutralArgs(checkout: string): Promise<string[]> {
+  private async filterNeutralArgs(worktree: string): Promise<string[]> {
     const listed = await this.git(
       [...HOST_GIT_NEUTRAL, 'config', '--null', '--get-regexp', '^filter\\.'],
-      { cwd: checkout, timeoutMs: 30_000 },
+      { cwd: worktree, timeoutMs: 30_000 },
     );
     if (listed.code !== 0 && listed.code !== 1) {
       throw new RepoError(
-        'worktree rifiutato: non riesco a elencare i filter della config sorgente per neutralizzarli.',
+        'worktree rifiutato: non riesco a elencare i filter della config vista dal nuovo worktree per neutralizzarli.',
       );
     }
     const drivers = new Set<string>();
@@ -716,26 +745,43 @@ export class RepoRegistry {
         `${preview.destination} esiste già o è cambiato: non lo riuso in silenzio.`,
       );
     }
-    // Host git, planted config: hooks/fsmonitor neutralized by the prefix,
-    // checkout filters emptied per driver — nothing from the source
-    // checkout's config executes while the worktree is created.
-    const filterArgs = await this.filterNeutralArgs(checkout);
-    const result = await this.git(
-      [...HOST_GIT_NEUTRAL, ...filterArgs, 'worktree', 'add', '-b', branch, path, resolved],
+    // Host git, planted config: hooks/fsmonitor neutralized by the prefix
+    // on every invocation. The worktree is created `--no-checkout` first,
+    // because the filter drivers that matter are the ones the config
+    // defines as seen *inside the new worktree* — a conditional include
+    // (`includeIf gitdir:`/`onbranch:`) matching only the new gitdir or
+    // the `muffin/<task>` branch is invisible from the source checkout,
+    // and its smudge would execute during a one-step `worktree add`
+    // checkout. Enumerate there, empty each driver, then checkout.
+    const added = await this.git(
+      [...HOST_GIT_NEUTRAL, 'worktree', 'add', '--no-checkout', '-b', branch, path, resolved],
       {
         cwd: checkout,
         timeoutMs: 120_000,
       },
     );
-    if (result.code !== 0) {
+    if (added.code !== 0) {
       throw new RepoError(
-        `worktree fallito: ${redactGitStderr(result.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
+        `worktree fallito: ${redactGitStderr(added.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
       );
     }
     const realPath = realpathSync(path);
     if (realPath !== path || !inside(this.workspaceReal(), realPath)) {
       throw new RepoError(
         `worktree rifiutato: è finito fuori dal workspace (${realPath}). Non lo registro né lo concedo.`,
+      );
+    }
+    const filterArgs = await this.filterNeutralArgs(realPath);
+    const checkedOut = await this.git(
+      [...HOST_GIT_NEUTRAL, ...filterArgs, 'checkout', '-f', branch],
+      {
+        cwd: realPath,
+        timeoutMs: 120_000,
+      },
+    );
+    if (checkedOut.code !== 0) {
+      throw new RepoError(
+        `worktree fallito (checkout): ${redactGitStderr(checkedOut.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
       );
     }
     return {
