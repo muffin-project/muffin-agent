@@ -402,7 +402,6 @@ export async function runTool(
     tool.autoAllowBlocker !== undefined
   ) {
     let roots: string[] = [];
-    let motivo: string | undefined;
     try {
       const resolved = tool.checkpointRoot(args, ctx);
       roots = [...(typeof resolved === 'string' ? [resolved] : resolved)];
@@ -420,9 +419,10 @@ export async function runTool(
       };
     }
     const notes: string[] = [];
+    const motivi: string[] = [];
     for (const root of roots) {
       if (deps.checkpoints === undefined) {
-        motivo = 'questo processo non sa prendere il checkpoint dell’albero';
+        motivi.push('questo processo non sa prendere il checkpoint dell’albero');
         break;
       }
       try {
@@ -437,22 +437,23 @@ export async function runTool(
           mayStartTurn: covered.length === 0,
         });
         if (!out.ok) {
-          motivo = `checkpoint non preso per ${root}: ${out.reason}: ${out.detail}`;
-          break;
+          motivi.push(`checkpoint non preso per ${root}: ${out.reason}: ${out.detail}`);
+          continue;
         }
         const incomplete = [...out.skipped, ...out.omitted];
         notes.push(
           `[checkpoint ${out.sha.slice(0, 12)} radice ${root} copertura ${incomplete.length === 0 ? 'completa' : `incompleta: ${incomplete.slice(0, 5).join(', ')}${incomplete.length > 5 ? ` (+${incomplete.length - 5})` : ''}`}]`,
         );
         if (incomplete.length > 0) {
-          motivo =
+          motivi.push(
             `il checkpoint di ${root} non copre tutto (${incomplete.slice(0, 5).join(', ')}` +
-            `${incomplete.length > 5 ? ` e altri ${incomplete.length - 5}` : ''}): /annulla non disfarebbe quelle parti`;
-          break;
+              `${incomplete.length > 5 ? ` e altri ${incomplete.length - 5}` : ''}): /annulla non disfarebbe quelle parti`,
+          );
         }
       } catch (error) {
-        motivo = `checkpoint non preso per ${root}: ${error instanceof Error ? error.message : String(error)}`;
-        break;
+        motivi.push(
+          `checkpoint non preso per ${root}: ${error instanceof Error ? error.message : String(error)}`,
+        );
       }
     }
     treeNote = notes.join('\n');
@@ -466,16 +467,20 @@ export async function runTool(
       effect: 'ask',
       ask: { audience: 'owner', prompt },
     });
+    // Consent composes EVERY reason it is being asked — incomplete
+    // checkpoint coverage and each auto-allow blocker (taint, AF_UNIX,
+    // the session grant the yes would create) — never just the first.
+    // A yes given for one reason must not silently grant another.
+    const ragioni = [...motivi, ...(bloccato === undefined ? [] : [bloccato])];
     if (replay !== undefined) {
       decision = chiedi('già chiesto');
-    } else if (motivo !== undefined) {
-      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'incomplete_asking' });
+    } else if (ragioni.length > 0) {
+      span.setAttributes({
+        'muffin.policy.tree_checkpoint': motivi.length > 0 ? 'incomplete_asking' : 'blocker_asking',
+      });
       decision = chiedi(
-        `"${capability}" parte da sola solo con un checkpoint completo della radice concessa, e qui non c’è: ${motivo}. Eseguo lo stesso, sapendo che /annulla può non disfare tutto?`,
+        `"${capability}" non parte da sola: ${ragioni.join('; ')}. Eseguo questo comando, sapendo che /annulla può non disfare tutto?`,
       );
-    } else if (bloccato !== undefined) {
-      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'blocker_asking' });
-      decision = chiedi(`"${capability}" non parte da sola: ${bloccato}. Eseguo questo comando?`);
     } else {
       treeCheckpointed = true;
     }
@@ -665,7 +670,7 @@ export async function runTool(
       let preparedScope: PreparedApprovalScope | undefined;
       let preparedInvocation: ApprovalInvocation | undefined;
       try {
-        preparedScope = approvalScope?.(call.args);
+        preparedScope = approvalScope?.(call.args, ctx);
         if (preparedScope !== undefined) {
           const details = preparedScope.context ?? '';
           if (redactText(details) !== details) {
@@ -906,7 +911,7 @@ export async function runTool(
         if (preparedScope !== undefined) {
           let sameInvocation = false;
           try {
-            const current = approvalScope?.(call.args);
+            const current = approvalScope?.(call.args, ctx);
             if (
               current?.binding === preparedScope.binding &&
               approvalInvocation(call, current.binding).digest === preparedInvocation?.digest

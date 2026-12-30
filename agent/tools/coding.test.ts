@@ -1,10 +1,19 @@
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../../cli/init.js';
-import { RepoRegistry, validateRemoteUrl } from '../../core/coding/repos.js';
+import { type GitRun, RepoRegistry, validateRemoteUrl } from '../../core/coding/repos.js';
 import { SessionExecGrants } from '../../core/coding/session-grants.js';
 import type { Principal } from '../../core/policy/types.js';
 import { ProjectRegistry } from '../../core/projects/registry.js';
@@ -73,7 +82,8 @@ describe('coding harness: grant e radici', () => {
     const refused = await run?.handler(args, ctx('s1'));
     expect(refused?.isError).toBe(true);
     expect(f.runs).toHaveLength(0);
-    const ok = await run?.handler(args, ctx('s1', 'approved'));
+    const approved = run?.approvalScope?.(args, ctx('s1')).binding;
+    const ok = await run?.handler(args, ctx('s1', approved));
     expect(ok?.content).toContain('grant sessione concesso');
     expect(f.runs).toHaveLength(1);
     expect(f.runs[0]?.writeScope).toEqual([f.workspace]);
@@ -176,9 +186,10 @@ describe('coding harness: repo', () => {
     f.projects.add({ path: src, access: 'write' });
     const tools = makeCodingTools(f.deps);
     const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const wtArgs = { repo: src, task: 'fix-x', description: 'worktree' };
     const out = await worktree?.handler(
-      { repo: src, task: 'fix-x', description: 'worktree' },
-      ctx('s1', 'approved'),
+      wtArgs,
+      ctx('s1', worktree?.approvalScope?.(wtArgs, ctx('s1')).binding),
     );
     expect(out?.isError).not.toBe(true);
     const wt = join(f.workspace, 'worktrees', 'src', 'fix-x');
@@ -191,12 +202,223 @@ describe('coding harness: repo', () => {
       description: 'x',
     });
     expect(resolved.root).toBe(realpathSync(wt));
+    const missingArgs = { repo: 'src', task: 'altro', base: 'nonexistent', description: 'x' };
     const missing = await worktree?.handler(
-      { repo: 'src', task: 'altro', base: 'nonexistent', description: 'x' },
-      ctx('s1', 'approved'),
+      missingArgs,
+      ctx('s1', worktree?.approvalScope?.(missingArgs, ctx('s1')).binding),
     );
     expect(missing?.isError).toBe(true);
     expect(missing?.content).toContain('non esiste');
+    rmSync(f.base, { recursive: true, force: true });
+  });
+});
+
+describe('coding harness: regressioni giudice ADJUST', () => {
+  it('symlink repos/worktrees che esce dal workspace: card e handler rifiutano, niente fuori', async () => {
+    const f = fixture();
+    const outside = join(f.base, 'outside');
+    mkdirSync(outside);
+    symlinkSync(outside, join(f.workspace, 'repos'), 'dir');
+    const tools = makeCodingTools(f.deps);
+    const clone = tools.find((t) => t.spec.name === 'repo_clone');
+    const cloneArgs = { url: 'https://example.com/owner/repo.git', description: 'clona' };
+    expect(() => clone?.approvalScope?.(cloneArgs, ctx('s1'))).toThrow(/fuori dal workspace|esce/);
+    const refused = await clone?.handler(cloneArgs, ctx('s1'));
+    expect(refused?.isError).toBe(true);
+    expect(existsSync(join(outside, 'repo'))).toBe(false);
+    rmSync(join(f.workspace, 'repos'));
+    symlinkSync(outside, join(f.workspace, 'worktrees'), 'dir');
+    const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const wtArgs = { repo: 'qualsiasi', task: 'x', description: 'wt' };
+    // Unknown repo refuses too, but the destination escape must refuse
+    // even for a registered local repo.
+    const src = join(f.base, 'src2');
+    mkdirSync(src);
+    execFileSync('git', ['init', '-b', 'dev'], { cwd: src });
+    f.projects.add({ path: src, access: 'write' });
+    const localArgs = { repo: src, task: 'x', description: 'wt' };
+    expect(() => worktree?.approvalScope?.(localArgs, ctx('s1'))).toThrow(
+      /fuori dal workspace|esce/,
+    );
+    const wtRefused = await worktree?.handler(localArgs, ctx('s1'));
+    expect(wtRefused?.isError).toBe(true);
+    expect(existsSync(join(outside, 'src2'))).toBe(false);
+    expect(wtArgs.repo).toBe('qualsiasi');
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('card clone mostra e lega la destinazione reale attraverso un symlink interno', () => {
+    const f = fixture();
+    const realRepos = join(f.workspace, 'real-repos');
+    mkdirSync(realRepos);
+    symlinkSync(realRepos, join(f.workspace, 'repos'), 'dir');
+    const tools = makeCodingTools(f.deps);
+    const clone = tools.find((t) => t.spec.name === 'repo_clone');
+    const scope = clone?.approvalScope?.(
+      { url: 'https://example.com/owner/repo.git', description: 'clona' },
+      ctx('s1'),
+    );
+    expect(scope?.context).toContain(join(realRepos, 'repo'));
+    expect(scope?.binding).toContain(join(realRepos, 'repo'));
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('grant stretto revocato/declassato/sola-lettura nel workspace: session grant non aggira', async () => {
+    const f = fixture();
+    const sub = join(f.workspace, 'worktrees', 'r', 'task');
+    mkdirSync(sub, { recursive: true });
+    f.sessionGrants.grant('s1', f.workspace);
+    const grant = f.projects.add({ path: sub, access: 'write', exec: 'sandboxed' });
+    const args = { command: 'ls', cwd: sub, description: 'x' };
+    expect(resolveCodingRoot(f.deps, 's1', args)).toMatchObject({
+      kind: 'project',
+      root: sub,
+      projectId: grant.id,
+    });
+    const [run] = makeCodingTools(f.deps);
+    // Downgrade to read-only: narrower grant binds, no workspace fallback.
+    f.projects.add({ path: sub, access: 'read' });
+    expect(() => resolveCodingRoot(f.deps, 's1', args)).toThrow(/grant più stretto/);
+    expect((await run?.handler(args, ctx('s1')))?.isError).toBe(true);
+    // Write without exec: still binds.
+    f.projects.add({ path: sub, access: 'write' });
+    expect(() => resolveCodingRoot(f.deps, 's1', args)).toThrow(/grant più stretto/);
+    // Revoked: the revocation itself binds; session grant must not revive it.
+    const live = f.projects.add({ path: sub, access: 'write', exec: 'sandboxed' });
+    f.projects.revoke(live.id);
+    expect(() => resolveCodingRoot(f.deps, 's1', args)).toThrow(/revocato/);
+    expect((await run?.handler(args, ctx('s1')))?.isError).toBe(true);
+    expect(f.runs).toHaveLength(0);
+    // A fresh explicit grant is the only way back.
+    f.projects.add({ path: sub, access: 'write', exec: 'sandboxed' });
+    expect(resolveCodingRoot(f.deps, 's1', args).kind).toBe('project');
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('worktree per id dopo revoca del grant write sul checkout locale: rifiutato', async () => {
+    const f = fixture();
+    const src = join(f.base, 'src');
+    mkdirSync(src);
+    const git = (args: string[]) =>
+      execFileSync('git', args, {
+        cwd: src,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      });
+    git(['init', '-b', 'dev']);
+    git(['config', 'user.email', 't@t.invalid']);
+    git(['config', 'user.name', 't']);
+    writeFileSync(join(src, 'a.txt'), 'a\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    const grant = f.projects.add({ path: src, access: 'write' });
+    const tools = makeCodingTools(f.deps);
+    const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const first = { repo: src, task: 'uno', description: 'wt' };
+    const out = await worktree?.handler(
+      first,
+      ctx('s1', worktree?.approvalScope?.(first, ctx('s1')).binding),
+    );
+    expect(out?.isError).not.toBe(true);
+    // Revoke the checkout grant; the registered id must not keep it alive.
+    f.projects.revoke(grant.id);
+    const second = { repo: 'src', task: 'due', description: 'wt' };
+    expect(() => worktree?.approvalScope?.(second, ctx('s1'))).toThrow(/non è concesso/);
+    const refused = await worktree?.handler(second, ctx('s1'));
+    expect(refused?.isError).toBe(true);
+    expect(refused?.content).toContain('non è più concesso');
+    expect(existsSync(join(f.workspace, 'worktrees', 'src', 'due'))).toBe(false);
+    // Downgrade to read-only refuses the same way.
+    f.projects.add({ path: src, access: 'read' });
+    const third = { repo: 'src', task: 'tre', description: 'wt' };
+    expect((await worktree?.handler(third, ctx('s1')))?.isError).toBe(true);
+    expect(existsSync(join(f.workspace, 'worktrees', 'src', 'tre'))).toBe(false);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('clone: localhost. e query/fragment con credenziali rifiutati e mai persistiti', async () => {
+    for (const bad of [
+      'https://localhost./owner/repo',
+      'https://foo.local./owner/repo',
+      'https://127.0.0.1./owner/repo',
+      'https://example.com/owner/repo?token=segreto123',
+      'https://example.com/owner/repo#token=segreto123',
+    ]) {
+      let message = '';
+      try {
+        validateRemoteUrl(bad);
+      } catch (error) {
+        message = error instanceof Error ? error.message : String(error);
+      }
+      expect(message, bad).not.toBe('');
+      expect(message).not.toContain('segreto123');
+    }
+    // Trailing dot on a public host normalizes away.
+    expect(validateRemoteUrl('https://example.com./owner/repo.git').toString()).toBe(
+      'https://example.com/owner/repo.git',
+    );
+    const f = fixture();
+    const gitCalls: string[][] = [];
+    const gitStub: GitRun = async (args) => {
+      gitCalls.push(args);
+      const dest = args.at(-1) as string;
+      mkdirSync(join(dest, '.git'), { recursive: true });
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const repos = new RepoRegistry(join(f.home, 'repos.json'), f.workspace, gitStub, {
+      muffinHome: f.home,
+      userHome: f.base,
+      resolveHost: async () => ['93.184.216.34'],
+    });
+    const repo = await repos.clone('https://example.com./owner/repo.git');
+    expect(repo.remoteUrl).toBe('https://example.com/owner/repo.git');
+    expect(readFileSync(join(f.home, 'repos.json'), 'utf8')).not.toContain('example.com.');
+    // A public name resolving to a private address refuses before git.
+    const evil = new RepoRegistry(join(f.home, 'repos2.json'), f.workspace, gitStub, {
+      muffinHome: f.home,
+      userHome: f.base,
+      resolveHost: async () => ['10.0.0.5'],
+    });
+    await expect(evil.clone('https://evil.example.com/owner/repo.git')).rejects.toThrow(
+      /non pubblico/,
+    );
+    expect(gitCalls).toHaveLength(1);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('consenso: blocker compone tutti i motivi, binding lega sessione/root/timeout', async () => {
+    const f = fixture();
+    const [mac] = makeCodingTools({ ...f.deps, platform: 'darwin' });
+    const args = { command: 'ls', cwd: f.workspace, description: 'x', timeout_ms: 5_000 };
+    const blocker = mac?.autoAllowBlocker?.(args, ctx('s1'), 3) ?? '';
+    expect(blocker).toContain('livello 3');
+    expect(blocker).toContain('AF_UNIX');
+    expect(blocker).toContain('grant di sessione');
+    const scope = mac?.approvalScope?.(args, ctx('s1'));
+    expect(scope?.context).toContain('grant di sessione');
+    expect(scope?.context).toContain('Tempo massimo: 5 s');
+    const otherTimeout = mac?.approvalScope?.({ ...args, timeout_ms: 9_000 }, ctx('s1'));
+    expect(otherTimeout?.binding).not.toBe(scope?.binding);
+    const otherSession = mac?.approvalScope?.(args, ctx('s2'));
+    expect(otherSession?.binding).not.toBe(scope?.binding);
+    // A yes for different bytes creates no session grant and runs nothing.
+    const refused = await mac?.handler(args, ctx('s1', otherTimeout?.binding));
+    expect(refused?.isError).toBe(true);
+    expect(f.sessionGrants.list('s1')).toHaveLength(0);
+    expect(f.runs).toHaveLength(0);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('workspace = home intera: la corsia coding rifiuta', async () => {
+    const f = fixture();
+    const deps = { ...f.deps, workspace: f.base, userHome: f.base, muffinHome: f.home };
+    expect(() =>
+      resolveCodingRoot(deps, 's1', { command: 'ls', cwd: f.base, description: 'x' }),
+    ).toThrow(/home intera/);
+    const repos = new RepoRegistry(join(f.home, 'repos.json'), f.base, undefined, {
+      userHome: f.base,
+      muffinHome: f.home,
+    });
+    expect(() => repos.previewClone('https://example.com/owner/repo.git')).toThrow(/home intera/);
     rmSync(f.base, { recursive: true, force: true });
   });
 });
@@ -226,6 +448,10 @@ describe('coding harness: loop ask/auto-allow', () => {
     const workspace = join(base, 'ws');
     mkdirSync(workspace, { recursive: true });
     writeFileSync(join(workspace, 'a.txt'), 'a\n');
+    // Incomplete checkpoint coverage from the very first command: the ask
+    // must compose BOTH reasons (coverage + session grant creation).
+    mkdirSync(join(workspace, 'node_modules', 'x'), { recursive: true });
+    writeFileSync(join(workspace, 'node_modules', 'x', 'i.js'), 'x\n');
     const runtime = buildRuntime(home, workspace);
     const f = {
       workspace,
@@ -259,11 +485,13 @@ describe('coding harness: loop ask/auto-allow', () => {
       (t) => coding.find((c) => c.spec.name === t.spec.name) ?? t,
     );
     let asks = 0;
+    const prompts: string[] = [];
     const deps: LoopDeps = {
       ...runtime.deps,
       tools,
-      approve: async () => {
+      approve: async (request) => {
         asks += 1;
+        prompts.push(`${request.prompt}\n${request.details ?? ''}`);
         return 'allow';
       },
     };
@@ -289,12 +517,16 @@ describe('coding harness: loop ask/auto-allow', () => {
     await turn('c1');
     expect(asks).toBe(1);
     expect(f.runs).toHaveLength(1);
+    // One card, every reason: incomplete coverage AND the session grant
+    // the yes creates are both named before consent.
+    expect(prompts[0]).toContain('node_modules');
+    expect(prompts[0]).toContain('grant di sessione');
+    // Session grant now exists, but coverage is still incomplete: ask again.
     await turn('c2');
-    expect(asks).toBe(1); // grant sessione: auto-allow con checkpoint completo
+    expect(asks).toBe(2);
     expect(f.runs).toHaveLength(2);
-    // node_modules non coperto dal checkpoint: mai auto-allow con nota.
-    mkdirSync(join(workspace, 'node_modules', 'x'), { recursive: true });
-    writeFileSync(join(workspace, 'node_modules', 'x', 'i.js'), 'x\n');
+    // Complete coverage + session grant: auto-allow, no card.
+    rmSync(join(workspace, 'node_modules'), { recursive: true, force: true });
     await turn('c3');
     expect(asks).toBe(2);
     expect(f.runs).toHaveLength(3);

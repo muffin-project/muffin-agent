@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -8,6 +9,8 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
@@ -84,12 +87,25 @@ export type CheckpointOutcome =
     }
   | { ok: false; reason: 'git_unavailable' | 'too_large' | 'git_failed'; detail: string };
 
+/**
+ * Directory metadata git cannot record: empty directories and directory
+ * modes (#1339 judge fix). `path` is relative to the root, '' is the root
+ * itself. Recorded in the manifest beside the tree and restored after
+ * `read-tree`; a record without it is incomplete coverage, never a
+ * silent complete checkpoint.
+ */
+export type DirectoryMeta = { path: string; mode: number };
+
 type TurnRecord = {
   at: string;
   /** Lo stato **prima del primo effetto** del turno: è dove porta l'undo. */
   first: string;
   /** Paths in the workspace omitted from the first tree, besides fixed exclusions. */
   omitted?: string[];
+  /** Every covered directory (empty ones included) with its mode. */
+  directories?: DirectoryMeta[];
+  /** Covered files whose mode git cannot represent (not 0644/0755). */
+  fileModes?: DirectoryMeta[];
   calls: { callId: string; cause: CheckpointCause; sha: string; at: string }[];
 };
 
@@ -161,6 +177,11 @@ export class CheckpointStore {
     this.realRoot = realpathSync(workRoot);
     this.dir = join(baseDir, projectId(this.realRoot));
     this.gitDir = join(this.dir, 'git');
+  }
+
+  /** The exact root this store checkpoints (realpath). */
+  get root(): string {
+    return this.realRoot;
   }
 
   private get limits(): CheckpointLimits {
@@ -287,13 +308,24 @@ export class CheckpointStore {
    * Non segue symlink e non entra in `ALWAYS_EXCLUDED`.
    */
   private scan():
-    | { files: number; bytes: number; big: string[]; omitted: string[] }
+    | {
+        files: number;
+        bytes: number;
+        big: string[];
+        omitted: string[];
+        directories: DirectoryMeta[];
+        fileModes: DirectoryMeta[];
+      }
     | { tooMany: true } {
     const { maxFiles, maxFileBytes } = this.limits;
     let files = 0;
     let bytes = 0;
     const big: string[] = [];
     const omitted: string[] = [];
+    const directories: DirectoryMeta[] = [
+      { path: '', mode: statSync(this.realRoot).mode & 0o7777 },
+    ];
+    const fileModes: DirectoryMeta[] = [];
     const walk = (dir: string): boolean => {
       let names: string[];
       try {
@@ -326,10 +358,19 @@ export class CheckpointStore {
             omitted.push(relative(this.realRoot, full)); // gitlink, non contenuto
             continue;
           }
+          // Git records neither empty directories nor directory modes:
+          // the manifest does, or /annulla could not undo their loss.
+          directories.push({ path: relative(this.realRoot, full), mode: st.mode & 0o7777 });
           if (!walk(full)) return false;
         } else if (st.isFile()) {
           files += 1;
           if (files > maxFiles) return false;
+          // Git stores only the exec bit: a mode it cannot represent
+          // (0600, 0664, setuid…) is recorded for restore, by name.
+          const mode = st.mode & 0o7777;
+          if (mode !== 0o644 && mode !== 0o755) {
+            fileModes.push({ path: relative(this.realRoot, full), mode });
+          }
           // Un file oltre il tetto non entra nel checkpoint, quindi non pesa nel totale.
           if (st.size > maxFileBytes) big.push(relative(this.realRoot, full));
           else bytes += st.size;
@@ -339,12 +380,21 @@ export class CheckpointStore {
       }
       return true;
     };
-    return walk(this.realRoot) ? { files, bytes, big, omitted } : { tooMany: true };
+    return walk(this.realRoot)
+      ? { files, bytes, big, omitted, directories, fileModes }
+      : { tooMany: true };
   }
 
   /** `git add -A` con i tetti applicati: l'albero risultante, o il motivo per cui non si può. */
   private async stage(): Promise<
-    | { ok: true; tree: string; skipped: string[]; omitted: string[] }
+    | {
+        ok: true;
+        tree: string;
+        skipped: string[];
+        omitted: string[];
+        directories: DirectoryMeta[];
+        fileModes: DirectoryMeta[];
+      }
     | Extract<CheckpointOutcome, { ok: false }>
   > {
     const init = await this.ensureInit();
@@ -405,6 +455,8 @@ export class CheckpointStore {
       tree: tree.stdout.trim(),
       skipped: scan.big,
       omitted: [...scan.omitted, ...scan.big],
+      directories: scan.directories,
+      fileModes: scan.fileModes,
     };
   }
 
@@ -430,7 +482,10 @@ export class CheckpointStore {
           sha: existing.first,
           created: false,
           skipped: [],
-          omitted: existing.omitted ?? ['(copertura non registrata)'],
+          omitted: [
+            ...(existing.omitted ?? ['(copertura non registrata)']),
+            ...(existing.directories === undefined ? ['(directory e mode non registrati)'] : []),
+          ],
         };
       const staged = await this.stage();
       if (!staged.ok) return staged;
@@ -441,6 +496,8 @@ export class CheckpointStore {
         at,
         first: sha.sha,
         omitted: staged.omitted,
+        directories: staged.directories,
+        fileModes: staged.fileModes,
         calls: [],
       };
       record.calls.push({ callId: info.callId, cause: info.cause, sha: sha.sha, at });
@@ -451,7 +508,10 @@ export class CheckpointStore {
         sha: sha.sha,
         created: sha.created,
         skipped: staged.skipped,
-        omitted: staged.omitted,
+        omitted: [
+          ...staged.omitted,
+          ...(record.directories === undefined ? ['(directory e mode non registrati)'] : []),
+        ],
       };
     });
   }
@@ -572,8 +632,13 @@ export class CheckpointStore {
 
   private async changesForRestore(
     baseline: TurnRecord,
-    current: { tree: string; omitted: string[] },
-  ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
+    current: {
+      tree: string;
+      omitted: string[];
+      directories: DirectoryMeta[];
+      fileModes: DirectoryMeta[];
+    },
+  ): Promise<{ ok: true; changes: string[]; partial: string[] } | { ok: false; detail: string }> {
     const omitted = new Set(
       [...(baseline.omitted ?? []), ...current.omitted].map((path) => path.split(sep).join('/')),
     );
@@ -625,7 +690,130 @@ export class CheckpointStore {
         `${status === 'A' ? 'rimesso' : status === 'D' ? 'tolto' : 'ripristinato'}: ${label}`,
       );
     }
-    return { ok: true, changes };
+    const partial: string[] = [];
+    if (baseline.directories === undefined) {
+      partial.push(
+        'directory e mode non registrati in questo checkpoint: cartelle vuote e mode non sono ripristinabili',
+      );
+    } else {
+      const beforeDirs = new Map(baseline.directories.map((d) => [d.path, d.mode]));
+      const nowDirs = new Map(current.directories.map((d) => [d.path, d.mode]));
+      for (const [path, mode] of beforeDirs) {
+        if (path === '') {
+          if (nowDirs.get('') !== mode) changes.push('mode cartella ripristinato: .');
+          continue;
+        }
+        const label = /\p{Cc}/u.test(path) ? JSON.stringify(path) : path;
+        if (!nowDirs.has(path)) changes.push(`rimessa cartella: ${label}`);
+        else if (nowDirs.get(path) !== mode) changes.push(`mode cartella ripristinato: ${label}`);
+      }
+      for (const path of nowDirs.keys()) {
+        if (path === '' || beforeDirs.has(path)) continue;
+        const label = /\p{Cc}/u.test(path) ? JSON.stringify(path) : path;
+        const holdsOmitted = [...omitted].some(
+          (entry) => entry === path || entry.startsWith(`${path}/`),
+        );
+        if (holdsOmitted) {
+          partial.push(`la cartella ${label} resta: contiene percorsi esclusi dal checkpoint`);
+        } else {
+          changes.push(`tolta cartella: ${label}`);
+        }
+      }
+      const beforeModes = new Map((baseline.fileModes ?? []).map((d) => [d.path, d.mode]));
+      const nowModes = new Map(current.fileModes.map((d) => [d.path, d.mode]));
+      for (const path of new Set([...beforeModes.keys(), ...nowModes.keys()])) {
+        if (beforeModes.get(path) !== nowModes.get(path)) {
+          const label = /\p{Cc}/u.test(path) ? JSON.stringify(path) : path;
+          changes.push(`mode file ripristinato: ${label}`);
+        }
+      }
+    }
+    return { ok: true, changes, partial };
+  }
+
+  /**
+   * Recreate baseline directories (empty ones included), remove added
+   * ones that end up empty, and put directory/file modes back. Anything
+   * that cannot be done is named in `partial` — never silently dropped.
+   * Paths come from our own manifest, but are still containment-checked:
+   * a hand-edited manifest must not chmod outside the root.
+   */
+  private applyDirectoryMeta(
+    baseline: TurnRecord,
+    current: { directories: DirectoryMeta[] },
+  ): string[] {
+    const partial: string[] = [];
+    if (baseline.directories === undefined) {
+      return [
+        'directory e mode non registrati in questo checkpoint: cartelle vuote e mode non sono ripristinabili',
+      ];
+    }
+    const safe = (rel: string): string | undefined => {
+      if (rel === '') return this.realRoot;
+      if (isAbsolute(rel) || rel.split(sep).includes('..')) return undefined;
+      const full = join(this.realRoot, rel);
+      const back = relative(this.realRoot, full);
+      return back === '' || (!back.startsWith(`..${sep}`) && back !== '..') ? full : undefined;
+    };
+    const depth = (path: string) => (path === '' ? 0 : path.split(sep).length);
+    const baselineDirs = [...baseline.directories].sort((a, b) => depth(a.path) - depth(b.path));
+    for (const dir of baselineDirs) {
+      if (dir.path === '') continue;
+      const full = safe(dir.path);
+      if (full === undefined) {
+        partial.push(`cartella non ripristinata (percorso fuori radice): ${dir.path}`);
+        continue;
+      }
+      try {
+        const existing = lstatSync(full, { throwIfNoEntry: false });
+        if (existing !== undefined && !existing.isDirectory()) {
+          // A symlink/file where the directory was: never follow it out
+          // of the root with mkdir/chmod.
+          partial.push(`cartella non rimessa (ora è un collegamento o file): ${dir.path}`);
+          continue;
+        }
+        mkdirSync(full, { recursive: true });
+      } catch {
+        partial.push(`cartella non rimessa: ${dir.path}`);
+      }
+    }
+    const baselinePaths = new Set(baseline.directories.map((d) => d.path));
+    const added = current.directories
+      .filter((d) => d.path !== '' && !baselinePaths.has(d.path))
+      .sort((a, b) => depth(b.path) - depth(a.path));
+    for (const dir of added) {
+      const full = safe(dir.path);
+      if (full === undefined) continue;
+      try {
+        rmdirSync(full);
+      } catch {
+        // Still holds something the checkpoint does not cover (or is
+        // already gone): declared when it is still there.
+        if (existsSync(full)) partial.push(`la cartella ${dir.path} resta: non è vuota`);
+      }
+    }
+    for (const dir of [...baselineDirs].reverse()) {
+      const full = safe(dir.path);
+      if (full === undefined) continue;
+      try {
+        const st = lstatSync(full);
+        if (!st.isDirectory()) throw new Error('not a directory');
+        chmodSync(full, dir.mode);
+      } catch {
+        partial.push(`mode cartella non ripristinato: ${dir.path === '' ? '.' : dir.path}`);
+      }
+    }
+    for (const file of baseline.fileModes ?? []) {
+      const full = safe(file.path);
+      if (full === undefined) continue;
+      try {
+        const st = lstatSync(full);
+        if (st.isFile()) chmodSync(full, file.mode);
+      } catch {
+        partial.push(`mode file non ripristinato: ${file.path}`);
+      }
+    }
+    return partial;
   }
 
   /** Cosa cambierebbe un undo: stato attuale contro lo stato prima del turno. */
@@ -633,7 +821,8 @@ export class CheckpointStore {
     turnId: string,
     paths: readonly string[] = [],
   ): Promise<
-    { ok: true; changes: string[]; journalPaths: Set<string> } | { ok: false; detail: string }
+    | { ok: true; changes: string[]; partial: string[]; journalPaths: Set<string> }
+    | { ok: false; detail: string }
   > {
     return this.tryLock(async () => {
       const rec = this.readManifest().turns[turnId];
@@ -658,7 +847,7 @@ export class CheckpointStore {
     turnId: string,
     safetyTurnId: string,
     companion?: RestoreCompanion,
-  ): Promise<{ ok: true; changes: string[] } | { ok: false; detail: string }> {
+  ): Promise<{ ok: true; changes: string[]; partial: string[] } | { ok: false; detail: string }> {
     return this.tryLock(async () => {
       const manifest = this.readManifest();
       const rec = manifest.turns[turnId];
@@ -701,6 +890,8 @@ export class CheckpointStore {
           at,
           first: safety.sha,
           omitted: staged.omitted,
+          directories: staged.directories,
+          fileModes: staged.fileModes,
           calls: [{ callId: 'undo', cause: 'pre-exec', sha: safety.sha, at }],
         };
         this.writeManifest(manifest);
@@ -708,7 +899,8 @@ export class CheckpointStore {
       const rt = await this.git([...readTree, ...trees]);
       if (rt.code !== 0)
         return { ok: false as const, detail: rt.stderr.trim().slice(0, 300) || 'read-tree' };
-      return result;
+      const partial = [...result.partial, ...this.applyDirectoryMeta(rec, staged)];
+      return { ok: true as const, changes: result.changes, partial: [...new Set(partial)] };
     });
   }
 

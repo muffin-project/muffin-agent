@@ -612,8 +612,12 @@ export type RegisteredTool = {
    * Ha la precedenza su `resolveEffectPath`.
    */
   resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
-  /** Resolve the operation's binding and the scope to show before consent. */
-  approvalScope?: (args: unknown) => PreparedApprovalScope;
+  /**
+   * Resolve the operation's binding and the scope to show before consent.
+   * `ctx` is passed so a binding can name the session it will bind (the
+   * coding lane's session grant); tools that do not need it ignore it.
+   */
+  approvalScope?: (args: unknown, ctx?: ToolContext) => PreparedApprovalScope;
   /**
    * The exact tree root this call may change, for a `draft` capability that
    * does not touch one file (`coding_run`, #1339). The loop takes the

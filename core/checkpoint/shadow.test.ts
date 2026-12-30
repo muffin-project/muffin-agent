@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -470,5 +471,75 @@ describe('git ombra', () => {
     const found = listCheckpointStores(join(base, 'checkpoints'));
     expect(found).toHaveLength(1);
     expect(found[0]?.has('t')).toBe(true);
+  });
+
+  it('directory vuote e mode: registrati nel checkpoint e ripristinati da /annulla', async () => {
+    const { base, work, store } = setup();
+    mkdirSync(join(work, 'vuota'));
+    mkdirSync(join(work, 'privata'));
+    chmodSync(join(work, 'privata'), 0o700);
+    writeFileSync(join(work, 'privata', 'a.txt'), 'A\n');
+    writeFileSync(join(work, 'segreto.txt'), 'S\n');
+    chmodSync(join(work, 'segreto.txt'), 0o600);
+    const cp = await store.before({
+      turnId: 't',
+      callId: 'c',
+      cause: 'pre-exec',
+      mayStartTurn: true,
+    });
+    expect(cp.ok && cp.omitted).toEqual([]);
+    // "Il comando": cancella la vuota, allarga i mode, crea una cartella nuova.
+    rmSync(join(work, 'vuota'), { recursive: true });
+    chmodSync(join(work, 'privata'), 0o755);
+    chmodSync(join(work, 'segreto.txt'), 0o644);
+    mkdirSync(join(work, 'nata'));
+    const preview = await store.preview('t');
+    expect(preview.ok).toBe(true);
+    if (preview.ok) {
+      const text = preview.changes.join('\n');
+      expect(text).toContain('rimessa cartella: vuota');
+      expect(text).toContain('tolta cartella: nata');
+      expect(text).toContain('mode cartella ripristinato: privata');
+      expect(text).toContain('mode file ripristinato: segreto.txt');
+      expect(preview.partial).toEqual([]);
+    }
+    const r = await store.restore('t', 'annulla-t');
+    expect(r).toMatchObject({ ok: true, partial: [] });
+    expect(existsSync(join(work, 'vuota'))).toBe(true);
+    expect(existsSync(join(work, 'nata'))).toBe(false);
+    expect(statSync(join(work, 'privata')).mode & 0o777).toBe(0o700);
+    expect(statSync(join(work, 'segreto.txt')).mode & 0o777).toBe(0o600);
+    // E l'undo si disfa anche sulle directory.
+    await store.restore('annulla-t', 'annulla-annulla-t');
+    expect(existsSync(join(work, 'vuota'))).toBe(false);
+    expect(existsSync(join(work, 'nata'))).toBe(true);
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('checkpoint senza metadati directory: copertura incompleta, restore parziale dichiarato', async () => {
+    const { base, work, store } = setup();
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
+    // Simula un manifest di prima dei metadati directory.
+    const manifestPath = join(store.dir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      turns: Record<string, Record<string, unknown>>;
+    };
+    delete manifest.turns.t?.directories;
+    delete manifest.turns.t?.fileModes;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const again = await store.before({
+      turnId: 't',
+      callId: 'c2',
+      cause: 'pre-turn',
+      mayStartTurn: false,
+    });
+    expect(again.ok && again.omitted.join(' ')).toContain('directory e mode non registrati');
+    writeFileSync(join(work, 'a.txt'), '2\n');
+    const r = await store.restore('t', 'annulla-t');
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.partial.join(' ')).toContain('non registrati');
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('1\n');
+    rmSync(base, { recursive: true, force: true });
   });
 });

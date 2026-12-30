@@ -1102,6 +1102,7 @@ export function buildRuntime(
     projects,
     repos: RepoRegistry.forHome(home, workspace),
     sessionGrants: codingSessionGrants,
+    muffinHome: home,
   });
   tools.push(
     ...(contained ? codingTools : codingTools.filter((t) => t.spec.name !== 'coding_run')),

@@ -1,12 +1,17 @@
 import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { z } from 'zod';
 import { RepoError, type RepoRegistry } from '../../core/coding/repos.js';
-import type { SessionExecGrants } from '../../core/coding/session-grants.js';
+import { rootIdentity, type SessionExecGrants } from '../../core/coding/session-grants.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import type { ProjectRegistry } from '../../core/projects/registry.js';
-import { EXEC_MAX_TIMEOUT_MS, type SandboxExecutor } from '../../core/sandbox/executor.js';
-import type { RegisteredTool } from '../loop.js';
+import {
+  EXEC_DEFAULT_TIMEOUT_MS,
+  EXEC_MAX_TIMEOUT_MS,
+  type SandboxExecutor,
+} from '../../core/sandbox/executor.js';
+import type { PreparedApprovalScope, RegisteredTool, ToolContext } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 import { DISK_TIER } from './fs.js';
 import { formatExecOutcome, sandboxAssente, shellInvocation } from './shell.js';
@@ -178,6 +183,10 @@ export type CodingDeps = {
   repos: RepoRegistry;
   sessionGrants: SessionExecGrants;
   platform?: NodeJS.Platform;
+  /** The user's home: a workspace that IS it refuses the coding lane. */
+  userHome?: string;
+  /** The Muffin home: a workspace at/inside/above it refuses the lane. */
+  muffinHome?: string;
 };
 
 type ResolvedRoot = {
@@ -186,6 +195,8 @@ type ResolvedRoot = {
   kind: 'workspace' | 'project';
   /** Grant version captured now; revalidated at spawn. */
   version: string;
+  /** Directory identity of the exact root, bound into the approval. */
+  rootVersion: string;
   projectId?: string;
 };
 
@@ -194,14 +205,26 @@ function inside(root: string, path: string): boolean {
   return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
 }
 
+function realish(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return path;
+  }
+}
+
 /**
  * Resolve the exact root for a cwd, or throw with what is missing.
- * Workspace first only when cwd is inside it and no narrower project grant
- * covers it (a worktree lives inside the workspace and must bind to its
- * own exact root, not the workspace grant).
+ *
+ * The narrowest covering project grant binds first: a worktree inside the
+ * workspace binds to its own exact root, and if that grant was revoked,
+ * downgraded to read-only, or stripped of exec, the workspace session
+ * grant does NOT take over the same tree — the fallback exists only when
+ * no narrower grant covers the cwd. A workspace that is the user's whole
+ * home (or touches the Muffin home) refuses the lane outright.
  */
 export function resolveCodingRoot(
-  deps: Pick<CodingDeps, 'workspace' | 'projects' | 'sessionGrants'>,
+  deps: Pick<CodingDeps, 'workspace' | 'projects' | 'sessionGrants' | 'userHome' | 'muffinHome'>,
   sessionId: string,
   args: unknown,
 ): ResolvedRoot {
@@ -219,29 +242,69 @@ export function resolveCodingRoot(
   } catch {
     throw new Error(`cwd does not exist: ${parsed.data.cwd}`);
   }
-  const grant = deps.projects.execGrantFor(cwdReal);
-  if (grant !== undefined) {
-    return {
-      root: grant.root,
-      cwdReal,
-      kind: 'project',
-      version: grant.version,
-      projectId: grant.project.id,
-    };
-  }
   let workspaceReal: string;
   try {
     workspaceReal = realpathSync(deps.workspace);
   } catch {
     throw new Error('the Muffin workspace is unavailable');
   }
-  if (inside(workspaceReal, cwdReal)) {
+  const inWorkspace = inside(workspaceReal, cwdReal);
+  const covering = deps.projects.coveringGrantFor(cwdReal, { includeRevoked: true });
+  // Both roots contain the cwd, so they are nested: the longer is deeper.
+  // A covering grant at least as deep as the workspace binds; a broader
+  // one does not override the workspace root inside it.
+  if (covering !== undefined && (!inWorkspace || covering.root.length >= workspaceReal.length)) {
+    const { project } = covering;
+    if (project.revokedAt !== undefined) {
+      throw new Error(
+        `${cwdReal} è sotto il grant più stretto ${project.id} (${covering.root}), revocato dall'owner. ` +
+          'Il grant di sessione del workspace non lo aggira: ' +
+          `l'owner può riconcederlo con \`muffin progetto aggiungi ${covering.root} --scrittura --comandi\`.`,
+      );
+    }
+    if (project.access !== 'write' || project.exec !== 'sandboxed') {
+      throw new Error(
+        `${cwdReal} è sotto il grant più stretto ${project.id} (${covering.root}: ` +
+          `${project.access === 'write' ? 'scrittura' : 'sola lettura'}, comandi ${project.exec === 'sandboxed' ? 'concessi' : 'non concessi'}), ` +
+          'che non concede scrittura+comandi. Il grant di sessione del workspace non lo aggira: ' +
+          `l'owner può concedere comandi con \`muffin progetto aggiungi ${covering.root} --scrittura --comandi\`.`,
+      );
+    }
+    if (covering.version === undefined) {
+      throw new Error(`la concessione ${project.id} non si rivalida più. Non ho eseguito.`);
+    }
+    return {
+      root: covering.root,
+      cwdReal,
+      kind: 'project',
+      version: covering.version,
+      rootVersion: covering.version,
+      projectId: project.id,
+    };
+  }
+  if (inWorkspace) {
+    if (workspaceReal === realish(deps.userHome ?? homedir()) || workspaceReal === sep) {
+      throw new Error(
+        `il workspace è la home intera (${workspaceReal}): la corsia coding rifiuta di lavorare lì.`,
+      );
+    }
+    if (deps.muffinHome !== undefined) {
+      const muffinHome = realish(deps.muffinHome);
+      if (inside(muffinHome, workspaceReal) || inside(workspaceReal, muffinHome)) {
+        throw new Error(
+          `il workspace ${workspaceReal} tocca la casa di Muffin (${muffinHome}): la corsia coding rifiuta di lavorare lì.`,
+        );
+      }
+    }
+    const rootVersion = rootIdentity(workspaceReal);
+    if (rootVersion === undefined) throw new Error('the Muffin workspace is unavailable');
     const session = deps.sessionGrants.lookup(sessionId, workspaceReal);
     return {
       root: workspaceReal,
       cwdReal,
       kind: 'workspace',
       version: session?.version ?? 'no-session-grant',
+      rootVersion,
     };
   }
   throw new Error(
@@ -259,16 +322,15 @@ function revalidate(
   args: unknown,
 ): void {
   const now = resolveCodingRoot(deps, sessionId, args);
-  if (now.root !== captured.root || now.cwdReal !== captured.cwdReal) {
-    throw new Error('La radice concessa è cambiata. Non ho eseguito il comando.');
-  }
-  if (captured.kind === 'project' && now.version !== captured.version) {
-    throw new Error('La concessione è cambiata o revocata. Non ho eseguito il comando.');
-  }
-  if (captured.kind === 'workspace' && captured.version !== 'no-session-grant') {
-    if (now.version !== captured.version) {
-      throw new Error('Il grant di sessione è stato revocato. Non ho eseguito il comando.');
-    }
+  if (
+    now.root !== captured.root ||
+    now.cwdReal !== captured.cwdReal ||
+    now.kind !== captured.kind ||
+    now.projectId !== captured.projectId ||
+    now.rootVersion !== captured.rootVersion ||
+    now.version !== captured.version
+  ) {
+    throw new Error('La concessione o la radice approvata è cambiata. Non ho eseguito il comando.');
   }
 }
 
@@ -282,6 +344,82 @@ export function afUnixBlockMissing(
 
 export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
   const platform = deps.platform ?? process.platform;
+
+  /**
+   * The consent binding for one coding_run: exact root + directory
+   * identity, the grant that covers it (project version, or the session
+   * grant this yes would create / the live one it rides on, named with
+   * its session), cwd identity, command and timeout. The handler
+   * recomputes it and refuses on any drift from the approved bytes.
+   */
+  const codingRunScope = (args: unknown, ctx?: ToolContext): PreparedApprovalScope => {
+    const parsed = runArgs.parse(args);
+    const resolved = resolveCodingRoot(deps, ctx?.sessionId ?? '', args);
+    const invocation = shellInvocation(resolved.root, {
+      command: parsed.command,
+      cwd: resolved.cwdReal,
+    });
+    const timeoutMs = parsed.timeout_ms ?? EXEC_DEFAULT_TIMEOUT_MS;
+    const createsSessionGrant =
+      resolved.kind === 'workspace' && resolved.version === 'no-session-grant';
+    const grantBinding =
+      resolved.kind === 'project'
+        ? ['project-grant', resolved.projectId, resolved.version]
+        : [
+            createsSessionGrant ? 'creates-session-grant' : 'session-grant',
+            ctx?.sessionId ?? '',
+            resolved.version,
+          ];
+    const context = [
+      `Radice concessa: ${JSON.stringify(resolved.root)}`,
+      `Comando eseguito da: ${JSON.stringify(resolved.cwdReal)}`,
+      `Tempo massimo: ${timeoutMs / 1_000} s`,
+      'Sandbox: scrittura solo nella radice, .git mai scrivibile, rete spenta, checkpoint shadow-git prima.',
+    ];
+    if (createsSessionGrant) {
+      context.push(
+        `Il tuo sì concede anche il grant di sessione: shell sandboxed in ${resolved.root} ` +
+          'per questa sessione (revocabile con /coding revoca, mai la home intera).',
+      );
+    } else if (resolved.kind === 'workspace') {
+      context.push(`Grant di sessione già attivo per ${resolved.root} in questa sessione.`);
+    } else {
+      context.push(
+        `Grant progetto ${resolved.projectId}: scrittura+comandi in ${resolved.root} ` +
+          `(revoca: muffin progetto revoca ${resolved.projectId}).`,
+      );
+    }
+    return {
+      binding: JSON.stringify([
+        'coding_run',
+        resolved.kind,
+        resolved.root,
+        resolved.rootVersion,
+        grantBinding,
+        invocation.scope,
+        parsed.command,
+        timeoutMs,
+      ]),
+      context: context.join('\n'),
+      command: parsed.command,
+    };
+  };
+
+  /** Refuse when the approved bytes no longer match the live scope. */
+  const scopeDrift = (
+    scope: (args: unknown, ctx?: ToolContext) => PreparedApprovalScope,
+    args: unknown,
+    ctx: ToolContext,
+  ): string | undefined => {
+    if (ctx.approvedScope === undefined) return undefined;
+    try {
+      if (scope(args, ctx).binding === ctx.approvedScope) return undefined;
+    } catch {
+      // A vanished root or a revoked grant is also drift.
+    }
+    return 'Lo scope approvato è cambiato (radice, grant, destinazione o timeout). Non ho eseguito.';
+  };
+
   const codingRun: RegisteredTool = {
     capability: codingExecCapability.id,
     spec: codingRunSpec,
@@ -289,40 +427,24 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
     checkpointRoot: (args, ctx) => resolveCodingRoot(deps, ctx.sessionId, args).root,
     autoAllowBlocker: (args, ctx, taint) => {
       const resolved = resolveCodingRoot(deps, ctx.sessionId, args);
-      if (taint >= 3) return 'il turno contiene contenuto non fidato di livello 3';
+      // Every reason, composed: consent for one must not grant another.
+      const reasons: string[] = [];
+      if (taint >= 3) reasons.push('il turno contiene contenuto non fidato di livello 3');
       const afUnix = afUnixBlockMissing(platform);
-      if (afUnix !== undefined) return afUnix;
+      if (afUnix !== undefined) reasons.push(afUnix);
       if (resolved.kind === 'workspace' && resolved.version === 'no-session-grant') {
-        return (
+        reasons.push(
           `primo comando della sessione nel workspace ${resolved.root}: ` +
-          'il tuo sì concede la shell sandboxed in questa radice per questa sessione ' +
-          '(revocabile con /coding revoca, mai la home intera)'
+            'il tuo sì concede il grant di sessione (shell sandboxed in questa radice per questa sessione, ' +
+            'revocabile con /coding revoca, mai la home intera)',
         );
       }
-      return undefined;
+      return reasons.length === 0 ? undefined : reasons.join('; ');
     },
-    approvalScope: (args) => {
-      // No session id here: bind root identity + grant version + cwd. The
-      // handler re-resolves with the real session and revalidates.
-      const parsed = runArgs.parse(args);
-      const cwdReal = realpathSync(parsed.cwd);
-      const grant = deps.projects.execGrantFor(cwdReal);
-      const root = grant?.root ?? realpathSync(deps.workspace);
-      const invocation = shellInvocation(root, { command: parsed.command, cwd: cwdReal });
-      return {
-        binding: JSON.stringify([
-          invocation.scope,
-          grant?.version ?? 'workspace-session',
-          parsed.command,
-        ]),
-        context:
-          `Radice concessa: ${JSON.stringify(root)}\n` +
-          `Comando eseguito da: ${JSON.stringify(cwdReal)}\n` +
-          'Sandbox: scrittura solo nella radice, .git mai scrivibile, rete spenta, checkpoint shadow-git prima.',
-        command: parsed.command,
-      };
-    },
+    approvalScope: codingRunScope,
     handler: async (args, ctx) => {
+      const drift = scopeDrift(codingRunScope, args, ctx);
+      if (drift !== undefined) return { content: drift, isError: true, tier: 0 };
       let captured: ResolvedRoot;
       try {
         captured = resolveCodingRoot(deps, ctx.sessionId, args);
@@ -334,8 +456,9 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
         };
       }
       // The owner's yes on the ask card is the session grant for the
-      // workspace root. It is recorded only here, after approval, and the
-      // receipt below names it. A project grant needs no session record.
+      // workspace root — and the card named it (binding + context). It is
+      // recorded only here, after approval, and the receipt below names
+      // it. A project grant needs no session record.
       let receipt: string;
       if (captured.kind === 'workspace' && captured.version === 'no-session-grant') {
         if (ctx.approvedScope === undefined) {
@@ -386,19 +509,32 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
     },
   };
 
+  const cloneScope = (args: unknown): PreparedApprovalScope => {
+    const url = String((args as { url?: unknown }).url ?? '');
+    // Preview validates the URL (no credentials/query/fragment, no
+    // localhost.) and resolves the real destination through every
+    // component: the card shows where the clone will actually land, and
+    // a symlink escaping the workspace refuses before any card.
+    const preview = deps.repos.previewClone(url);
+    return {
+      binding: JSON.stringify(['clone', preview.url.toString(), preview.id, preview.destination]),
+      context:
+        `Clone remoto di ${preview.url.toString()} in ${JSON.stringify(preview.destination)}: ` +
+        'solo https pubblico, niente credenziali, niente percorsi locali. ' +
+        'Il nome host viene risolto e rifiutato se punta a un indirizzo non pubblico; ' +
+        'git lo risolve di nuovo alla connessione (DNS non pinnato).',
+      command: `git clone ${preview.url.toString()} ${preview.destination}`,
+    };
+  };
+
   const repoClone: RegisteredTool = {
     capability: repoCloneCapability.id,
     spec: repoCloneSpec,
     throwTier: 0,
-    approvalScope: (args) => {
-      const url = String((args as { url?: unknown }).url ?? '');
-      return {
-        binding: JSON.stringify(['clone', url]),
-        context: `Clone remoto in ${join(deps.workspace, 'repos')}: solo https, niente credenziali, niente percorsi locali.`,
-        command: `git clone ${url}`,
-      };
-    },
-    handler: async (args) => {
+    approvalScope: cloneScope,
+    handler: async (args, ctx) => {
+      const drift = scopeDrift(cloneScope, args, ctx);
+      if (drift !== undefined) return { content: drift, isError: true, tier: 0 };
       const parsed = z.object({ url: z.string().min(1) }).safeParse(args);
       if (!parsed.success) return { content: 'url mancante', isError: true, tier: 0 };
       try {
@@ -420,21 +556,69 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
     },
   };
 
+  /**
+   * The live write grant on a local checkout, re-verified every time —
+   * by absolute path and by registered id alike. Registering a repo
+   * remembers it; it never keeps the authority alive after a revocation
+   * or a downgrade of the checkout grant.
+   */
+  const liveLocalWriteGrant = (checkoutReal: string) => {
+    const covering = deps.projects.coveringGrantFor(checkoutReal);
+    return covering !== undefined &&
+      covering.root === checkoutReal &&
+      covering.project.access === 'write'
+      ? covering
+      : undefined;
+  };
+
+  const worktreeScope = (args: unknown): PreparedApprovalScope => {
+    const a = args as { repo?: unknown; task?: unknown; base?: unknown };
+    const repoRef = String(a.repo ?? '');
+    const task = String(a.task ?? '');
+    const base = typeof a.base === 'string' && a.base !== '' ? a.base : undefined;
+    const preview = deps.repos.previewWorktree(repoRef, task);
+    const registered = deps.repos.get(preview.repoId);
+    const effectiveBase = base ?? registered?.defaultBase ?? 'dev';
+    let grantBinding: unknown = ['clone-origin'];
+    let grantLine = 'Repo clonato nel workspace: nessuna concessione locale in gioco.';
+    if (preview.origin === 'local') {
+      const grant = liveLocalWriteGrant(preview.source);
+      if (grant === undefined) {
+        throw new Error(
+          `${preview.source} non è concesso in scrittura (grant revocato, declassato o mai dato): ` +
+            "l'owner deve prima `muffin progetto aggiungi <dir> --scrittura` " +
+            '(lettura, scrittura e comandi sono separati).',
+        );
+      }
+      grantBinding = ['local-write-grant', grant.project.id, grant.version];
+      grantLine = `Checkout locale concesso in scrittura dal grant ${grant.project.id} (${preview.source}).`;
+    }
+    return {
+      binding: JSON.stringify([
+        'worktree',
+        preview.repoId,
+        preview.task,
+        effectiveBase,
+        preview.source,
+        preview.destination,
+        grantBinding,
+      ]),
+      context:
+        `Worktree per task da ${JSON.stringify(preview.source)} in ${JSON.stringify(preview.destination)} ` +
+        `(branch muffin/${preview.task}, base ${effectiveBase}). ${grantLine} ` +
+        'La radice esatta del worktree riceve scrittura+comandi; il gitdir comune non diventa scrivibile in blocco.',
+      command: `git worktree add ${preview.destination} muffin/${preview.task} da ${effectiveBase}`,
+    };
+  };
+
   const repoWorktree: RegisteredTool = {
     capability: repoWorktreeCapability.id,
     spec: repoWorktreeSpec,
     throwTier: 0,
-    approvalScope: (args) => {
-      const a = args as { repo?: unknown; task?: unknown; base?: unknown };
-      return {
-        binding: JSON.stringify(['worktree', a.repo, a.task, a.base ?? 'dev']),
-        context:
-          'Worktree per task nel workspace; la radice esatta del worktree riceve scrittura+comandi. ' +
-          'Il gitdir comune non diventa scrivibile in blocco.',
-        command: `git worktree add muffin/${String(a.task ?? '')} da ${String(a.base ?? 'dev')}`,
-      };
-    },
-    handler: async (args) => {
+    approvalScope: worktreeScope,
+    handler: async (args, ctx) => {
+      const drift = scopeDrift(worktreeScope, args, ctx);
+      if (drift !== undefined) return { content: drift, isError: true, tier: 0 };
       const parsed = z
         .object({
           repo: z.string().min(1),
@@ -444,15 +628,19 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
         .safeParse(args);
       if (!parsed.success) return { content: 'repo/task mancanti', isError: true, tier: 0 };
       try {
-        // A local folder enters only if the owner already granted it write
-        // (read/write/exec are separate); registering it grants nothing new.
+        // A local folder enters only if the owner still grants it write
+        // right now (read/write/exec are separate); registering it grants
+        // nothing new, and a registered id re-verifies the same live
+        // grant — revoking the checkout grant stops new worktrees.
         let repoId = parsed.data.repo;
         if (isAbsolute(repoId)) {
           const real = realpathSync(repoId);
-          const granted = deps.projects
-            .scopeRoots()
-            .some((r) => r.path === real && r.access === 'write');
-          if (!granted) {
+          const registeredClone = deps.repos
+            .active()
+            .find((r) => r.checkoutPath === real && r.origin === 'clone');
+          if (registeredClone !== undefined) {
+            repoId = registeredClone.id;
+          } else if (liveLocalWriteGrant(real) === undefined) {
             return {
               content:
                 `${real} non è concesso in scrittura: l'owner deve prima ` +
@@ -460,13 +648,29 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
               isError: true,
               tier: 0,
             };
+          } else {
+            repoId = deps.repos.registerLocal(real).id;
           }
-          repoId = deps.repos.registerLocal(real).id;
+        } else {
+          const registered = deps.repos.get(repoId);
+          if (registered !== undefined && registered.origin === 'local') {
+            const source = deps.repos.verifiedCheckout(registered);
+            if (liveLocalWriteGrant(source) === undefined) {
+              return {
+                content:
+                  `${source} non è più concesso in scrittura (grant revocato o declassato): ` +
+                  'niente nuovo worktree da un repo locale senza grant vivo. ' +
+                  "L'owner può riconcederlo con `muffin progetto aggiungi <dir> --scrittura`.",
+                isError: true,
+                tier: 0,
+              };
+            }
+          }
         }
         const { repo, worktree } = await deps.repos.createWorktree(
           repoId,
           parsed.data.task,
-          parsed.data.base ?? repo0Base(deps, repoId),
+          parsed.data.base ?? deps.repos.get(repoId)?.defaultBase ?? 'dev',
         );
         // Grant exactly the worktree root: write + exec, revocable by id.
         const project = deps.projects.add({
@@ -526,10 +730,6 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
   };
 
   return [codingRun, repoClone, repoWorktree, repoList];
-}
-
-function repo0Base(deps: CodingDeps, repoId: string): string {
-  return deps.repos.get(repoId)?.defaultBase ?? 'dev';
 }
 
 export function codingToolNames(): string[] {

@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
+import { lookup } from 'node:dns/promises';
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -8,7 +10,8 @@ import {
   statSync,
   writeFileSync,
 } from 'node:fs';
-import { basename, dirname, isAbsolute, join } from 'node:path';
+import { homedir } from 'node:os';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
 
 /**
@@ -28,6 +31,13 @@ import { z } from 'zod';
  * is what gets the write+exec project grant. The common gitdir is never
  * granted writable as a whole, so git metadata writes (commit, push) stay
  * out of this slice and fail honestly inside the sandbox.
+ *
+ * Every component of `repos/` and `worktrees/<repo>/` is realpath-checked
+ * against the workspace before git runs, and the destination itself is
+ * previewed (real path) for the approval card: a symlink planted in the
+ * workspace cannot redirect a clone or a worktree outside it. The coding
+ * lane also refuses a workspace that is the user's whole home or the
+ * Muffin home — a session grant there would be a grant on everything.
  */
 
 export const REPOS_FILE = 'repos.json';
@@ -63,6 +73,11 @@ const FileSchema = z.object({ schemaVersion: z.literal(1), repos: z.array(RepoSc
 export type Repo = z.infer<typeof RepoSchema>;
 export type RepoWorktree = z.infer<typeof WorktreeSchema>;
 
+/** Strip query/fragment from any URL git echoes (redirects can carry tokens). */
+function redactGitStderr(stderr: string): string {
+  return stderr.replace(/https?:\/\/[^\s'"]+/g, (match) => match.split(/[?#]/)[0] as string);
+}
+
 export class RepoError extends Error {
   constructor(message: string) {
     super(message);
@@ -80,13 +95,62 @@ export function slugify(name: string): string {
   return s === '' ? 'repo' : s;
 }
 
-const PRIVATE_IPV4 = /^(?:10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/;
+/** True for loopback/private/reserved/link-local/multicast IP literals. */
+export function isNonPublicIp(raw: string): boolean {
+  const ip = raw.toLowerCase().replace(/^\[|\]$/g, '');
+  const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4 !== null) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && (b === 0 || b === 88 || b === 168)) ||
+      (a === 198 && (b === 18 || b === 19 || b === 51)) ||
+      (a === 203 && b === 0) ||
+      a >= 224
+    );
+  }
+  if (ip.includes(':')) {
+    if (ip === '::' || ip === '::1') return true;
+    // IPv4-mapped/compatible forms, dotted or hex (::ffff:7f00:1).
+    const mapped = ip.match(/^::(?:ffff:)?(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/);
+    if (mapped !== null) return isNonPublicIp(mapped[1] as string);
+    const hexMapped = ip.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (hexMapped !== null) {
+      const hi = parseInt(hexMapped[1] as string, 16);
+      const lo = parseInt(hexMapped[2] as string, 16);
+      return isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    const head = ip.split(':')[0] ?? '';
+    const first = head === '' ? 0 : parseInt(head, 16);
+    return (
+      (first & 0xfe00) === 0xfc00 || // fc00::/7 unique local
+      (first & 0xffc0) === 0xfe80 || // fe80::/10 link local
+      (first & 0xff00) === 0xff00 || // ff00::/8 multicast
+      ip.startsWith('2001:db8:') || // documentation
+      ip.startsWith('2001:0:') // Teredo embeds an IPv4 we do not vet
+    );
+  }
+  return false;
+}
+
+function isIpLiteral(host: string): boolean {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+}
 
 /**
  * Validate a clone source: remote https only. Anything local — a path,
- * `file:`, ssh, localhost, a private address, embedded credentials — is
- * refused before git ever sees it. Local folders enter through the owner's
- * project grant, never through clone.
+ * `file:`, ssh, localhost (trailing dot included: `localhost.` is the same
+ * host), a private address, embedded credentials, a query string or a
+ * fragment (where a token would ride) — is refused before git ever sees
+ * it, and the raw input is never echoed back or persisted. Local folders
+ * enter through the owner's project grant, never through clone. The
+ * returned URL is normalized: lower-case host, no trailing dot, no
+ * query/fragment/userinfo to store in `repos.json`.
  */
 export function validateRemoteUrl(raw: string): URL {
   let url: URL;
@@ -94,7 +158,7 @@ export function validateRemoteUrl(raw: string): URL {
     url = new URL(raw);
   } catch {
     throw new RepoError(
-      `non è un URL remoto valido: ${raw}. Il clone accetta solo https://host/owner/repo; una cartella locale si concede con \`muffin progetto aggiungi\`.`,
+      'non è un URL remoto valido. Il clone accetta solo https://host/owner/repo; una cartella locale si concede con `muffin progetto aggiungi`.',
     );
   }
   if (url.protocol !== 'https:') {
@@ -105,19 +169,30 @@ export function validateRemoteUrl(raw: string): URL {
   if (url.username !== '' || url.password !== '') {
     throw new RepoError('clone rifiutato: credenziali nell’URL. Nessun segreto passa da qui.');
   }
-  const host = url.hostname.toLowerCase();
+  if (raw.includes('?') || raw.includes('#') || url.search !== '' || url.hash !== '') {
+    throw new RepoError(
+      'clone rifiutato: query string o fragment nell’URL (è lì che viaggiano i token). Solo https://host/owner/repo.',
+    );
+  }
+  const host = url.hostname.toLowerCase().replace(/\.$/, '');
   if (
+    host === '' ||
+    host.split('.').some((label) => label === '') ||
     host === 'localhost' ||
+    host.endsWith('.localhost') ||
     host.endsWith('.local') ||
-    host === '::1' ||
-    PRIVATE_IPV4.test(host) ||
-    !host.includes('.')
+    host.endsWith('.internal') ||
+    isNonPublicIp(host) ||
+    (!isIpLiteral(host) && !host.includes('.'))
   ) {
     throw new RepoError(`clone rifiutato: ${host} non è un host remoto pubblico.`);
   }
   if (url.pathname.split('/').filter(Boolean).length < 1) {
-    throw new RepoError(`clone rifiutato: ${raw} non nomina un repository.`);
+    throw new RepoError('clone rifiutato: l’URL non nomina un repository.');
   }
+  url.hostname = host;
+  url.search = '';
+  url.hash = '';
   return url;
 }
 
@@ -161,15 +236,120 @@ const realGit: GitRun = (args, opts) =>
     );
   });
 
+export type RepoRegistryOpts = {
+  /** Resolve a clone host before git runs; injectable so tests never touch DNS. */
+  resolveHost?: (host: string) => Promise<string[]>;
+  /** The user's home: a workspace that IS it refuses the coding lane. */
+  userHome?: string;
+  /** The Muffin home: a workspace at/inside/above it refuses the coding lane. */
+  muffinHome?: string;
+};
+
+function inside(root: string, path: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+}
+
+/** Realpath as far as the path exists, lexical tail re-attached. */
+function realish(path: string): string {
+  let current = resolve(path);
+  const missing: string[] = [];
+  while (!existsSync(current)) {
+    const parent = dirname(current);
+    if (parent === current) return current;
+    missing.unshift(basename(current));
+    current = parent;
+  }
+  const real = realpathSync(current);
+  return missing.length === 0 ? real : join(real, ...missing);
+}
+
 export class RepoRegistry {
   constructor(
     private readonly file: string,
     private readonly workspace: string,
     private readonly git: GitRun = realGit,
+    private readonly opts: RepoRegistryOpts = {},
   ) {}
 
-  static forHome(home: string, workspace: string, git?: GitRun): RepoRegistry {
-    return new RepoRegistry(join(home, REPOS_FILE), workspace, git);
+  static forHome(
+    home: string,
+    workspace: string,
+    git?: GitRun,
+    opts: RepoRegistryOpts = {},
+  ): RepoRegistry {
+    return new RepoRegistry(join(home, REPOS_FILE), workspace, git, {
+      muffinHome: home,
+      ...opts,
+    });
+  }
+
+  /**
+   * The workspace realpath, or a refusal: the coding lane never runs with
+   * the user's whole home (or the Muffin home, inside it, or a parent of
+   * it) as its root — that session grant would cover everything.
+   */
+  workspaceReal(): string {
+    let real: string;
+    try {
+      real = realpathSync(this.workspace);
+    } catch {
+      throw new RepoError('il workspace di Muffin non è disponibile.');
+    }
+    const userHome = realish(this.opts.userHome ?? homedir());
+    if (real === userHome || real === sep) {
+      throw new RepoError(
+        `workspace ${real} è la home intera: la corsia coding rifiuta di lavorare lì. Indica una cartella di lavoro vera.`,
+      );
+    }
+    if (this.opts.muffinHome !== undefined) {
+      const muffinHome = realish(this.opts.muffinHome);
+      if (inside(muffinHome, real) || inside(real, muffinHome)) {
+        throw new RepoError(
+          `workspace ${real} tocca la casa di Muffin (${muffinHome}): la corsia coding rifiuta di lavorare lì.`,
+        );
+      }
+    }
+    return real;
+  }
+
+  /**
+   * Resolve `segments` under the workspace component by component. Every
+   * existing component must realpath inside the workspace — a symlink
+   * `repos -> /etc` or `worktrees/<repo> -> ~/` refuses here, before git.
+   * With `create`, missing components are created one at a time and
+   * re-checked after creation. Returns the real destination path.
+   */
+  private containedPath(segments: readonly string[], create: boolean): string {
+    const workspace = this.workspaceReal();
+    let current = workspace;
+    for (const segment of segments) {
+      const candidate = join(current, segment);
+      const st = lstatSync(candidate, { throwIfNoEntry: false });
+      if (st === undefined) {
+        if (!create) {
+          current = candidate;
+          continue;
+        }
+        mkdirSync(candidate);
+        const real = realpathSync(candidate);
+        if (!inside(workspace, real)) {
+          throw new RepoError(
+            `${candidate} porta fuori dal workspace (${real}): clone/worktree rifiutato.`,
+          );
+        }
+        current = real;
+        continue;
+      }
+      const real = realpathSync(candidate);
+      if (!inside(workspace, real)) {
+        throw new RepoError(
+          `${candidate} è un collegamento che esce dal workspace (${real}): clone/worktree rifiutato.`,
+        );
+      }
+      current = real;
+    }
+    return current;
   }
 
   all(): Repo[] {
@@ -205,16 +385,57 @@ export class RepoRegistry {
     return id;
   }
 
-  /** Clone a remote repo into the workspace and register it. Never overwrites. */
-  async clone(rawUrl: string): Promise<Repo> {
+  /**
+   * Where a clone of `rawUrl` would land, real path, without creating
+   * anything: this is what the approval card shows and binds. Throws when
+   * a component symlink escapes the workspace or the URL is not a public
+   * remote https URL.
+   */
+  previewClone(rawUrl: string): { url: URL; id: string; destination: string } {
     const url = validateRemoteUrl(rawUrl);
     const name = basename(url.pathname.replace(/\/$/, ''));
     const id = this.freshId(slugify(name));
-    const reposDir = join(this.workspace, 'repos');
-    mkdirSync(reposDir, { recursive: true });
+    const destination = this.containedPath(['repos', id], false);
+    return { url, id, destination };
+  }
+
+  /**
+   * Resolve the clone host once before git and refuse any non-public
+   * answer (a public name pointing at 10.x is a local clone in disguise;
+   * a mixed public+private answer is refused whole). Residual, declared:
+   * git re-resolves when it connects, so a DNS answer that changes between
+   * this check and the connection (rebinding) is not pinned — closing
+   * that needs curl resolve-pinning plus redirect refusal, a follow-up.
+   */
+  private async vetCloneHost(host: string): Promise<void> {
+    if (isIpLiteral(host)) return; // already vetted as a public literal
+    const resolveHost =
+      this.opts.resolveHost ??
+      (async (h: string) => (await lookup(h, { all: true, verbatim: true })).map((a) => a.address));
+    let addresses: string[];
+    try {
+      addresses = await resolveHost(host);
+    } catch {
+      throw new RepoError(`clone rifiutato: ${host} non si risolve.`);
+    }
+    if (addresses.length === 0 || addresses.some((a) => isNonPublicIp(a))) {
+      throw new RepoError(
+        `clone rifiutato: ${host} risolve a un indirizzo non pubblico (${addresses.join(', ') || 'nessuno'}).`,
+      );
+    }
+  }
+
+  /** Clone a remote repo into the workspace and register it. Never overwrites. */
+  async clone(rawUrl: string): Promise<Repo> {
+    const { url, id, destination } = this.previewClone(rawUrl);
+    await this.vetCloneHost(url.hostname);
+    const reposDir = this.containedPath(['repos'], true);
     const checkoutPath = join(reposDir, id);
-    if (existsSync(checkoutPath)) {
-      throw new RepoError(`${checkoutPath} esiste già: non sovrascrivo un checkout.`);
+    if (
+      checkoutPath !== destination ||
+      lstatSync(checkoutPath, { throwIfNoEntry: false }) !== undefined
+    ) {
+      throw new RepoError(`${destination} esiste già o è cambiato: non sovrascrivo un checkout.`);
     }
     const result = await this.git(
       [
@@ -232,13 +453,19 @@ export class RepoRegistry {
     );
     if (result.code !== 0 || !existsSync(join(checkoutPath, '.git'))) {
       throw new RepoError(
-        `clone fallito per ${url.toString()}: ${result.stderr.trim().slice(0, 400) || 'git non ha detto perché'}`,
+        `clone fallito per ${url.toString()}: ${redactGitStderr(result.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
+      );
+    }
+    const realCheckout = realpathSync(checkoutPath);
+    if (!inside(this.workspaceReal(), realCheckout) || dirname(realCheckout) !== reposDir) {
+      throw new RepoError(
+        `clone rifiutato: il checkout è finito fuori dal workspace (${realCheckout}). Non lo registro.`,
       );
     }
     const repo: Repo = {
       id,
       remoteUrl: url.toString(),
-      checkoutPath: realpathSync(checkoutPath),
+      checkoutPath: realCheckout,
       origin: 'clone',
       defaultBase: DEFAULT_BASE,
       createdAt: new Date().toISOString(),
@@ -275,10 +502,72 @@ export class RepoRegistry {
   }
 
   /**
+   * Where a worktree for `repoRef` (registered id or absolute local
+   * checkout) and `taskRaw` would land, real path, without creating
+   * anything: what the approval card shows and binds. Also resolves the
+   * source checkout's real path. Throws on a component symlink escaping
+   * the workspace, an unknown id, or a source that moved since it was
+   * registered.
+   */
+  previewWorktree(
+    repoRef: string,
+    taskRaw: string,
+  ): { repoId: string; task: string; destination: string; source: string; origin: Repo['origin'] } {
+    const task = slugify(taskRaw);
+    let repoId: string;
+    let source: string;
+    let origin: Repo['origin'];
+    if (isAbsolute(repoRef)) {
+      source = realpathSync(repoRef);
+      const existing = this.active().find((r) => r.checkoutPath === source);
+      repoId = existing?.id ?? this.freshId(slugify(basename(source)));
+      origin = existing?.origin ?? 'local';
+    } else {
+      const repo = this.get(repoRef);
+      if (repo === undefined) throw new RepoError(`repo non registrato: ${repoRef}`);
+      repoId = repo.id;
+      origin = repo.origin;
+      source = this.verifiedCheckout(repo);
+    }
+    const destination = this.containedPath(['worktrees', repoId, task], false);
+    return { repoId, task, destination, source, origin };
+  }
+
+  /**
+   * The registered checkout, revalidated now: it must still be the same
+   * real directory that was registered (a swapped symlink refuses), and a
+   * clone's checkout must still sit inside `<workspace>/repos`.
+   */
+  verifiedCheckout(repo: Repo): string {
+    let real: string;
+    try {
+      real = realpathSync(repo.checkoutPath);
+    } catch {
+      throw new RepoError(`checkout di ${repo.id} non disponibile: ${repo.checkoutPath}`);
+    }
+    if (real !== repo.checkoutPath) {
+      throw new RepoError(
+        `checkout di ${repo.id} è cambiato (${repo.checkoutPath} ora porta a ${real}): rifiuto.`,
+      );
+    }
+    if (repo.origin === 'clone') {
+      const reposDir = this.containedPath(['repos'], false);
+      if (dirname(real) !== reposDir) {
+        throw new RepoError(
+          `checkout clone di ${repo.id} fuori da ${reposDir} (${real}): rifiuto.`,
+        );
+      }
+    }
+    return real;
+  }
+
+  /**
    * Create the task worktree from `base` (default `dev`). For a clone the
    * base resolves as `origin/<base>` when present; for a local repo as the
    * local branch. If the named base does not exist this fails and says so —
-   * it never silently bases the task on something else.
+   * it never silently bases the task on something else. The destination's
+   * every component is realpath-contained in the workspace before git
+   * runs, and the created worktree is re-checked after.
    */
   async createWorktree(
     repoId: string,
@@ -294,11 +583,13 @@ export class RepoRegistry {
     if (repo.worktrees.some((w) => w.task === task)) {
       throw new RepoError(`worktree «${task}» esiste già per ${repo.id}.`);
     }
+    const checkout = this.verifiedCheckout(repo);
+    const preview = this.previewWorktree(repoId, taskRaw);
     const candidates = repo.origin === 'clone' ? [`origin/${base}`, base] : [base];
     let resolved: string | undefined;
     for (const candidate of candidates) {
       const check = await this.git(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
-        cwd: repo.checkoutPath,
+        cwd: checkout,
         timeoutMs: 30_000,
       });
       if (check.code === 0) {
@@ -312,24 +603,33 @@ export class RepoRegistry {
       );
     }
     const branch = `muffin/${task}`;
-    const dir = join(this.workspace, 'worktrees', repo.id);
-    mkdirSync(dir, { recursive: true });
+    const dir = this.containedPath(['worktrees', repo.id], true);
     const path = join(dir, task);
-    if (existsSync(path)) throw new RepoError(`${path} esiste già: non lo riuso in silenzio.`);
+    if (path !== preview.destination || lstatSync(path, { throwIfNoEntry: false }) !== undefined) {
+      throw new RepoError(
+        `${preview.destination} esiste già o è cambiato: non lo riuso in silenzio.`,
+      );
+    }
     const result = await this.git(['worktree', 'add', '-b', branch, path, resolved], {
-      cwd: repo.checkoutPath,
+      cwd: checkout,
       timeoutMs: 120_000,
     });
     if (result.code !== 0) {
       throw new RepoError(
-        `worktree fallito: ${result.stderr.trim().slice(0, 400) || 'git non ha detto perché'}`,
+        `worktree fallito: ${redactGitStderr(result.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,
+      );
+    }
+    const realPath = realpathSync(path);
+    if (realPath !== path || !inside(this.workspaceReal(), realPath)) {
+      throw new RepoError(
+        `worktree rifiutato: è finito fuori dal workspace (${realPath}). Non lo registro né lo concedo.`,
       );
     }
     return {
       repo,
       worktree: {
         task,
-        path: realpathSync(path),
+        path: realPath,
         branch,
         base: resolved,
         createdAt: new Date().toISOString(),
@@ -339,6 +639,12 @@ export class RepoRegistry {
 
   /** Attach the project grant id once the caller has granted the exact root. */
   recordWorktree(repoId: string, worktree: RepoWorktree): Repo {
+    const expected = this.containedPath(['worktrees', repoId, worktree.task], false);
+    if (worktree.path !== expected || realpathSync(worktree.path) !== expected) {
+      throw new RepoError(
+        `worktree ${worktree.path} non è la destinazione contenuta ${expected}: non lo registro.`,
+      );
+    }
     const repos = this.all().map((r) =>
       r.id === repoId ? { ...r, worktrees: [...r.worktrees, worktree] } : r,
     );

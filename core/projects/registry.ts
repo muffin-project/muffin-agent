@@ -111,6 +111,20 @@ export type ExecGrant = {
   version: string;
 };
 
+/**
+ * The narrowest live grant covering a cwd, whatever its access (#1339
+ * judge fix): a read-only or exec-less grant nested inside a broader
+ * authority still binds — revoking or downgrading the narrow grant must
+ * not let a broader grant (or the workspace session grant) silently take
+ * over the same tree.
+ */
+export type CoveringGrant = {
+  project: Project;
+  root: string;
+  /** Grant+directory version, when the directory still revalidates. */
+  version: string | undefined;
+};
+
 export function grantVersion(project: Project): string | undefined {
   try {
     const stat = statSync(project.path, { bigint: true });
@@ -287,23 +301,54 @@ export class ProjectRegistry {
   }
 
   /**
-   * The exec grant covering `cwd` (already a realpath), or undefined.
-   * Read and write are separate grants and exec is a third: only a live
-   * `write` + `sandboxed` grant whose root still revalidates counts. The
-   * longest matching root wins, so a worktree grant nested inside a broader
-   * project grant binds to the exact worktree root, not the parent.
+   * The narrowest grant covering `cwd` (already a realpath), any access.
+   * Longest root wins: nested grants are ancestors of the cwd, so the
+   * longest is the deepest. A downgrade replaces the row, so the
+   * downgraded row is what covers. With `includeRevoked`, a revoked
+   * narrow grant still covers as a refusal: revoking it must not let a
+   * broader authority take over the same tree in silence.
    */
-  execGrantFor(cwdReal: string): ExecGrant | undefined {
+  coveringGrantFor(
+    cwdReal: string,
+    opts: { includeRevoked?: boolean } = {},
+  ): CoveringGrant | undefined {
     const live = new Set(this.scopeRoots().map((r) => r.id));
-    const eligible = this.active()
-      .filter((p) => live.has(p.id) && p.access === 'write' && p.exec === 'sandboxed')
+    const eligible = this.all()
+      .filter((p) => (p.revokedAt === undefined ? live.has(p.id) : opts.includeRevoked === true))
       .filter((p) => cwdReal === p.path || isSameOrNestedPath(cwdReal, p.path))
-      .sort((a, b) => b.path.length - a.path.length);
+      // Deepest root first; at the same root a live re-grant beats the
+      // revoked row it replaced, then the newest row wins.
+      .sort(
+        (a, b) =>
+          b.path.length - a.path.length ||
+          Number(a.revokedAt !== undefined) - Number(b.revokedAt !== undefined) ||
+          (a.grantedAt < b.grantedAt ? 1 : -1),
+      );
     const project = eligible[0];
     if (project === undefined) return undefined;
-    const version = grantVersion(project);
-    if (version === undefined) return undefined;
-    return { project, root: project.path, version };
+    return { project, root: project.path, version: grantVersion(project) };
+  }
+
+  /**
+   * The exec grant covering `cwd` (already a realpath), or undefined.
+   * Read and write are separate grants and exec is a third: only a live
+   * `write` + `sandboxed` grant whose root still revalidates counts, and
+   * it must be the narrowest covering grant — a broader exec grant does
+   * not override a narrower read-only one on the same tree.
+   */
+  execGrantFor(cwdReal: string): ExecGrant | undefined {
+    const covering = this.coveringGrantFor(cwdReal, { includeRevoked: true });
+    if (covering === undefined) return undefined;
+    const { project, root, version } = covering;
+    if (
+      project.revokedAt !== undefined ||
+      project.access !== 'write' ||
+      project.exec !== 'sandboxed' ||
+      version === undefined
+    ) {
+      return undefined;
+    }
+    return { project, root, version };
   }
 
   /** Cartelle da non leggere mai attraverso un grant: la casa di Muffin. */
