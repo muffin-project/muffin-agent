@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import * as sqliteVec from 'sqlite-vec';
+import { type AudienceVisibility, effectiveAudience, encodeAudience } from './audience.js';
 import { type Embedder, type EmbeddingBudget, toVectorBlob } from './embed.js';
 import { requestPredicateSql } from './schema.js';
 
@@ -15,7 +16,14 @@ import { requestPredicateSql } from './schema.js';
  */
 
 export type ChunkSource = 'episode' | 'fact';
-type TenantIndexEntry = { tenantId: string; kind: ChunkSource; sourceId: number; text: string };
+type TenantIndexEntry = {
+  tenantId: string;
+  kind: ChunkSource;
+  sourceId: number;
+  text: string;
+  /** Encoded record audience; absent derives from tenant (legacy). */
+  audience?: string | null;
+};
 
 export const VECTOR_INDEX_BATCH_SIZE = 200;
 
@@ -28,6 +36,9 @@ CREATE TABLE IF NOT EXISTS chunks (
   text          TEXT    NOT NULL,
   embedding_v   TEXT    NOT NULL,
   created_at    TEXT    NOT NULL,
+  -- Record audience encoding; the vec0 partition key carries it, so a
+  -- nearest-neighbour search cannot even see another audience's vectors.
+  audience      TEXT,
   UNIQUE(tenant_id, source_kind, source_id, embedding_v)
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_tenant ON chunks(tenant_id, source_kind);
@@ -113,20 +124,26 @@ export class VectorIndex {
     sqliteVec.load(db);
     this.dimensions = embedder.dimensions;
     db.exec(CHUNKS_SCHEMA);
+    const chunkCols = db.prepare(`PRAGMA table_info(chunks)`).all() as { name: string }[];
+    if (!chunkCols.some((c) => c.name === 'audience')) {
+      db.exec(`ALTER TABLE chunks ADD COLUMN audience TEXT`);
+    }
     // The dimension is baked into the table, so a change of embedder means a
     // new version and a re-index — never a silent mix of incompatible vectors.
     // Chi mantiene vera quella frase è `soloLEmbedderCorrente()` qui sotto: da
     // solo, questo DDL la manteneva a metà.
     //
-    // `tenant_id` is a **partition key**, which is the whole point: it moves the
-    // tenant filter inside the index. Before this the search took k nearest
-    // neighbours globally and filtered afterwards, so a tenant with more chunks
-    // near the query pushed the others out of the k window entirely — and the
-    // owner's semantic recall returned nothing while reporting no error. It did
-    // not need an attacker, only a talkative group.
+    // `audience` is a **partition key**, which is the whole point: it moves
+    // the audience filter inside the index (import S1). Before tenant
+    // partitioning the search took k nearest neighbours globally and
+    // filtered afterwards, so a tenant with more chunks near the query
+    // pushed the others out of the k window entirely. Audience partitioning
+    // is the same move one level down: a room's search runs inside its
+    // visible partitions only, so proximity to another audience's vector
+    // is not merely filtered out — it is never computed.
     db.exec(
       `CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(
-         tenant_id TEXT PARTITION KEY,
+         audience TEXT PARTITION KEY,
          embedding float[${this.dimensions}]
        )`,
     );
@@ -194,7 +211,7 @@ export class VectorIndex {
         this.db.exec(`DROP TABLE chunks_vec`);
         this.db.exec(
           `CREATE VIRTUAL TABLE chunks_vec USING vec0(
-             tenant_id TEXT PARTITION KEY,
+             audience TEXT PARTITION KEY,
              embedding float[${this.dimensions}]
            )`,
         );
@@ -238,14 +255,16 @@ export class VectorIndex {
    */
   private migrateUnpartitioned(): void {
     const columns = this.db.prepare(`PRAGMA table_info(chunks_vec)`).all() as { name: string }[];
-    if (columns.some((c) => c.name === 'tenant_id')) return;
+    if (columns.some((c) => c.name === 'audience')) return;
     const dimensioneVecchia = this.dimensioneSulDisco() ?? this.dimensions;
 
     const rows = this.db.prepare(`SELECT rowid, embedding FROM chunks_vec`).all() as {
       rowid: number;
       embedding: Buffer;
     }[];
-    const tenantOf = this.db.prepare(`SELECT tenant_id AS t FROM chunks WHERE id = ?`);
+    const tenantOf = this.db.prepare(
+      `SELECT tenant_id AS t, audience AS a FROM chunks WHERE id = ?`,
+    );
 
     // Drop, then create — verified, and not the obvious order. `ALTER TABLE
     // ... RENAME` on a vec0 table renames *only* the main table and leaves its
@@ -258,27 +277,47 @@ export class VectorIndex {
       this.db.exec(`DROP TABLE chunks_vec`);
       this.db.exec(
         `CREATE VIRTUAL TABLE chunks_vec USING vec0(
-           tenant_id TEXT PARTITION KEY,
+           audience TEXT PARTITION KEY,
            embedding float[${dimensioneVecchia}]
          )`,
       );
       const insert = this.db.prepare(
-        `INSERT INTO chunks_vec(rowid, tenant_id, embedding) VALUES (:id, :tenant, :emb)`,
+        `INSERT INTO chunks_vec(rowid, audience, embedding) VALUES (:id, :tenant, :emb)`,
       );
       for (const row of rows) {
-        const owner = tenantOf.get(row.rowid) as { t: string } | undefined;
+        const owner = tenantOf.get(row.rowid) as { t: string; a: string | null } | undefined;
         // A vector whose chunk is gone has nothing to belong to; the backlog
         // will rebuild anything genuinely missing.
         if (!owner) continue;
-        insert.run({ id: BigInt(row.rowid), tenant: owner.t, emb: row.embedding });
+        insert.run({
+          id: BigInt(row.rowid),
+          tenant: encodeAudience(effectiveAudience(owner.a, owner.t)),
+          emb: row.embedding,
+        });
       }
     });
     tx();
   }
 
+  /**
+   * Stored audience of the source row, when the column exists. A vector
+   * index built before the memory store migrated (doctor, direct
+   * openers) must not crash on the missing column: absent column means
+   * every row is legacy, which effectiveAudience already derives.
+   */
+  private sourceAudience(entry: TenantIndexEntry): string | null {
+    const table = entry.kind === 'episode' ? 'episodes' : 'facts';
+    const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === 'audience')) return null;
+    const row = this.db
+      .prepare(`SELECT audience AS a FROM ${table} WHERE tenant_id = ? AND id = ?`)
+      .get(entry.tenantId, entry.sourceId) as { a: string | null } | undefined;
+    return row?.a ?? null;
+  }
+
   async index(
     tenantId: string,
-    entries: { kind: ChunkSource; sourceId: number; text: string }[],
+    entries: { kind: ChunkSource; sourceId: number; text: string; audience?: string | null }[],
     now: string,
   ): Promise<number> {
     return this.indexEntries(
@@ -296,15 +335,18 @@ export class VectorIndex {
     const vectors = await this.embedder.embed(fresh.map((e) => e.text));
 
     const insertChunk = this.db.prepare(
-      `INSERT INTO chunks (tenant_id, source_kind, source_id, text, embedding_v, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO chunks (tenant_id, source_kind, source_id, text, embedding_v, created_at, audience)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
     const insertVector = this.db.prepare(
-      `INSERT INTO chunks_vec(rowid, tenant_id, embedding) VALUES (:id, :tenant, :emb)`,
+      `INSERT INTO chunks_vec(rowid, audience, embedding) VALUES (:id, :tenant, :emb)`,
     );
 
     const tx = this.db.transaction(() => {
       for (const [i, entry] of fresh.entries()) {
+        const audience = encodeAudience(
+          effectiveAudience(entry.audience ?? this.sourceAudience(entry), entry.tenantId),
+        );
         const info = insertChunk.run(
           entry.tenantId,
           entry.kind,
@@ -312,11 +354,12 @@ export class VectorIndex {
           entry.text,
           this.embedder.id,
           now,
+          audience,
         );
         // BigInt, not Number: vec0 rejects the latter outright.
         insertVector.run({
           id: BigInt(info.lastInsertRowid),
-          tenant: entry.tenantId,
+          tenant: audience,
           emb: toVectorBlob(vectors[i]!),
         });
       }
@@ -342,6 +385,7 @@ export class VectorIndex {
     query: string,
     limit = 10,
     budget?: EmbeddingBudget,
+    audienceVisibility?: AudienceVisibility,
   ): Promise<
     { chunkId: number; kind: ChunkSource; sourceId: number; text: string; distance: number }[]
   > {
@@ -350,21 +394,54 @@ export class VectorIndex {
     // HTTP completion can resume before the timer callback. Check before entering SQLite.
     budget?.checkDeadline();
     if (!vector) return [];
-    return this.db
-      .prepare(
-        `SELECT c.id AS chunkId, c.source_kind AS kind, c.source_id AS sourceId, c.text, v.distance
-         FROM chunks_vec v
-         JOIN chunks c ON c.id = v.rowid
-         WHERE v.embedding MATCH :emb AND k = :k AND v.tenant_id = :tenant
-         ORDER BY v.distance`,
-      )
-      .all({ emb: toVectorBlob(vector), k: limit * 2, tenant: tenantId }) as {
+    // One kNN per visible partition, merged by distance. The partition
+    // condition is inside vec0, so other audiences' vectors are never
+    // candidates; the tenant join stays as the storage-scope lock.
+    // anyGroup (owner-private room) enumerates the group partitions
+    // actually present in this tenant: still one kNN per partition,
+    // still never a candidate from a direct or another tenant.
+    const groupPartitions =
+      audienceVisibility?.anyGroup === true
+        ? (
+            this.db
+              .prepare(
+                `SELECT DISTINCT audience AS a FROM chunks
+                 WHERE tenant_id = ? AND audience LIKE 'group:%'`,
+              )
+              .all(tenantId) as { a: string }[]
+          ).map((row) => row.a)
+        : [];
+    const partitions =
+      audienceVisibility === undefined
+        ? [encodeAudience(effectiveAudience(null, tenantId))]
+        : [...new Set([...audienceVisibility.exact, ...groupPartitions])];
+    const stmt = this.db.prepare(
+      `SELECT c.id AS chunkId, c.source_kind AS kind, c.source_id AS sourceId, c.text, v.distance
+       FROM chunks_vec v
+       JOIN chunks c ON c.id = v.rowid
+       WHERE v.embedding MATCH :emb AND k = :k AND v.audience = :audience
+         AND c.tenant_id = :tenant
+       ORDER BY v.distance`,
+    );
+    type Hit = {
       chunkId: number;
       kind: ChunkSource;
       sourceId: number;
       text: string;
       distance: number;
-    }[];
+    };
+    const hits: Hit[] = [];
+    for (const audience of partitions) {
+      hits.push(
+        ...(stmt.all({
+          emb: toVectorBlob(vector),
+          k: limit * 2,
+          audience,
+          tenant: tenantId,
+        }) as Hit[]),
+      );
+    }
+    return hits.sort((a, b) => a.distance - b.distance).slice(0, limit * 2);
   }
 
   /**

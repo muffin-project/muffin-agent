@@ -1,4 +1,6 @@
 import type { TrustTier } from '../policy/types.js';
+import type { RoomAudience } from '../surface/room.js';
+import { audienceVisibility, canRoomSee, effectiveAudience } from './audience.js';
 import { EmbedderUnavailable, type EmbeddingBudget } from './embed.js';
 import type { Reranker } from './rerank.js';
 import { type FactOrigin, isRequestPredicate } from './schema.js';
@@ -329,6 +331,16 @@ export type RecallOptions = {
    * and is waiting on purpose (`muffin memory search`), not for a turn.
    */
   budgetMs?: number | null;
+  /**
+   * Who reads the answer (room #1308). Record audience is gated
+   * against it before ranking: FTS predicate, vector partitions,
+   * graph/pinned/neighbourhood membership. Absent derives the room
+   * from the tenant (host = owner-private, group/direct = itself),
+   * which is the visibility legacy callers already had; a caller
+   * whose destination differs from its tenant (routine on host
+   * delivered to a group) must pass the real room.
+   */
+  roomAudience?: RoomAudience | undefined;
 };
 
 /**
@@ -592,6 +604,18 @@ export async function recall(
   // past. Under the default instant — now — it stays out, which is what
   // `superseded_at` is for.
   const includeSuperseded = when !== undefined;
+  const room: RoomAudience =
+    options.roomAudience ??
+    (tenantId === 'host'
+      ? { kind: 'owner-private' }
+      : tenantId.startsWith('group:')
+        ? { kind: 'group', tenantId, ownerPresent: 'unknown', membersKnown: false }
+        : tenantId.startsWith('direct:')
+          ? { kind: 'direct-unverified', tenantId }
+          : { kind: 'unknown' });
+  const visible = audienceVisibility(room);
+  const canSee = (stored: string | null | undefined): boolean =>
+    canRoomSee(effectiveAudience(stored, tenantId), room);
 
   // `role` and `undone_at` live on the durable episode row. Do not duplicate
   // them into every retrieval projection just to render provenance: FTS,
@@ -632,6 +656,7 @@ export async function recall(
   const escludi = options.excludeTurnIds ?? [];
   const esclusiSet = new Set(escludi);
   const episodeFilter = {
+    audienceVisibility: visible,
     includeSuperseded,
     excludeTurnIds: escludi,
     surface: options.surface,
@@ -703,11 +728,11 @@ export async function recall(
     let searchFallita = false;
     try {
       if (budgetMs === null) {
-        vectorHits = await deps.vectors.search(tenantId, query, limit * 2);
+        vectorHits = await deps.vectors.search(tenantId, query, limit * 2, undefined, visible);
       } else {
         const index = deps.vectors;
         const bounded = await withinBudget(deadline, (budget) =>
-          index.search(tenantId, query, limit * 2, budget),
+          index.search(tenantId, query, limit * 2, budget, visible),
         );
         if (!bounded.ok) {
           // Not a failure of the embedder and not a store fault: the half did not
@@ -773,7 +798,7 @@ export async function recall(
           // buys the exact same successor rule the graph hop uses, instead of a
           // second, divergent copy of it.
           const fact = deps.store.factById(tenantId, hit.sourceId);
-          if (!fact) return;
+          if (!fact || !canSee(fact.audience)) return;
           if (fact.expiredAt !== null && !includeSuperseded) return;
           // The gate above only ever excluded a fact that is *itself* retired
           // — it never asked whether an *active* fact had even been recorded
@@ -793,7 +818,7 @@ export async function recall(
               .some((f) => f.id === fact.id);
             if (!inForceThen) return;
           }
-          const successor = successorOf(deps.store, tenantId, fact);
+          const successor = successorOf(deps.store, tenantId, fact, canSee);
           fuse(
             `fact:${fact.id}`,
             {
@@ -827,7 +852,8 @@ export async function recall(
         // it is absent here is `provenanceOf` having read the fact-shaped row —
         // which cannot happen on this path, since `hit.kind === 'fact'` already
         // returned above.
-        if (!provenance || provenance.connector === undefined) return;
+        if (!provenance || provenance.connector === undefined || !canSee(provenance.audience))
+          return;
         const connector = provenance.connector;
         if (provenance.supersededAt != null && !includeSuperseded) return;
         if (options.surface !== undefined && connector !== options.surface) return;
@@ -884,12 +910,13 @@ export async function recall(
       // big enough to move anything is big enough to erase the agreement
       // between the two rankers, and it fails invisibly, because the list still
       // looks sorted by relevance.
-      const facts =
+      const facts = (
         when === undefined
           ? deps.store.activeFacts(tenantId, entity.id)
           : when === EVERY_INSTANT
             ? deps.store.allFacts(tenantId, entity.id)
-            : deps.store.factsAsOf(tenantId, entity.id, when);
+            : deps.store.factsAsOf(tenantId, entity.id, when)
+      ).filter((f) => canSee(f.audience));
       if (facts.length > 0 && !strategies.includes('graph')) strategies.push('graph');
 
       // The graph knows this entity and has nothing that reaches the instant
@@ -898,7 +925,8 @@ export async function recall(
       // question about May with it. Saying so costs one line and is the only
       // honest output.
       if (facts.length === 0 && when !== undefined && when !== EVERY_INSTANT) {
-        const nearest = deps.store.nearestFactTo(tenantId, entity.id, when);
+        const nearestRaw = deps.store.nearestFactTo(tenantId, entity.id, when);
+        const nearest = nearestRaw && canSee(nearestRaw.audience) ? nearestRaw : null;
         gaps.push({
           kind: 'temporal',
           entity: entity.name,
@@ -915,7 +943,7 @@ export async function recall(
       }
 
       selectForExpansion(facts).forEach((fact, rank) => {
-        const successor = successorOf(deps.store, tenantId, fact);
+        const successor = successorOf(deps.store, tenantId, fact, canSee);
         fuse(
           `fact:${fact.id}`,
           {
@@ -1048,6 +1076,7 @@ export async function recall(
         k,
         includeSuperseded,
         escludi,
+        visible,
       )) {
         const key = `episode:${near.id}`;
         if (already.has(key) || near.id === options.excludeEpisodeId) continue;
@@ -1099,7 +1128,7 @@ export async function recall(
   const alreadyFound = new Set(kept.filter((i) => i.kind === 'fact').map((i) => i.id));
   const pinnedCandidates = deps.store
     .pinnedFacts(tenantId)
-    .filter((f) => f.expiredAt === null && !alreadyFound.has(f.id));
+    .filter((f) => f.expiredAt === null && !alreadyFound.has(f.id) && canSee(f.audience));
   const pinnedOverflow = Math.max(0, pinnedCandidates.length - PINNED_BUDGET);
   const pinnedItems: RecallItem[] = pinnedCandidates.slice(0, PINNED_BUDGET).map((f) => ({
     kind: 'fact',
@@ -1150,10 +1179,17 @@ function factText(fact: Fact): string {
  * `expiredAt` and `supersededBy`. Keying on `expiredAt` alone would report
  * dedup bookkeeping as a change of mind.
  */
-function successorOf(store: MemoryStore, tenantId: string, fact: Fact): Fact | null {
-  return fact.supersededBy !== null && fact.validTo !== null
-    ? store.factById(tenantId, fact.supersededBy)
-    : null;
+function successorOf(
+  store: MemoryStore,
+  tenantId: string,
+  fact: Fact,
+  canSee: (stored: string | null | undefined) => boolean,
+): Fact | null {
+  if (fact.supersededBy === null || fact.validTo === null) return null;
+  const successor = store.factById(tenantId, fact.supersededBy);
+  // replacedBy carries the successor's text into the prompt: it is a
+  // record like any other and the audience gate applies to it too.
+  return successor && canSee(successor.audience) ? successor : null;
 }
 
 /**

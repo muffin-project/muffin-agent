@@ -3,6 +3,12 @@ import { ensureColumn } from '../lock/durable.js';
 import type { TrustTier } from '../policy/types.js';
 import { StateStore } from '../state/store.js';
 import { redactText } from '../tracing/redact.js';
+import {
+  type AudienceVisibility,
+  audienceSql,
+  encodeAudience,
+  type RecordAudience,
+} from './audience.js';
 import { IngestLock, type LockOutcome } from './ingest-lock.js';
 import {
   DEFAULT_FUNCTIONAL_PREDICATES,
@@ -41,9 +47,13 @@ export type EpisodeInput = {
    * not a gap to fill by guessing.
    */
   turnId?: string;
+  /** Record audience (audience.ts). Absent = legacy derivation from tenant. */
+  audience?: RecordAudience;
 };
 
-export type Episode = EpisodeInput & {
+export type Episode = Omit<EpisodeInput, 'audience'> & {
+  /** Stored audience encoding, or null on legacy rows. */
+  audience?: string | null;
   id: number;
   extractionV: number;
   /** `episodes.undone_at`: when `markEpisodesUndone` marked it, or absent. */
@@ -75,6 +85,8 @@ export type FactInput = {
   pinned?: boolean;
   extractionV: number;
   recordedAt: string;
+  /** Record audience; derived facts carry the most restrictive of sources. */
+  audience?: RecordAudience;
 };
 
 export type Fact = {
@@ -108,6 +120,8 @@ export type Fact = {
    * `recall.ts`'s pinned-core comment for the whole mechanism.
    */
   pinned: number;
+  /** Stored audience encoding, or null on legacy rows (derive from tenant). */
+  audience?: string | null;
 };
 
 /**
@@ -129,6 +143,8 @@ export type EpisodeHit = {
   supersededAt: string | null;
   /** `episodes.turn_id`: NULL for rows written before the column, and for evidence no turn produced. */
   turnId: string | null;
+  /** Stored audience encoding, or null on legacy rows. */
+  audience: string | null;
 };
 
 /**
@@ -161,6 +177,13 @@ export type EpisodeFilter = {
    * `docs/history/legacy-cognitive/` chiama inventare precisione all'indietro.
    */
   excludeTurnIds?: readonly string[] | undefined;
+  /**
+   * Record audiences the room may see (audience.ts
+   * audienceVisibility). Filtered inside the query, before LIMIT/rank:
+   * a row excluded downstream already consumed a slot and already
+   * weighed in fusion. Absent = legacy tenant derivation only.
+   */
+  audienceVisibility?: AudienceVisibility | undefined;
 };
 
 export type ReviewItemInput = {
@@ -335,6 +358,10 @@ export class MemoryStore {
     // D11's memory half. Additive next to `turn_id` for the same reason:
     // nullable, no default, no row loses or gains a fact it never had.
     ensureColumn(db, 'episodes', 'undone_at', 'undone_at TEXT');
+    // Import S1 record audience. Nullable, no backfill: NULL derives
+    // from tenant exactly as the row was visible before the column.
+    ensureColumn(db, 'episodes', 'audience', 'audience TEXT');
+    ensureColumn(db, 'facts', 'audience', 'audience TEXT');
     // The pinned lookup runs on every recall call — every turn with memory
     // enabled — so it earns the same treatment `idx_facts_active` gives
     // `expired_at`. Placed after `ensureColumn`, never before: on a database
@@ -375,9 +402,10 @@ export class MemoryStore {
   addEpisode(input: EpisodeInput): number {
     const stmt = this.db.prepare(
       `INSERT INTO episodes (tenant_id, connector, thread_key, actor_id, role, kind, content,
-                             vault_path, media_meta, trust_tier, created_at, extraction_v, turn_id)
+                             vault_path, media_meta, trust_tier, created_at, extraction_v, turn_id,
+                             audience)
        VALUES (@tenantId, @connector, @threadKey, @actorId, @role, @kind, @content,
-               @vaultPath, @mediaMeta, @trustTier, @createdAt, 0, @turnId)`,
+               @vaultPath, @mediaMeta, @trustTier, @createdAt, 0, @turnId, @audience)`,
     );
     const info = stmt.run({
       ...input,
@@ -385,6 +413,7 @@ export class MemoryStore {
       actorId: input.actorId ?? null,
       vaultPath: input.vaultPath ?? null,
       turnId: input.turnId ?? null,
+      audience: input.audience === undefined ? null : encodeAudience(input.audience),
       mediaMeta: input.mediaMeta ? JSON.stringify(input.mediaMeta) : null,
     });
     return Number(info.lastInsertRowid);
@@ -580,10 +609,12 @@ export class MemoryStore {
       .prepare(
         `INSERT INTO facts (tenant_id, subject_id, predicate, object_id, object_value,
                             valid_from, valid_to, recorded_at, episode_id, speaker_id,
-                            trust_tier, confidence, origin, importance, pinned, extraction_v)
+                            trust_tier, confidence, origin, importance, pinned, extraction_v,
+                            audience)
          VALUES (@tenantId, @subjectId, @predicate, @objectId, @objectValue,
                  @validFrom, @validTo, @recordedAt, @episodeId, @speakerId,
-                 @trustTier, @confidence, @origin, @importance, @pinned, @extractionV)`,
+                 @trustTier, @confidence, @origin, @importance, @pinned, @extractionV,
+                 @audience)`,
       )
       .run({
         ...input,
@@ -594,6 +625,7 @@ export class MemoryStore {
         validTo: input.validTo ?? null,
         speakerId: input.speakerId ?? null,
         origin: input.origin ?? 'said',
+        audience: input.audience === undefined ? null : encodeAudience(input.audience),
         importance: input.importance ?? 0,
         // better-sqlite3 cannot bind a JS boolean; SQLite has no boolean type
         // to bind it to either, which is the same fact `Fact.pinned` reading
@@ -662,7 +694,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -694,11 +726,13 @@ export class MemoryStore {
                   f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                   f.expired_at AS expiredAt, f.episode_id AS episodeId,
                   f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                  f.superseded_by AS supersededBy
+                  f.superseded_by AS supersededBy, f.audience
            FROM facts f
            JOIN entities s ON s.id = f.subject_id
            LEFT JOIN entities o ON o.id = f.object_id
            WHERE f.tenant_id = ? AND f.expired_at IS NULL AND f.superseded_by IS NULL
+             AND (COALESCE(f.audience, 'owner-private') IN ('owner-private', 'public')
+                  OR COALESCE(f.audience, 'owner-private') LIKE 'group:%')
              AND f.trust_tier <= 1 AND f.importance ${importance}
            ORDER BY f.recorded_at DESC, f.id DESC
            LIMIT ?`,
@@ -733,11 +767,13 @@ export class MemoryStore {
                   f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                   f.expired_at AS expiredAt, f.episode_id AS episodeId,
                   f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                  f.superseded_by AS supersededBy
+                  f.superseded_by AS supersededBy, f.audience
            FROM facts f
            JOIN entities s ON s.id = f.subject_id
            LEFT JOIN entities o ON o.id = f.object_id
            WHERE f.tenant_id = ? AND f.expired_at IS NULL AND f.superseded_by IS NULL
+             AND (COALESCE(f.audience, 'owner-private') IN ('owner-private', 'public')
+                  OR COALESCE(f.audience, 'owner-private') LIKE 'group:%')
              AND f.trust_tier <= 1 AND f.importance >= 2 AND f.origin = ?
              AND f.recorded_at >= ? AND f.recorded_at <= ?
              AND (f.valid_from IS NULL OR f.valid_from <= ?)
@@ -854,7 +890,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -919,7 +955,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -949,7 +985,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -994,7 +1030,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -1070,7 +1106,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -1106,7 +1142,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -1126,7 +1162,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -1171,14 +1207,19 @@ export class MemoryStore {
     // restano parametri (`?`), solo il *numero* di segnaposto entra nel testo.
     const esclusi = filter.excludeTurnIds ?? [];
     const buco = esclusi.map(() => '?').join(',');
+    const aud =
+      filter.audienceVisibility === undefined
+        ? null
+        : audienceSql('e.audience', 'e.tenant_id', filter.audienceVisibility);
     return this.db
       .prepare(
         `SELECT e.id, e.content, e.created_at AS createdAt, e.trust_tier AS trustTier,
                 e.connector, e.thread_key AS threadKey, e.superseded_at AS supersededAt,
-                e.turn_id AS turnId
+                e.turn_id AS turnId, e.audience
          FROM episodes_fts f
          JOIN episodes e ON e.id = f.rowid
          WHERE episodes_fts MATCH ? AND e.tenant_id = ?
+           ${aud === null ? '' : `AND ${aud.clause}`}
            ${esclusi.length === 0 ? '' : `AND (e.turn_id IS NULL OR e.turn_id NOT IN (${buco}))`}
            -- The other half of the history mode, and the one still missing.
            -- A vault note edited in June and a message withdrawn keep their old
@@ -1199,6 +1240,7 @@ export class MemoryStore {
           .map((t) => `"${t}"`)
           .join(' OR '),
         tenantId,
+        ...(aud?.params ?? []),
         ...esclusi,
         filter.includeSuperseded ? 1 : 0,
         filter.surface ?? null,
@@ -1238,6 +1280,7 @@ export class MemoryStore {
     k: number,
     includeSuperseded = false,
     excludeTurnIds: readonly string[] = [],
+    audienceVisibility?: AudienceVisibility,
   ): EpisodeHit[] {
     if (k <= 0) return [];
     const anchor = this.episodeWindow(tenantId, episodeId);
@@ -1245,12 +1288,17 @@ export class MemoryStore {
     // Dentro la query e non a valle, per la stessa ragione della porta
     // testuale: `k` righe escluse dopo sono `k` vicini che non arrivano.
     const buco = excludeTurnIds.map(() => '?').join(',');
+    const aud =
+      audienceVisibility === undefined
+        ? null
+        : audienceSql('e.audience', 'e.tenant_id', audienceVisibility);
     const sql = (comparison: string, order: string): string =>
       `SELECT e.id, e.content, e.created_at AS createdAt, e.trust_tier AS trustTier,
               e.connector, e.thread_key AS threadKey, e.superseded_at AS supersededAt,
-              e.turn_id AS turnId
+              e.turn_id AS turnId, e.audience
        FROM episodes e
        WHERE e.tenant_id = ? AND e.connector = ? AND e.thread_key = ?
+         ${aud === null ? '' : `AND ${aud.clause}`}
          AND e.content IS NOT NULL
          AND (? = 1 OR e.superseded_at IS NULL)
          ${excludeTurnIds.length === 0 ? '' : `AND (e.turn_id IS NULL OR e.turn_id NOT IN (${buco}))`}
@@ -1267,6 +1315,7 @@ export class MemoryStore {
           tenantId,
           anchor.connector,
           anchor.threadKey,
+          ...(aud?.params ?? []),
           includeSuperseded ? 1 : 0,
           ...excludeTurnIds,
           anchor.createdAt,
@@ -1516,13 +1565,14 @@ export class MemoryStore {
      * vale per una via su due.
      */
     turnId?: string | null;
+    audience?: string | null;
   } | null {
     const row =
       kind === 'episode'
         ? (this.db
             .prepare(
               `SELECT trust_tier AS trustTier, created_at AS createdAt, connector,
-                      superseded_at AS supersededAt, turn_id AS turnId
+                      superseded_at AS supersededAt, turn_id AS turnId, audience
                FROM episodes WHERE tenant_id = ? AND id = ?`,
             )
             .get(tenantId, sourceId) as
@@ -1532,6 +1582,7 @@ export class MemoryStore {
                 connector: string;
                 supersededAt: string | null;
                 turnId: string | null;
+                audience: string | null;
               }
             | undefined)
         : // `origin` comes back here for the same reason `trust_tier` does: the
@@ -1542,10 +1593,15 @@ export class MemoryStore {
           // this method was written to fix.
           (this.db
             .prepare(
-              `SELECT trust_tier AS trustTier, recorded_at AS createdAt, origin FROM facts WHERE tenant_id = ? AND id = ?`,
+              `SELECT trust_tier AS trustTier, recorded_at AS createdAt, origin, audience FROM facts WHERE tenant_id = ? AND id = ?`,
             )
             .get(tenantId, sourceId) as
-            | { trustTier: TrustTier; createdAt: string; origin: FactOrigin }
+            | {
+                trustTier: TrustTier;
+                createdAt: string;
+                origin: FactOrigin;
+                audience: string | null;
+              }
             | undefined);
     return row ?? null;
   }
@@ -1559,7 +1615,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy, f.retired_reason AS retiredReason
+                f.superseded_by AS supersededBy, f.audience, f.retired_reason AS retiredReason
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -1580,7 +1636,7 @@ export class MemoryStore {
         `SELECT id, tenant_id AS tenantId, connector, thread_key AS threadKey, actor_id AS actorId,
                 role, kind, content, vault_path AS vaultPath, trust_tier AS trustTier,
                 created_at AS createdAt, extraction_v AS extractionV, turn_id AS turnId,
-                undone_at AS undoneAt
+                undone_at AS undoneAt, audience
          FROM episodes WHERE tenant_id = ? AND id = ?`,
       )
       .get(tenantId, id) as
@@ -1638,7 +1694,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
@@ -1667,7 +1723,7 @@ export class MemoryStore {
                 f.valid_from AS validFrom, f.valid_to AS validTo, f.recorded_at AS recordedAt,
                 f.expired_at AS expiredAt, f.episode_id AS episodeId,
                 f.trust_tier AS trustTier, f.confidence, f.origin, f.importance, f.pinned,
-                f.superseded_by AS supersededBy
+                f.superseded_by AS supersededBy, f.audience
          FROM facts f
          JOIN entities s ON s.id = f.subject_id
          LEFT JOIN entities o ON o.id = f.object_id
