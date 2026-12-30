@@ -143,7 +143,8 @@ it.each([
     expect(names[discoveryIndex + 1] === 'http_get').toBe(scene.preferReader);
     const editorIndex = names.indexOf('fs_edit');
     expect(editorIndex).toBeGreaterThanOrEqual(0);
-    expect(editorIndex < discoveryIndex).toBe(!('external' in scene));
+    // #1339: fs_edit is in the always-visible coding core, external turn included.
+    expect(editorIndex < discoveryIndex).toBe(true);
     expect(
       runtime.db.prepare("SELECT call_id FROM turn_tool_calls WHERE tool = 'http_get'").all(),
     ).toEqual([]);

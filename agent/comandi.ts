@@ -115,6 +115,13 @@ export type ContestoComandi = {
    * this ever runs.
    */
   debug?: ((dettaglio: boolean) => Promise<string>) | undefined;
+  /** /coding (#1339): session exec grants, injected by the surface. */
+  coding?:
+    | {
+        list: (sessionId: string) => { root: string; grantedAt: string }[];
+        revoke: (sessionId: string) => number;
+      }
+    | undefined;
 };
 
 export type SistemaComandi = {
@@ -170,6 +177,10 @@ export const COMANDI: readonly {
       "disfa l'ultimo turno che ha cambiato file: da solo mostra cosa tornerebbe, `/annulla conferma` lo fa",
   },
   { nome: 'stato', aiuto: '[ID] attività in corso o dettaglio di un lavoro' },
+  {
+    nome: 'coding',
+    aiuto: 'grant shell di sessione nel workspace: /coding mostra, /coding revoca toglie',
+  },
   { nome: 'stop', aiuto: 'interrompe il turno in corso; quelli in coda restano' },
   { nome: 'steer', aiuto: '<testo> — corregge il turno in corso, al prossimo passo' },
   { nome: 'pause', aiuto: 'ferma job e turni in coda finché non riprendi' },
@@ -242,6 +253,32 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
           verbo === 'conferma'
             ? testo
             : `${testo.replace('aggiungi --yes per procedere.', `per farlo: /annulla conferma ${turnId}`)}`,
+      };
+    }
+
+    case 'coding': {
+      if (ctx.coding === undefined) return { testo: 'qui il coding non è cablato.' };
+      if (arg === 'revoca') {
+        const n = ctx.coding.revoke(ctx.sessionId);
+        return {
+          testo:
+            n === 0
+              ? 'nessun grant di sessione attivo da revocare.'
+              : `revocato: shell di sessione tolta (${n} grant). Il prossimo comando nel workspace chiederà di nuovo.`,
+        };
+      }
+      if (arg !== '') return { testo: '/coding mostra i grant; /coding revoca li toglie.' };
+      const grants = ctx.coding.list(ctx.sessionId);
+      return {
+        testo:
+          grants.length === 0
+            ? 'nessun grant shell di sessione: il primo coding_run nel workspace chiederà il tuo sì.'
+            : grants
+                .map(
+                  (g) =>
+                    `shell sandboxed concessa in ${g.root} dal ${g.grantedAt} (revoca: /coding revoca)`,
+                )
+                .join('\n'),
       };
     }
 

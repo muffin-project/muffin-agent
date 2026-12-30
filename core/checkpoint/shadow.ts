@@ -74,6 +74,13 @@ export type CheckpointOutcome =
       created: boolean;
       /** File lasciati fuori per il tetto di dimensione, per nome. */
       skipped: string[];
+      /**
+       * Paths the checkpoint does not cover (nested repos, node_modules,
+       * unreadable or non-file entries, oversized files). Non-empty means
+       * coverage is incomplete: an auto-allow must not ride on this
+       * checkpoint (#1339) — the caller asks instead.
+       */
+      omitted: string[];
     }
   | { ok: false; reason: 'git_unavailable' | 'too_large' | 'git_failed'; detail: string };
 
@@ -296,8 +303,17 @@ export class CheckpointStore {
         return true;
       }
       for (const name of names) {
-        if ((ALWAYS_EXCLUDED as readonly string[]).includes(name)) continue;
         const full = join(dir, name);
+        if ((ALWAYS_EXCLUDED as readonly string[]).includes(name)) {
+          // The root `.git` is excluded by design and deny-written by the
+          // coding lane, so it is not incomplete coverage. Everything else
+          // excluded — node_modules at any depth, a nested `.git` — is
+          // writable tree the checkpoint cannot undo: name it as omitted.
+          if (!(name === '.git' && dir === this.realRoot)) {
+            omitted.push(relative(this.realRoot, full));
+          }
+          continue;
+        }
         let st: ReturnType<typeof lstatSync>;
         try {
           st = lstatSync(full);
@@ -409,7 +425,13 @@ export class CheckpointStore {
       if (existing === undefined && info.mayStartTurn !== true)
         return failed('manca il checkpoint prima del primo effetto del turno', 1);
       if (existing !== undefined && info.cause === 'pre-turn')
-        return { ok: true, sha: existing.first, created: false, skipped: [] };
+        return {
+          ok: true,
+          sha: existing.first,
+          created: false,
+          skipped: [],
+          omitted: existing.omitted ?? ['(copertura non registrata)'],
+        };
       const staged = await this.stage();
       if (!staged.ok) return staged;
       const sha = await this.commitTree(staged.tree, info.turnId, info.cause);
@@ -424,7 +446,13 @@ export class CheckpointStore {
       record.calls.push({ callId: info.callId, cause: info.cause, sha: sha.sha, at });
       manifest.turns[info.turnId] = record;
       this.writeManifest(manifest);
-      return { ok: true, sha: sha.sha, created: sha.created, skipped: staged.skipped };
+      return {
+        ok: true,
+        sha: sha.sha,
+        created: sha.created,
+        skipped: staged.skipped,
+        omitted: staged.omitted,
+      };
     });
   }
 

@@ -614,6 +614,25 @@ export type RegisteredTool = {
   resolveEffectPaths?: (args: Record<string, unknown>, ctx: ToolContext) => readonly string[];
   /** Resolve the operation's binding and the scope to show before consent. */
   approvalScope?: (args: unknown) => PreparedApprovalScope;
+  /**
+   * The exact tree root this call may change, for a `draft` capability that
+   * does not touch one file (`coding_run`, #1339). The loop takes the
+   * shadow-git checkpoint of that root before executing; incomplete
+   * coverage or a failed checkpoint escalates to `ask`, never auto-allow
+   * with a note. Throws when the call is outside every granted root.
+   */
+  checkpointRoot?: (args: Record<string, unknown>, ctx: ToolContext) => string | readonly string[];
+  /**
+   * Why this call must not auto-allow on this host/session even when the
+   * kernel says `draft` (no session grant yet, macOS without the AF_UNIX
+   * block, tainted turn). `undefined` means the boundary holds. A reason
+   * escalates the verdict to `ask` and is shown to the owner.
+   */
+  autoAllowBlocker?: (
+    args: Record<string, unknown>,
+    ctx: ToolContext,
+    taint: TrustTier,
+  ) => string | undefined;
 };
 
 export type LoopDeps = {

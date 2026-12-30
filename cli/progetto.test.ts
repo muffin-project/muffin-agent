@@ -19,10 +19,12 @@ describe('muffin progetto', () => {
     const dir = join(home(), 'foo');
     mkdirSync(dir, { recursive: true });
     expect(run(h, []).out).toContain('nessun progetto concesso');
-    const r = run(h, ['aggiungi', dir, '--comandi', '--rete', 'registry.npmjs.org']);
+    // Comandi senza scrittura: rifiutati, concessioni separate (#1339).
+    expect(run(h, ['aggiungi', dir, '--comandi']).code).toBe(2);
+    const r = run(h, ['aggiungi', dir, '--scrittura', '--comandi', '--rete', 'registry.npmjs.org']);
     expect(r.code).toBe(0);
-    expect(r.out).toContain('sola lettura');
-    expect(r.out).toContain('comandi: registrati, non ancora applicati');
+    expect(r.out).toContain('lettura+scrittura');
+    expect(r.out).toContain('comandi: coding_run sandboxed');
     expect(r.out).toContain('rete: registrata, non ancora applicata');
     expect(run(h, ['lista']).out).toContain(dir);
   });

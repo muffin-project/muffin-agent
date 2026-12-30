@@ -128,13 +128,15 @@ class SchemaDriven implements Provider {
 describe('#469 production-path capability discovery', () => {
   it.each([
     { label: 'owner text', origin: 'owner', authoredText: 'Correggi quel refuso.', core: true },
+    // #1339: the minimal coding catalogue (fs_edit included) is always in
+    // the core menu; authority filtering, not discovery, is what removes it.
     {
       label: 'external text',
       origin: 'external',
       authoredText: 'Correggi quel refuso.',
-      core: false,
+      core: true,
     },
-    { label: 'an uncaptioned forward', origin: 'owner', authoredText: '', core: false },
+    { label: 'an uncaptioned forward', origin: 'owner', authoredText: '', core: true },
     {
       label: 'an ineligible editor',
       origin: 'owner',

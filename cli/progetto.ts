@@ -29,7 +29,8 @@ export function applicazione(p: Project): string[] {
       'metadati Git. Usa `git worktree list` nel repository per trovare il checkout. Indica la cartella di un checkout con `muffin progetto aggiungi` per usarla in un Work.',
     );
   }
-  if (p.exec !== 'none') note.push('comandi: registrati, non ancora applicati (F3)');
+  if (p.exec !== 'none')
+    note.push('comandi: coding_run sandboxed in questa radice, con checkpoint (#1339)');
   if (p.net.length > 0) note.push('rete: registrata, non ancora applicata (F4)');
   if (p.git !== 'none') note.push('git: registrato, non ancora applicato (F7/F10)');
   return note;
@@ -134,6 +135,12 @@ export function cmdProgetto(home: string, argv: string[], deps?: Partial<Progett
       const dir = sub === 'home' ? '~' : parsed.positional[0];
       if (dir === undefined || parsed.positional.length > (sub === 'home' ? 0 : 1)) {
         err(PROGETTO_USAGE.trim());
+        return 2;
+      }
+      if (parsed.comandi && !parsed.scrittura) {
+        err(
+          '--comandi richiede --scrittura: lettura, scrittura e comandi sono concessioni separate.',
+        );
         return 2;
       }
       if (parsed.scrittura && parsed.lettura) {

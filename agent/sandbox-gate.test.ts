@@ -115,8 +115,11 @@ describe('the shell tool exists only where a containment was proved', () => {
     const names = runtime.deps.tools.map((t) => t.spec.name);
     expect(names).not.toContain('shell_run');
     expect(names).not.toContain('shell_run_write');
+    expect(names).not.toContain('coding_run');
     expect(names).toContain('fs_read');
-    const gap = runtime.capabilityGaps.find((g) => g.capability === 'shell_run, shell_run_write');
+    const gap = runtime.capabilityGaps.find(
+      (g) => g.capability === 'shell_run, shell_run_write, coding_run',
+    );
     expect(gap?.kind).toBe('disabled');
     expect(gap?.reason).toMatch(/CVE-2026-87766|unverified/);
     expect(gap?.remedy).toBeTruthy();

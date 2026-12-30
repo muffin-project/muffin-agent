@@ -1225,6 +1225,10 @@ export function comandiPerTelegram(
       },
       budget: runtime.budget,
       sessionId,
+      coding: {
+        list: (sid: string) => runtime.codingSessionGrants.list(sid),
+        revoke: (sid: string) => runtime.codingSessionGrants.revoke(sid),
+      },
       // Telegram non ha una riga di stato né un footer dove metterli: il
       // livello di dettaglio parte da quello normale a ogni avvio, e `/debug`
       // qui cambia soltanto cosa risponde il comando stesso. Vedi

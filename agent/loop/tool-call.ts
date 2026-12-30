@@ -375,12 +375,111 @@ export async function runTool(
     { [ATTR.capability]: capability, [ATTR.taint]: snapshot.currentTaint() },
     span,
   );
-  const decision = hooks?.decided ?? snapshot.check(capability, resource, args);
+  let decision = hooks?.decided ?? snapshot.check(capability, resource, args);
   decisionSpan.setAttributes({
     [ATTR.policyEffect]: decision.effect,
     ...(decision.effect === 'deny' ? { [ATTR.policyDenyCode]: decision.code } : {}),
   });
   decisionSpan.end();
+
+  /**
+   * Tree-checkpoint draft (`coding_run`, #1339, superseding F3 #1068).
+   * There is no single file to photograph: there is an exact root, and its
+   * shadow-git checkpoint is taken BEFORE the verdict executes. Auto-allow
+   * (the kernel's `draft`) survives only with a complete checkpoint in
+   * hand and no blocker — no session/project grant, macOS without the
+   * AF_UNIX block, a tainted turn, skipped/omitted coverage (node_modules,
+   * nested repos, oversized files) all escalate to `ask` with the reason.
+   * Never auto-allow with a note. On an approval replay the checkpoint is
+   * retaken and the verdict stays `ask`: the owner already said yes,
+   * knowing what was missing.
+   */
+  let treeNote = '';
+  let treeCheckpointed = false;
+  if (
+    decision.effect === 'draft' &&
+    tool.checkpointRoot !== undefined &&
+    tool.autoAllowBlocker !== undefined
+  ) {
+    let roots: string[] = [];
+    let motivo: string | undefined;
+    try {
+      const resolved = tool.checkpointRoot(args, ctx);
+      roots = [...(typeof resolved === 'string' ? [resolved] : resolved)];
+    } catch (error) {
+      // Outside every granted root there is nothing to ask about: the
+      // handler would refuse anyway, and an approval card must never be
+      // the door out of the grant.
+      span.end({ status: 'error', error: 'coding_outside_grant' });
+      emitToolEnd(true);
+      return {
+        type: 'tool_result',
+        toolCallId: call.id,
+        isError: true,
+        content: redactText(error instanceof Error ? error.message : String(error)),
+      };
+    }
+    const notes: string[] = [];
+    for (const root of roots) {
+      if (deps.checkpoints === undefined) {
+        motivo = 'questo processo non sa prendere il checkpoint dell’albero';
+        break;
+      }
+      try {
+        const covered = deps.turns
+          .effectIntents(ctx.turnId)
+          .filter((entry) => deps.checkpoints?.covers(entry.capability));
+        const out = await deps.checkpoints.before({
+          turnId: ctx.turnId,
+          callId: call.id,
+          capability,
+          root,
+          mayStartTurn: covered.length === 0,
+        });
+        if (!out.ok) {
+          motivo = `checkpoint non preso per ${root}: ${out.reason}: ${out.detail}`;
+          break;
+        }
+        const incomplete = [...out.skipped, ...out.omitted];
+        notes.push(
+          `[checkpoint ${out.sha.slice(0, 12)} radice ${root} copertura ${incomplete.length === 0 ? 'completa' : `incompleta: ${incomplete.slice(0, 5).join(', ')}${incomplete.length > 5 ? ` (+${incomplete.length - 5})` : ''}`}]`,
+        );
+        if (incomplete.length > 0) {
+          motivo =
+            `il checkpoint di ${root} non copre tutto (${incomplete.slice(0, 5).join(', ')}` +
+            `${incomplete.length > 5 ? ` e altri ${incomplete.length - 5}` : ''}): /annulla non disfarebbe quelle parti`;
+          break;
+        }
+      } catch (error) {
+        motivo = `checkpoint non preso per ${root}: ${error instanceof Error ? error.message : String(error)}`;
+        break;
+      }
+    }
+    treeNote = notes.join('\n');
+    let bloccato: string | undefined;
+    try {
+      bloccato = tool.autoAllowBlocker(args, ctx, snapshot.currentTaint());
+    } catch (error) {
+      bloccato = error instanceof Error ? error.message : String(error);
+    }
+    const chiedi = (prompt: string): typeof decision => ({
+      effect: 'ask',
+      ask: { audience: 'owner', prompt },
+    });
+    if (replay !== undefined) {
+      decision = chiedi('già chiesto');
+    } else if (motivo !== undefined) {
+      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'incomplete_asking' });
+      decision = chiedi(
+        `"${capability}" parte da sola solo con un checkpoint completo della radice concessa, e qui non c’è: ${motivo}. Eseguo lo stesso, sapendo che /annulla può non disfare tutto?`,
+      );
+    } else if (bloccato !== undefined) {
+      span.setAttributes({ 'muffin.policy.tree_checkpoint': 'blocker_asking' });
+      decision = chiedi(`"${capability}" non parte da sola: ${bloccato}. Eseguo questo comando?`);
+    } else {
+      treeCheckpointed = true;
+    }
+  }
 
   // Same-origin replies require allow. Do not open an approval prompt as a
   // side effect of a guessed tool call when the reply door was closed.
@@ -461,6 +560,7 @@ export async function runTool(
        * mai eseguendo lo stesso — perché eseguire senza copia è precisamente
        * trasformare `draft` in `allow`, che è il difetto da cui si veniva.
        */
+      if (treeCheckpointed) break; // checkpoint dell'albero completo già preso: si esegue
       if (!deps.undo) {
         // Nessun journal cablato su questa superficie. Non è un caso di
         // produzione — `buildRuntime` lo passa sempre — ma un default che
@@ -1074,7 +1174,10 @@ export async function runTool(
     // riesce a prenderlo l'effetto parte lo stesso — l'owner ha già detto sì, e
     // questo livello non allarga né stringe nessun permesso — ma il risultato
     // lo dice, così il modello non promette un `/annulla` che non c'è.
-    const checkpointNote = await takeCheckpoint(deps, ctx, call, capability, span, intent.fresh);
+    const checkpointNote =
+      treeNote !== ''
+        ? treeNote
+        : await takeCheckpoint(deps, ctx, call, capability, span, intent.fresh, tool, args);
     const grezzo = await eseguiConRitentativi(
       tool,
       args,
@@ -1398,9 +1501,41 @@ async function takeCheckpoint(
   capability: string,
   span: SpanHandle,
   freshIntent: boolean,
+  tool?: RegisteredTool,
+  args?: Record<string, unknown>,
 ): Promise<string> {
   const cp = deps.checkpoints;
   if (cp === undefined || !cp.covers(capability)) return '';
+  // The exact root this call may change (workspace by default, the granted
+  // project/worktree root when the tool declares one): one shadow-git
+  // mechanism, per root, never a workspace checkpoint standing in for a
+  // project tree it does not contain.
+  let roots: (string | undefined)[] = [undefined];
+  try {
+    const resolved = tool?.checkpointRoot?.(args ?? {}, ctx);
+    if (resolved !== undefined) {
+      roots = [...(typeof resolved === 'string' ? [resolved] : resolved)];
+    }
+  } catch {
+    roots = [undefined];
+  }
+  const notes: string[] = [];
+  for (const root of roots) {
+    notes.push(await takeCheckpointAt(cp, deps, ctx, call, capability, span, freshIntent, root));
+  }
+  return notes.filter((n) => n !== '').join('\n');
+}
+
+async function takeCheckpointAt(
+  cp: NonNullable<LoopDeps['checkpoints']>,
+  deps: LoopDeps,
+  ctx: ToolContext,
+  call: { id: string },
+  capability: string,
+  span: SpanHandle,
+  freshIntent: boolean,
+  root: string | undefined,
+): Promise<string> {
   try {
     // At this point the current intent is already committed. Any other covered
     // intent could already have touched the tree (including an open intent
@@ -1414,11 +1549,18 @@ async function takeCheckpoint(
       covered.length === 1 &&
       covered[0]?.callId === call.id &&
       covered[0]?.capability === capability;
-    const out = await cp.before({ turnId: ctx.turnId, callId: call.id, capability, mayStartTurn });
+    const out = await cp.before({
+      turnId: ctx.turnId,
+      callId: call.id,
+      capability,
+      mayStartTurn,
+      ...(root === undefined ? {} : { root }),
+    });
     if (out.ok) {
-      if (out.skipped.length > 0) {
-        span.setAttributes({ 'muffin.checkpoint.skipped_files': out.skipped.length });
-        return `[checkpoint: ${out.skipped.length} file oltre il tetto di dimensione non sono coperti da /annulla]`;
+      const incomplete = [...out.skipped, ...out.omitted];
+      if (incomplete.length > 0) {
+        span.setAttributes({ 'muffin.checkpoint.skipped_files': incomplete.length });
+        return `[checkpoint incompleto${root === undefined ? '' : ` per ${root}`}: ${incomplete.slice(0, 5).join(', ')}${incomplete.length > 5 ? ` (+${incomplete.length - 5})` : ''} non coperti da /annulla]`;
       }
       return '';
     }

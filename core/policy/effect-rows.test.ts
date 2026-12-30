@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import { browserActCapability, browserOpenCapability } from '../../agent/tools/browser.js';
 import { calendarAgendaCapability } from '../../agent/tools/calendar-agenda.js';
 import { capabilityDiscoveryCapability } from '../../agent/tools/capability-search.js';
+import { codingCapabilities } from '../../agent/tools/coding.js';
 import { sendFileCapability } from '../../agent/tools/deliver.js';
 import { documentCapability } from '../../agent/tools/document.js';
 import { effectsCapability } from '../../agent/tools/effects.js';
@@ -69,6 +70,7 @@ const ALL: readonly CapabilityDecl[] = [
   ...fsCapabilities,
   shellCapability,
   shellWriteCapability,
+  ...codingCapabilities,
   ...processCapabilities,
   sendFileCapability,
   capabilityDiscoveryCapability,
@@ -336,6 +338,11 @@ describe('la matrice normativa è eseguibile', () => {
         'browser.ts:browserOpenCapability',
         'calendar-agenda.ts:calendarAgendaCapability',
         'capability-search.ts:capabilityDiscoveryCapability',
+        'coding.ts:codingCapabilities',
+        'coding.ts:codingExecCapability',
+        'coding.ts:repoCloneCapability',
+        'coding.ts:repoListCapability',
+        'coding.ts:repoWorktreeCapability',
         'deliver.ts:sendFileCapability',
         'document.ts:documentCapability',
         'effects.ts:effectsCapability',

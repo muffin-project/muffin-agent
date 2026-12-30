@@ -30,10 +30,9 @@ import { isSameOrNestedPath, realishPath } from '../config/workspace.js';
  *
  * Il file sta nella casa di Muffin (`~/.muffin/projects.json`), che nessun turno
  * può scrivere (ADR-0059): né il modello né una pagina web possono concedersi un
- * progetto. `exec`, `net` e `git` sono nello schema già da F1 — la loro
- * applicazione arriva con F3 (esecuzione), F4 (rete), F7/F10 (git) — così un
- * grant scritto oggi non cambia forma domani; finché non c'è l'applicazione, **non
- * concedono niente** e il comando lo dice.
+ * progetto. `exec` è applicato da `coding_run` (#1339, che sostituisce F3
+ * #1068): solo con `write`, in sandbox, con checkpoint. `net` e `git` restano
+ * registrati senza applicazione (F4, F7/F10) e non concedono niente.
  */
 
 export const PROJECTS_FILE = 'projects.json';
@@ -97,6 +96,32 @@ export type ProjectInput = {
 
 /** Una radice che `FsScope` può usare oltre al workspace. */
 export type ScopeRoot = { path: string; access: 'read' | 'write'; id: string };
+
+/**
+ * A live exec grant, revalidated at lookup time (#1339, superseding #1068).
+ * `version` binds the exact grant row plus the directory identity (dev+ino):
+ * a replaced grant, a revocation, or a swapped directory changes it, so a
+ * caller that captured it before an await can prove at spawn time that the
+ * authority it was checked under is still the authority in force.
+ */
+export type ExecGrant = {
+  project: Project;
+  /** Exact granted root (realpath). Never a parent, never the common gitdir. */
+  root: string;
+  version: string;
+};
+
+export function grantVersion(project: Project): string | undefined {
+  try {
+    const stat = statSync(project.path, { bigint: true });
+    if (!stat.isDirectory() || realishPath(project.path) !== project.path) return undefined;
+    return createHash('sha256')
+      .update(JSON.stringify([project, stat.dev.toString(), stat.ino.toString()]))
+      .digest('hex');
+  } catch {
+    return undefined;
+  }
+}
 
 export class ProjectError extends Error {
   constructor(
@@ -261,6 +286,26 @@ export class ProjectRegistry {
     }
   }
 
+  /**
+   * The exec grant covering `cwd` (already a realpath), or undefined.
+   * Read and write are separate grants and exec is a third: only a live
+   * `write` + `sandboxed` grant whose root still revalidates counts. The
+   * longest matching root wins, so a worktree grant nested inside a broader
+   * project grant binds to the exact worktree root, not the parent.
+   */
+  execGrantFor(cwdReal: string): ExecGrant | undefined {
+    const live = new Set(this.scopeRoots().map((r) => r.id));
+    const eligible = this.active()
+      .filter((p) => live.has(p.id) && p.access === 'write' && p.exec === 'sandboxed')
+      .filter((p) => cwdReal === p.path || isSameOrNestedPath(cwdReal, p.path))
+      .sort((a, b) => b.path.length - a.path.length);
+    const project = eligible[0];
+    if (project === undefined) return undefined;
+    const version = grantVersion(project);
+    if (version === undefined) return undefined;
+    return { project, root: project.path, version };
+  }
+
   /** Cartelle da non leggere mai attraverso un grant: la casa di Muffin. */
   hardDeny(): string[] {
     return [this.muffinHome];
@@ -302,6 +347,12 @@ export class ProjectRegistry {
           `${path} contiene l’installazione di Muffin: non si concede in scrittura.`,
         );
       }
+    }
+    if (input.exec === 'sandboxed' && input.access !== 'write') {
+      throw new ProjectError(
+        'i comandi richiedono la scrittura: lettura, scrittura e comandi sono concessioni separate.',
+        'aggiungi --scrittura --comandi, oppure lascia la sola lettura',
+      );
     }
     const domini = (input.net ?? []).map((d) => d.trim().toLowerCase()).filter((d) => d !== '');
     for (const d of domini) {
