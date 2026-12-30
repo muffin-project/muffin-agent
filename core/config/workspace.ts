@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ConfigError, muffinHome } from './config.js';
 
 /**
@@ -92,6 +92,20 @@ export function realishPath(target: string): string {
 }
 
 /**
+ * The one escape predicate for a `relative()` result: it leaves the base
+ * only when it is exactly `..` or climbs through `../`. A child literally
+ * named `..foo` is inside — `rel.startsWith('..')` alone misread it as an
+ * escape, which let a revoked/read-only narrow grant on `proj/` be bypassed
+ * by a cwd of `proj/..foo` (the covering grant never matched, so the
+ * broader workspace session grant took over) and made fs containment refuse
+ * files under a `..foo` directory. Every containment check uses this, never
+ * a local copy.
+ */
+export function relativePathEscapes(rel: string): boolean {
+  return rel === '..' || rel.startsWith('../') || rel.startsWith(`..${sep}`);
+}
+
+/**
  * True when `candidate` is `base`, or sits somewhere inside it — compared
  * through symlinks, never the literal strings.
  *
@@ -106,7 +120,7 @@ export function isSameOrNestedPath(candidate: string, base: string): boolean {
   const b = norm(realishPath(base));
   if (c === b) return true;
   const rel = relative(b, c);
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  return rel !== '' && !relativePathEscapes(rel) && !isAbsolute(rel);
 }
 
 /** The env var that moves the workspace, the sibling of `MUFFIN_HOME`. */

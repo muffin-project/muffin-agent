@@ -13,6 +13,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { relativePathEscapes } from '../config/workspace.js';
 
 /**
  * Registered repositories for the minimal coding harness (#1339).
@@ -95,6 +96,33 @@ export function slugify(name: string): string {
   return s === '' ? 'repo' : s;
 }
 
+/** Eight hextets of an IPv6 literal (dotted tail included), or undefined. */
+function parseIpv6(ip: string): number[] | undefined {
+  let body = ip;
+  const dotted = body.match(/^(.*:)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (dotted !== null) {
+    const octets = [dotted[2], dotted[3], dotted[4], dotted[5]].map(Number);
+    if (octets.some((o) => o > 255)) return undefined;
+    const hi = ((octets[0] as number) << 8) | (octets[1] as number);
+    const lo = ((octets[2] as number) << 8) | (octets[3] as number);
+    body = `${dotted[1]}${hi.toString(16)}:${lo.toString(16)}`;
+  }
+  const halves = body.split('::');
+  if (halves.length > 2) return undefined;
+  const parseHalf = (half: string): number[] | undefined => {
+    if (half === '') return [];
+    const parts = half.split(':');
+    if (parts.some((p) => !/^[0-9a-f]{1,4}$/.test(p))) return undefined;
+    return parts.map((p) => parseInt(p, 16));
+  };
+  const head = parseHalf(halves[0] as string);
+  const tail = halves.length === 2 ? parseHalf(halves[1] as string) : [];
+  if (head === undefined || tail === undefined) return undefined;
+  if (halves.length === 1) return head.length === 8 ? head : undefined;
+  if (head.length + tail.length > 7) return undefined;
+  return [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail];
+}
+
 /** True for loopback/private/reserved/link-local/multicast IP literals. */
 export function isNonPublicIp(raw: string): boolean {
   const ip = raw.toLowerCase().replace(/^\[|\]$/g, '');
@@ -124,6 +152,26 @@ export function isNonPublicIp(raw: string): boolean {
       const hi = parseInt(hexMapped[1] as string, 16);
       const lo = parseInt(hexMapped[2] as string, 16);
       return isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+    }
+    // NAT64 embeds an IPv4 a translator will reach: judge the embedded
+    // address, or 64:ff9b::7f00:1 is loopback in a public-looking coat.
+    // 64:ff9b::/96 (well-known, RFC 6052) carries it in the last 32 bits;
+    // 64:ff9b:1::/48 (local-use) splits it around the reserved u octet:
+    // high 16 bits in hextet 3, third octet in hextet 4's low byte,
+    // fourth octet in hextet 5's high byte.
+    const hextets = parseIpv6(ip);
+    if (hextets !== undefined && hextets[0] === 0x64 && hextets[1] === 0xff9b) {
+      if (hextets.slice(2, 6).every((h) => h === 0)) {
+        const hi = hextets[6] as number;
+        const lo = hextets[7] as number;
+        return isNonPublicIp(`${hi >> 8}.${hi & 0xff}.${lo >> 8}.${lo & 0xff}`);
+      }
+      if (hextets[2] === 1) {
+        const hi = hextets[3] as number;
+        return isNonPublicIp(
+          `${hi >> 8}.${hi & 0xff}.${(hextets[4] as number) & 0xff}.${(hextets[5] as number) >> 8}`,
+        );
+      }
     }
     const head = ip.split(':')[0] ?? '';
     const first = head === '' ? 0 : parseInt(head, 16);
@@ -201,6 +249,18 @@ export type GitRun = (
   opts: { cwd: string; timeoutMs: number },
 ) => Promise<{ code: number; stdout: string; stderr: string }>;
 
+/**
+ * Every host git invocation in this lane carries these: a local checkout's
+ * planted config must not execute on the host while Muffin merely creates
+ * a worktree from it. `core.hooksPath=/dev/null` keeps post-checkout (and
+ * any other) hooks from running, `core.fsmonitor=false` keeps a planted
+ * fsmonitor command from running. Checkout filters are neutralized per
+ * driver in `createWorktree` (there is no wildcard override): the drivers
+ * the source config defines are enumerated and each smudge/clean/process
+ * is emptied, so the worktree checkout is the raw blob, filter-free.
+ */
+const HOST_GIT_NEUTRAL = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'] as const;
+
 const realGit: GitRun = (args, opts) =>
   new Promise((resolvePromise) => {
     execFile(
@@ -247,7 +307,7 @@ export type RepoRegistryOpts = {
 
 function inside(root: string, path: string): boolean {
   const rel = relative(root, path);
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+  return rel === '' || (!relativePathEscapes(rel) && !isAbsolute(rel));
 }
 
 /** Realpath as far as the path exists, lexical tail re-attached. */
@@ -405,7 +465,9 @@ export class RepoRegistry {
    * a mixed public+private answer is refused whole). Residual, declared:
    * git re-resolves when it connects, so a DNS answer that changes between
    * this check and the connection (rebinding) is not pinned — closing
-   * that needs curl resolve-pinning plus redirect refusal, a follow-up.
+   * that needs curl resolve-pinning, a follow-up. Redirects are refused
+   * outright (`http.followRedirects=false`), so they cannot move the
+   * clone to an unvetted host either.
    */
   private async vetCloneHost(host: string): Promise<void> {
     if (isIpLiteral(host)) return; // already vetted as a public literal
@@ -439,10 +501,15 @@ export class RepoRegistry {
     }
     const result = await this.git(
       [
+        ...HOST_GIT_NEUTRAL,
         '-c',
         'protocol.allow=https',
         '-c',
         'credential.helper=',
+        // The vetted host is the host git talks to: a redirect must not
+        // carry the clone to an unvetted (possibly private) target.
+        '-c',
+        'http.followRedirects=false',
         'clone',
         '--no-tags',
         '--',
@@ -562,6 +629,42 @@ export class RepoRegistry {
   }
 
   /**
+   * `-c` overrides emptying every filter driver the source checkout's
+   * config defines (includes followed, as git itself would). A planted
+   * `filter.<name>.smudge/process` plus a `.gitattributes` naming it would
+   * otherwise execute on the host during the worktree checkout; emptied,
+   * the checkout writes the raw blob — no filter runs. Fail closed: if
+   * the drivers cannot be enumerated, no worktree is created.
+   */
+  private async filterNeutralArgs(checkout: string): Promise<string[]> {
+    const listed = await this.git(
+      [...HOST_GIT_NEUTRAL, 'config', '--null', '--get-regexp', '^filter\\.'],
+      { cwd: checkout, timeoutMs: 30_000 },
+    );
+    if (listed.code !== 0 && listed.code !== 1) {
+      throw new RepoError(
+        'worktree rifiutato: non riesco a elencare i filter della config sorgente per neutralizzarli.',
+      );
+    }
+    const drivers = new Set<string>();
+    for (const entry of listed.stdout.split('\0')) {
+      const key = entry.split('\n')[0] ?? '';
+      const match = key.match(/^filter\.(.+)\.(?:smudge|clean|process|required)$/i);
+      if (match !== null) drivers.add(match[1] as string);
+    }
+    return [...drivers].flatMap((driver) => [
+      '-c',
+      `filter.${driver}.smudge=`,
+      '-c',
+      `filter.${driver}.clean=`,
+      '-c',
+      `filter.${driver}.process=`,
+      '-c',
+      `filter.${driver}.required=false`,
+    ]);
+  }
+
+  /**
    * Create the task worktree from `base` (default `dev`). For a clone the
    * base resolves as `origin/<base>` when present; for a local repo as the
    * local branch. If the named base does not exist this fails and says so —
@@ -588,10 +691,13 @@ export class RepoRegistry {
     const candidates = repo.origin === 'clone' ? [`origin/${base}`, base] : [base];
     let resolved: string | undefined;
     for (const candidate of candidates) {
-      const check = await this.git(['rev-parse', '--verify', '--quiet', `${candidate}^{commit}`], {
-        cwd: checkout,
-        timeoutMs: 30_000,
-      });
+      const check = await this.git(
+        [...HOST_GIT_NEUTRAL, 'rev-parse', '--verify', '--quiet', `${candidate}^{commit}`],
+        {
+          cwd: checkout,
+          timeoutMs: 30_000,
+        },
+      );
       if (check.code === 0) {
         resolved = candidate;
         break;
@@ -610,10 +716,17 @@ export class RepoRegistry {
         `${preview.destination} esiste già o è cambiato: non lo riuso in silenzio.`,
       );
     }
-    const result = await this.git(['worktree', 'add', '-b', branch, path, resolved], {
-      cwd: checkout,
-      timeoutMs: 120_000,
-    });
+    // Host git, planted config: hooks/fsmonitor neutralized by the prefix,
+    // checkout filters emptied per driver — nothing from the source
+    // checkout's config executes while the worktree is created.
+    const filterArgs = await this.filterNeutralArgs(checkout);
+    const result = await this.git(
+      [...HOST_GIT_NEUTRAL, ...filterArgs, 'worktree', 'add', '-b', branch, path, resolved],
+      {
+        cwd: checkout,
+        timeoutMs: 120_000,
+      },
+    );
     if (result.code !== 0) {
       throw new RepoError(
         `worktree fallito: ${redactGitStderr(result.stderr).trim().slice(0, 400) || 'git non ha detto perché'}`,

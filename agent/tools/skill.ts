@@ -1,10 +1,11 @@
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative } from 'node:path';
 import { z } from 'zod';
+import { relativePathEscapes } from '../../core/config/workspace.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
-import type { ToolSpec } from '../providers/types.js';
 import type { SkillInfo } from '../../core/skills/skills.js';
 import type { RegisteredTool } from '../loop.js';
+import type { ToolSpec } from '../providers/types.js';
 
 /**
  * skill_read — levels 2 and 3 of progressive disclosure.
@@ -106,7 +107,7 @@ export function makeSkillTool(skills: readonly SkillInfo[]): RegisteredTool {
         return { content: `file non trovato: ${requested}`, isError: true, tier: 0 };
       }
       const escape = relative(realRoot, real);
-      if (escape === '..' || escape.startsWith('..') || isAbsolute(escape)) {
+      if (relativePathEscapes(escape) || isAbsolute(escape)) {
         return { content: `il percorso esce dalla skill: ${requested}`, isError: true, tier: 0 };
       }
       if (!existsSync(real)) {

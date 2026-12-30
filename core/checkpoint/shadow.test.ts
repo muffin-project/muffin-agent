@@ -545,4 +545,60 @@ describe('git ombra', () => {
     expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('1\n');
     rmSync(base, { recursive: true, force: true });
   });
+
+  it('restore: genitore symlink a -> fuori, rmdir a/b non rimuove fuori e dichiara parziale', async () => {
+    const { base, work, store } = setup();
+    const outside = join(base, 'fuori');
+    mkdirSync(join(outside, 'b'), { recursive: true });
+    symlinkSync(outside, join(work, 'a'), 'dir');
+    writeFileSync(join(work, 'keep.txt'), 'k\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
+    // The turn replaces the symlink with a real tree holding an added
+    // empty a/b. Undo restores the symlink via read-tree; removing the
+    // added a/b must not follow it and delete outside/b.
+    rmSync(join(work, 'a'));
+    mkdirSync(join(work, 'a', 'b'), { recursive: true });
+    writeFileSync(join(work, 'a', 'file.txt'), 'f\n');
+    const r = await store.restore('t', 'annulla-t');
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.partial.join(' ')).toContain('a/b');
+    expect(existsSync(join(outside, 'b'))).toBe(true);
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('restore: a symlink con a/b nel manifest, mkdir/chmod/fileModes non escono e dichiarano parziale', async () => {
+    const { base, work, store } = setup();
+    const outside = join(base, 'fuori');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'segreto.txt'), 'S\n');
+    chmodSync(join(outside, 'segreto.txt'), 0o644);
+    symlinkSync(outside, join(work, 'a'), 'dir');
+    writeFileSync(join(work, 'keep.txt'), 'k\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
+    // Directory/file metadata naming paths under the symlink (a swapped
+    // parent between read-tree and apply, or a hand-edited manifest):
+    // restoring a/b and a/segreto.txt modes must not create or chmod
+    // anything outside, and the shortfall is declared partial.
+    const manifestPath = join(store.dir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      turns: Record<string, { directories?: unknown; fileModes?: unknown }>;
+    };
+    const turn = manifest.turns.t as { directories?: unknown; fileModes?: unknown };
+    turn.directories = [
+      { path: '', mode: 0o755 },
+      { path: 'a/b', mode: 0o700 },
+    ];
+    turn.fileModes = [{ path: 'a/segreto.txt', mode: 0o600 }];
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const r = await store.restore('t', 'annulla-t');
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const partial = r.partial.join(' ');
+      expect(partial).toContain('a/b');
+      expect(partial).toContain('a/segreto.txt');
+    }
+    expect(existsSync(join(outside, 'b'))).toBe(false);
+    expect(statSync(join(outside, 'segreto.txt')).mode & 0o777).toBe(0o644);
+    rmSync(base, { recursive: true, force: true });
+  });
 });

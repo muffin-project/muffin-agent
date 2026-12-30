@@ -18,6 +18,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { relativePathEscapes } from '../../core/config/workspace.js';
 import { isIncarnationFile } from '../../core/lock/incarnation.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
@@ -649,10 +650,10 @@ function grantedHint(scope: FsScope): string {
   return `. Granted projects: ${lista.join(', ')} — use absolute paths there`;
 }
 
-/** Is `target` (already real) inside `base` (already real)? */
+/** Is `target` (already real) inside `base` (already real)? `..foo` is a child name, not an escape. */
 function containmentCheck(base: string, target: string): boolean {
   const rel = relative(base, target);
-  return !(rel.startsWith('..') || (rel !== '' && isAbsolute(rel)));
+  return !(relativePathEscapes(rel) || (rel !== '' && isAbsolute(rel)));
 }
 
 /**

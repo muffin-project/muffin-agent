@@ -1,7 +1,8 @@
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { DEFAULT_LIMITS } from '../../core/checkpoint/shadow.js';
+import { relativePathEscapes } from '../../core/config/workspace.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import {
   annotateSandboxFailures,
@@ -257,7 +258,7 @@ const THROW_TIER = 0 satisfies TrustTier;
 
 function withinWorkspace(root: string, path: string): boolean {
   const fromRoot = relative(root, path);
-  return fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
+  return !relativePathEscapes(fromRoot) && !isAbsolute(fromRoot);
 }
 
 export function shellInvocation(root: string, args: unknown) {

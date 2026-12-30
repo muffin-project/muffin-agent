@@ -13,7 +13,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../../cli/init.js';
-import { type GitRun, RepoRegistry, validateRemoteUrl } from '../../core/coding/repos.js';
+import {
+  type GitRun,
+  isNonPublicIp,
+  RepoRegistry,
+  validateRemoteUrl,
+} from '../../core/coding/repos.js';
 import { SessionExecGrants } from '../../core/coding/session-grants.js';
 import type { Principal } from '../../core/policy/types.js';
 import { ProjectRegistry } from '../../core/projects/registry.js';
@@ -22,6 +27,7 @@ import { type LoopDeps, runTurn } from '../loop.js';
 import type { ChatCall, ChatResult, Provider } from '../providers/types.js';
 import { buildRuntime } from '../runtime.js';
 import { makeCodingTools, resolveCodingRoot } from './coding.js';
+import { makeFsTools } from './fs.js';
 
 vi.mock('../../core/sandbox/probe.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../../core/sandbox/probe.js')>();
@@ -419,6 +425,144 @@ describe('coding harness: regressioni giudice ADJUST', () => {
       muffinHome: f.home,
     });
     expect(() => repos.previewClone('https://example.com/owner/repo.git')).toThrow(/home intera/);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+});
+
+describe('coding harness: regressioni giudice round 2', () => {
+  it('cwd ..foo sotto grant stretto revocato/sola-lettura: session grant non aggira, fs legge ..foo', async () => {
+    const f = fixture();
+    const proj = join(f.workspace, 'proj');
+    const cwd = join(proj, '..foo');
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(cwd, 'a.txt'), 'dentro\n');
+    f.sessionGrants.grant('s1', f.workspace);
+    const grant = f.projects.add({ path: proj, access: 'write', exec: 'sandboxed' });
+    const args = { command: 'ls', cwd, description: 'x' };
+    // ..foo is a child of proj, so the narrow grant is the covering one.
+    expect(resolveCodingRoot(f.deps, 's1', args)).toMatchObject({
+      kind: 'project',
+      root: proj,
+      projectId: grant.id,
+    });
+    const [run] = makeCodingTools(f.deps);
+    // Downgrade to read-only: binds, no workspace fallback.
+    f.projects.add({ path: proj, access: 'read' });
+    expect(() => resolveCodingRoot(f.deps, 's1', args)).toThrow(/grant più stretto/);
+    expect((await run?.handler(args, ctx('s1')))?.isError).toBe(true);
+    // Revoked: the revocation binds too.
+    const live = f.projects.add({ path: proj, access: 'write', exec: 'sandboxed' });
+    f.projects.revoke(live.id);
+    expect(() => resolveCodingRoot(f.deps, 's1', args)).toThrow(/revocato/);
+    expect((await run?.handler(args, ctx('s1')))?.isError).toBe(true);
+    expect(f.runs).toHaveLength(0);
+    // Same predicate in fs containment: ..foo inside the root is readable.
+    const read = makeFsTools({ root: f.workspace, denyWrite: [] }).find(
+      (t) => t.spec.name === 'fs_read',
+    );
+    const out = await read?.handler({ path: join('proj', '..foo', 'a.txt') }, ctx('s1'));
+    expect(out?.isError).not.toBe(true);
+    expect(out?.content).toContain('dentro');
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('worktree: hook, fsmonitor e filter piantati nella config sorgente non girano, checkout grezzo', async () => {
+    const f = fixture();
+    const src = join(f.base, 'src');
+    mkdirSync(src);
+    const git = (args: string[]) =>
+      execFileSync('git', args, {
+        cwd: src,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+      });
+    git(['init', '-b', 'dev']);
+    git(['config', 'user.email', 't@t.invalid']);
+    git(['config', 'user.name', 't']);
+    writeFileSync(join(src, '.gitattributes'), '*.txt filter=evil\n');
+    writeFileSync(join(src, 'a.txt'), 'grezzo\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'init']);
+    // Planted after the commit, as a hostile/tier-2 checkout would carry:
+    // a post-checkout hook, an fsmonitor command and a smudge/process
+    // filter, each leaving a marker if host git executes it.
+    const hooks = join(f.base, 'hooks');
+    mkdirSync(hooks);
+    writeFileSync(join(hooks, 'post-checkout'), `#!/bin/sh\ntouch ${join(f.base, 'hook-ran')}\n`, {
+      mode: 0o755,
+    });
+    const plant = [
+      ['core.hooksPath', hooks],
+      ['core.fsmonitor', `touch ${join(f.base, 'fsmonitor-ran')}`],
+      ['filter.evil.smudge', `touch ${join(f.base, 'filter-ran')}; cat`],
+      ['filter.evil.clean', `touch ${join(f.base, 'filter-ran')}; cat`],
+      ['filter.evil.process', `touch ${join(f.base, 'filter-ran')}`],
+      ['filter.evil.required', 'true'],
+    ] as const;
+    for (const [key, value] of plant) git(['config', key, value]);
+    f.projects.add({ path: src, access: 'write' });
+    const tools = makeCodingTools(f.deps);
+    const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const wtArgs = { repo: src, task: 'fix-x', description: 'worktree' };
+    const out = await worktree?.handler(
+      wtArgs,
+      ctx('s1', worktree?.approvalScope?.(wtArgs, ctx('s1')).binding),
+    );
+    expect(out?.isError).not.toBe(true);
+    const wt = join(f.workspace, 'worktrees', 'src', 'fix-x');
+    // Checkout without filter: the raw blob, byte for byte.
+    expect(readFileSync(join(wt, 'a.txt'), 'utf8')).toBe('grezzo\n');
+    expect(existsSync(join(f.base, 'hook-ran'))).toBe(false);
+    expect(existsSync(join(f.base, 'fsmonitor-ran'))).toBe(false);
+    expect(existsSync(join(f.base, 'filter-ran'))).toBe(false);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('clone: redirect rifiutati e NAT64 decodificato (privato rifiutato, pubblico no)', async () => {
+    // 64:ff9b::/96 well-known and 64:ff9b:1::/48 local-use NAT64.
+    for (const ip of [
+      '64:ff9b::7f00:1', // 127.0.0.1
+      '64:ff9b::a00:5', // 10.0.0.5
+      '64:ff9b::127.0.0.1',
+      '0064:ff9b:0000:0000:0000:0000:c0a8:0101', // 192.168.1.1
+      '64:ff9b:1:7f00:0:100::', // 127.0.0.1, /48 split embedding
+      '64:ff9b:1:a00:0:500::', // 10.0.0.5
+      '64:ff9b:1:c0a8:1:100::', // 192.168.1.1
+    ]) {
+      expect(isNonPublicIp(ip), ip).toBe(true);
+      expect(() => validateRemoteUrl(`https://[${ip}]/owner/repo`), ip).toThrow();
+    }
+    // A NAT64 embedding a public address stays public.
+    expect(isNonPublicIp('64:ff9b::5db8:d822')).toBe(false); // 93.184.216.34
+    expect(isNonPublicIp('64:ff9b:1:5db8:d8:2200::')).toBe(false);
+    const f = fixture();
+    const gitCalls: string[][] = [];
+    const gitStub: GitRun = async (args) => {
+      gitCalls.push(args);
+      const dest = args.at(-1) as string;
+      mkdirSync(join(dest, '.git'), { recursive: true });
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const repos = new RepoRegistry(join(f.home, 'repos.json'), f.workspace, gitStub, {
+      muffinHome: f.home,
+      userHome: f.base,
+      resolveHost: async () => ['93.184.216.34'],
+    });
+    await repos.clone('https://example.com/owner/repo.git');
+    expect(gitCalls).toHaveLength(1);
+    const cloneArgs = gitCalls[0] as string[];
+    expect(cloneArgs).toContain('http.followRedirects=false');
+    expect(cloneArgs).toContain('core.hooksPath=/dev/null');
+    expect(cloneArgs).toContain('core.fsmonitor=false');
+    // A public name resolving to a NAT64-private address refuses pre-git.
+    const evil = new RepoRegistry(join(f.home, 'repos2.json'), f.workspace, gitStub, {
+      muffinHome: f.home,
+      userHome: f.base,
+      resolveHost: async () => ['64:ff9b::7f00:1'],
+    });
+    await expect(evil.clone('https://evil.example.com/owner/repo.git')).rejects.toThrow(
+      /non pubblico/,
+    );
+    expect(gitCalls).toHaveLength(1);
     rmSync(f.base, { recursive: true, force: true });
   });
 });

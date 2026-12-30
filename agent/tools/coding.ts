@@ -4,6 +4,7 @@ import { isAbsolute, join, relative, sep } from 'node:path';
 import { z } from 'zod';
 import { RepoError, type RepoRegistry } from '../../core/coding/repos.js';
 import { rootIdentity, type SessionExecGrants } from '../../core/coding/session-grants.js';
+import { relativePathEscapes } from '../../core/config/workspace.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
 import type { ProjectRegistry } from '../../core/projects/registry.js';
 import {
@@ -202,7 +203,7 @@ type ResolvedRoot = {
 
 function inside(root: string, path: string): boolean {
   const rel = relative(root, path);
-  return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel));
+  return rel === '' || (!relativePathEscapes(rel) && !isAbsolute(rel));
 }
 
 function realish(path: string): string {

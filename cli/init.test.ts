@@ -82,6 +82,14 @@ describe('isSameOrNestedPath', () => {
     expect(isSameOrNestedPath(join(link, 'not-yet-created'), base)).toBe(true);
   });
 
+  it('a child literally named ..foo is nested; only .. and ../ climb out', () => {
+    const base = scratchDir('muffin-init-guard-dotdot-');
+    expect(isSameOrNestedPath(join(base, '..foo'), base)).toBe(true);
+    expect(isSameOrNestedPath(join(base, '..foo', 'deep'), base)).toBe(true);
+    expect(isSameOrNestedPath(join(base, '..'), base)).toBe(false);
+    expect(isSameOrNestedPath(join(base, '..', 'sibling'), base)).toBe(false);
+  });
+
   it('a symlink elsewhere that merely resembles the base by name is not nested', () => {
     const base = scratchDir('muffin-init-guard-real2-');
     const decoyTarget = scratchDir('muffin-init-guard-decoy-target-');

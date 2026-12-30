@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
 import { tightenPrivateFile } from '../config/private-fs.js';
-import { realishPath } from '../config/workspace.js';
+import { realishPath, relativePathEscapes } from '../config/workspace.js';
 import { acquireSqliteMutex } from '../lock/sqlite-mutex.js';
 
 /**
@@ -583,7 +583,7 @@ export class CheckpointStore {
     currentOmissions: readonly string[],
   ): { ok: true; paths: Set<string> } | { ok: false; detail: string } {
     const journalOnly = new Set<string>();
-    const outside = (rel: string) => isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`);
+    const outside = (rel: string) => isAbsolute(rel) || relativePathEscapes(rel);
     for (const path of paths) {
       let rel: string;
       try {
@@ -754,7 +754,34 @@ export class CheckpointStore {
       if (isAbsolute(rel) || rel.split(sep).includes('..')) return undefined;
       const full = join(this.realRoot, rel);
       const back = relative(this.realRoot, full);
-      return back === '' || (!back.startsWith(`..${sep}`) && back !== '..') ? full : undefined;
+      return back === '' || !relativePathEscapes(back) ? full : undefined;
+    };
+    /**
+     * Every ancestor of `rel` that exists must be a real directory whose
+     * realpath stays inside the root. A parent replaced by a symlink —
+     * `a -> /elsewhere`, restoring `a/b` — would otherwise carry
+     * mkdir/chmod/rmdir/file-mode writes outside the root while the
+     * lexical path still looks contained. A missing ancestor is fine:
+     * mkdir recreates it under the checked prefix. Anything else is a
+     * declared partial, never a followed link.
+     */
+    const ancestorsContained = (rel: string): boolean => {
+      if (rel === '') return true;
+      let current = this.realRoot;
+      for (const part of rel.split(sep).slice(0, -1)) {
+        current = join(current, part);
+        const st = lstatSync(current, { throwIfNoEntry: false });
+        if (st === undefined) return true;
+        if (!st.isDirectory()) return false;
+        let real: string;
+        try {
+          real = realpathSync(current);
+        } catch {
+          return false;
+        }
+        if (relativePathEscapes(relative(this.realRoot, real))) return false;
+      }
+      return true;
     };
     const depth = (path: string) => (path === '' ? 0 : path.split(sep).length);
     const baselineDirs = [...baseline.directories].sort((a, b) => depth(a.path) - depth(b.path));
@@ -763,6 +790,12 @@ export class CheckpointStore {
       const full = safe(dir.path);
       if (full === undefined) {
         partial.push(`cartella non ripristinata (percorso fuori radice): ${dir.path}`);
+        continue;
+      }
+      if (!ancestorsContained(dir.path)) {
+        partial.push(
+          `cartella non rimessa (un genitore è un collegamento fuori radice): ${dir.path}`,
+        );
         continue;
       }
       try {
@@ -785,6 +818,12 @@ export class CheckpointStore {
     for (const dir of added) {
       const full = safe(dir.path);
       if (full === undefined) continue;
+      if (!ancestorsContained(dir.path)) {
+        // `a` is a symlink again after read-tree: rmdir `a/b` would remove
+        // the directory outside the root it points at.
+        partial.push(`la cartella ${dir.path} resta: un genitore è un collegamento fuori radice`);
+        continue;
+      }
       try {
         rmdirSync(full);
       } catch {
@@ -796,6 +835,12 @@ export class CheckpointStore {
     for (const dir of [...baselineDirs].reverse()) {
       const full = safe(dir.path);
       if (full === undefined) continue;
+      if (!ancestorsContained(dir.path)) {
+        partial.push(
+          `mode cartella non ripristinato (un genitore è un collegamento fuori radice): ${dir.path}`,
+        );
+        continue;
+      }
       try {
         const st = lstatSync(full);
         if (!st.isDirectory()) throw new Error('not a directory');
@@ -807,9 +852,16 @@ export class CheckpointStore {
     for (const file of baseline.fileModes ?? []) {
       const full = safe(file.path);
       if (full === undefined) continue;
+      if (!ancestorsContained(file.path)) {
+        partial.push(
+          `mode file non ripristinato (un genitore è un collegamento fuori radice): ${file.path}`,
+        );
+        continue;
+      }
       try {
         const st = lstatSync(full);
-        if (st.isFile()) chmodSync(full, file.mode);
+        if (!st.isFile()) throw new Error('not a file');
+        chmodSync(full, file.mode);
       } catch {
         partial.push(`mode file non ripristinato: ${file.path}`);
       }
