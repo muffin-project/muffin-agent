@@ -15,10 +15,20 @@ import { ensurePrivateDir } from '../config/private-fs.js';
 
 const FILE = 'calendar-agenda.json';
 
-export const calendarId = z
-  .string()
-  .max(254)
-  .regex(/^[a-z0-9_+.%#-]+@[a-z0-9.-]+$/i);
+/**
+ * A selected calendar is either an explicit owned-calendar ID or Google's
+ * `primary` alias, written only by the one-tap connect after consent (the
+ * granted scope cannot list calendars, and `primary` is how Google names
+ * the consenting account's own calendar). The terminal `select` command
+ * still requires an explicit ID.
+ */
+export const calendarId = z.union([
+  z.literal('primary'),
+  z
+    .string()
+    .max(254)
+    .regex(/^[a-z0-9_+.%#-]+@[a-z0-9.-]+$/i),
+]);
 
 export function canonicalCalendarZone(zone: string): string | null {
   if (!/^[a-zA-Z][a-zA-Z0-9_+/-]{0,79}$/.test(zone)) return null;
@@ -62,11 +72,12 @@ export function loadCalendarSelection(home: string): CalendarSelection | null {
   }
 }
 
-export function selectCalendar(home: string, id: string, timeZone: string): void {
-  const revision = randomUUID();
-  const selection = selectionSchema.parse({ schemaVersion: 1, revision, calendarId: id, timeZone });
+function writeSelection(home: string, selection: CalendarSelection): CalendarSelection {
   if (!ensurePrivateDir(home)) throw new Error('Invalid Muffin Home');
-  const temporary = join(home, `.${FILE}.${revision}`);
+  // Unique per attempt, never derived from the revision alone: a restore
+  // rewrites a prior revision, so a stale temporary from an earlier
+  // attempt with that same revision must not block it with `wx`.
+  const temporary = join(home, `.${FILE}.${selection.revision}.${randomUUID()}.tmp`);
   try {
     writeFileSync(temporary, JSON.stringify(selection), { mode: 0o600, flag: 'wx' });
     // Selection is local and synchronous. Rename is its only publication point.
@@ -74,6 +85,28 @@ export function selectCalendar(home: string, id: string, timeZone: string): void
   } finally {
     rmSync(temporary, { force: true });
   }
+  return selection;
+}
+
+export function selectCalendar(home: string, id: string, timeZone: string): CalendarSelection {
+  const revision = randomUUID();
+  return writeSelection(
+    home,
+    selectionSchema.parse({ schemaVersion: 1, revision, calendarId: id, timeZone }),
+  );
+}
+
+/**
+ * Put a prior selection back exactly as it was, revision included, when a
+ * connect that replaced it fails before its session is saved: a failure
+ * keeps the old selection, it does not mint a lookalike with a new
+ * revision that would orphan a session bound to the old one.
+ */
+export function restoreCalendarSelection(
+  home: string,
+  selection: CalendarSelection,
+): CalendarSelection {
+  return writeSelection(home, selectionSchema.parse(selection));
 }
 
 export function disconnectCalendar(home: string): void {

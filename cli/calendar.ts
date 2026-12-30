@@ -19,8 +19,10 @@ export const CALENDAR_USAGE = `usage:
   muffin calendar status [--verify]   check role and time zone without fetching event fields
   muffin calendar disconnect
 
-Select an owned calendar and its time zone. Connect with the owner's Google
-Desktop client in a browser on this host. Save the client with
+Operator recovery only: the owner path is the one-tap card in the private
+Telegram DM (/connetti). Select an owned calendar and its time zone, then
+connect with the owner's Google Desktop client in a browser on this host.
+Save the client with
 muffin secret set google_calendar_desktop_client < /path/to/client.json.
 Allow oauth2.googleapis.com and www.googleapis.com in the Home’s egress policy.
 Status is local. An explicit check may refresh the saved access token.
@@ -92,7 +94,14 @@ export async function cmdCalendar(home: string, args: string[]): Promise<number>
   try {
     if (command === 'select' && args.length === 4 && timezoneFlag === '--timezone') {
       const parsed = calendarId.safeParse(id);
-      if (!parsed.success || !timezone || !canonicalCalendarZone(timezone)) {
+      // `primary` is written only by the one-tap connect after consent;
+      // terminal recovery selects an explicit owned calendar ID.
+      if (
+        !parsed.success ||
+        parsed.data === 'primary' ||
+        !timezone ||
+        !canonicalCalendarZone(timezone)
+      ) {
         process.stderr.write(
           'Provide an explicit Google Calendar ID and a valid IANA time zone.\n',
         );

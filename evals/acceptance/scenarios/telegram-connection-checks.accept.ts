@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -74,10 +75,35 @@ it.each(['gmail', 'calendar'] as const)(
           }),
         );
         await run(select);
-        await run(
-          ['secret', 'set', calendar ? 'google_calendar_read_token' : 'gmail_metadata_token'],
-          token,
-        );
+        // C9: Calendar's only credential is the OAuth session bound to
+        // the selection; Gmail keeps its metadata token.
+        const installCalendarSession = async () => {
+          const client = {
+            client_id: 'fixture.apps.googleusercontent.com',
+            client_secret: 'fixture',
+          };
+          await run(
+            ['secret', 'set', 'google_calendar_desktop_client'],
+            JSON.stringify({ installed: client }),
+          );
+          const selection = JSON.parse(
+            readFileSync(join(inst.home, 'calendar-agenda.json'), 'utf8'),
+          );
+          writeFileSync(
+            join(inst.home, 'secrets', 'google_calendar_oauth_session'),
+            JSON.stringify({
+              calendarRevision: selection.revision,
+              sessionId: randomUUID(),
+              clientHash: createHash('sha256').update(JSON.stringify(client)).digest('hex'),
+              access: token,
+              refresh: 'fixture-refresh',
+              expires: Date.now() + 86_400_000,
+            }),
+            { mode: 0o600 },
+          );
+        };
+        if (calendar) await installCalendarSession();
+        else await run(['secret', 'set', 'gmail_metadata_token'], token);
         await run(['secret', 'set', 'telegram_token'], '123456:fixture-only');
         await run([
           'surface',
@@ -146,6 +172,7 @@ it.each(['gmail', 'calendar'] as const)(
           expect(await press(old, id, { id: 333, name: 'Visitor' })).toBeUndefined();
           await press(old, id + 1);
           await run(select); // same label, new selection
+          if (calendar) await installCalendarSession(); // re-selecting cleared the session
           await press(old);
           expect(requests).toEqual([]);
 

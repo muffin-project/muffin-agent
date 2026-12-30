@@ -70,8 +70,6 @@ const ALLOWED_CALLERS: Readonly<Record<string, string>> = {
     'resolves the dedicated credential inside the GitHub adapter and sends it only to the fixed API origin, with redirects disabled',
   'core/calendar/oauth.ts':
     'reads owner-provisioned Google Desktop client configuration only for the fixed OAuth token endpoint',
-  'core/calendar/agenda.ts':
-    'reads the dedicated Google Calendar credential at dispatch to the single fixed-origin events-list endpoint, with redirects disabled',
   'core/gmail/metadata.ts':
     'passes the Gmail metadata credential only to fixed-origin, non-redirecting Google API GETs after local grant and egress validation',
   'core/mcp/connect.ts':

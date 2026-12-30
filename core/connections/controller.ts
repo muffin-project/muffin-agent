@@ -1,3 +1,4 @@
+import type { CalendarConnectAvailability, PreparedCalendarConnect } from './calendar-connect.js';
 import type { ConnectionProvider as Service } from './catalog.js';
 import type { PreparedCheck } from './check.js';
 import type { PreparedDisconnect } from './disconnect.js';
@@ -39,6 +40,8 @@ export function createConnectionController(
   providers: readonly ConnectionProvider[],
   prepare?: (id: Service) => PreparedCheck | null,
   prepareDisconnect?: (id: Service) => PreparedDisconnect | null,
+  prepareConnect?: () => PreparedCalendarConnect | null,
+  connectAvailability?: () => CalendarConnectAvailability,
 ) {
   const byId = new Map(providers.map((provider) => [provider.id, provider]));
   return {
@@ -71,6 +74,32 @@ export function createConnectionController(
         current,
         run: () => current() && disconnect.run(),
       };
+    },
+    /** Calendar one-tap connect, owner DM only, like check/disconnect. */
+    prepareCalendarConnect(actor: ConnectionActor): PreparedCalendarConnect | null {
+      if (!actor.isCurrentOwnerDm()) return null;
+      const connect = prepareConnect?.();
+      if (!connect) return null;
+      const current = () => actor.isCurrentOwnerDm() && connect.current();
+      return {
+        provider: 'calendar',
+        current,
+        run: (signal, browserOpened) =>
+          current()
+            ? // The actor is rechecked inside the flow, immediately
+              // before egress widens and before anything is saved —
+              // not only here at tap time.
+              connect.run(signal, browserOpened, () => actor.isCurrentOwnerDm())
+            : Promise.resolve({
+                state: 'failed' as const,
+                kind: 'changed' as const,
+                text: 'Scheda scaduta. Riapri /connetti.',
+              }),
+      };
+    },
+    calendarConnectAvailability(actor: ConnectionActor): CalendarConnectAvailability | null {
+      if (!actor.isCurrentOwnerDm()) return null;
+      return connectAvailability?.() ?? null;
     },
     async handle(
       actor: ConnectionActor,

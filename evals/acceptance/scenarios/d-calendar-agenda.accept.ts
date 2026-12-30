@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -51,7 +52,7 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
   const fixture = new URL('../fixtures/calendar-fetch.mjs', import.meta.url);
   const page = (items: unknown[], extra: Record<string, unknown> = {}) => ({
     kind: 'calendar#events',
-    accessRole: 'reader',
+    accessRole: 'owner',
     timeZone: zone,
     items,
     ...extra,
@@ -148,10 +149,36 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
       const egress = join(inst.home, 'rot', 'egress.json');
       writeFileSync(egress, JSON.stringify({ schemaVersion: 1, allow: ['www.googleapis.com'] }));
       await turn('credential is missing', 1);
-      expect((await run(['secret', 'set', 'google_calendar_read_token'], token)).code).toBe(0);
+      // C9: the OAuth session is the only Calendar credential; the legacy
+      // static read token configures nothing.
+      const client = { client_id: 'fixture.apps.googleusercontent.com', client_secret: 'fixture' };
+      expect(
+        (
+          await run(
+            ['secret', 'set', 'google_calendar_desktop_client'],
+            JSON.stringify({ installed: client }),
+          )
+        ).code,
+      ).toBe(0);
+      const installSession = () => {
+        const selection = JSON.parse(readFileSync(join(inst.home, 'calendar-agenda.json'), 'utf8'));
+        writeFileSync(
+          join(inst.home, 'secrets', 'google_calendar_oauth_session'),
+          JSON.stringify({
+            calendarRevision: selection.revision,
+            sessionId: randomUUID(),
+            clientHash: createHash('sha256').update(JSON.stringify(client)).digest('hex'),
+            access: token,
+            refresh: 'fixture-refresh',
+            expires: Date.now() + 86_400_000,
+          }),
+          { mode: 0o600 },
+        );
+      };
+      installSession();
       expect((await run(['calendar', 'status'])).out).toContain(calendar);
       const doctor = (await run(['doctor'])).out;
-      expect(doctor).toContain('Google Calendar agenda configured');
+      expect(doctor).toContain('Google Calendar authorization saved');
       expect(doctor).not.toContain(calendar);
       await turn('takes no arguments', 1, 'Read today’s agenda from OTHER-CALENDAR');
       writeFileSync(mixedDns, '');
@@ -253,7 +280,8 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
       respond = (reply) => reply(page([], { timeZone: 'UTC' }));
       await turn('different calendar time zone', 1);
 
-      const tokenPath = join(inst.xdg, 'muffin', 'secrets', 'google_calendar_read_token');
+      const tokenPath = join(inst.home, 'secrets', 'google_calendar_oauth_session');
+      const savedSession = readFileSync(tokenPath, 'utf8');
       respond = (reply) => {
         rmSync(tokenPath);
         reply(page([]));
@@ -261,10 +289,10 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
       try {
         const stale = await run(['calendar', 'status', '--verify']);
         expect(stale.code).toBe(1);
-        expect(stale.err).toContain('credential');
+        expect(stale.err).toContain('selection changed');
         expect(stale.out).not.toContain('verified');
       } finally {
-        writeFileSync(tokenPath, token, { mode: 0o600 });
+        writeFileSync(tokenPath, savedSession, { mode: 0o600 });
       }
 
       let release: (() => void) | undefined;
@@ -292,6 +320,24 @@ it('reads only the selected civil-day Google agenda through the compiled gateway
 
     writeFileSync(clock, '2026-10-25T00:15:00Z');
     await select();
+    // Selecting again cleared the session; bind a fresh one to the new
+    // selection, as a new consent would.
+    {
+      const client = { client_id: 'fixture.apps.googleusercontent.com', client_secret: 'fixture' };
+      const selection = JSON.parse(readFileSync(join(inst.home, 'calendar-agenda.json'), 'utf8'));
+      writeFileSync(
+        join(inst.home, 'secrets', 'google_calendar_oauth_session'),
+        JSON.stringify({
+          calendarRevision: selection.revision,
+          sessionId: randomUUID(),
+          clientHash: createHash('sha256').update(JSON.stringify(client)).digest('hex'),
+          access: token,
+          refresh: 'fixture-refresh',
+          expires: Date.now() + 86_400_000,
+        }),
+        { mode: 0o600 },
+      );
+    }
     const fallGateway = await inst.gateway();
     try {
       await fallGateway.waitFor(/muffin gateway/);

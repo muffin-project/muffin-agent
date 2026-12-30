@@ -1,7 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import { DateTime } from 'luxon';
 import { z } from 'zod';
-import { locateSecret, readSecret } from '../config/config.js';
 import { hostAllowed, loadEgress } from '../net/egress.js';
 import {
   buildPinnedUrl,
@@ -20,7 +19,6 @@ import {
 
 const API = 'https://www.googleapis.com';
 const HOST = new URL(API).hostname;
-const SECRET = 'secret://google_calendar_read_token';
 const PAGE_SIZE = 100;
 const MAX_RESPONSE_CHARS = 512_000;
 
@@ -103,16 +101,12 @@ export function calendarAgendaStatus(home: string): {
   try {
     const oauth = calendarOAuthStatus(home, selection);
     if (oauth) return oauth;
-    if (locateSecret(SECRET, home)) {
-      return {
-        state: 'configured',
-        detail: 'Google Calendar agenda configured. Access is checked on read.',
-        blocked: false,
-      };
-    }
   } catch {
     // Show the same safe diagnostic as for a missing stored credential.
   }
+  // The legacy static read token is gone (C9): the OAuth session from the
+  // consent screen is the only Calendar credential. A leftover
+  // google_calendar_read_token file reads nothing and configures nothing.
   return { state: 'credential', detail: messages.credential, blocked: true };
 }
 
@@ -233,24 +227,13 @@ async function calendarRequest(
   } catch {
     return failure(currentSelectionFailure(home, selection) ?? 'oauth');
   }
-  let token: string;
-  try {
-    token = oauth?.access ?? readSecret(SECRET, home);
-    if (!token || /\s/.test(token)) return failure('credential');
-  } catch {
-    return failure('credential');
-  }
+  if (!oauth) return failure('credential');
+  const token = oauth.access;
+  if (!token || /\s/.test(token)) return failure('credential');
   const currentAccessFailure = (): Failure | null => {
     const changed = currentSelectionFailure(home, selection);
     if (changed) return changed;
-    if (oauth) return oauth.current() ? null : 'changed';
-    try {
-      // A new browser session takes precedence over the old static credential.
-      if (calendarOAuthStatus(home, selection)) return 'changed';
-      return readSecret(SECRET, home) === token ? null : 'credential';
-    } catch {
-      return 'credential';
-    }
+    return oauth.current() ? null : 'changed';
   };
   const day = agendaDay(Date.now(), selection.timeZone);
   const url = new URL(
@@ -308,13 +291,7 @@ async function calendarRequest(
   const parsed = metadataSchema.safeParse(data);
   if (!parsed.success) return failure('response');
   const page = parsed.data;
-  if (
-    oauth
-      ? page.accessRole !== 'owner'
-      : !['reader', 'writer', 'owner', 'writerWithoutPrivateAccess'].includes(page.accessRole)
-  ) {
-    return failure('permission');
-  }
+  if (page.accessRole !== 'owner') return failure('permission');
   if (canonicalCalendarZone(page.timeZone) !== canonicalCalendarZone(selection.timeZone)) {
     return failure('zone');
   }

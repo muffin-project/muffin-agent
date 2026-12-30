@@ -577,6 +577,17 @@ nessun processo vivo può editare il timeout finché qualcosa non riparte
 fasi intermedie non vengono editate finché il gateway non torna o il
 processo staccato non chiude l'esito. La riga passa a `su dev` solo col
 merge.
+| C9 | Calendar in un tap, contratto one-tap per gli altri: scheda Calendar scollegata con pulsante **Collega Google Calendar** a ticket monouso (binding DM owner, scadenza 5 minuti come verifica/scollegamento), cosa legge e host esatti dichiarati sulla scheda (`www.googleapis.com`, `oauth2.googleapis.com`), niente passi numerati né link console; tap → `connectCalendarOAuth` esistente, schermata Google nel browser dell'host, messaggio «Ho aperto la schermata Google sul computer di Muffin: dì sì lì», timeout/annullo/rifiuto = testo + **Riprova**, mai terminale; consenso → egress allargato ai soli host dichiarati come effetto del tap (dopo il consenso: annullo/rifiuto non allarga niente, scope allargato rifiutato senza salvare e host aggiunti ripresi), selezione automatica calendario primario (`primary`) + fuso, verifica immediata, ricevuta in chat (cosa legge, da quando, host, scollegare, link revoca); errori con rimedio tappabile dalla tassonomia OAuth; percorso terminale solo recovery operatore fuori da scheda e guide owner; token statico legacy `google_calendar_read_token` rimosso (sessione OAuth unica credenziale); scollegamento dichiara che gli host restano consentiti finché l'owner non li toglie. **Prerequisito fuori codice, non ancora esistente**: client OAuth desktop di Muffin registrato + verifica Google per lo scope sensitive — `shippedCalendarClient` è `null` dichiarato, nessun client_id inventato, nessuna schermata simulata: senza client (spedito o dell'owner già salvato sull'host) la scheda dichiara il blocco in una riga e non offre il pulsante. Riempire quella costante quando registrato/verificato è l'intero cambiamento | C5 | `core/calendar/oauth.test.ts`: consenso simulato → selezione primario+fuso+sessione, scope allargato/rifiuto/annullo → niente salvato e hook egress mai raggiunto, client assente → bloccato senza browser; `core/connections/calendar-connect.test.ts`: tap → host esatti dopo consenso, verifica, ricevuta, annullo senza egress, rollback scope, doppio tap un flusso, tassonomia errori senza terminale; `connectors/telegram/connection-connect.test.ts`: canary gruppo/thread/altra chat/scadenza, doppio tap, Riprova legata, scheda pulsante/bloccata con host; `core/rot/egress-writer.test.ts`: widen owner-tap sigillato e rollback esatto senza toccare wildcard | proposta | #1327 |
+
+Stato onesto C9: L1 come sopra, consenso Google simulato nei test — nessuna
+schermata Google vera aperta, nessun client registrato, nessuna verifica
+Google avviata. L3 **NOT_RUN**: servono merge su `dev`, client desktop di
+Muffin registrato (o client dell'owner sull'host di test), installazione
+sul bot di test e tap vero dell'owner con schermata Google e ricevuta
+viste in chat; è quello il test del criterio, non i fixture. Fuori scope:
+Gmail/GitHub one-tap (decisioni e registrazioni proprie, riusano il
+contratto), broker callback ospitato per schermata sul telefono, scrittura
+su calendario. La riga passa a `su dev` solo col merge.
 
 ## Il resto del lavoro
 

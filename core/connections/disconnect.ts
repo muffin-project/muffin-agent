@@ -2,7 +2,7 @@ import { disconnectCalendarOAuth } from '../calendar/oauth.js';
 import { loadCalendarSelection } from '../calendar/selection.js';
 import { disconnectGithubRead, githubGrantRevision } from '../github/read.js';
 import { disconnectGmail, loadGmailGrant } from '../gmail/grant.js';
-import { type ConnectionProvider, services } from './catalog.js';
+import { type ConnectionProvider, connectionEgressHosts, services } from './catalog.js';
 import { localConnectionStatus } from './status.js';
 
 export type DisconnectableService = Exclude<ConnectionProvider, 'mcp'>;
@@ -75,6 +75,13 @@ export function disconnectReceipt(provider: DisconnectableService, at: Date): st
     'Cosa resta salvato: il segreto locale sul computer di Muffin resta salvato. ' +
       'Se non ti serve più, rimuovilo tu da quel computer.',
   ];
+  if (provider === 'calendar')
+    lines.push(
+      'Gli host ' +
+        connectionEgressHosts.calendar.join(' e ') +
+        ' restano consentiti nella policy di rete di questa Home finché non li togli tu: ' +
+        'scollegare non restringe la rete di sorpresa.',
+    );
   if ('revoke' in service.links)
     lines.push(`Revoca presso il servizio: ${service.links.revoke.url}`);
   lines.push('Per ricollegarlo: /connetti');

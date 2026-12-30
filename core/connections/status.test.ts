@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -62,12 +62,32 @@ describe('local connection status', () => {
 
   it('keeps the calendar consent independent from Gmail and the GitHub tombstone', () => {
     allow('www.googleapis.com', 'gmail.googleapis.com', 'api.github.com');
-    selectCalendar(home, 'private-sample@example.org', 'Europe/Rome');
+    const selection = selectCalendar(home, 'private-sample@example.org', 'Europe/Rome');
     const read = () => localConnectionStatus(home, 'calendar');
     expect(read().state).toBe('needs-consent');
     writeFileSync(join(home, 'secrets', 'gmail_metadata_token'), 'fixture', { mode: 0o600 });
     expect(read().state).toBe('needs-consent');
+    // C9: the legacy static read token is dead — it configures nothing.
     writeFileSync(join(home, 'secrets', 'google_calendar_read_token'), 'fixture', { mode: 0o600 });
+    expect(read().state).toBe('needs-consent');
+    const client = { client_id: 'fixture.apps.googleusercontent.com', client_secret: 'fixture' };
+    writeFileSync(
+      join(home, 'secrets', 'google_calendar_desktop_client'),
+      JSON.stringify({ installed: client }),
+      { mode: 0o600 },
+    );
+    writeFileSync(
+      join(home, 'secrets', 'google_calendar_oauth_session'),
+      JSON.stringify({
+        calendarRevision: selection.revision,
+        sessionId: randomUUID(),
+        clientHash: createHash('sha256').update(JSON.stringify(client)).digest('hex'),
+        access: 'fixture-access',
+        refresh: 'fixture-refresh',
+        expires: Date.now() + 3_600_000,
+      }),
+      { mode: 0o600 },
+    );
     expect(read().state).toBe('configured');
     expect(JSON.stringify(read())).not.toContain('private-sample');
     writeFileSync(

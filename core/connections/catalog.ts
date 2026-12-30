@@ -118,33 +118,26 @@ export const services = {
   },
   calendar: {
     name: 'Google Calendar',
-    scope: 'Lettura degli eventi del calendario selezionato.',
+    scope: 'Lettura degli eventi del tuo calendario primario.',
     permissions:
       'Permessi da concedere: sola lettura degli eventi dei calendari tuoi ' +
-      '(calendar.events.owned.readonly). Muffin legge solo il calendario selezionato. Niente scrittura.',
-    guided: [
-      '1. Il consenso Google si apre nel browser del computer di Muffin, con un tuo client OAuth desktop.',
-      '2. Controlla che Google chieda solo la lettura degli eventi, poi approva.',
-      '3. Non incollare codici o file di credenziali in chat.',
-    ],
+      '(calendar.events.owned.readonly). Muffin legge solo il calendario primario. Niente scrittura.',
+    // One tap, no wizard: the card shows the connect button (or the
+    // one-line blocked reason) and these hosts; there are no guided steps
+    // and no console link on the owner card. Terminal setup below is
+    // operator recovery only, never rendered in chat.
+    guided: [],
     remaining:
-      'Passo ancora manuale: installare il client OAuth desktop sul computer di Muffin, scegliere ' +
-      'calendario e fuso, approvare il consenso in quel browser e consentire ' +
-      `${connectionEgressHosts.calendar.join(' e ')} ` +
-      'nella policy di rete (egress) di questa Home. ' +
-      'Muffin non ha un suo client OAuth registrato, quindi il consenso non può partire da questa chat.',
+      'Collegamento in un tap non ancora disponibile: Muffin non ha ancora un suo client ' +
+      'Google registrato e verificato, quindi la schermata di consenso non può partire da qui.',
     links: {
-      start: {
-        text: 'Credenziali OAuth su Google Cloud',
-        url: 'https://console.cloud.google.com/apis/credentials',
-      },
       revoke: {
         text: 'Revoca accesso su Google',
         url: 'https://myaccount.google.com/permissions',
       },
     },
     setup: [
-      'Usa il client OAuth per desktop del proprietario. Il consenso si apre nel browser del computer di Muffin.',
+      'Recovery operatore, fuori dalla scheda: client OAuth desktop del proprietario sul computer di Muffin.',
       'muffin secret set google_calendar_desktop_client < /path/to/client.json',
       'muffin calendar select CALENDAR_ID --timezone IANA_ZONE',
       'muffin calendar connect',

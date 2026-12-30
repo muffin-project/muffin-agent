@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -9,7 +9,13 @@ import { prepareConnectionCheck } from './check.js';
 
 const race = vi.hoisted(() => ({
   onRead: undefined as ((data: string) => void) | undefined,
-  credential: vi.fn(() => {
+  credential: vi.fn((ref: string) => {
+    // The Calendar status reads the Desktop client config to bind the
+    // session; any actual credential read is the failure this guards.
+    if (ref === 'secret://google_calendar_desktop_client')
+      return JSON.stringify({
+        installed: { client_id: 'fixture.apps.googleusercontent.com', client_secret: 'fixture' },
+      });
     throw new Error('should not access any credential');
   }),
   oauth: vi.fn(() => {
@@ -60,7 +66,7 @@ describe('private access check selection', () => {
   it.each([
     ['github', 'github-read.json', 'github_read_token'],
     ['gmail', 'gmail-metadata.json', 'gmail_metadata_token'],
-    ['calendar', 'calendar-agenda.json', 'google_calendar_read_token'],
+    ['calendar', 'calendar-agenda.json', 'google_calendar_oauth_session'],
   ] as const)(
     'does not probe a replacement %s selection between the card and the adapter',
     async (service, filename, secret) => {
@@ -80,7 +86,27 @@ describe('private access check selection', () => {
           );
       }
       select();
-      writeFileSync(join(home, 'secrets', secret), 'fixture', { mode: 0o600 });
+      if (service === 'calendar') {
+        const client = {
+          client_id: 'fixture.apps.googleusercontent.com',
+          client_secret: 'fixture',
+        };
+        const selection = JSON.parse(readFileSync(file, 'utf8'));
+        writeFileSync(
+          join(home, 'secrets', secret),
+          JSON.stringify({
+            calendarRevision: selection.revision,
+            sessionId: randomUUID(),
+            clientHash: createHash('sha256').update(JSON.stringify(client)).digest('hex'),
+            access: 'fixture-access',
+            refresh: 'fixture-refresh',
+            expires: Date.now() + 3_600_000,
+          }),
+          { mode: 0o600 },
+        );
+      } else {
+        writeFileSync(join(home, 'secrets', secret), 'fixture', { mode: 0o600 });
+      }
       const check = prepareConnectionCheck(home, service);
       if (!check) throw new Error('missing local selection');
       const before = readFileSync(file, 'utf8');
@@ -95,7 +121,11 @@ describe('private access check selection', () => {
       expect(readFileSync(file, 'utf8')).not.toBe(before);
       expect(check.current()).toBe(false);
       expect(race.oauth).not.toHaveBeenCalled();
-      expect(race.credential).not.toHaveBeenCalled();
+      expect(
+        race.credential.mock.calls.every(
+          ([ref]) => ref === 'secret://google_calendar_desktop_client',
+        ),
+      ).toBe(true);
     },
   );
 });
