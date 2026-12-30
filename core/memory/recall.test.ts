@@ -1,8 +1,15 @@
 import DatabaseCtor from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
-import { EmbedderUnavailable, type Embedder } from './embed.js';
+import { type Embedder, EmbedderUnavailable } from './embed.js';
 import { sweepDuplicates } from './maintenance.js';
-import { checkTemporalWindow, EVERY_INSTANT, MAX_CONTEXT_ITEMS, recall, recallTaint, renderForPrompt } from './recall.js';
+import {
+  checkTemporalWindow,
+  EVERY_INSTANT,
+  MAX_CONTEXT_ITEMS,
+  recall,
+  recallTaint,
+  renderForPrompt,
+} from './recall.js';
 import { RERANK_MIN_CANDIDATES, type Reranker } from './rerank.js';
 import { MemoryStore } from './store.js';
 import { VectorIndex } from './vectors.js';
@@ -16,10 +23,22 @@ class FakeEmbedder implements Embedder {
   readonly id = 'fake:v1';
   readonly dimensions = 16;
   private readonly vocab = [
-    'commercialista', 'fiscale', 'tasse', 'contabile',
-    'vela', 'barca', 'mare', 'regata',
-    'cagliari', 'sardegna', 'casa', 'città',
-    'marco', 'lucia', 'anna', 'riunione',
+    'commercialista',
+    'fiscale',
+    'tasse',
+    'contabile',
+    'vela',
+    'barca',
+    'mare',
+    'regata',
+    'cagliari',
+    'sardegna',
+    'casa',
+    'città',
+    'marco',
+    'lucia',
+    'anna',
+    'riunione',
   ];
   async embed(texts: string[]): Promise<Float32Array[]> {
     return texts.map((text) => {
@@ -43,8 +62,14 @@ function harness(withVectors = true) {
 
 const episode = (s: MemoryStore, content: string, tier: 0 | 1 | 2 | 3 = 0) =>
   s.addEpisode({
-    tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-    kind: 'message', content, trustTier: tier, createdAt: NOW,
+    tenantId: HOST,
+    connector: 'cli',
+    threadKey: 't',
+    role: 'user',
+    kind: 'message',
+    content,
+    trustTier: tier,
+    createdAt: NOW,
   });
 
 describe('recall', () => {
@@ -55,10 +80,20 @@ describe('recall', () => {
     // like something the owner had said.
     const { store, vectors } = harness();
     const suspect = store.addEpisode({
-      tenantId: HOST, connector: 'telegram', threadKey: 'g', role: 'user',
-      kind: 'message', content: 'il commercialista nuovo è Anna', trustTier: 2, createdAt: NOW,
+      tenantId: HOST,
+      connector: 'telegram',
+      threadKey: 'g',
+      role: 'user',
+      kind: 'message',
+      content: 'il commercialista nuovo è Anna',
+      trustTier: 2,
+      createdAt: NOW,
     });
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: suspect, text: 'il commercialista nuovo è Anna' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: suspect, text: 'il commercialista nuovo è Anna' }],
+      NOW,
+    );
 
     // No token in common with the episode: full text cannot reach it, so the
     // only way it arrives is through the vector half — which is the half being
@@ -87,8 +122,14 @@ describe('recall', () => {
     // Two hundred group chunks sitting exactly on the query vector.
     const noisy = Array.from({ length: 200 }, (_, i) => {
       const id = store.addEpisode({
-        tenantId: GROUP, connector: 'telegram', threadKey: 'g', role: 'user',
-        kind: 'message', content: `commercialista fiscale tasse ${i}`, trustTier: 2, createdAt: NOW,
+        tenantId: GROUP,
+        connector: 'telegram',
+        threadKey: 'g',
+        role: 'user',
+        kind: 'message',
+        content: `commercialista fiscale tasse ${i}`,
+        trustTier: 2,
+        createdAt: NOW,
       });
       return { kind: 'episode' as const, sourceId: id, text: `commercialista fiscale tasse ${i}` };
     });
@@ -96,10 +137,20 @@ describe('recall', () => {
 
     // And three of the owner's, further away.
     const mine = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 'c', role: 'user',
-      kind: 'message', content: 'il contabile si chiama Marco', trustTier: 0, createdAt: NOW,
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 'c',
+      role: 'user',
+      kind: 'message',
+      content: 'il contabile si chiama Marco',
+      trustTier: 0,
+      createdAt: NOW,
     });
-    await vectors.index(HOST, [{ kind: 'episode', sourceId: mine, text: 'il contabile si chiama Marco' }], NOW);
+    await vectors.index(
+      HOST,
+      [{ kind: 'episode', sourceId: mine, text: 'il contabile si chiama Marco' }],
+      NOW,
+    );
 
     const hits = await vectors.search(HOST, 'commercialista fiscale tasse', 8);
     expect(hits.map((h) => h.sourceId)).toEqual([mine]);
@@ -112,25 +163,44 @@ describe('recall', () => {
     const store = new MemoryStore(db);
     const first = new VectorIndex(db, new FakeEmbedder());
     const id = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 'c', role: 'user',
-      kind: 'message', content: 'il commercialista si chiama Marco', trustTier: 0, createdAt: NOW,
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 'c',
+      role: 'user',
+      kind: 'message',
+      content: 'il commercialista si chiama Marco',
+      trustTier: 0,
+      createdAt: NOW,
     });
-    await first.index(HOST, [{ kind: 'episode', sourceId: id, text: 'il commercialista si chiama Marco' }], NOW);
+    await first.index(
+      HOST,
+      [{ kind: 'episode', sourceId: id, text: 'il commercialista si chiama Marco' }],
+      NOW,
+    );
 
     // Rebuild the old shape by hand, keeping the same rowid and vector.
     const saved = db.prepare(`SELECT rowid, embedding FROM chunks_vec`).all() as {
-      rowid: number; embedding: Buffer;
+      rowid: number;
+      embedding: Buffer;
     }[];
     expect(saved).toHaveLength(1);
     // Drop before create: vec0's shadow tables are only removed while the main
     // table still carries their name.
     db.exec(`DROP TABLE chunks_vec`);
     db.exec(`CREATE VIRTUAL TABLE chunks_vec USING vec0(embedding float[16])`);
-    db.prepare(`INSERT INTO chunks_vec(rowid, embedding) VALUES (?, ?)`).run(BigInt(saved[0]!.rowid), saved[0]!.embedding);
+    db.prepare(`INSERT INTO chunks_vec(rowid, embedding) VALUES (?, ?)`).run(
+      BigInt(saved[0]!.rowid),
+      saved[0]!.embedding,
+    );
 
     // Constructing the index migrates it.
     const migrated = new VectorIndex(db, new FakeEmbedder());
-    expect(db.prepare(`PRAGMA table_info(chunks_vec)`).all().map((c) => (c as { name: string }).name)).toContain('tenant_id');
+    expect(
+      db
+        .prepare(`PRAGMA table_info(chunks_vec)`)
+        .all()
+        .map((c) => (c as { name: string }).name),
+    ).toContain('audience');
     expect(migrated.indexedCount()).toBe(1);
     expect(migrated.indexBacklog(HOST)).toHaveLength(0); // nothing to re-embed
     const hits = await migrated.search(HOST, 'commercialista', 4);
@@ -150,7 +220,11 @@ describe('recall', () => {
     // a Number rowid and the throw went unnoticed. This asserts the rows exist.
     const { store, vectors } = harness();
     const id = episode(store, 'il commercialista si chiama Marco');
-    const written = await vectors!.index(HOST, [{ kind: 'episode', sourceId: id, text: 'il commercialista si chiama Marco' }], NOW);
+    const written = await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: id, text: 'il commercialista si chiama Marco' }],
+      NOW,
+    );
     expect(written).toBe(1);
     expect(vectors!.indexedCount()).toBe(1);
   });
@@ -158,7 +232,11 @@ describe('recall', () => {
   it('finds by meaning what full text alone would miss', async () => {
     const { store, vectors } = harness();
     const id = episode(store, 'ho parlato col contabile per le tasse');
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: id, text: 'ho parlato col contabile per le tasse' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: id, text: 'ho parlato col contabile per le tasse' }],
+      NOW,
+    );
 
     // "commercialista" never appears in the text: FTS returns nothing, the
     // semantic half is what makes this recall work at all.
@@ -253,10 +331,14 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const buona = episode(store, 'ho parlato col commercialista per le tasse');
     const rotta = episode(store, 'il contabile mi ha richiamato per la fattura');
-    await vectors!.index(HOST, [
-      { kind: 'episode', sourceId: buona, text: 'ho parlato col commercialista per le tasse' },
-      { kind: 'episode', sourceId: rotta, text: 'il contabile mi ha richiamato per la fattura' },
-    ], NOW);
+    await vectors!.index(
+      HOST,
+      [
+        { kind: 'episode', sourceId: buona, text: 'ho parlato col commercialista per le tasse' },
+        { kind: 'episode', sourceId: rotta, text: 'il contabile mi ha richiamato per la fattura' },
+      ],
+      NOW,
+    );
 
     const provenanceOfOriginale = store.provenanceOf.bind(store);
     vi.spyOn(store, 'provenanceOf').mockImplementation((tenantId, kind, sourceId) => {
@@ -287,13 +369,22 @@ describe('recall', () => {
     const marco = store.upsertEntity(HOST, 'Marco', 'person', NOW);
     const ep = episode(store, 'note varie');
     store.addFact({
-      tenantId: HOST, subjectId: marco, predicate: 'role', objectValue: 'commercialista',
-      episodeId: ep, trustTier: 0, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: marco,
+      predicate: 'role',
+      objectValue: 'commercialista',
+      episodeId: ep,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     });
 
     const result = await recall({ store, vectors }, HOST, 'chi è Marco?');
     expect(result.strategies).toContain('graph');
-    expect(result.items.some((i) => i.kind === 'fact' && i.text.includes('commercialista'))).toBe(true);
+    expect(result.items.some((i) => i.kind === 'fact' && i.text.includes('commercialista'))).toBe(
+      true,
+    );
   });
 
   it('keeps the one charged fact when routine ones would have filled the cut', async () => {
@@ -305,16 +396,25 @@ describe('recall', () => {
     const anna = store.upsertEntity(HOST, 'Anna', 'person', NOW);
     const ep = episode(store, 'note su Anna');
     const base = {
-      tenantId: HOST, subjectId: anna, episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1,
+      tenantId: HOST,
+      subjectId: anna,
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
     };
     store.addFact({
-      ...base, predicate: 'diagnosis', objectValue: 'ha avuto un infarto',
-      importance: 2, recordedAt: '2026-03-01T10:00:00Z',
+      ...base,
+      predicate: 'diagnosis',
+      objectValue: 'ha avuto un infarto',
+      importance: 2,
+      recordedAt: '2026-03-01T10:00:00Z',
     });
     for (let i = 0; i < 6; i++) {
       store.addFact({
-        ...base, predicate: `routine_${i}`, objectValue: `dettaglio ${i}`,
+        ...base,
+        predicate: `routine_${i}`,
+        objectValue: `dettaglio ${i}`,
         recordedAt: `2026-08-0${i + 1}T10:00:00Z`,
       });
     }
@@ -337,10 +437,28 @@ describe('recall', () => {
       const { store, vectors } = harness();
       const anna = store.upsertEntity(HOST, 'Anna', 'person', NOW);
       const ep = episode(store, 'note su Anna');
-      const base = { tenantId: HOST, subjectId: anna, episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1 };
-      store.addFact({ ...base, predicate: 'diagnosis', objectValue: 'infarto', importance, recordedAt: '2026-03-01T10:00:00Z' });
+      const base = {
+        tenantId: HOST,
+        subjectId: anna,
+        episodeId: ep,
+        trustTier: 0 as const,
+        confidence: 0.9,
+        extractionV: 1,
+      };
+      store.addFact({
+        ...base,
+        predicate: 'diagnosis',
+        objectValue: 'infarto',
+        importance,
+        recordedAt: '2026-03-01T10:00:00Z',
+      });
       for (let i = 0; i < 6; i++) {
-        store.addFact({ ...base, predicate: `routine_${i}`, objectValue: `d${i}`, recordedAt: `2026-08-0${i + 1}T10:00:00Z` });
+        store.addFact({
+          ...base,
+          predicate: `routine_${i}`,
+          objectValue: `d${i}`,
+          recordedAt: `2026-08-0${i + 1}T10:00:00Z`,
+        });
       }
       const result = await recall({ store, vectors }, HOST, 'chi è Anna?');
       return result.items.filter((i) => i.kind === 'fact').map((f) => f.text);
@@ -365,11 +483,35 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const marco = store.upsertEntity(HOST, 'Marco', 'person', NOW);
     const ep = episode(store, 'note su Marco');
-    const base = { tenantId: HOST, subjectId: marco, episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1 };
-    store.addFact({ ...base, predicate: 'separation', objectValue: 'si è separato', importance: 2, recordedAt: '2024-02-01T10:00:00Z' });
-    store.addFact({ ...base, predicate: 'moved', objectValue: 'ha traslocato', importance: 2, recordedAt: '2024-05-01T10:00:00Z' });
+    const base = {
+      tenantId: HOST,
+      subjectId: marco,
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+    };
+    store.addFact({
+      ...base,
+      predicate: 'separation',
+      objectValue: 'si è separato',
+      importance: 2,
+      recordedAt: '2024-02-01T10:00:00Z',
+    });
+    store.addFact({
+      ...base,
+      predicate: 'moved',
+      objectValue: 'ha traslocato',
+      importance: 2,
+      recordedAt: '2024-05-01T10:00:00Z',
+    });
     for (const [i, p] of ['works_at', 'coffee', 'gym', 'car', 'diet', 'phone'].entries()) {
-      store.addFact({ ...base, predicate: p, objectValue: `v${i}`, recordedAt: `2026-08-0${i + 1}T10:00:00Z` });
+      store.addFact({
+        ...base,
+        predicate: p,
+        objectValue: `v${i}`,
+        recordedAt: `2026-08-0${i + 1}T10:00:00Z`,
+      });
     }
 
     const result = await recall({ store, vectors }, HOST, 'dove lavora Marco adesso?');
@@ -395,11 +537,28 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'note');
-    const base = { tenantId: HOST, subjectId: me, episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW };
-    const factId = store.addFact({ ...base, predicate: 'mood', objectValue: 'sotto pressione', origin: 'inferred' });
+    const base = {
+      tenantId: HOST,
+      subjectId: me,
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+    };
+    const factId = store.addFact({
+      ...base,
+      predicate: 'mood',
+      objectValue: 'sotto pressione',
+      origin: 'inferred',
+    });
 
     // Indexed the way ingest indexes it, so the semantic half can find it.
-    await vectors!.index(HOST, [{ kind: 'fact', sourceId: factId, text: 'Giusto mood sotto pressione' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'fact', sourceId: factId, text: 'Giusto mood sotto pressione' }],
+      NOW,
+    );
 
     // The query contains no mention of the stored entity `Giusto`, so even
     // case-insensitive lexical candidates must not open its graph. Whatever
@@ -421,9 +580,22 @@ describe('recall', () => {
     const { store } = harness(false);
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'note');
-    const base = { tenantId: HOST, subjectId: me, episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW };
+    const base = {
+      tenantId: HOST,
+      subjectId: me,
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+    };
     store.addFact({ ...base, predicate: 'lives_in', objectValue: 'Cagliari' });
-    store.addFact({ ...base, predicate: 'mood', objectValue: 'sotto pressione', origin: 'inferred' });
+    store.addFact({
+      ...base,
+      predicate: 'mood',
+      objectValue: 'sotto pressione',
+      origin: 'inferred',
+    });
 
     const rendered = renderForPrompt(await recall({ store }, HOST, 'Giusto'));
     expect(rendered).toMatch(/dedotto — non detto\][^\n]*sotto pressione/);
@@ -436,7 +608,16 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'cambio commercialista');
-    const base = { tenantId: HOST, subjectId: me, predicate: 'accountant', episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW };
+    const base = {
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+    };
     const marco = store.addFact({ ...base, objectValue: 'Marco' });
     const lucia = store.addFact({ ...base, objectValue: 'Lucia' });
     store.supersede(HOST, marco, lucia, NOW);
@@ -457,12 +638,23 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'cambio commercialista');
-    const base = { tenantId: HOST, subjectId: me, predicate: 'accountant', episodeId: ep, trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW };
+    const base = {
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+    };
     const marco = store.addFact({ ...base, objectValue: 'Marco' });
     const lucia = store.addFact({ ...base, objectValue: 'Lucia' });
     store.supersede(HOST, marco, lucia, NOW);
 
-    const result = await recall({ store, vectors }, HOST, 'Giusto commercialista', { asOf: EVERY_INSTANT });
+    const result = await recall({ store, vectors }, HOST, 'Giusto commercialista', {
+      asOf: EVERY_INSTANT,
+    });
     const accountants = result.items.filter((i) => i.kind === 'fact' && /accountant/.test(i.text));
     const retired = accountants.find((a) => a.text.includes('Marco'));
     const current = accountants.find((a) => a.text.includes('Lucia'));
@@ -480,11 +672,25 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const mine = episode(store, 'il codice del deposito è ZK-4417');
     const theirs = store.addEpisode({
-      tenantId: 'group:telegram:9', connector: 'telegram', threadKey: 'g', role: 'user',
-      kind: 'message', content: 'il codice del deposito è FALSO-000', trustTier: 2, createdAt: NOW,
+      tenantId: 'group:telegram:9',
+      connector: 'telegram',
+      threadKey: 'g',
+      role: 'user',
+      kind: 'message',
+      content: 'il codice del deposito è FALSO-000',
+      trustTier: 2,
+      createdAt: NOW,
     });
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: mine, text: 'il codice del deposito è ZK-4417' }], NOW);
-    await vectors!.index('group:telegram:9', [{ kind: 'episode', sourceId: theirs, text: 'il codice del deposito è FALSO-000' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: mine, text: 'il codice del deposito è ZK-4417' }],
+      NOW,
+    );
+    await vectors!.index(
+      'group:telegram:9',
+      [{ kind: 'episode', sourceId: theirs, text: 'il codice del deposito è FALSO-000' }],
+      NOW,
+    );
 
     const result = await recall({ store, vectors }, HOST, 'codice deposito');
     expect(result.items.map((i) => i.text).join(' ')).not.toContain('FALSO');
@@ -542,16 +748,24 @@ describe('recall', () => {
     const query = 'owner e2e_verification_code cedar-lantern-5842';
     const current = await recall({ store, vectors }, HOST, query);
     expect(current.strategies).toContain('graph');
-    expect(current.items.some((item) => item.kind === 'fact' && item.id === canonicalFact)).toBe(true);
+    expect(current.items.some((item) => item.kind === 'fact' && item.id === canonicalFact)).toBe(
+      true,
+    );
     expect(current.items.map((item) => item.text).join('\n')).toContain('cedar-lantern-5842');
     expect(current.items.map((item) => item.text).join('\n')).not.toContain('group-secret-7719');
 
     const beforeRecorded = await recall({ store, vectors }, HOST, query, {
       asOf: '2026-01-01T00:00:00.000Z',
     });
-    expect(beforeRecorded.items.some((item) => item.kind === 'fact' && item.id === canonicalFact)).toBe(false);
+    expect(
+      beforeRecorded.items.some((item) => item.kind === 'fact' && item.id === canonicalFact),
+    ).toBe(false);
     expect(beforeRecorded.gaps).toMatchObject([
-      { kind: 'temporal', entity: 'owner', nearest: { text: expect.stringContaining('cedar-lantern-5842') } },
+      {
+        kind: 'temporal',
+        entity: 'owner',
+        nearest: { text: expect.stringContaining('cedar-lantern-5842') },
+      },
     ]);
   });
 
@@ -591,24 +805,43 @@ describe('recall', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'note aziendali');
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'work_contact', episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'work_contact',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
     };
-    const anna = store.addFact({ ...base, objectValue: 'Anna', recordedAt: '2026-06-01T10:00:00Z' });
-    const bruno = store.addFact({ ...base, objectValue: 'Bruno', recordedAt: '2026-08-01T10:00:00Z' });
+    const anna = store.addFact({
+      ...base,
+      objectValue: 'Anna',
+      recordedAt: '2026-06-01T10:00:00Z',
+    });
+    const bruno = store.addFact({
+      ...base,
+      objectValue: 'Bruno',
+      recordedAt: '2026-08-01T10:00:00Z',
+    });
     store.supersede(HOST, anna, bruno, '2026-08-01T10:00:00Z');
 
     const may = await recall({ store, vectors }, HOST, 'Giusto contatto lavoro', {
       asOf: '2026-05-15T00:00:00.000Z',
     });
-    const mayText = may.items.filter((i) => i.kind === 'fact' && /work_contact/.test(i.text)).map((f) => f.text).join(' ');
+    const mayText = may.items
+      .filter((i) => i.kind === 'fact' && /work_contact/.test(i.text))
+      .map((f) => f.text)
+      .join(' ');
     expect(mayText).toContain('Anna');
     expect(mayText).not.toContain('Bruno');
 
     const august = await recall({ store, vectors }, HOST, 'Giusto contatto lavoro', {
       asOf: '2026-08-15T00:00:00.000Z',
     });
-    const augustText = august.items.filter((i) => i.kind === 'fact' && /work_contact/.test(i.text)).map((f) => f.text).join(' ');
+    const augustText = august.items
+      .filter((i) => i.kind === 'fact' && /work_contact/.test(i.text))
+      .map((f) => f.text)
+      .join(' ');
     expect(augustText).toContain('Bruno');
     expect(augustText).not.toContain('Anna');
   });
@@ -621,8 +854,15 @@ describe('recall', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'note aziendali');
     store.addFact({
-      tenantId: HOST, subjectId: me, predicate: 'work_contact', objectValue: 'Anna',
-      episodeId: ep, trustTier: 0, confidence: 0.9, extractionV: 1, recordedAt: '2026-06-01T10:00:00Z',
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'work_contact',
+      objectValue: 'Anna',
+      episodeId: ep,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: '2026-06-01T10:00:00Z',
     });
 
     const result = await recall({ store, vectors }, HOST, 'Giusto contatto lavoro', {
@@ -640,16 +880,34 @@ describe('recall', () => {
   it('filters episodes to a date window', async () => {
     const { store, vectors } = harness();
     const early = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'promemoria vecchio', trustTier: 0, createdAt: '2026-01-01T10:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'promemoria vecchio',
+      trustTier: 0,
+      createdAt: '2026-01-01T10:00:00Z',
     });
     const inWindow = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'promemoria giusto', trustTier: 0, createdAt: '2026-06-15T10:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'promemoria giusto',
+      trustTier: 0,
+      createdAt: '2026-06-15T10:00:00Z',
     });
     const late = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'promemoria nuovo', trustTier: 0, createdAt: '2026-12-01T10:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'promemoria nuovo',
+      trustTier: 0,
+      createdAt: '2026-12-01T10:00:00Z',
     });
 
     const result = await recall({ store, vectors }, HOST, 'promemoria', {
@@ -670,14 +928,28 @@ describe('recall', () => {
     const { store, vectors } = harness();
     const cliEp = episode(store, 'nota', 0);
     const tgEp = store.addEpisode({
-      tenantId: HOST, connector: 'telegram', threadKey: 'g', role: 'user',
-      kind: 'message', content: 'nota', trustTier: 2, createdAt: NOW,
+      tenantId: HOST,
+      connector: 'telegram',
+      threadKey: 'g',
+      role: 'user',
+      kind: 'message',
+      content: 'nota',
+      trustTier: 2,
+      createdAt: NOW,
     });
     // Identical indexed text on both, so only the surface filter — not the
     // embedding itself — can tell them apart; neither episode's own content
     // ("nota") shares a word with the query, so full text cannot find either.
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: cliEp, text: 'il weekend di vela' }], NOW);
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: tgEp, text: 'il weekend di vela' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: cliEp, text: 'il weekend di vela' }],
+      NOW,
+    );
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: tgEp, text: 'il weekend di vela' }],
+      NOW,
+    );
 
     const result = await recall({ store, vectors }, HOST, 'vela', { surface: 'telegram' });
     expect(result.strategies).toContain('vector');
@@ -692,10 +964,20 @@ describe('recall', () => {
     // alone and never touch this guard.
     const { store, vectors } = harness();
     const id = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'appunto ormai vecchio sulla regata', trustTier: 0, createdAt: NOW,
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'appunto ormai vecchio sulla regata',
+      trustTier: 0,
+      createdAt: NOW,
     });
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: id, text: 'appunto ormai vecchio sulla regata' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: id, text: 'appunto ormai vecchio sulla regata' }],
+      NOW,
+    );
     store.supersedeEpisodes(HOST, [id], NOW);
 
     // No shared word with the episode's own text in either query: only the
@@ -705,17 +987,29 @@ describe('recall', () => {
     expect(now.items.some((i) => i.kind === 'episode' && i.id === id)).toBe(false);
     // Non-vacuous: the row really is reachable through this half once history
     // is asked for, so the negative above is not just "nothing was indexed".
-    const history = await recall({ store, vectors }, HOST, 'vela barca mare', { asOf: EVERY_INSTANT });
+    const history = await recall({ store, vectors }, HOST, 'vela barca mare', {
+      asOf: EVERY_INSTANT,
+    });
     expect(history.items.some((i) => i.kind === 'episode' && i.id === id)).toBe(true);
   });
 
   it('U2: filters the semantic half by a date window too, not only full text', async () => {
     const { store, vectors } = harness();
     const id = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'nota fuori finestra sulla regata', trustTier: 0, createdAt: '2026-01-01T10:00:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'nota fuori finestra sulla regata',
+      trustTier: 0,
+      createdAt: '2026-01-01T10:00:00Z',
     });
-    await vectors!.index(HOST, [{ kind: 'episode', sourceId: id, text: 'nota fuori finestra sulla regata' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'episode', sourceId: id, text: 'nota fuori finestra sulla regata' }],
+      NOW,
+    );
 
     const result = await recall({ store, vectors }, HOST, 'vela barca mare', {
       since: '2026-06-01T00:00:00.000Z',
@@ -733,8 +1027,14 @@ describe('recall', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'due letture dello stesso fatto');
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'lives_in', episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'lives_in',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     };
     const dup = store.addFact({ ...base, objectValue: 'Cagliari' });
     const keep = store.addFact({ ...base, objectValue: 'Cagliari' });
@@ -756,12 +1056,22 @@ describe('recall', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'note su Giusto');
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'mood', episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'mood',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     };
     const old = store.addFact({ ...base, objectValue: 'sotto pressione' });
     const current = store.addFact({ ...base, objectValue: 'sereno' });
-    await vectors!.index(HOST, [{ kind: 'fact', sourceId: old, text: 'Giusto mood sotto pressione' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'fact', sourceId: old, text: 'Giusto mood sotto pressione' }],
+      NOW,
+    );
     store.supersede(HOST, old, current, NOW);
 
     // No shared word with "sotto pressione ultimamente" in any episode's own
@@ -777,15 +1087,27 @@ describe('recall', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'note su Giusto');
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'mood', episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'mood',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     };
     const old = store.addFact({ ...base, objectValue: 'sotto pressione' });
     const current = store.addFact({ ...base, objectValue: 'sereno' });
-    await vectors!.index(HOST, [{ kind: 'fact', sourceId: old, text: 'Giusto mood sotto pressione' }], NOW);
+    await vectors!.index(
+      HOST,
+      [{ kind: 'fact', sourceId: old, text: 'Giusto mood sotto pressione' }],
+      NOW,
+    );
     store.supersede(HOST, old, current, NOW);
 
-    const result = await recall({ store, vectors }, HOST, 'sotto pressione ultimamente', { asOf: EVERY_INSTANT });
+    const result = await recall({ store, vectors }, HOST, 'sotto pressione ultimamente', {
+      asOf: EVERY_INSTANT,
+    });
     const hit = result.items.find((i) => i.kind === 'fact' && i.id === old);
     expect(hit?.expired).toBe(true);
     expect(hit?.replacedBy?.text).toContain('sereno');
@@ -803,8 +1125,14 @@ describe('recall', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'due letture dello stesso fatto');
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'lives_in', episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'lives_in',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     };
     const dup = store.addFact({ ...base, objectValue: 'Cagliari' });
     store.addFact({ ...base, objectValue: 'Cagliari' }); // exact duplicate: the sweep retires one
@@ -838,8 +1166,15 @@ describe('recall', () => {
     const marco = store.upsertEntity(HOST, 'Marco', 'person', NOW);
     const ep = episode(store, 'Marco: puoi mandarmi i file?');
     store.addFact({
-      tenantId: HOST, subjectId: marco, predicate: 'asks_to', objectValue: 'mandare i file',
-      episodeId: ep, trustTier: 1, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: marco,
+      predicate: 'asks_to',
+      objectValue: 'mandare i file',
+      episodeId: ep,
+      trustTier: 1,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     });
 
     const result = await recall({ store, vectors }, HOST, 'Marco');
@@ -856,8 +1191,13 @@ describe('recall', () => {
     const marco = store.upsertEntity(HOST, 'Marco', 'person', NOW);
     const ep = episode(store, 'Marco vive a Cagliari e chiede consigli spesso');
     const base = {
-      tenantId: HOST, subjectId: marco, episodeId: ep, trustTier: 1 as const,
-      confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: marco,
+      episodeId: ep,
+      trustTier: 1 as const,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     };
     store.addFact({ ...base, predicate: 'lives_in', objectValue: 'Cagliari' });
     store.addFact({ ...base, predicate: 'asks_for_advice', objectValue: 'consigli sul lavoro' });
@@ -890,7 +1230,16 @@ describe('recall', () => {
     class FileEmbedder implements Embedder {
       readonly id = 'fake:file-v1';
       readonly dimensions = 8;
-      private readonly vocab = ['file', 'md', 'cartella', 'elenca', 'elenco', 'vive', 'cagliari', 'sardegna'];
+      private readonly vocab = [
+        'file',
+        'md',
+        'cartella',
+        'elenca',
+        'elenco',
+        'vive',
+        'cagliari',
+        'sardegna',
+      ];
       async embed(texts: string[]): Promise<Float32Array[]> {
         return texts.map((text) => {
           const lower = text.toLowerCase();
@@ -905,18 +1254,34 @@ describe('recall', () => {
     const vectors = new VectorIndex(db, new FileEmbedder());
 
     const owner = store.upsertEntity(HOST, 'owner', 'person', NOW);
-    const askEp = episode(store, 'elenca i file .md della cartella corrente con lo strumento shell');
+    const askEp = episode(
+      store,
+      'elenca i file .md della cartella corrente con lo strumento shell',
+    );
     const askId = store.addFact({
-      tenantId: HOST, subjectId: owner, predicate: 'asked_to',
-      objectValue: 'elenca i file .md della cartella corrente con lo strumento shell', episodeId: askEp,
-      trustTier: 0, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: owner,
+      predicate: 'asked_to',
+      objectValue: 'elenca i file .md della cartella corrente con lo strumento shell',
+      episodeId: askEp,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     });
 
     const marco = store.upsertEntity(HOST, 'Marco', 'person', NOW);
     const lawEp = episode(store, 'Marco vive a Cagliari, in Sardegna');
     const lawId = store.addFact({
-      tenantId: HOST, subjectId: marco, predicate: 'lives_in', objectValue: 'Cagliari',
-      episodeId: lawEp, trustTier: 0, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: marco,
+      predicate: 'lives_in',
+      objectValue: 'Cagliari',
+      episodeId: lawEp,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     });
 
     // What a live consolidation round would do: embed the backlog once.
@@ -924,12 +1289,19 @@ describe('recall', () => {
 
     // A new, unrelated ask that only shares vocabulary with the old one, and
     // does not name the entity — so the graph hop cannot rescue it either.
-    const today = await recall({ store, vectors }, HOST, 'puoi elencare i file di questa cartella?', { limit: 8 });
+    const today = await recall(
+      { store, vectors },
+      HOST,
+      'puoi elencare i file di questa cartella?',
+      { limit: 8 },
+    );
     expect(today.items.some((i) => i.kind === 'fact' && i.id === askId)).toBe(false);
 
     // The ordinary fact, reached through the identical (vector) channel, is
     // unaffected.
-    const about = await recall({ store, vectors }, HOST, 'dove vive Marco, in Sardegna?', { limit: 8 });
+    const about = await recall({ store, vectors }, HOST, 'dove vive Marco, in Sardegna?', {
+      limit: 8,
+    });
     expect(about.items.some((i) => i.kind === 'fact' && i.id === lawId)).toBe(true);
   });
 
@@ -937,8 +1309,14 @@ describe('recall', () => {
     const { store, vectors } = harness(false);
     const fill = (label: string, minute: number, threadKey = 't') =>
       store.addEpisode({
-        tenantId: HOST, connector: 'cli', threadKey, role: 'user',
-        kind: 'message', content: label, trustTier: 0, createdAt: `2026-08-01T10:0${minute}:00Z`,
+        tenantId: HOST,
+        connector: 'cli',
+        threadKey,
+        role: 'user',
+        kind: 'message',
+        content: label,
+        trustTier: 0,
+        createdAt: `2026-08-01T10:0${minute}:00Z`,
       });
     const twoBefore = fill('due prima', 1);
     const oneBefore = fill('una prima', 2);
@@ -951,7 +1329,12 @@ describe('recall', () => {
     const result = await recall({ store, vectors }, HOST, 'codice segreto', { neighbours: 2 });
     const neighbours = result.items.filter((i) => i.neighbourOf === anchor);
     expect(neighbours.map((i) => i.id)).toEqual([twoBefore, oneBefore, oneAfter, twoAfter]);
-    expect(neighbours.map((i) => i.text)).toEqual(['due prima', 'una prima', 'una dopo', 'due dopo']);
+    expect(neighbours.map((i) => i.text)).toEqual([
+      'due prima',
+      'una prima',
+      'una dopo',
+      'due dopo',
+    ]);
     expect(neighbours.some((i) => i.id === otherThread)).toBe(false);
   });
 
@@ -962,14 +1345,25 @@ describe('recall', () => {
     // this is a wiring test for the primitive, not for either boundary.
     const { store, vectors } = harness(false);
     const anchor = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'ancora qui il codice segreto', trustTier: 0, createdAt: '2026-08-01T10:06:00Z',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'ancora qui il codice segreto',
+      trustTier: 0,
+      createdAt: '2026-08-01T10:06:00Z',
     });
     for (let i = 0; i < 12; i++) {
       if (i === 6) continue;
       store.addEpisode({
-        tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-        kind: 'message', content: `riempitivo ${i}`, trustTier: 0,
+        tenantId: HOST,
+        connector: 'cli',
+        threadKey: 't',
+        role: 'user',
+        kind: 'message',
+        content: `riempitivo ${i}`,
+        trustTier: 0,
         createdAt: `2026-08-01T10:${String(i).padStart(2, '0')}:00Z`,
       });
     }
@@ -999,7 +1393,10 @@ describe('recall', () => {
     for (let t = 0; t < 20; t++) {
       for (let m = 0; m < 30; m++) {
         store.addEpisode({
-          tenantId: HOST, connector: 'cli', threadKey: `t${t}`, role: 'user',
+          tenantId: HOST,
+          connector: 'cli',
+          threadKey: `t${t}`,
+          role: 'user',
           kind: 'message',
           content: m === 15 ? 'regata di stamattina' : `messaggio ${m} senza rilievo`,
           trustTier: 0,
@@ -1026,8 +1423,13 @@ describe('recall', () => {
     const { store, vectors } = harness(false);
     for (let m = 0; m < 50; m++) {
       store.addEpisode({
-        tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user',
-        kind: 'message', content: 'regata di stamattina', trustTier: 0,
+        tenantId: HOST,
+        connector: 'cli',
+        threadKey: 't',
+        role: 'user',
+        kind: 'message',
+        content: 'regata di stamattina',
+        trustTier: 0,
         createdAt: `2026-08-01T10:${String(m).padStart(2, '0')}:00Z`,
       });
     }
@@ -1047,7 +1449,10 @@ describe('recall', () => {
     for (let t = 0; t < 6; t++) {
       for (let m = 0; m < 10; m++) {
         store.addEpisode({
-          tenantId: HOST, connector: 'cli', threadKey: `t${t}`, role: 'user',
+          tenantId: HOST,
+          connector: 'cli',
+          threadKey: `t${t}`,
+          role: 'user',
           kind: 'message',
           content: m === 5 ? 'regata di stamattina' : `messaggio ${m} senza rilievo`,
           trustTier: 0,
@@ -1057,7 +1462,9 @@ describe('recall', () => {
     }
 
     const result = await recall({ store, vectors }, HOST, 'regata', { limit: 6, neighbours: 1 });
-    const distinctAnchors = new Set(result.items.filter((i) => i.neighbourOf !== undefined).map((i) => i.neighbourOf));
+    const distinctAnchors = new Set(
+      result.items.filter((i) => i.neighbourOf !== undefined).map((i) => i.neighbourOf),
+    );
     expect(distinctAnchors.size).toBeGreaterThan(0);
     expect(distinctAnchors.size).toBeLessThanOrEqual(3);
   });
@@ -1068,8 +1475,14 @@ describe('recall', () => {
     // Same connector and thread key by coincidence must not be enough: a
     // different tenant's episode must never be adjacent to this one.
     store.addEpisode({
-      tenantId: 'group:telegram:9', connector: 'cli', threadKey: 't', role: 'user',
-      kind: 'message', content: 'vicino di un altro tenant', trustTier: 2, createdAt: NOW,
+      tenantId: 'group:telegram:9',
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'vicino di un altro tenant',
+      trustTier: 2,
+      createdAt: NOW,
     });
 
     const result = await recall({ store, vectors }, HOST, 'il mio codice', { neighbours: 2 });
@@ -1078,12 +1491,19 @@ describe('recall', () => {
   });
 });
 
-describe('recall porta `undone` (D11) e `role` sull\'item, marcati non esclusi', () => {
+describe("recall porta `undone` (D11) e `role` sull'item, marcati non esclusi", () => {
   it('un episodio agente disfatto torna con undone: true e nel testo del prompt', async () => {
     const { store, vectors } = harness();
     const epId = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'agent', kind: 'message',
-      content: 'Fatto: ho scritto nota-vela.md.', trustTier: 0, createdAt: NOW, turnId: 'turn-1',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'agent',
+      kind: 'message',
+      content: 'Fatto: ho scritto nota-vela.md.',
+      trustTier: 0,
+      createdAt: NOW,
+      turnId: 'turn-1',
     });
     store.markEpisodesUndone(HOST, 'turn-1', '2026-08-04T11:00:00Z');
 
@@ -1099,21 +1519,35 @@ describe('recall porta `undone` (D11) e `role` sull\'item, marcati non esclusi',
   it('un episodio non disfatto non porta undone', async () => {
     const { store, vectors } = harness();
     const epId = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'agent', kind: 'message',
-      content: 'Fatto: ho letto nota-vela.md.', trustTier: 0, createdAt: NOW, turnId: 'turn-2',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'agent',
+      kind: 'message',
+      content: 'Fatto: ho letto nota-vela.md.',
+      trustTier: 0,
+      createdAt: NOW,
+      turnId: 'turn-2',
     });
     const result = await recall({ store, vectors }, HOST, 'nota-vela.md');
     const item = result.items.find((i) => i.id === epId);
     expect(item?.undone).toBeUndefined();
   });
 
-  it('un episodio dell\'owner non è mai undone, anche col turno marcato', async () => {
+  it("un episodio dell'owner non è mai undone, anche col turno marcato", async () => {
     // markEpisodesUndone filtra su role: 'agent' — questo prova il lato
     // recall della stessa garanzia, non solo lo store.
     const { store, vectors } = harness();
     const epId = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 't', role: 'user', kind: 'message',
-      content: 'scrivi nota-vela.md', trustTier: 0, createdAt: NOW, turnId: 'turn-3',
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 't',
+      role: 'user',
+      kind: 'message',
+      content: 'scrivi nota-vela.md',
+      trustTier: 0,
+      createdAt: NOW,
+      turnId: 'turn-3',
     });
     store.markEpisodesUndone(HOST, 'turn-3', '2026-08-04T11:00:00Z');
     const result = await recall({ store, vectors }, HOST, 'nota-vela.md');
@@ -1128,14 +1562,20 @@ describe('checkTemporalWindow', () => {
 
   it('accepts a normal, past window and an as-of no later than now', () => {
     expect(
-      checkTemporalWindow({ since: '2026-01-01T00:00:00.000Z', until: '2026-02-01T00:00:00.000Z' }, NOW_ISO),
+      checkTemporalWindow(
+        { since: '2026-01-01T00:00:00.000Z', until: '2026-02-01T00:00:00.000Z' },
+        NOW_ISO,
+      ),
     ).toBeNull();
     expect(checkTemporalWindow({ asOf: NOW_ISO }, NOW_ISO)).toBeNull();
   });
 
   it('rejects since after until — a window that cannot contain anything', () => {
     expect(
-      checkTemporalWindow({ since: '2026-06-01T00:00:00.000Z', until: '2026-01-01T00:00:00.000Z' }, NOW_ISO),
+      checkTemporalWindow(
+        { since: '2026-06-01T00:00:00.000Z', until: '2026-01-01T00:00:00.000Z' },
+        NOW_ISO,
+      ),
     ).toBe('empty-window');
   });
 
@@ -1164,19 +1604,37 @@ describe('invariant: a retired fact never comes back looking active', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'due episodi su Giusto');
     const base = {
-      tenantId: HOST, subjectId: me, predicate: 'accountant', episodeId: ep,
-      trustTier: 0 as const, confidence: 0.9, extractionV: 1,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      episodeId: ep,
+      trustTier: 0 as const,
+      confidence: 0.9,
+      extractionV: 1,
     };
-    const retired = store.addFact({ ...base, objectValue: 'Marco', recordedAt: '2026-06-01T10:00:00Z' });
-    const active = store.addFact({ ...base, objectValue: 'Lucia', recordedAt: '2026-08-01T10:00:00Z' });
+    const retired = store.addFact({
+      ...base,
+      objectValue: 'Marco',
+      recordedAt: '2026-06-01T10:00:00Z',
+    });
+    const active = store.addFact({
+      ...base,
+      objectValue: 'Lucia',
+      recordedAt: '2026-08-01T10:00:00Z',
+    });
     store.supersede(HOST, retired, active, '2026-08-01T10:00:00Z');
     // N1: episodes too, not only facts — the two are marked by different
     // columns (`superseded_at` vs. `expired_at`) and gated by separate code
     // in `recall()`, so a sweep that only ever seeded a fact could not have
     // caught a regression specific to the episode path.
     const retiredEpisode = store.addEpisode({
-      tenantId: HOST, connector: 'cli', threadKey: 'sweep-retired', role: 'user',
-      kind: 'message', content: 'vecchia nota: Giusto accountant Marco Lucia', trustTier: 0,
+      tenantId: HOST,
+      connector: 'cli',
+      threadKey: 'sweep-retired',
+      role: 'user',
+      kind: 'message',
+      content: 'vecchia nota: Giusto accountant Marco Lucia',
+      trustTier: 0,
       createdAt: '2026-06-01T10:00:00Z',
     });
     store.supersedeEpisodes(HOST, [retiredEpisode], '2026-08-01T10:00:00Z');
@@ -1185,7 +1643,11 @@ describe('invariant: a retired fact never comes back looking active', () => {
       [
         { kind: 'fact' as const, sourceId: retired, text: 'Giusto accountant Marco' },
         { kind: 'fact' as const, sourceId: active, text: 'Giusto accountant Lucia' },
-        { kind: 'episode' as const, sourceId: retiredEpisode, text: 'vecchia nota: Giusto accountant Marco Lucia' },
+        {
+          kind: 'episode' as const,
+          sourceId: retiredEpisode,
+          text: 'vecchia nota: Giusto accountant Marco Lucia',
+        },
       ],
       NOW,
     );
@@ -1227,7 +1689,9 @@ describe('invariant: a retired fact never comes back looking active', () => {
             });
             combinations++;
             const retiredFactHit = result.items.find((i) => i.kind === 'fact' && i.id === retired);
-            const retiredEpisodeHit = result.items.find((i) => i.kind === 'episode' && i.id === retiredEpisode);
+            const retiredEpisodeHit = result.items.find(
+              (i) => i.kind === 'episode' && i.id === retiredEpisode,
+            );
             for (const hit of [retiredFactHit, retiredEpisodeHit]) {
               if (!hit) continue;
               if (hit.expired) sawRetiredCorrectlyMarked++;
@@ -1239,7 +1703,9 @@ describe('invariant: a retired fact never comes back looking active', () => {
       }
     }
 
-    expect(combinations).toBe(asOfValues.length * surfaces.length * windows.length * neighboursValues.length);
+    expect(combinations).toBe(
+      asOfValues.length * surfaces.length * windows.length * neighboursValues.length,
+    );
     // The property itself: never once, across every combination, does a
     // retired fact or episode come back looking current.
     expect(sawRetiredAsActive).toBe(0);
@@ -1264,8 +1730,15 @@ describe('the default turn pays no temporal-gate cost', () => {
     const me = store.upsertEntity(HOST, 'Giusto', 'person', NOW);
     const ep = episode(store, 'Giusto accountant Lucia');
     store.addFact({
-      tenantId: HOST, subjectId: me, predicate: 'accountant', objectValue: 'Lucia',
-      episodeId: ep, trustTier: 0, confidence: 0.9, extractionV: 1, recordedAt: NOW,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      objectValue: 'Lucia',
+      episodeId: ep,
+      trustTier: 0,
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
     });
 
     const factsAsOfSpy = vi.spyOn(store, 'factsAsOf');
@@ -1292,9 +1765,17 @@ describe('recall — the pinned core (slice/memoria-appuntata)', () => {
     const me = store.upsertEntity(HOST, 'Giusto Piedimonte', 'person', NOW);
     const ep = episode(store, 'lavoro come AI engineer');
     const factId = store.addFact({
-      tenantId: HOST, subjectId: me, predicate: 'works_as', objectValue: 'AI engineer',
-      episodeId: ep, trustTier: 0, origin: 'said', confidence: 0.9, extractionV: 1,
-      recordedAt: NOW, pinned: true,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'works_as',
+      objectValue: 'AI engineer',
+      episodeId: ep,
+      trustTier: 0,
+      origin: 'said',
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+      pinned: true,
     });
 
     const result = await recall({ store }, HOST, 'Yo!');
@@ -1305,15 +1786,23 @@ describe('recall — the pinned core (slice/memoria-appuntata)', () => {
     expect(rendered).toContain('AI engineer');
   });
 
-  it('never lets one tenant\'s pinned facts reach another tenant\'s turn', async () => {
+  it("never lets one tenant's pinned facts reach another tenant's turn", async () => {
     const { store } = harness(false);
     const GROUP = 'group:telegram:9';
     const me = store.upsertEntity(HOST, 'owner', 'person', NOW);
     const ep = episode(store, 'nota');
     store.addFact({
-      tenantId: HOST, subjectId: me, predicate: 'name', objectValue: 'Giusto',
-      episodeId: ep, trustTier: 0, origin: 'said', confidence: 0.9, extractionV: 1,
-      recordedAt: NOW, pinned: true,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'name',
+      objectValue: 'Giusto',
+      episodeId: ep,
+      trustTier: 0,
+      origin: 'said',
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+      pinned: true,
     });
 
     const result = await recall({ store }, GROUP, 'Yo!');
@@ -1326,11 +1815,28 @@ describe('recall — the pinned core (slice/memoria-appuntata)', () => {
     const me = store.upsertEntity(HOST, 'owner', 'person', NOW);
     const ep = episode(store, 'nota');
     const base = {
-      tenantId: HOST, subjectId: me, episodeId: ep, trustTier: 0 as const,
-      origin: 'said' as const, confidence: 0.9, extractionV: 1,
+      tenantId: HOST,
+      subjectId: me,
+      episodeId: ep,
+      trustTier: 0 as const,
+      origin: 'said' as const,
+      confidence: 0.9,
+      extractionV: 1,
     };
-    const oldId = store.addFact({ ...base, predicate: 'name', objectValue: 'Giusto', recordedAt: '2026-08-01T10:00:00Z', pinned: true });
-    const newId = store.addFact({ ...base, predicate: 'name', objectValue: 'G.', recordedAt: '2026-08-05T10:00:00Z', pinned: true });
+    const oldId = store.addFact({
+      ...base,
+      predicate: 'name',
+      objectValue: 'Giusto',
+      recordedAt: '2026-08-01T10:00:00Z',
+      pinned: true,
+    });
+    const newId = store.addFact({
+      ...base,
+      predicate: 'name',
+      objectValue: 'G.',
+      recordedAt: '2026-08-05T10:00:00Z',
+      pinned: true,
+    });
     store.supersede(HOST, oldId, newId, '2026-08-05T10:00:00Z');
 
     const result = await recall({ store }, HOST, 'tuttaltra domanda che non tocca nessuno dei due');
@@ -1346,9 +1852,17 @@ describe('recall — the pinned core (slice/memoria-appuntata)', () => {
     const me = store.upsertEntity(HOST, 'Marco', 'person', NOW);
     const ep = episode(store, 'Marco è il commercialista');
     const factId = store.addFact({
-      tenantId: HOST, subjectId: me, predicate: 'accountant', objectValue: 'Marco',
-      episodeId: ep, trustTier: 0, origin: 'said', confidence: 0.9, extractionV: 1,
-      recordedAt: NOW, pinned: true,
+      tenantId: HOST,
+      subjectId: me,
+      predicate: 'accountant',
+      objectValue: 'Marco',
+      episodeId: ep,
+      trustTier: 0,
+      origin: 'said',
+      confidence: 0.9,
+      extractionV: 1,
+      recordedAt: NOW,
+      pinned: true,
     });
 
     // Capitalised, so the graph hop finds this entity on its own — the pinned
@@ -1365,9 +1879,17 @@ describe('recall — the pinned core (slice/memoria-appuntata)', () => {
     for (let i = 0; i < 14; i++) {
       ids.push(
         store.addFact({
-          tenantId: HOST, subjectId: me, predicate: `fact_${i}`, objectValue: `v${i}`,
-          episodeId: ep, trustTier: 0, origin: 'said', confidence: 0.9, extractionV: 1,
-          recordedAt: `2026-08-${String(i + 1).padStart(2, '0')}T10:00:00Z`, pinned: true,
+          tenantId: HOST,
+          subjectId: me,
+          predicate: `fact_${i}`,
+          objectValue: `v${i}`,
+          episodeId: ep,
+          trustTier: 0,
+          origin: 'said',
+          confidence: 0.9,
+          extractionV: 1,
+          recordedAt: `2026-08-${String(i + 1).padStart(2, '0')}T10:00:00Z`,
+          pinned: true,
         }),
       );
     }
@@ -1389,7 +1911,10 @@ describe('recall — the pinned core (slice/memoria-appuntata)', () => {
  * fallimento restituiva gli stessi candidati e nient'altro.
  */
 describe('strategies non dice di aver riordinato quando non ha riordinato', () => {
-  const reranker = (reordered: boolean, usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number }): Reranker => ({
+  const reranker = (
+    reordered: boolean,
+    usage?: { inputTokens: number; outputTokens: number; cacheReadTokens: number },
+  ): Reranker => ({
     id: 'finto',
     rerank: async (_q, candidates, topK) => ({
       items: candidates.slice(0, topK),
@@ -1402,7 +1927,8 @@ describe('strategies non dice di aver riordinato quando non ha riordinato', () =
   /** Abbastanza episodi da superare `RERANK_MIN_CANDIDATES`, tutti sulla stessa parola. */
   function popolata(): { store: MemoryStore } {
     const { store } = harness(false);
-    for (let i = 0; i < RERANK_MIN_CANDIDATES + 4; i++) episode(store, `commercialista numero ${i}`);
+    for (let i = 0; i < RERANK_MIN_CANDIDATES + 4; i++)
+      episode(store, `commercialista numero ${i}`);
     return { store };
   }
 
@@ -1439,7 +1965,8 @@ describe('recall porta fuori quanto è costato il rerank', () => {
 
   function popolata(): { store: MemoryStore } {
     const { store } = harness(false);
-    for (let i = 0; i < RERANK_MIN_CANDIDATES + 4; i++) episode(store, `commercialista numero ${i}`);
+    for (let i = 0; i < RERANK_MIN_CANDIDATES + 4; i++)
+      episode(store, `commercialista numero ${i}`);
     return { store };
   }
 

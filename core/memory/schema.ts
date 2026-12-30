@@ -74,7 +74,11 @@ CREATE TABLE IF NOT EXISTS episodes (
   -- Marcata, non esclusa dal recall (a differenza di superseded_at): dopo un
   -- undo il modello deve sapere che ci aveva provato, non trovarsi un buco che
   -- lo fa dedurre in silenzio.
-  undone_at     TEXT
+  undone_at     TEXT,
+  -- Record audience (import S1, core/memory/audience.ts): who may see
+  -- this record, checked before context and before retrieval ranking.
+  -- NULL = legacy, derived from tenant_id; garbage fails closed.
+  audience      TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_tenant_time ON episodes(tenant_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_episodes_pending ON episodes(extraction_v, tenant_id);
@@ -163,6 +167,9 @@ CREATE TABLE IF NOT EXISTS facts (
   -- to 1 (see its own comment) — a row written directly, or by anything that
   -- skips that gate, stays 0 by default, which is the safe direction.
   pinned        INTEGER NOT NULL DEFAULT 0,
+  -- Record audience, same contract as episodes.audience. A fact derived
+  -- from mixed sources carries the most restrictive audience of them.
+  audience      TEXT,
   CHECK ((object_id IS NULL) <> (object_value IS NULL))
 );
 CREATE INDEX IF NOT EXISTS idx_facts_subject ON facts(tenant_id, subject_id, predicate);

@@ -906,6 +906,17 @@ async function runClaimedTurn(
                 )
             : undefined;
         const result = await recall(automaticRecall, input.tenant, input.text, {
+          // Record audience gated against the room before ranking: a
+          // host-tenant turn bound for a group destination recalls
+          // public records only, never owner-private history. The one
+          // exception is D3, ratified before this gate: an owner
+          // routine on an unrecognised connector (room unknown,
+          // destination not provably others — routineMayRecallOwnerMemory
+          // already decided that above) keeps the recall it always had.
+          roomAudience:
+            input.room!.audience.kind === 'unknown' && input.tenant === 'host'
+              ? { kind: 'owner-private' }
+              : input.room!.audience,
           excludeTurnIds: turniInContesto,
           // This text can rank existing local matches only, under the same history scope.
           ...(priorUser && priorReply

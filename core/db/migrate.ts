@@ -451,6 +451,24 @@ const MIGRATIONS: Migration[] = [
       }
     },
   },
+  {
+    version: 16,
+    description:
+      'episodes/facts/chunks.audience — record audience gate before context and retrieval (import S1)',
+    up: (db) => {
+      // Nullable, no backfill: NULL derives from tenant exactly as the
+      // row was visible before. Old code on this database is refused
+      // by the schema-ahead guard rather than recalling records whose
+      // audience it cannot honour.
+      for (const table of ['episodes', 'facts', 'chunks']) {
+        if (
+          db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)
+        ) {
+          ensureColumn(db, table, 'audience', 'audience TEXT');
+        }
+      }
+    },
+  },
 ];
 
 const BASELINE_VERSION = 1;

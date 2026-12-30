@@ -1,14 +1,16 @@
+import { canRoomSee, effectiveAudience } from '../../core/memory/audience.js';
+import { describeProvenance } from '../../core/memory/provenance.js';
 import {
   checkTemporalWindow,
   EVERY_INSTANT,
   normaliseDate,
+  type RecallDeps,
   recall,
   renderForPrompt,
-  type RecallDeps,
 } from '../../core/memory/recall.js';
-import { describeProvenance } from '../../core/memory/provenance.js';
 import type { Fact } from '../../core/memory/store.js';
 import type { CapabilityDecl } from '../../core/policy/types.js';
+import type { RoomAudience } from '../../core/surface/room.js';
 import type { ToolOutcome } from '../loop.js';
 import type { ToolSpec } from '../providers/types.js';
 
@@ -122,6 +124,7 @@ export async function searchMemory(
   tenantId: string,
   args: unknown,
   jobId?: string,
+  roomAudience?: RoomAudience,
 ): Promise<ToolOutcome> {
   const raw = (args ?? {}) as RawArgs;
   if (typeof raw.query !== 'string' || raw.query.trim() === '') {
@@ -144,7 +147,11 @@ export async function searchMemory(
     ['until', raw.until],
   ] as const) {
     if (value !== undefined && typeof value !== 'string') {
-      return { content: `memory_search: "${field}" deve essere una stringa.`, isError: true, tier: 0 };
+      return {
+        content: `memory_search: "${field}" deve essere una stringa.`,
+        isError: true,
+        tier: 0,
+      };
     }
   }
   if (raw.history !== undefined && typeof raw.history !== 'boolean') {
@@ -185,7 +192,8 @@ export async function searchMemory(
   }
   if (windowError === 'future-asof') {
     return {
-      content: 'memory_search: "as_of" è nel futuro — posso raccontare solo cosa credevo, non cosa crederò.',
+      content:
+        'memory_search: "as_of" è nel futuro — posso raccontare solo cosa credevo, non cosa crederò.',
       isError: true,
       tier: 0,
     };
@@ -204,6 +212,7 @@ export async function searchMemory(
     // Attribution only: the reranker this search pays for lands on the job's
     // ledger when the search runs inside one of its turns.
     ...(jobId === undefined ? {} : { jobId }),
+    ...(roomAudience === undefined ? {} : { roomAudience }),
   });
 
   if (result.items.length === 0 && result.gaps.length === 0) {
@@ -226,12 +235,16 @@ export async function searchMemory(
     // the model reaches for specifically to answer a question like "who was my
     // accountant in May" — could silently drop the very labels that make the
     // answer safe to say, while the automatic path kept them.
-    content: [`${result.items.length} ricordi (${result.strategies.join(', ')}):`, renderForPrompt(result)].join(
-      '\n',
-    ),
+    content: [
+      `${result.items.length} ricordi (${result.strategies.join(', ')}):`,
+      renderForPrompt(result),
+    ].join('\n'),
     // The turn inherits the worst source it just pulled in, exactly as the
     // pre-loop recall does. Searching on purpose must not be a way around it.
-    tier: result.items.reduce<0 | 1 | 2 | 3>((max, i) => (i.trustTier > max ? i.trustTier : max), 0),
+    tier: result.items.reduce<0 | 1 | 2 | 3>(
+      (max, i) => (i.trustTier > max ? i.trustTier : max),
+      0,
+    ),
   };
 }
 
@@ -265,10 +278,15 @@ export const memoryWhySpec: ToolSpec = {
   inputSchema: {
     type: 'object',
     properties: {
-      fact_id: { type: 'number', description: 'The id of a fact you already know (e.g. from memory_search), to explain directly.' },
+      fact_id: {
+        type: 'number',
+        description:
+          'The id of a fact you already know (e.g. from memory_search), to explain directly.',
+      },
       query: {
         type: 'string',
-        description: 'The belief to explain, in natural language, when you do not already have a fact_id.',
+        description:
+          'The belief to explain, in natural language, when you do not already have a fact_id.',
       },
     },
   },
@@ -285,6 +303,7 @@ export async function whyMemory(
   tenantId: string,
   args: unknown,
   jobId?: string,
+  roomAudience?: RoomAudience,
 ): Promise<ToolOutcome> {
   const raw = (args ?? {}) as WhyRawArgs;
   const hasFactId = raw.fact_id !== undefined;
@@ -295,7 +314,8 @@ export async function whyMemory(
   }
   if (!hasFactId && !hasQuery) {
     return {
-      content: 'memory_why richiede "fact_id" (un id già noto) oppure "query" (il fatto da spiegare, a parole).',
+      content:
+        'memory_why richiede "fact_id" (un id già noto) oppure "query" (il fatto da spiegare, a parole).',
       isError: true,
       tier: 0,
     };
@@ -320,6 +340,7 @@ export async function whyMemory(
     const found = await recall(deps, tenantId, query, {
       limit: 5,
       ...(jobId === undefined ? {} : { jobId }),
+      ...(roomAudience === undefined ? {} : { roomAudience }),
     });
     const hit = found.items.find((item) => item.kind === 'fact');
     if (!hit) {
@@ -336,6 +357,14 @@ export async function whyMemory(
     }
   }
 
+  // "Why do you believe that" is a recall channel: a fact outside the
+  // room's audience is not explained here, whatever id was typed.
+  if (
+    roomAudience !== undefined &&
+    !canRoomSee(effectiveAudience(fact.audience, tenantId), roomAudience)
+  ) {
+    return { content: 'Nessun fatto corrispondente in questa memoria.', tier: 0 };
+  }
   const { lines, tier } = describeProvenance(deps.store, tenantId, fact);
   return { content: lines.join('\n'), tier };
 }

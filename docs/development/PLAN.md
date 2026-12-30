@@ -497,6 +497,20 @@ giorni di test vecchio/nuovo con latenza reale e eval dai fallimenti
 veri prima di promuovere soglie o dichiarare L3. La riga passa a
 `su dev` solo col merge.
 
+Import S1 + shadow prep (slice/import-audience-gate, proposta): audience
+per-record su episodi/fatti/chunk (NULL legacy deriva da tenant, ambiguo =
+privato-owner, derivati = più restrittiva, import solo restringe), gate
+pre-contesto/pre-ranking in recall (FTS in SQL, partizioni vettoriali per
+audience, grafo/pinned/vicinato/successor), canary cross-audience stesso
+tenant in `core/memory/audience-leak.test.ts`. Materiale di gruppo NON
+visibile in privato owner in questa slice: decisione owner aperta,
+fail-closed. Nessun contenuto importato: censimento S0 e slice contenuto
+restano fuori. Ledger shadow System 1 congelato coi costi ratificati
+(proattivo 5:2 p*≈0,71, gruppo 10:2 p*≈0,83, baseline 0,5) in
+`core/scheduler/system1-shadow.ts`: registra candidati anche soppressi,
+niente testi/id canale, nessun lettore nel percorso live, orologio 14
+giorni NON partito (manca il producer di score su uso vero).
+
 ### Corsia commodity/breadth (priorità owner 2026-12-29)
 
 Uno slot commodity alla volta accanto alle slice entità, WIP totale max 3,
