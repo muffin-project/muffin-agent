@@ -192,6 +192,107 @@ function currentRotVersion(manifestFile: string): string {
  * vale anche quando la capability ne nomina più di uno insieme (un server MCP
  * con `--host` ripetuto).
  */
+/**
+ * The one write+reseal path for `rot/egress.json`, shared by the terminal
+ * confirmation, the owner-tap widening and its rollback. False means
+ * nothing was left half-written (or the message says exactly that).
+ */
+function writeEgressAllow(
+  home: string,
+  change: (current: readonly string[]) => readonly string[],
+  rimedioAMano: string,
+  out: (line: string) => void,
+): boolean {
+  const rotDir = paths(home).rot;
+  const egressFile = join(rotDir, 'egress.json');
+  const manifestFile = join(rotDir, MANIFEST_FILENAME);
+  let egressRawPrima: string;
+  try {
+    egressRawPrima = readFileSync(egressFile, 'utf8');
+  } catch (error) {
+    out(
+      `${egressFile}: ${error instanceof Error ? error.message : String(error)}. ${rimedioAMano}`,
+    );
+    return false;
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(egressRawPrima);
+  } catch (error) {
+    out(
+      `${egressFile}: ${error instanceof Error ? error.message : String(error)}. ${rimedioAMano}`,
+    );
+    return false;
+  }
+  const parsed = EgressFileSchema.safeParse(raw);
+  if (!parsed.success) {
+    out(`${egressFile} non ha la forma attesa. ${rimedioAMano}`);
+    return false;
+  }
+
+  // Il manifest PRIMA della scrittura: `seal()` lo riscrive per primo e
+  // l'anchor per secondo, quindi un fallimento sull'anchor lascia il manifest
+  // già puntato ai nuovi hash mentre l'anchor punta ancora ai vecchi —
+  // `verify()` legge questo come `anchor_mismatch` (modalità sicura, o un
+  // boot rifiutato in hardened) anche se l'owner non ha mai visto un errore
+  // che dicesse "fatto". Tenere i byte di prima e rimetterli se il sigillo
+  // fallisce è l'unico modo per non lasciare quello stato a metà.
+  const manifestRawPrima = existsSync(manifestFile)
+    ? readFileSync(manifestFile, 'utf8')
+    : undefined;
+  const rotVersion = currentRotVersion(manifestFile);
+
+  // Ogni altra voce (e `_comment`) resta com'era: cambia solo `allow`.
+  const next = { ...parsed.data, allow: change(parsed.data.allow) };
+  try {
+    backupOwnerConfigFile(home, egressFile);
+    writeFileSync(egressFile, `${JSON.stringify(next, null, 2)}\n`, {
+      encoding: 'utf8',
+      mode: 0o600,
+    });
+    tightenPrivateFile(egressFile);
+    seal(home, rotVersion, new Date());
+  } catch (error) {
+    // Rollback, best-effort: se uno di questi due write torna a fallire (per
+    // esempio perché è mancato lo stesso permesso che ha fatto fallire il
+    // primo tentativo) non c'è altro da fare per rimetterlo a posto da soli —
+    // ma è un esito diverso da "non è cambiato niente", e va detto, non
+    // inghiottito in un `catch` muto: altrimenti il messaggio promette uno
+    // stato che il disco non ha. Quello che questo rollback chiude di norma è
+    // il caso intermedio: la scrittura di `egress.json` è riuscita, `seal()`
+    // ha riscritto `manifest.json` ed è fallito solo sull'anchor.
+    let rollbackFallito = false;
+    try {
+      writeFileSync(egressFile, egressRawPrima, 'utf8');
+    } catch {
+      rollbackFallito = true;
+    }
+    if (manifestRawPrima !== undefined) {
+      try {
+        writeFileSync(manifestFile, manifestRawPrima, 'utf8');
+      } catch {
+        rollbackFallito = true;
+      }
+    }
+
+    const code = (error as NodeJS.ErrnoException).code;
+    const motivo =
+      code === 'EACCES' || code === 'EPERM'
+        ? `non posso scrivere in ${rotDir}: permesso negato. Se hai reso vera la modalità hardened, rifai questo ` +
+          'comando con il privilegio che serve (es. `sudo`), oppure a mano: ' +
+          rimedioAMano
+        : `scrittura fallita: ${error instanceof Error ? error.message : String(error)}. ${rimedioAMano}`;
+    out(
+      rollbackFallito
+        ? `${motivo} E non sono riuscito a rimettere ${egressFile} e ${manifestFile} come stavano prima: controlla a mano egress.json e il backup in ~/.muffin/backups.`
+        : motivo,
+    );
+    return false;
+  }
+
+  return true;
+}
+
 export async function widenEgressForCapability(
   home: string,
   hosts: readonly string[],
@@ -201,7 +302,6 @@ export async function widenEgressForCapability(
   const { out } = deps;
   const rotDir = paths(home).rot;
   const egressFile = join(rotDir, 'egress.json');
-  const manifestFile = join(rotDir, MANIFEST_FILENAME);
 
   const normalizzati = [...new Set(hosts.map((h) => h.toLowerCase().replace(/\.$/, '')))];
 
@@ -251,90 +351,80 @@ export async function widenEgressForCapability(
     return { ok: false };
   }
 
-  let egressRawPrima: string;
-  try {
-    egressRawPrima = readFileSync(egressFile, 'utf8');
-  } catch (error) {
-    out(
-      `${egressFile}: ${error instanceof Error ? error.message : String(error)}. ${rimedioAMano}`,
-    );
+  if (!writeEgressAllow(home, (current) => [...current, ...mancanti], rimedioAMano, out))
     return { ok: false };
-  }
-  let raw: unknown;
-  try {
-    raw = JSON.parse(egressRawPrima);
-  } catch (error) {
-    out(
-      `${egressFile}: ${error instanceof Error ? error.message : String(error)}. ${rimedioAMano}`,
-    );
-    return { ok: false };
-  }
-  const parsed = EgressFileSchema.safeParse(raw);
-  if (!parsed.success) {
-    out(`${egressFile} non ha la forma attesa. ${rimedioAMano}`);
-    return { ok: false };
-  }
-
-  // Il manifest PRIMA della scrittura: `seal()` lo riscrive per primo e
-  // l'anchor per secondo, quindi un fallimento sull'anchor lascia il manifest
-  // già puntato ai nuovi hash mentre l'anchor punta ancora ai vecchi —
-  // `verify()` legge questo come `anchor_mismatch` (modalità sicura, o un
-  // boot rifiutato in hardened) anche se l'owner non ha mai visto un errore
-  // che dicesse "fatto". Tenere i byte di prima e rimetterli se il sigillo
-  // fallisce è l'unico modo per non lasciare quello stato a metà.
-  const manifestRawPrima = existsSync(manifestFile)
-    ? readFileSync(manifestFile, 'utf8')
-    : undefined;
-  const rotVersion = currentRotVersion(manifestFile);
-
-  // Ogni altra voce (e `_comment`) resta com'era: si aggiunge, non si sostituisce.
-  const next = { ...parsed.data, allow: [...parsed.data.allow, ...mancanti] };
-  try {
-    backupOwnerConfigFile(home, egressFile);
-    writeFileSync(egressFile, `${JSON.stringify(next, null, 2)}\n`, {
-      encoding: 'utf8',
-      mode: 0o600,
-    });
-    tightenPrivateFile(egressFile);
-    seal(home, rotVersion, new Date());
-  } catch (error) {
-    // Rollback, best-effort: se uno di questi due write torna a fallire (per
-    // esempio perché è mancato lo stesso permesso che ha fatto fallire il
-    // primo tentativo) non c'è altro da fare per rimetterlo a posto da soli —
-    // ma è un esito diverso da "non è cambiato niente", e va detto, non
-    // inghiottito in un `catch` muto: altrimenti il messaggio promette uno
-    // stato che il disco non ha. Quello che questo rollback chiude di norma è
-    // il caso intermedio: la scrittura di `egress.json` è riuscita, `seal()`
-    // ha riscritto `manifest.json` ed è fallito solo sull'anchor.
-    let rollbackFallito = false;
-    try {
-      writeFileSync(egressFile, egressRawPrima, 'utf8');
-    } catch {
-      rollbackFallito = true;
-    }
-    if (manifestRawPrima !== undefined) {
-      try {
-        writeFileSync(manifestFile, manifestRawPrima, 'utf8');
-      } catch {
-        rollbackFallito = true;
-      }
-    }
-
-    const code = (error as NodeJS.ErrnoException).code;
-    const motivo =
-      code === 'EACCES' || code === 'EPERM'
-        ? `non posso scrivere in ${rotDir}: permesso negato. Se hai reso vera la modalità hardened, rifai questo ` +
-          'comando con il privilegio che serve (es. `sudo`), oppure a mano: ' +
-          rimedioAMano
-        : `scrittura fallita: ${error instanceof Error ? error.message : String(error)}. ${rimedioAMano}`;
-    out(
-      rollbackFallito
-        ? `${motivo} E non sono riuscito a rimettere ${egressFile} e ${manifestFile} come stavano prima: controlla a mano egress.json e il backup in ~/.muffin/backups.`
-        : motivo,
-    );
-    return { ok: false };
-  }
 
   out(`${elenco} aggiunt${plurale ? 'i' : 'o'} all'allowlist.`);
   return { ok: true, added: mancanti };
+}
+
+/**
+ * Widen egress as the declared effect of an owner tap in the private DM
+ * (C9 Calendar one-tap): the card named these exact hosts before the tap,
+ * the ticket bound the tap to the owner DM, and provider consent already
+ * returned before this runs. That tap is the confirmation the terminal
+ * path asks for with `chiediConferma`; there is no second prompt and no
+ * host is inferred here — the caller passes the catalog's exact list.
+ * Returns the hosts actually added, so a later failure can take back
+ * exactly those and nothing the owner had allowed before.
+ */
+export function widenEgressForOwnerTap(
+  home: string,
+  hosts: readonly string[],
+  capabilityLabel: string,
+  deps: { readonly out: (line: string) => void },
+): EgressWidenOutcome {
+  const { out } = deps;
+  const normalizzati = [...new Set(hosts.map((h) => h.toLowerCase().replace(/\.$/, '')))];
+  const invalidi = normalizzati.filter((h) => !isValidEgressHost(h));
+  if (invalidi.length > 0) {
+    out(`${capabilityLabel}: host non valido, niente aggiunto all'allowlist.`);
+    return { ok: false };
+  }
+  let policy: EgressPolicy;
+  try {
+    policy = loadEgress(home);
+  } catch (error) {
+    out(
+      `non riesco a leggere l'allowlist: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return { ok: false };
+  }
+  const mancanti = normalizzati.filter((h) => !hostAllowed(h, policy));
+  if (mancanti.length === 0) return { ok: true, added: [] };
+  const rimedioAMano = `controlla l'array "allow" in ${join(paths(home).rot, 'egress.json')}.`;
+  if (!writeEgressAllow(home, (current) => [...current, ...mancanti], rimedioAMano, out))
+    return { ok: false };
+  out(`${mancanti.join(', ')} aggiunti all'allowlist per ${capabilityLabel}.`);
+  return { ok: true, added: mancanti };
+}
+
+/**
+ * Take back exactly the entries a failed one-tap connect added. Only exact
+ * entries are removed: a wildcard or entry the owner allowed before is
+ * never touched, and disconnecting a service deliberately does not call
+ * this — allowed hosts stay allowed until the owner removes them, and the
+ * disconnect receipt says so.
+ */
+export function removeEgressHosts(
+  home: string,
+  hosts: readonly string[],
+  deps: { readonly out: (line: string) => void },
+): boolean {
+  if (hosts.length === 0) return true;
+  let policy: EgressPolicy;
+  try {
+    policy = loadEgress(home);
+  } catch {
+    return false;
+  }
+  const remove = new Set(hosts.map((h) => h.toLowerCase()));
+  if (!policy.allow.some((entry) => remove.has(entry.toLowerCase()))) return true;
+  const rimedioAMano = `controlla l'array "allow" in ${join(paths(home).rot, 'egress.json')}.`;
+  return writeEgressAllow(
+    home,
+    (current) => current.filter((entry) => !remove.has(entry.toLowerCase())),
+    rimedioAMano,
+    deps.out,
+  );
 }

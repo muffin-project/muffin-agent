@@ -22,11 +22,14 @@ export function connectionProvider(data: string | undefined): ConnectionProvider
   return connectionProviders.find((provider) => data === CONNECTIONS_CALLBACK + provider);
 }
 
+export type CalendarConnectCard = { button: InlineButton } | { blocked: true } | undefined;
+
 export function connectionView(
   status: ConnectionStatus,
   provider?: ConnectionProvider,
   checkButton?: InlineButton,
   disconnectButton?: InlineButton,
+  calendarConnect?: CalendarConnectCard,
 ): { text: string; keyboard: InlineButton[][] } {
   if (provider === undefined) {
     return {
@@ -46,16 +49,29 @@ export function connectionView(
   const service = services[provider];
   const allowCheck = checkButton && local.state === 'configured' && provider !== 'mcp';
   const allowDisconnect = disconnectButton && local.state !== 'disconnected' && provider !== 'mcp';
+  const connectButton =
+    provider === 'calendar' &&
+    calendarConnect &&
+    'button' in calendarConnect &&
+    local.state !== 'configured'
+      ? calendarConnect.button
+      : undefined;
+  const connectBlocked =
+    provider === 'calendar' &&
+    calendarConnect !== undefined &&
+    'blocked' in calendarConnect &&
+    local.state !== 'configured';
   const linkButtons: InlineButton[][] = [];
   if (local.state === 'disconnected' || local.state === 'needs-consent') {
-    if ('start' in service.links)
+    if (provider !== 'calendar' && 'start' in service.links)
       linkButtons.push([{ text: service.links.start.text, url: service.links.start.url }]);
   }
   if (local.state === 'configured' && 'revoke' in service.links)
     linkButtons.push([{ text: service.links.revoke.text, url: service.links.revoke.url }]);
   return {
-    text: describeConnection(local, Boolean(allowCheck)),
+    text: describeConnection(local, Boolean(allowCheck), Boolean(connectButton), connectBlocked),
     keyboard: [
+      ...(connectButton ? [[connectButton]] : []),
       ...(allowCheck && checkButton ? [[checkButton]] : []),
       ...linkButtons,
       ...(allowDisconnect && disconnectButton ? [[disconnectButton]] : []),
@@ -65,7 +81,12 @@ export function connectionView(
   };
 }
 
-function describeConnection(status: LocalConnection, checkable: boolean): string {
+function describeConnection(
+  status: LocalConnection,
+  checkable: boolean,
+  connectable = false,
+  _connectBlocked = false,
+): string {
   const service = services[status.provider];
   const lines = [
     service.name + ' · ' + connectionLabel(status),
@@ -104,7 +125,10 @@ function describeConnection(status: LocalConnection, checkable: boolean): string
     );
   } else if (status.reason === 'invalid') {
     lines.push('', 'Impossibile leggere la configurazione. Controllala sul computer di Muffin.');
-  } else if (status.reason === 'egress' || status.reason === 'oauth-policy') {
+  } else if (
+    (status.reason === 'egress' || status.reason === 'oauth-policy') &&
+    status.provider !== 'calendar'
+  ) {
     const host =
       status.reason === 'oauth-policy'
         ? connectionEgressHosts.calendar[1]
@@ -116,6 +140,23 @@ function describeConnection(status: LocalConnection, checkable: boolean): string
       'La policy di rete di questa Home blocca ' + host + '.',
       'Allargare la rete è una decisione tua sul computer di Muffin: da chat non la cambio.',
     );
+  } else if (status.provider === 'calendar') {
+    // One tap or one honest blocked line: what Muffin reads and the exact
+    // hosts the tap would allow, declared before any consent. No steps,
+    // no console link, no terminal.
+    lines.push(
+      '',
+      'Legge gli eventi del tuo calendario primario, in sola lettura. ' +
+        'Il tap consente solo questi host: ' +
+        connectionEgressHosts.calendar.join(' e ') +
+        '.',
+    );
+    if (!connectable) lines.push(service.remaining);
+    else
+      lines.push(
+        'Tocca «Collega Google Calendar»: si apre la schermata Google sul computer di Muffin, ' +
+          'dì sì lì e basta.',
+      );
   } else {
     lines.push('', 'Per collegarlo:', ...service.guided, '', service.remaining);
     lines.push('', 'Tieni chiavi e codici fuori dalla chat.');

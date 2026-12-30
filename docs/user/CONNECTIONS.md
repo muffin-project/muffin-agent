@@ -5,7 +5,7 @@ In a private Telegram chat paired to your Muffin Home, open `/connetti`
 connected, what Muffin may read, the exact permissions to grant, and how to
 disconnect it. You can also ask Muffin in natural language ("connetti
 Gmail", "scollega Calendar") to open the card. Only you, from that private
-chat, can verify or disconnect; Muffin cannot do it alone, and the card
+chat, can connect, verify or disconnect; Muffin cannot do it alone, and the card
 does not exist in groups or other chats. Use **Aggiorna stato** after
 changing the setup.
 
@@ -23,7 +23,7 @@ Individual terminal commands can display your local selection.
 
 | Local result | Meaning | Next step |
 | --- | --- | --- |
-| `disconnected` | No selection or approved server | Follow the guided steps on the card. |
+| `disconnected` | No selection or approved server | Calendar: one tap on the card (or its blocked line). Others: follow the guided steps on the card. |
 | `needs-consent` | A credential is missing or authorization needs renewal | Restore the dedicated credential or reconnect at the provider. |
 | `failed` | The selection cannot be read or a required host is blocked | Check the named service and your Home’s egress policy. |
 | `configured` | A local selection exists. Access is unverified. | Tap **Verifica accesso** on the card. Calendar may need to renew its token. |
@@ -48,20 +48,31 @@ If consent is required, restore it at the provider on the computer running
 Muffin. If verification fails, check the selection, network and permissions.
 MCP checks start programs and are available only in the terminal.
 
-## Guided start and disconnect from Telegram
+## Connect and disconnect from Telegram
 
-A disconnected GitHub, Gmail or Calendar card shows the declared
-permissions, guided steps and a button to the provider's official page
-(GitHub fine-grained tokens, Google Cloud credentials). It also states the
-one step that is still manual: saving the credential on the computer
-running Muffin and allowing the service host in that Home's egress policy
-(`api.github.com` for GitHub, `gmail.googleapis.com` for Gmail,
-`www.googleapis.com` and `oauth2.googleapis.com` for Calendar). Muffin has no
-registered GitHub App or Google OAuth client yet, and Google offers no device flow for the Gmail metadata scope, so a
-full in-chat connection would require pasting a secret into chat. That is
-never asked. Registering those apps is the follow-up that removes the
-manual step; widening the network policy from chat is deliberately not
-offered.
+**Google Calendar connects in one tap** (see [CALENDAR.md](CALENDAR.md)):
+the disconnected card states what Muffin reads and the exact hosts the tap
+allows (`www.googleapis.com` and `oauth2.googleapis.com`), and **Collega
+Google Calendar** opens Google's consent screen in the browser of the
+computer running Muffin. Saying yes there is the whole setup: primary
+calendar and time zone are selected automatically, access is verified
+immediately, and a receipt arrives in chat. The tap widening egress to
+exactly those declared hosts, after consent, is part of the declared
+effect; refusal or cancellation widens nothing and saves nothing. The
+connect button is one-time, bound to that private message, and expires
+after five minutes, like verify and disconnect. Muffin does not yet have
+its own registered, Google-verified Desktop client: until it does (or an
+operator saves an owner-provided client on the host), the card declares
+the connection blocked in one line and offers no button, rather than
+faking a consent screen or asking for secrets in chat.
+
+GitHub and Gmail still show guided steps and a button to the provider's
+official page, with the one manual step stated: saving the credential on
+the computer running Muffin and allowing the service host in that Home's
+egress policy (`api.github.com` for GitHub, `gmail.googleapis.com` for
+Gmail). Muffin has no registered GitHub App yet, and Google offers no
+device flow for the Gmail metadata scope, so a full in-chat connection
+for those would require pasting a secret into chat. That is never asked.
 
 A configured GitHub, Gmail or Calendar card offers **Scollega da Muffin**:
 one tap asks, a second explicit tap on the confirmation message disconnects
@@ -69,10 +80,13 @@ the local selection, and Muffin sends a receipt stating what was removed and
 what was not. The provider credential stays valid until you revoke it, and
 the local secret stays saved on the computer running Muffin until you remove
 it there; the card links to the official revoke page (GitHub token settings,
-Google account permissions). Disconnect buttons are one-time, bound to that
-private message, and expire after five minutes. A configured MCP card offers
-none of this: it only shows the local registration, and checking, adding or
-removing a server happens on the computer, followed by a gateway restart.
+Google account permissions). For Calendar the receipt also states that the
+two allowed hosts stay allowed until you remove them: disconnecting does
+not narrow the network by surprise. Disconnect buttons are one-time, bound
+to that private message, and expire after five minutes. A configured MCP
+card offers none of this: it only shows the local registration, and
+checking, adding or removing a server happens on the computer, followed by
+a gateway restart.
 
 ## Set up and check one service
 
@@ -89,10 +103,10 @@ and selected account with the provider. Only allow the hosts you need.
 - **[Gmail](GMAIL.md).** Supply a dedicated metadata token and select the
   primary account address. `muffin gmail status --verify` compares the
   profile address without listing messages. Token renewal is manual.
-- **[Google Calendar](CALENDAR.md).** Select an owned calendar and confirm
-  access in a browser on the same machine. `muffin calendar status --verify`
-  checks the role and time zone without requesting event fields. The check
-  may refresh the saved authorization.
+- **[Google Calendar](CALENDAR.md).** Connect in one tap from the card;
+  the terminal commands are operator recovery. `muffin calendar status
+  --verify` checks the role and time zone without requesting event fields.
+  The check may refresh the saved authorization.
 - **MCP.** Run `muffin mcp --help` to register a trusted local program.
   Review the executable and the tool definitions before approval. Use
   `--env KEY=secret://name` for a credential reference. A missing reference

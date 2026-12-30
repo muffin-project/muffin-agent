@@ -93,6 +93,7 @@ import { type TelegramApiLike, TelegramError } from './api.js';
 import { approvatoreTelegram } from './approval.js';
 import { connectionCallbackText, parseConnectionAction } from './connection-actions.js';
 import { CHECK_CALLBACK, ConnectionChecks } from './connection-checks.js';
+import { CONNECT_CALLBACK, ConnectionConnects } from './connection-connect.js';
 import { ConnectionDisconnects, DISCONNECT_CALLBACK } from './connection-disconnect.js';
 import {
   CONNECT_COMMAND,
@@ -1393,6 +1394,7 @@ export class TelegramConnector {
   private readonly activityButtons = new Map<string, readonly string[]>();
   private readonly connectionChecks = new ConnectionChecks();
   private readonly connectionDisconnects = new ConnectionDisconnects();
+  private readonly connectionConnects = new ConnectionConnects();
 
   constructor(private readonly deps: ConnectorDeps) {
     this.port = telegramPort(deps.api, deps.config.ownerChatId);
@@ -2327,7 +2329,7 @@ export class TelegramConnector {
     }
     this.abortController.abort();
     this.connectionDisconnects.drain();
-    const checks = this.connectionChecks.drain();
+    const checks = Promise.all([this.connectionChecks.drain(), this.connectionConnects.drain()]);
     const deadline = Date.now() + budgetMs;
     let finished = await awaitWithBudget(this.runDone, Math.max(0, deadline - Date.now()));
     // `this.draining` can be reassigned by `scheduleDrain()`'s own chained
@@ -2415,6 +2417,7 @@ export class TelegramConnector {
     if (editMessageId !== undefined) {
       this.connectionChecks.forget(chatId, editMessageId);
       this.connectionDisconnects.forget(chatId, editMessageId);
+      this.connectionConnects.forget(chatId, editMessageId);
     }
     const actor = { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt };
     const check = provider && this.deps.serviceConnections?.prepareCheck(actor, provider);
@@ -2423,13 +2426,29 @@ export class TelegramConnector {
     const disconnectTicket = disconnect
       ? this.connectionDisconnects.prepare(chatId, disconnect, editMessageId)
       : undefined;
+    const connect =
+      provider === 'calendar'
+        ? this.deps.serviceConnections?.prepareCalendarConnect(actor)
+        : undefined;
+    const connectTicket = connect
+      ? this.connectionConnects.prepare(chatId, connect, editMessageId)
+      : undefined;
+    const connectBlocked =
+      provider === 'calendar' &&
+      !connectTicket &&
+      this.deps.serviceConnections?.calendarConnectAvailability(actor) === 'blocked-client';
     const { text, keyboard } = connectionView(
       status,
       provider,
       ticket?.button,
       disconnectTicket?.button,
+      connectTicket
+        ? { button: connectTicket.button }
+        : connectBlocked
+          ? { blocked: true }
+          : undefined,
     );
-    const confirms = [ticket, disconnectTicket].filter(
+    const confirms = [ticket, disconnectTicket, connectTicket].filter(
       (entry) => entry && keyboard.some((row) => row.includes(entry.button)),
     );
     const outcome = await present(
@@ -4703,6 +4722,44 @@ export class TelegramConnector {
               presentationOfHtml(escapeHtml(text)),
             );
           },
+        ),
+      );
+    }
+
+    if (query.data?.startsWith(CONNECT_CALLBACK)) {
+      const message = query.message;
+      if (!message || !(message.date > 0) || this.stopping) return rispondi();
+      const address = messageAddress(message);
+      if (
+        !address?.isPrivate ||
+        address.threadId !== undefined ||
+        address.chatId !== query.from.id ||
+        this.currentOwnerChat() !== address.chatId
+      )
+        return rispondi();
+      const { chatId } = address;
+      const canAttempt = () => !this.stopping && this.currentOwnerChat() === chatId;
+      const actor = { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt };
+      return rispondi(
+        this.connectionConnects.tap(
+          query.data,
+          chatId,
+          message.message_id,
+          this.abortController.signal,
+          canAttempt,
+          async (text, button, confirmReceipt) => {
+            await present(
+              this.deps.api,
+              {
+                chatId,
+                canAttempt,
+                ...(button ? { keyboard: [[button]] } : {}),
+                ...(button && confirmReceipt ? { onKeyboardReceipt: confirmReceipt } : {}),
+              },
+              presentationOfHtml(escapeHtml(text)),
+            );
+          },
+          () => this.deps.serviceConnections?.prepareCalendarConnect(actor) ?? null,
         ),
       );
     }

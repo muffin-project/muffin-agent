@@ -161,6 +161,18 @@ describe('compiled Telegram · connection views', () => {
             mcp: 'Nessun collegamento da chat per MCP',
           };
           expect(card?.text).toContain(setup[prompt.provider as keyof typeof setup]);
+          if (prompt.provider === 'calendar') {
+            // C9 with no registered Muffin client: exact hosts, one
+            // blocked line, no fake connect button, no console link.
+            expect(card?.text).toContain('www.googleapis.com e oauth2.googleapis.com');
+            expect(card?.text).toContain('Collegamento in un tap non ancora disponibile');
+            expect(JSON.stringify(card?.reply_markup ?? '')).not.toContain(
+              'Collega Google Calendar',
+            );
+            expect(JSON.stringify(card?.reply_markup ?? '')).not.toContain(
+              'console.cloud.google.com',
+            );
+          }
           expect(card?.text).toContain('Non collegato');
           expect(card?.text).not.toMatch(/muffin (secret|github|gmail|calendar|mcp) /);
           if (prompt.provider === 'github') expect(card?.text).toBe(menuCard?.text);

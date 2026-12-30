@@ -140,7 +140,7 @@ describe('private disconnect buttons', () => {
     expect(JSON.stringify(view.keyboard)).not.toContain('disc:x');
   });
 
-  it('disconnected cards declare the egress hosts in the remaining manual step', () => {
+  it('disconnected cards declare the egress hosts; Calendar is one-tap or honestly blocked', () => {
     const hosts = {
       github: ['api.github.com'],
       gmail: ['gmail.googleapis.com'],
@@ -155,8 +155,17 @@ describe('private disconnect buttons', () => {
         }),
         provider as keyof typeof hosts,
       );
-      expect(view.text, provider).toContain('Passo ancora manuale');
-      expect(view.text, provider).toContain('policy di rete (egress)');
+      if (provider === 'calendar') {
+        // C9: no wizard, no manual step, no console link — the exact
+        // hosts the tap would allow and the one-line blocked reason
+        // while Muffin has no registered Google client.
+        expect(view.text).not.toContain('Passo ancora manuale');
+        expect(view.text).toContain('Collegamento in un tap non ancora disponibile');
+        expect(JSON.stringify(view.keyboard)).not.toContain('console.cloud.google.com');
+      } else {
+        expect(view.text, provider).toContain('Passo ancora manuale');
+        expect(view.text, provider).toContain('policy di rete (egress)');
+      }
       for (const host of expected) expect(view.text, provider).toContain(host);
     }
   });

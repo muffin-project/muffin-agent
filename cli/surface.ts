@@ -66,6 +66,10 @@ import {
 } from '../core/config/config.js';
 import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
+import {
+  calendarConnectAvailability,
+  prepareCalendarConnect,
+} from '../core/connections/calendar-connect.js';
 import { prepareConnectionCheck } from '../core/connections/check.js';
 import { createConnectionController } from '../core/connections/controller.js';
 import { prepareConnectionDisconnect } from '../core/connections/disconnect.js';
@@ -101,6 +105,7 @@ import {
 import type { ModelLane } from '../core/turns/model-lane.js';
 import type { TurnRecord } from '../core/turns/store.js';
 import { decidiVista, type Vista } from '../core/vista/vista.js';
+import { openConsentBrowser } from './browser.js';
 import { runDoctor } from './doctor.js';
 import { cmdModel } from './model.js';
 import { secretStoreHint } from './prompt.js';
@@ -2104,6 +2109,8 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       [githubConnectionProvider(home)],
       (id) => prepareConnectionCheck(home, id),
       (id) => prepareConnectionDisconnect(home, id),
+      () => prepareCalendarConnect(home, openConsentBrowser),
+      () => calendarConnectAvailability(home),
     ),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,

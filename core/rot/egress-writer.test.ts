@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runInit } from '../../cli/init.js';
 import { paths } from '../config/config.js';
 import { hostAllowed, isForbiddenAddress } from '../net/egress.js';
-import { isValidEgressHost, widenEgressForCapability } from './egress-writer.js';
+import {
+  isValidEgressHost,
+  removeEgressHosts,
+  widenEgressForCapability,
+  widenEgressForOwnerTap,
+} from './egress-writer.js';
 import { verify } from './verify.js';
 
 /**
@@ -600,5 +605,76 @@ describe('widenEgressForCapability — una chiave sconosciuta scritta dall owner
     const scritto = JSON.parse(readFileSync(egressPath, 'utf8'));
     expect(scritto.nota_owner).toBe('aggiunto per il progetto X, non toccare');
     expect(scritto.allow).toEqual(['gia-dentro.example', 'nuovo.example']);
+  });
+});
+
+describe('widenEgressForOwnerTap / removeEgressHosts (C9 Calendar one-tap)', () => {
+  it('adds exactly the declared hosts, seals, and reports only what it added', () => {
+    const h = home();
+    const out = widenEgressForOwnerTap(
+      h,
+      ['www.googleapis.com', 'oauth2.googleapis.com'],
+      'Google Calendar',
+      { out: () => {} },
+    );
+    expect(out).toEqual({ ok: true, added: ['www.googleapis.com', 'oauth2.googleapis.com'] });
+    expect(egressAllow(h)).toEqual(['www.googleapis.com', 'oauth2.googleapis.com']);
+    expect(verify(h, 'single-user').ok).toBe(true);
+    // Second tap adds nothing and says so.
+    expect(
+      widenEgressForOwnerTap(
+        h,
+        ['www.googleapis.com', 'oauth2.googleapis.com'],
+        'Google Calendar',
+        {
+          out: () => {},
+        },
+      ),
+    ).toEqual({ ok: true, added: [] });
+  });
+
+  it('rollback removes exactly the added entries, never a pre-existing wildcard', () => {
+    const h = home();
+    const egressPath = join(paths(h).rot, 'egress.json');
+    writeFileSync(
+      egressPath,
+      JSON.stringify({ schemaVersion: 1, allow: ['*.googleapis.com', 'altro.example'] }, null, 2),
+    );
+    // Both hosts are already covered by the owner's wildcard: the tap
+    // adds nothing, so a failure has nothing to take back.
+    const out = widenEgressForOwnerTap(
+      h,
+      ['www.googleapis.com', 'oauth2.googleapis.com'],
+      'Google Calendar',
+      { out: () => {} },
+    );
+    expect(out).toEqual({ ok: true, added: [] });
+    expect(removeEgressHosts(h, [], { out: () => {} })).toBe(true);
+    expect(egressAllow(h)).toEqual(['*.googleapis.com', 'altro.example']);
+
+    writeFileSync(
+      egressPath,
+      JSON.stringify({ schemaVersion: 1, allow: ['altro.example'] }, null, 2),
+    );
+    const added = widenEgressForOwnerTap(
+      h,
+      ['www.googleapis.com', 'oauth2.googleapis.com'],
+      'Google Calendar',
+      { out: () => {} },
+    );
+    if (!added.ok) throw new Error('widen failed');
+    expect(removeEgressHosts(h, added.added, { out: () => {} })).toBe(true);
+    expect(egressAllow(h)).toEqual(['altro.example']);
+    expect(verify(h, 'single-user').ok).toBe(true);
+  });
+
+  it('an invalid host adds nothing', () => {
+    const h = home();
+    expect(
+      widenEgressForOwnerTap(h, ['https://www.googleapis.com/'], 'Google Calendar', {
+        out: () => {},
+      }),
+    ).toEqual({ ok: false });
+    expect(egressAllow(h)).toEqual([]);
   });
 });
