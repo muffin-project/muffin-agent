@@ -516,7 +516,7 @@ describe('git ombra', () => {
     rmSync(base, { recursive: true, force: true });
   });
 
-  it('checkpoint senza metadati directory: copertura incompleta, restore parziale dichiarato', async () => {
+  it('checkpoint senza metadati directory: copertura incompleta, restore dichiarato', async () => {
     const { base, work, store } = setup();
     writeFileSync(join(work, 'a.txt'), '1\n');
     await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
@@ -538,7 +538,10 @@ describe('git ombra', () => {
     writeFileSync(join(work, 'a.txt'), '2\n');
     const r = await store.restore('t', 'annulla-t');
     expect(r.ok).toBe(true);
-    if (r.ok) expect(r.partial.join(' ')).toContain('non registrati');
+    if (r.ok) {
+      expect(r.changes.join(' ')).toContain('non registrati');
+      expect(r.partial).toEqual([]);
+    }
     expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('1\n');
     rmSync(base, { recursive: true, force: true });
   });

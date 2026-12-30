@@ -267,7 +267,7 @@ export function elencoDisfacibili(home: string): string[] {
     }
     if (c.stores.length > 0)
       parts.push(
-        `    checkpoint in ${c.stores.length} ${c.stores.length === 1 ? 'radice' : 'radici'}: ${c.stores.map((store) => store.root).join(', ')}`,
+        `    workspace con checkpoint in ${c.stores.length} ${c.stores.length === 1 ? 'radice' : 'radici'}: ${c.stores.map((store) => store.root).join(', ')}`,
       );
     return parts.join('\n');
   });

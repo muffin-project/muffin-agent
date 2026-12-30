@@ -692,8 +692,13 @@ export class CheckpointStore {
     }
     const partial: string[] = [];
     if (baseline.directories === undefined) {
-      partial.push(
-        'directory e mode non registrati in questo checkpoint: cartelle vuote e mode non sono ripristinabili',
+      // A legacy checkpoint: directory metadata was never recorded.
+      // Declared in the changes the owner confirms, and `before()` marks
+      // such a record incomplete so no new command auto-allows on it —
+      // but undoing the files it does cover still completes, instead of
+      // leaving copies that can never be dropped.
+      changes.push(
+        '! directory e mode non registrati in questo checkpoint: cartelle vuote e mode non sono ripristinabili',
       );
     } else {
       const beforeDirs = new Map(baseline.directories.map((d) => [d.path, d.mode]));
@@ -743,11 +748,7 @@ export class CheckpointStore {
     current: { directories: DirectoryMeta[] },
   ): string[] {
     const partial: string[] = [];
-    if (baseline.directories === undefined) {
-      return [
-        'directory e mode non registrati in questo checkpoint: cartelle vuote e mode non sono ripristinabili',
-      ];
-    }
+    if (baseline.directories === undefined) return []; // declared in changes
     const safe = (rel: string): string | undefined => {
       if (rel === '') return this.realRoot;
       if (isAbsolute(rel) || rel.split(sep).includes('..')) return undefined;
