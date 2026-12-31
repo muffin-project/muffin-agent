@@ -1,10 +1,15 @@
 import { execFile } from 'node:child_process';
 import { lookup } from 'node:dns/promises';
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -119,6 +124,39 @@ export function slugify(name: string): string {
 }
 
 /**
+ * A git pointer file (`.git`, `commondir`, `origin/HEAD`) is one short
+ * line. Read it bounded or not at all: a planted FIFO must not block the
+ * event loop, a symlink to `/dev/zero` or a huge file must not OOM —
+ * this runs on checkout content before any approval. `O_NONBLOCK` so
+ * opening a FIFO returns at once; the opened fd is then required to be
+ * a regular file within the cap (fstat on the fd, so a swap between a
+ * path stat and the read cannot widen it), and the read itself stops
+ * one byte past the cap. Anything else is indeterminable: undefined.
+ */
+const MAX_GIT_POINTER_BYTES = 4096;
+function readBoundedGitFile(path: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > MAX_GIT_POINTER_BYTES) return undefined;
+    const buffer = Buffer.alloc(MAX_GIT_POINTER_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const read = readSync(fd, buffer, total, buffer.length - total, null);
+      if (read === 0) break;
+      total += read;
+    }
+    if (total > MAX_GIT_POINTER_BYTES) return undefined;
+    return buffer.subarray(0, total).toString('utf8');
+  } catch {
+    return undefined;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+/**
  * The repo's real default branch: the target of
  * `refs/remotes/origin/HEAD`, read as a file — never by running host git
  * in a planted checkout before approval, and never guessed from the
@@ -130,7 +168,8 @@ export function detectDefaultBase(checkoutPath: string): string | undefined {
   try {
     let gitDir = join(checkoutPath, '.git');
     if (!statSync(gitDir).isDirectory()) {
-      const pointer = readFileSync(gitDir, 'utf8').trim();
+      const pointer = readBoundedGitFile(gitDir)?.trim();
+      if (pointer === undefined) return undefined;
       const match = pointer.match(/^gitdir:\s*(.+)$/);
       if (match === null) return undefined;
       const target = (match[1] as string).trim();
@@ -138,11 +177,15 @@ export function detectDefaultBase(checkoutPath: string): string | undefined {
     }
     let commonDir = gitDir;
     const commondirFile = join(gitDir, 'commondir');
-    if (existsSync(commondirFile)) {
-      const target = readFileSync(commondirFile, 'utf8').trim();
+    if (lstatSync(commondirFile, { throwIfNoEntry: false }) !== undefined) {
+      // Present but unreadable/oversized/non-regular: indeterminable,
+      // never silently fall back to the per-worktree gitdir.
+      const target = readBoundedGitFile(commondirFile)?.trim();
+      if (target === undefined || target === '') return undefined;
       commonDir = isAbsolute(target) ? target : resolve(gitDir, target);
     }
-    const head = readFileSync(join(commonDir, 'refs', 'remotes', 'origin', 'HEAD'), 'utf8').trim();
+    const head = readBoundedGitFile(join(commonDir, 'refs', 'remotes', 'origin', 'HEAD'))?.trim();
+    if (head === undefined) return undefined;
     const match = head.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/);
     if (match === null) return undefined;
     const branch = (match[1] as string).trim();

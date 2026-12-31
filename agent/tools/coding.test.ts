@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../../cli/init.js';
 import {
+  detectDefaultBase,
   type GitRun,
   hostGitRun,
   isNonPublicIp,
@@ -1211,6 +1212,66 @@ describe('coding harness: regressioni giudice round 5 (base rilevata, filter fai
       timeoutMs: 200,
     });
     expect(timedOut.code).toBe(-1);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('round 6: pointer .git FIFO/oversize/dev-zero ritornano subito, base indeterminabile', () => {
+    const f = fixture();
+    const { src } = srcWithBranches(f, 'main');
+    const headFile = join(src, '.git', 'refs', 'remotes', 'origin', 'HEAD');
+    const commondirFile = join(src, '.git', 'commondir');
+    const timed = (fn: () => string | undefined) => {
+      const started = Date.now();
+      const value = fn();
+      expect(Date.now() - started).toBeLessThan(2_000);
+      return value;
+    };
+    expect(detectDefaultBase(src)).toBe('main');
+    // origin/HEAD as FIFO: opening it must not block the event loop.
+    rmSync(headFile);
+    execFileSync('mkfifo', [headFile]);
+    expect(timed(() => detectDefaultBase(src))).toBeUndefined();
+    // origin/HEAD symlink to /dev/zero: not a regular file, never read.
+    rmSync(headFile);
+    symlinkSync('/dev/zero', headFile);
+    expect(timed(() => detectDefaultBase(src))).toBeUndefined();
+    // origin/HEAD over the 4KB cap, valid prefix or not: refused whole.
+    rmSync(headFile);
+    writeFileSync(headFile, `ref: refs/remotes/origin/main\n${'x'.repeat(4096)}`);
+    expect(timed(() => detectDefaultBase(src))).toBeUndefined();
+    writeFileSync(headFile, 'ref: refs/remotes/origin/main\n');
+    expect(detectDefaultBase(src)).toBe('main');
+    // commondir FIFO / oversize: indeterminable, no silent fallback.
+    execFileSync('mkfifo', [commondirFile]);
+    expect(timed(() => detectDefaultBase(src))).toBeUndefined();
+    rmSync(commondirFile);
+    writeFileSync(commondirFile, 'x'.repeat(4097));
+    expect(timed(() => detectDefaultBase(src))).toBeUndefined();
+    rmSync(commondirFile);
+    // `.git` itself a FIFO (planted checkout, no grant needed to refuse).
+    const fake = join(f.base, 'fake');
+    mkdirSync(fake);
+    execFileSync('mkfifo', [join(fake, '.git')]);
+    expect(timed(() => detectDefaultBase(fake))).toBeUndefined();
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('round 6: grant locale verificato prima di resolveBase (contenuto non concesso mai letto)', () => {
+    const f = fixture();
+    const { src, worktree } = srcWithBranches(f, 'main');
+    // Plant a FIFO origin/HEAD, then revoke the write grant: the scope
+    // must refuse on the grant, not on (or inside) base resolution.
+    const headFile = join(src, '.git', 'refs', 'remotes', 'origin', 'HEAD');
+    rmSync(headFile);
+    execFileSync('mkfifo', [headFile]);
+    const grant = f.projects.coveringGrantFor(realpathSync(src));
+    expect(grant).toBeDefined();
+    f.projects.revoke((grant as NonNullable<typeof grant>).project.id);
+    const started = Date.now();
+    expect(() =>
+      worktree?.approvalScope?.({ repo: src, task: 'fix-x', description: 'wt' }, ctx('s1')),
+    ).toThrow(/non è concesso in scrittura/);
+    expect(Date.now() - started).toBeLessThan(2_000);
     rmSync(f.base, { recursive: true, force: true });
   });
 });

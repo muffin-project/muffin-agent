@@ -587,17 +587,9 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
     const base = typeof a.base === 'string' && a.base !== '' ? a.base : undefined;
     const preview = deps.repos.previewWorktree(repoRef, task);
     const registered = deps.repos.get(preview.repoId);
-    // Task override > owner-configured project base > detected
-    // origin/HEAD default; indeterminable throws before any card, so
-    // the owner never approves a guessed base.
-    const resolved = deps.repos.resolveBase(registered, preview.source, base);
-    const effectiveBase = resolved.base;
-    const baseSource =
-      resolved.source === 'task'
-        ? 'override del task'
-        : resolved.source === 'configured'
-          ? 'base configurata per il progetto'
-          : 'default rilevato da origin/HEAD';
+    // The live write grant on a local checkout is verified BEFORE the
+    // base is resolved: resolving reads `.git` pointer files inside the
+    // checkout, and ungranted checkout content is never read at all.
     let grantBinding: unknown = ['clone-origin'];
     let grantLine = 'Repo clonato nel workspace: nessuna concessione locale in gioco.';
     if (preview.origin === 'local') {
@@ -612,6 +604,17 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
       grantBinding = ['local-write-grant', grant.project.id, grant.version];
       grantLine = `Checkout locale concesso in scrittura dal grant ${grant.project.id} (${preview.source}).`;
     }
+    // Task override > owner-configured project base > detected
+    // origin/HEAD default; indeterminable throws before any card, so
+    // the owner never approves a guessed base.
+    const resolved = deps.repos.resolveBase(registered, preview.source, base);
+    const effectiveBase = resolved.base;
+    const baseSource =
+      resolved.source === 'task'
+        ? 'override del task'
+        : resolved.source === 'configured'
+          ? 'base configurata per il progetto'
+          : 'default rilevato da origin/HEAD';
     return {
       binding: JSON.stringify([
         'worktree',
