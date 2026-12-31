@@ -28,8 +28,13 @@ import { relativePathEscapes } from '../config/workspace.js';
  *    This registry only remembers it as a repo; it grants nothing by itself.
  *
  * A task gets its own worktree under `<workspace>/worktrees/<repo>/<task>`
- * on branch `muffin/<task>`, based on `dev` by default (the base actually
- * used is reported, never assumed). The worktree root — exactly that root —
+ * on branch `muffin/<task>`. The base branch is never hardcoded: it is the
+ * repo's real default (`refs/remotes/origin/HEAD`, detected and saved per
+ * repo), unless the owner configured a base for that project
+ * (`muffin progetto base <dir> <branch>` — e.g. muffin-agent works from
+ * `dev` while its origin/HEAD is `main`), and a per-task `base` override
+ * wins over both. If none of those determines a base, the worktree is
+ * refused rather than based on a guess. The worktree root — exactly that root —
  * is what gets the write+exec project grant. The common gitdir is never
  * granted writable as a whole, so git metadata writes (commit, push) stay
  * out of this slice and fail honestly inside the sandbox.
@@ -43,7 +48,16 @@ import { relativePathEscapes } from '../config/workspace.js';
  */
 
 export const REPOS_FILE = 'repos.json';
-export const DEFAULT_BASE = 'dev';
+
+/** Where a repo's stored base came from: the real default, or the owner. */
+export type BaseSource = 'detected' | 'configured';
+/** How a worktree's base was chosen; a per-task override wins over both. */
+export type ResolvedBase = { base: string; source: BaseSource | 'task' };
+
+const BASE_NAME = /^[A-Za-z0-9][A-Za-z0-9._/-]*$/;
+export function isValidBaseName(base: string): boolean {
+  return BASE_NAME.test(base) && !base.includes('..') && !base.endsWith('/');
+}
 
 const WorktreeSchema = z
   .object({
@@ -63,7 +77,14 @@ const RepoSchema = z
     remoteUrl: z.string().optional(),
     checkoutPath: z.string().min(1),
     origin: z.enum(['clone', 'local']),
-    defaultBase: z.string().min(1).default(DEFAULT_BASE),
+    /**
+     * The base saved for this repo and where it came from. Absent when no
+     * default could be detected and the owner configured none — never a
+     * hardcoded guess. A legacy entry carrying a base with no source was
+     * the old hardcoded default; `all()` drops it so detection re-runs.
+     */
+    defaultBase: z.string().min(1).optional(),
+    defaultBaseSource: z.enum(['detected', 'configured']).optional(),
     createdAt: z.string(),
     revokedAt: z.string().optional(),
     worktrees: z.array(WorktreeSchema).default([]),
@@ -95,6 +116,40 @@ export function slugify(name: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 40);
   return s === '' ? 'repo' : s;
+}
+
+/**
+ * The repo's real default branch: the target of
+ * `refs/remotes/origin/HEAD`, read as a file — never by running host git
+ * in a planted checkout before approval, and never guessed from the
+ * current branch (a checkout sitting on a feature branch is not a
+ * default). Handles a `.git` file (linked worktree) and `commondir`.
+ * Undefined when origin/HEAD is absent or malformed: indeterminable.
+ */
+export function detectDefaultBase(checkoutPath: string): string | undefined {
+  try {
+    let gitDir = join(checkoutPath, '.git');
+    if (!statSync(gitDir).isDirectory()) {
+      const pointer = readFileSync(gitDir, 'utf8').trim();
+      const match = pointer.match(/^gitdir:\s*(.+)$/);
+      if (match === null) return undefined;
+      const target = (match[1] as string).trim();
+      gitDir = isAbsolute(target) ? target : resolve(checkoutPath, target);
+    }
+    let commonDir = gitDir;
+    const commondirFile = join(gitDir, 'commondir');
+    if (existsSync(commondirFile)) {
+      const target = readFileSync(commondirFile, 'utf8').trim();
+      commonDir = isAbsolute(target) ? target : resolve(gitDir, target);
+    }
+    const head = readFileSync(join(commonDir, 'refs', 'remotes', 'origin', 'HEAD'), 'utf8').trim();
+    const match = head.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/);
+    if (match === null) return undefined;
+    const branch = (match[1] as string).trim();
+    return branch !== 'HEAD' && isValidBaseName(branch) ? branch : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Eight hextets of an IPv6 literal (dotted tail included), or undefined. */
@@ -299,7 +354,8 @@ export type GitRun = (
  */
 const HOST_GIT_NEUTRAL = ['-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false'] as const;
 
-const realGit: GitRun = (args, opts) =>
+/** Host git runner; exported so its exit-code mapping is testable. */
+export const hostGitRun: GitRun = (args, opts) =>
   new Promise((resolvePromise) => {
     execFile(
       'git',
@@ -329,8 +385,14 @@ const realGit: GitRun = (args, opts) =>
         },
       },
       (error, stdout, stderr) => {
+        // The real exit code, never a flattened 1: `git config` exits 1
+        // for "no matches", and mapping a timeout/maxBuffer kill to 1
+        // made a truncated filter enumeration look like "no filters"
+        // (fail-open). A non-exit failure (timeout, maxBuffer, spawn,
+        // signal) is -1, which no caller may read as a git verdict.
+        const raw = (error as { code?: unknown } | null)?.code;
         resolvePromise({
-          code: error === null ? 0 : 1,
+          code: error === null ? 0 : typeof raw === 'number' ? raw : -1,
           stdout: String(stdout),
           stderr: String(stderr),
         });
@@ -370,7 +432,7 @@ export class RepoRegistry {
   constructor(
     private readonly file: string,
     private readonly workspace: string,
-    private readonly git: GitRun = realGit,
+    private readonly git: GitRun = hostGitRun,
     private readonly opts: RepoRegistryOpts = {},
   ) {}
 
@@ -457,7 +519,16 @@ export class RepoRegistry {
   all(): Repo[] {
     try {
       const parsed = FileSchema.safeParse(JSON.parse(readFileSync(this.file, 'utf8')));
-      return parsed.success ? parsed.data.repos : [];
+      if (!parsed.success) return [];
+      // Legacy migration: a stored base with no source is the old
+      // hardcoded default, not a detection or an owner choice. Drop it
+      // (persisted on the next write) so the real default is detected
+      // instead of the guess living on in repos.json.
+      return parsed.data.repos.map((repo) => {
+        if (repo.defaultBase === undefined || repo.defaultBaseSource !== undefined) return repo;
+        const { defaultBase: _legacy, ...rest } = repo;
+        return rest;
+      });
     } catch {
       return [];
     }
@@ -571,12 +642,15 @@ export class RepoRegistry {
         `clone rifiutato: il checkout è finito fuori dal workspace (${realCheckout}). Non lo registro.`,
       );
     }
+    const detected = detectDefaultBase(realCheckout);
     const repo: Repo = {
       id,
       remoteUrl: url.toString(),
       checkoutPath: realCheckout,
       origin: 'clone',
-      defaultBase: DEFAULT_BASE,
+      ...(detected === undefined
+        ? {}
+        : { defaultBase: detected, defaultBaseSource: 'detected' as const }),
       createdAt: new Date().toISOString(),
       worktrees: [],
     };
@@ -597,17 +671,71 @@ export class RepoRegistry {
       throw new RepoError(`${real} non è un checkout git (manca .git).`);
     }
     const existing = this.active().find((r) => r.checkoutPath === real);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      // Fill a missing detected base (e.g. after the legacy migration);
+      // an owner-configured base is never overwritten by detection.
+      if (existing.defaultBaseSource === 'configured') return existing;
+      const detected = detectDefaultBase(real);
+      if (detected === undefined || detected === existing.defaultBase) return existing;
+      const updated = {
+        ...existing,
+        defaultBase: detected,
+        defaultBaseSource: 'detected' as const,
+      };
+      this.write(this.all().map((r) => (r.id === existing.id ? updated : r)));
+      return updated;
+    }
+    const detected = detectDefaultBase(real);
     const repo: Repo = {
       id: this.freshId(slugify(name ?? basename(real))),
       checkoutPath: real,
       origin: 'local',
-      defaultBase: DEFAULT_BASE,
+      ...(detected === undefined
+        ? {}
+        : { defaultBase: detected, defaultBaseSource: 'detected' as const }),
       createdAt: new Date().toISOString(),
       worktrees: [],
     };
     this.write([...this.all(), repo]);
     return repo;
+  }
+
+  /**
+   * The owner-configured base for a project: wins over the detected
+   * default (muffin-agent: origin/HEAD is `main`, work bases on `dev` by
+   * explicit choice), loses to a per-task override. Branch existence is
+   * verified at worktree creation, which fails loudly if it is gone.
+   */
+  setDefaultBase(repoId: string, base: string): Repo {
+    if (!isValidBaseName(base)) throw new RepoError(`base non valida: ${base}`);
+    const repo = this.get(repoId);
+    if (repo === undefined) throw new RepoError(`repo non registrato: ${repoId}`);
+    const updated = { ...repo, defaultBase: base, defaultBaseSource: 'configured' as const };
+    this.write(this.all().map((r) => (r.id === repoId ? updated : r)));
+    return updated;
+  }
+
+  /**
+   * Resolve a worktree base without writing anything (the approval card
+   * shows and binds exactly this): per-task override first, then the
+   * owner-configured project base, then the repo's real default —
+   * detected live from origin/HEAD, falling back to the detected base
+   * saved for the repo. Indeterminable refuses: no hardcoded guess.
+   */
+  resolveBase(repo: Repo | undefined, checkoutPath: string, taskBase?: string): ResolvedBase {
+    if (taskBase !== undefined) {
+      if (!isValidBaseName(taskBase)) throw new RepoError(`base non valida: ${taskBase}`);
+      return { base: taskBase, source: 'task' };
+    }
+    if (repo?.defaultBaseSource === 'configured' && repo.defaultBase !== undefined) {
+      return { base: repo.defaultBase, source: 'configured' };
+    }
+    const detected = detectDefaultBase(checkoutPath) ?? repo?.defaultBase;
+    if (detected !== undefined) return { base: detected, source: 'detected' };
+    throw new RepoError(
+      `base indeterminabile per ${repo?.id ?? checkoutPath}: nessun origin/HEAD da cui rilevare il branch di default e nessuna base configurata. ` +
+        'Indica la base per questo task (base=…) o configurala per il progetto con `muffin progetto base <dir> <branch>`.',
+    );
   }
 
   /**
@@ -686,18 +814,27 @@ export class RepoRegistry {
    * if the drivers cannot be enumerated, the checkout does not happen.
    */
   private async filterNeutralEnv(worktree: string): Promise<Record<string, string>> {
+    // --name-only: keys only, never values. A planted config value over
+    // the 16MB maxBuffer (or a slow enumeration hitting the timeout)
+    // used to truncate the listing and, with the exit code flattened to
+    // 1, read as "no filters" — fail-open, the real smudge armed.
     const listed = await this.git(
-      [...HOST_GIT_NEUTRAL, 'config', '--null', '--get-regexp', '^filter\\.'],
+      [...HOST_GIT_NEUTRAL, 'config', '--null', '--name-only', '--get-regexp', '^filter\\.'],
       { cwd: worktree, timeoutMs: 30_000 },
     );
-    if (listed.code !== 0 && listed.code !== 1) {
+    // Exit 1 means "no matches" only with empty stdout/stderr; code 1
+    // carrying partial output is a truncated enumeration, not a verdict.
+    if (
+      (listed.code !== 0 && listed.code !== 1) ||
+      (listed.code === 1 && (listed.stdout !== '' || listed.stderr !== ''))
+    ) {
       throw new RepoError(
         'worktree rifiutato: non riesco a elencare i filter della config vista dal nuovo worktree per neutralizzarli.',
       );
     }
     const drivers = new Set<string>();
     for (const entry of listed.stdout.split('\0')) {
-      const key = entry.split('\n')[0] ?? '';
+      const key = entry.trim();
       const match = key.match(/^filter\.(.+)\.(?:smudge|clean|process|required)$/i);
       if (match !== null) drivers.add(match[1] as string);
     }
@@ -754,22 +891,30 @@ export class RepoRegistry {
   }
 
   /**
-   * Create the task worktree from `base` (default `dev`). For a clone the
-   * base resolves as `origin/<base>` when present; for a local repo as the
-   * local branch. If the named base does not exist this fails and says so —
-   * it never silently bases the task on something else. The destination's
-   * every component is realpath-contained in the workspace before git
-   * runs, and the created worktree is re-checked after.
+   * Create the task worktree. `resolved` is the base the approval card
+   * bound (task override, configured project base, or detected default —
+   * see `resolveBase`); omitted, it is resolved here the same way. For a
+   * clone the base resolves as `origin/<base>` when present; for a local
+   * repo as the local branch. If the named base does not exist this fails
+   * and says so — it never silently bases the task on something else. A
+   * detected base is saved per repo. The destination's every component
+   * is realpath-contained in the workspace before git runs, and the
+   * created worktree is re-checked after.
    */
   async createWorktree(
     repoId: string,
     taskRaw: string,
-    base: string = DEFAULT_BASE,
+    resolved?: ResolvedBase,
   ): Promise<{ repo: Repo; worktree: Omit<RepoWorktree, 'projectId'> }> {
     const repo = this.get(repoId);
     if (repo === undefined) throw new RepoError(`repo non registrato: ${repoId}`);
-    if (!/^[A-Za-z0-9][A-Za-z0-9._/-]*$/.test(base) || base.includes('..')) {
+    const { base, source } = resolved ?? this.resolveBase(repo, this.verifiedCheckout(repo));
+    if (!isValidBaseName(base)) {
       throw new RepoError(`base non valida: ${base}`);
+    }
+    if (source === 'detected' && repo.defaultBase !== base) {
+      const updated = { ...repo, defaultBase: base, defaultBaseSource: 'detected' as const };
+      this.write(this.all().map((r) => (r.id === repoId ? updated : r)));
     }
     const task = slugify(taskRaw);
     if (repo.worktrees.some((w) => w.task === task)) {
@@ -778,7 +923,7 @@ export class RepoRegistry {
     const checkout = this.verifiedCheckout(repo);
     const preview = this.previewWorktree(repoId, taskRaw);
     const candidates = repo.origin === 'clone' ? [`origin/${base}`, base] : [base];
-    let resolved: string | undefined;
+    let resolvedRef: string | undefined;
     for (const candidate of candidates) {
       const check = await this.git(
         [...HOST_GIT_NEUTRAL, 'rev-parse', '--verify', '--quiet', `${candidate}^{commit}`],
@@ -788,11 +933,11 @@ export class RepoRegistry {
         },
       );
       if (check.code === 0) {
-        resolved = candidate;
+        resolvedRef = candidate;
         break;
       }
     }
-    if (resolved === undefined) {
+    if (resolvedRef === undefined) {
       throw new RepoError(
         `base «${base}» non esiste in ${repo.id} (provate: ${candidates.join(', ')}). Dimmi un’altra base.`,
       );
@@ -814,7 +959,7 @@ export class RepoRegistry {
     // and its smudge would execute during a one-step `worktree add`
     // checkout. Enumerate there, empty each driver, then checkout.
     const added = await this.git(
-      [...HOST_GIT_NEUTRAL, 'worktree', 'add', '--no-checkout', '-b', branch, path, resolved],
+      [...HOST_GIT_NEUTRAL, 'worktree', 'add', '--no-checkout', '-b', branch, path, resolvedRef],
       {
         cwd: checkout,
         timeoutMs: 120_000,
@@ -853,7 +998,7 @@ export class RepoRegistry {
           task,
           path: realPath,
           branch,
-          base: resolved,
+          base: resolvedRef,
           createdAt: new Date().toISOString(),
         },
       };

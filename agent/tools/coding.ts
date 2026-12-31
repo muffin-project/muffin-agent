@@ -33,7 +33,9 @@ import { formatExecOutcome, sandboxAssente, shellInvocation } from './shell.js';
  *    covers the root yet. Grant + directory identity are revalidated at
  *    spawn (`validateScope`), also on the auto-allow path.
  *  - `repo_clone`: remote https only, into the workspace. Asks.
- *  - `repo_worktree`: one worktree per task from `dev` by default; the
+ *  - `repo_worktree`: one worktree per task from the repo's detected
+ *    default branch (or the owner-configured project base, or a per-task
+ *    override); the
  *    exact worktree root gets the write+exec grant. Asks. The common
  *    gitdir is never granted writable as a whole.
  *  - `repo_list`: registered repos, grants and worktrees. Read-only.
@@ -148,7 +150,7 @@ const repoCloneSpec: ToolSpec = {
 const repoWorktreeSpec: ToolSpec = {
   name: 'repo_worktree',
   description:
-    'Use it when a coding task needs its own checkout: one worktree per task for a registered repo (repo_list shows them) or an absolute local checkout the owner already granted write, on branch muffin/<task>, based on dev by default. Not for working directly in the main checkout. ' +
+    'Use it when a coding task needs its own checkout: one worktree per task for a registered repo (repo_list shows them) or an absolute local checkout the owner already granted write, on branch muffin/<task>, based on the repo default branch detected from origin/HEAD (or the base the owner configured for the project). Not for working directly in the main checkout. ' +
     'The exact worktree root receives the write+commands grant, so fs_read/fs_search/fs_edit/apply_patch/coding_run work there. Asks the owner first. ' +
     'If the base branch does not exist it fails and says so instead of silently using another base.',
   inputSchema: {
@@ -156,7 +158,11 @@ const repoWorktreeSpec: ToolSpec = {
     properties: {
       repo: { type: 'string', description: 'Registered repo id from repo_list' },
       task: { type: 'string', description: 'Short task slug, e.g. fix-login' },
-      base: { type: 'string', description: 'Base branch, default dev' },
+      base: {
+        type: 'string',
+        description:
+          'Base branch override for this task; default is the configured project base or the detected origin/HEAD branch',
+      },
       description: { type: 'string', description: 'One plain sentence for the owner' },
     },
     required: ['repo', 'task', 'description'],
@@ -543,7 +549,9 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
         return {
           content:
             `Clonato e registrato: ${repo.id} in ${repo.checkoutPath} (remoto ${repo.remoteUrl}). ` +
-            `Ora repo_worktree con repo="${repo.id}" crea il worktree del task da ${repo.defaultBase}. ` +
+            (repo.defaultBase === undefined
+              ? 'Nessun branch di default rilevato da origin/HEAD: repo_worktree vuole una base esplicita o configurata (`muffin progetto base <dir> <branch>`). '
+              : `Ora repo_worktree con repo="${repo.id}" crea il worktree del task da ${repo.defaultBase} (default rilevato da origin/HEAD). `) +
             `[ricevuta clone: ${repo.id} ${repo.createdAt}]`,
           tier: DISK_TIER,
         };
@@ -579,7 +587,17 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
     const base = typeof a.base === 'string' && a.base !== '' ? a.base : undefined;
     const preview = deps.repos.previewWorktree(repoRef, task);
     const registered = deps.repos.get(preview.repoId);
-    const effectiveBase = base ?? registered?.defaultBase ?? 'dev';
+    // Task override > owner-configured project base > detected
+    // origin/HEAD default; indeterminable throws before any card, so
+    // the owner never approves a guessed base.
+    const resolved = deps.repos.resolveBase(registered, preview.source, base);
+    const effectiveBase = resolved.base;
+    const baseSource =
+      resolved.source === 'task'
+        ? 'override del task'
+        : resolved.source === 'configured'
+          ? 'base configurata per il progetto'
+          : 'default rilevato da origin/HEAD';
     let grantBinding: unknown = ['clone-origin'];
     let grantLine = 'Repo clonato nel workspace: nessuna concessione locale in gioco.';
     if (preview.origin === 'local') {
@@ -600,13 +618,14 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
         preview.repoId,
         preview.task,
         effectiveBase,
+        resolved.source,
         preview.source,
         preview.destination,
         grantBinding,
       ]),
       context:
         `Worktree per task da ${JSON.stringify(preview.source)} in ${JSON.stringify(preview.destination)} ` +
-        `(branch muffin/${preview.task}, base ${effectiveBase}). ${grantLine} ` +
+        `(branch muffin/${preview.task}, base ${effectiveBase}, ${baseSource}). ${grantLine} ` +
         'La radice esatta del worktree riceve scrittura+comandi; il gitdir comune non diventa scrivibile in blocco.',
       command: `git worktree add ${preview.destination} muffin/${preview.task} da ${effectiveBase}`,
     };
@@ -668,11 +687,15 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
             }
           }
         }
-        const { repo, worktree } = await deps.repos.createWorktree(
-          repoId,
-          parsed.data.task,
-          parsed.data.base ?? deps.repos.get(repoId)?.defaultBase ?? 'dev',
-        );
+        // The base the card bound, not a fresh resolution: if
+        // origin/HEAD or the configured base moved after approval, the
+        // approved base is still the one used (drift already refused a
+        // changed scope above).
+        const bound = JSON.parse(worktreeScope(args).binding) as unknown[];
+        const { repo, worktree } = await deps.repos.createWorktree(repoId, parsed.data.task, {
+          base: bound[3] as string,
+          source: bound[4] as 'task' | 'configured' | 'detected',
+        });
         // Grant exactly the worktree root: write + exec, revocable by id.
         const project = deps.projects.add({
           path: worktree.path,
@@ -711,7 +734,11 @@ export function makeCodingTools(deps: CodingDeps): RegisteredTool[] {
       if (repos.length === 0) lines.push('Nessun repo registrato: repo_clone per un remoto https.');
       for (const repo of repos) {
         lines.push(
-          `- ${repo.id} (${repo.origin}${repo.remoteUrl === undefined ? '' : ` ${repo.remoteUrl}`}) checkout ${repo.checkoutPath} base ${repo.defaultBase}`,
+          `- ${repo.id} (${repo.origin}${repo.remoteUrl === undefined ? '' : ` ${repo.remoteUrl}`}) checkout ${repo.checkoutPath} base ${
+            repo.defaultBase === undefined
+              ? 'non rilevata (indica base=… o `muffin progetto base <dir> <branch>`)'
+              : `${repo.defaultBase} (${repo.defaultBaseSource === 'configured' ? 'configurata' : 'rilevata da origin/HEAD'})`
+          }`,
         );
         for (const w of repo.worktrees) {
           lines.push(

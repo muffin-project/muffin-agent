@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -61,6 +70,25 @@ describe('muffin progetto', () => {
     expect(run(h, ['lista']).out).toMatch(/^missing\s+non disponibile\s[^\n]+$/);
     expect(run(h, ['revoca', 'missing']).code).toBe(0);
     expect(run(h, ['lista']).out).toContain('nessun progetto concesso');
+  });
+
+  it('base: scelta esplicita owner salvata per repo, senza concedere nulla', () => {
+    const h = home();
+    const dir = join(home(), 'repo');
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
+    const r = run(h, ['base', dir, 'dev']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('base configurata');
+    const saved = JSON.parse(readFileSync(join(h, 'repos.json'), 'utf8')) as {
+      repos: { defaultBase?: string; defaultBaseSource?: string }[];
+    };
+    expect(saved.repos[0]).toMatchObject({ defaultBase: 'dev', defaultBaseSource: 'configured' });
+    // Configuring a base grants nothing by itself.
+    expect(run(h, []).out).toContain('nessun progetto concesso');
+    expect(run(h, ['base', dir]).code).toBe(2);
+    expect(run(h, ['base', dir, '..evil']).code).toBe(2);
+    expect(run(h, ['base', join(dir, 'nope'), 'dev']).code).toBe(2);
   });
 
   it('rifiuta opzioni sconosciute, doppi livelli e la casa di Muffin', () => {

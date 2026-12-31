@@ -1,3 +1,5 @@
+import { RepoError, RepoRegistry } from '../core/coding/repos.js';
+import { describeWorkspace } from '../core/config/workspace.js';
 import {
   isStandaloneGitDirectory,
   type Project,
@@ -17,6 +19,7 @@ export const PROGETTO_USAGE = `usage:
                                        concede una cartella (di default in sola lettura)
   muffin progetto home                 concede la lettura della home, esclusi segreti e dati sensibili
   muffin progetto revoca <id>          toglie la concessione (vale dal comando successivo)
+  muffin progetto base <dir> <branch>  base worktree configurata per quel repo (vince sul default rilevato da origin/HEAD; l'override del task vince su entrambi)
 `;
 
 export type ProgettoDeps = { out: (line: string) => void; err: (line: string) => void };
@@ -125,6 +128,29 @@ export function cmdProgetto(home: string, argv: string[], deps?: Partial<Progett
       const revocato = registry.revoke(id);
       out(`revocato: ${revocato.id} (${revocato.path}) — vale dal comando successivo`);
       return 0;
+    }
+    if (sub === 'base') {
+      const [dir, branch, ...extra] = rest;
+      if (dir === undefined || branch === undefined || extra.length > 0) {
+        err(PROGETTO_USAGE.trim());
+        return 2;
+      }
+      // Owner-only explicit choice, saved per repo in repos.json. It
+      // grants nothing: a local worktree still needs the live write
+      // grant on the checkout, re-verified at creation.
+      const repos = RepoRegistry.forHome(home, describeWorkspace(home).workspace);
+      try {
+        const repo = repos.registerLocal(dir);
+        const updated = repos.setDefaultBase(repo.id, branch);
+        out(`base configurata: ${updated.id} (${updated.checkoutPath}) -> ${updated.defaultBase}`);
+        return 0;
+      } catch (error) {
+        if (error instanceof RepoError) {
+          err(error.message);
+          return 2;
+        }
+        throw error;
+      }
     }
     if (sub === 'aggiungi' || sub === 'home') {
       const parsed = parse(rest);

@@ -16,6 +16,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { runInit } from '../../cli/init.js';
 import {
   type GitRun,
+  hostGitRun,
   isNonPublicIp,
   RepoRegistry,
   validateRemoteUrl,
@@ -65,6 +66,12 @@ function fixture() {
   };
   const deps = { executor, workspace, projects, repos, sessionGrants, platform: 'linux' as const };
   return { base, home, workspace, projects, repos, sessionGrants, runs, deps };
+}
+
+/** Plant refs/remotes/origin/HEAD -> origin/<branch>, as a clone would. */
+function plantOriginHead(git: (args: string[]) => unknown, branch: string): void {
+  git(['update-ref', `refs/remotes/origin/${branch}`, 'HEAD']);
+  git(['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${branch}`]);
 }
 
 const ctx = (sessionId: string, approvedScope?: string) =>
@@ -175,7 +182,7 @@ describe('coding harness: repo', () => {
     expect(validateRemoteUrl('https://example.com/owner/repo.git').hostname).toBe('example.com');
   });
 
-  it('worktree per task da dev, grant sulla radice esatta, base assente dichiarata', async () => {
+  it('worktree per task dalla base rilevata (origin/HEAD=dev), grant esatto, base assente dichiarata', async () => {
     const f = fixture();
     const src = join(f.base, 'src');
     mkdirSync(src);
@@ -190,6 +197,7 @@ describe('coding harness: repo', () => {
     writeFileSync(join(src, 'a.txt'), 'a\n');
     git(['add', '.']);
     git(['commit', '-m', 'init']);
+    plantOriginHead(git, 'dev');
     f.projects.add({ path: src, access: 'write' });
     const tools = makeCodingTools(f.deps);
     const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
@@ -317,6 +325,7 @@ describe('coding harness: regressioni giudice ADJUST', () => {
     writeFileSync(join(src, 'a.txt'), 'a\n');
     git(['add', '.']);
     git(['commit', '-m', 'init']);
+    plantOriginHead(git, 'dev');
     const grant = f.projects.add({ path: src, access: 'write' });
     const tools = makeCodingTools(f.deps);
     const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
@@ -483,6 +492,7 @@ describe('coding harness: regressioni giudice round 2', () => {
     writeFileSync(join(src, 'a.txt'), 'grezzo\n');
     git(['add', '.']);
     git(['commit', '-m', 'init']);
+    plantOriginHead(git, 'dev');
     // Planted after the commit, as a hostile/tier-2 checkout would carry:
     // a post-checkout hook, an fsmonitor command and a smudge/process
     // filter, each leaving a marker if host git executes it.
@@ -586,6 +596,7 @@ describe('coding harness: regressioni giudice round 3', () => {
     writeFileSync(join(src, 'b.md'), 'grezzo-md\n');
     git(['add', '.']);
     git(['commit', '-m', 'init']);
+    plantOriginHead(git, 'dev');
     // Planted after the commit: the drivers exist only behind conditional
     // includes that match the NEW worktree (its gitdir under
     // src/.git/worktrees/, its muffin/fix-x branch) — enumerating the
@@ -732,6 +743,7 @@ describe('coding harness: regressioni giudice round 4', () => {
     writeFileSync(join(src, 'a.txt'), 'grezzo\n');
     git(['add', '.']);
     git(['commit', '-m', 'init']);
+    plantOriginHead(git, 'dev');
     const marker = join(f.base, 'filter-eq-ran');
     git(['config', 'filter.a=b.smudge', `touch ${marker}; cat`]);
     git(['config', 'filter.a=b.clean', `touch ${marker}; cat`]);
@@ -768,6 +780,7 @@ describe('coding harness: regressioni giudice round 4', () => {
     writeFileSync(join(src, 'a.txt'), 'grezzo\n');
     git(['add', '.']);
     git(['commit', '-m', 'init']);
+    plantOriginHead(git, 'dev');
     const reposFile = join(f.home, 'repos.json');
     const opts = { muffinHome: f.home, userHome: f.base };
     const good = new RepoRegistry(reposFile, f.workspace, undefined, opts);
@@ -967,5 +980,237 @@ describe('coding harness: loop ask/auto-allow', () => {
     expect(asks).toBe(2);
     expect(f.runs).toHaveLength(3);
     rmSync(base, { recursive: true, force: true });
+  });
+});
+
+describe('coding harness: regressioni giudice round 5 (base rilevata, filter fail-open)', () => {
+  /** Local src with main+dev carrying different a.txt; origin/HEAD as given. */
+  function srcWithBranches(f: ReturnType<typeof fixture>, originHead?: string) {
+    const src = join(f.base, 'src');
+    mkdirSync(src);
+    const git = (args: string[]) =>
+      execFileSync('git', args, {
+        cwd: src,
+        env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' },
+        encoding: 'utf8',
+      });
+    git(['init', '-b', 'main']);
+    git(['config', 'user.email', 't@t.invalid']);
+    git(['config', 'user.name', 't']);
+    writeFileSync(join(src, 'a.txt'), 'main\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'main']);
+    git(['checkout', '-b', 'dev']);
+    writeFileSync(join(src, 'a.txt'), 'dev\n');
+    git(['commit', '-am', 'dev']);
+    git(['checkout', '-b', 'feature']);
+    writeFileSync(join(src, 'a.txt'), 'feature\n');
+    git(['commit', '-am', 'feature']);
+    git(['checkout', 'main']);
+    if (originHead !== undefined) {
+      git(['update-ref', `refs/remotes/origin/${originHead}`, originHead]);
+      git(['symbolic-ref', 'refs/remotes/origin/HEAD', `refs/remotes/origin/${originHead}`]);
+    }
+    f.projects.add({ path: src, access: 'write' });
+    const tools = makeCodingTools(f.deps);
+    const worktree = tools.find((t) => t.spec.name === 'repo_worktree');
+    const run = async (args: Record<string, unknown>) =>
+      worktree?.handler(args, ctx('s1', worktree?.approvalScope?.(args, ctx('s1')).binding));
+    return { src, git, worktree, run };
+  }
+
+  it('base rilevata da origin/HEAD=main: worktree da main, salvata per repo', async () => {
+    const f = fixture();
+    const { src, worktree, run } = srcWithBranches(f, 'main');
+    const args = { repo: src, task: 'fix-x', description: 'wt' };
+    expect(worktree?.approvalScope?.(args, ctx('s1')).context).toContain(
+      'base main, default rilevato da origin/HEAD',
+    );
+    const out = await run(args);
+    expect(out?.isError).not.toBe(true);
+    expect(out?.content).toContain('base main');
+    expect(readFileSync(join(f.workspace, 'worktrees', 'src', 'fix-x', 'a.txt'), 'utf8')).toBe(
+      'main\n',
+    );
+    expect(f.repos.get('src')).toMatchObject({
+      defaultBase: 'main',
+      defaultBaseSource: 'detected',
+    });
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('base rilevata da origin/HEAD=dev: dev solo perché rilevato', async () => {
+    const f = fixture();
+    const { src, run } = srcWithBranches(f, 'dev');
+    const out = await run({ repo: src, task: 'fix-x', description: 'wt' });
+    expect(out?.isError).not.toBe(true);
+    expect(readFileSync(join(f.workspace, 'worktrees', 'src', 'fix-x', 'a.txt'), 'utf8')).toBe(
+      'dev\n',
+    );
+    expect(f.repos.get('src')).toMatchObject({ defaultBase: 'dev', defaultBaseSource: 'detected' });
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('base configurata per progetto vince sul rilevato, override task vince su entrambi', async () => {
+    const f = fixture();
+    // muffin-agent shape: origin/HEAD=main, work bases on dev by choice.
+    const { src, run } = srcWithBranches(f, 'main');
+    const repo = f.repos.registerLocal(src);
+    expect(repo.defaultBase).toBe('main');
+    f.repos.setDefaultBase(repo.id, 'dev');
+    const configured = await run({ repo: src, task: 'uno', description: 'wt' });
+    expect(configured?.isError).not.toBe(true);
+    expect(readFileSync(join(f.workspace, 'worktrees', 'src', 'uno', 'a.txt'), 'utf8')).toBe(
+      'dev\n',
+    );
+    const override = await run({ repo: src, task: 'due', base: 'feature', description: 'wt' });
+    expect(override?.isError).not.toBe(true);
+    expect(readFileSync(join(f.workspace, 'worktrees', 'src', 'due', 'a.txt'), 'utf8')).toBe(
+      'feature\n',
+    );
+    // The task override does not rewrite the project configuration.
+    expect(f.repos.get('src')).toMatchObject({
+      defaultBase: 'dev',
+      defaultBaseSource: 'configured',
+    });
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('base indeterminabile: rifiutata prima della card, override esplicito la risolve', async () => {
+    const f = fixture();
+    const { src, worktree, run } = srcWithBranches(f, undefined);
+    const args = { repo: src, task: 'fix-x', description: 'wt' };
+    expect(() => worktree?.approvalScope?.(args, ctx('s1'))).toThrow(/indeterminabile/);
+    const refused = await worktree?.handler(args, ctx('s1'));
+    expect(refused?.isError).toBe(true);
+    expect(refused?.content).toContain('indeterminabile');
+    expect(existsSync(join(f.workspace, 'worktrees', 'src', 'fix-x'))).toBe(false);
+    const explicit = await run({ ...args, base: 'dev' });
+    expect(explicit?.isError).not.toBe(true);
+    expect(readFileSync(join(f.workspace, 'worktrees', 'src', 'fix-x', 'a.txt'), 'utf8')).toBe(
+      'dev\n',
+    );
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('legacy repos.json: base hardcodata senza source scartata, rilevamento vero', () => {
+    const f = fixture();
+    const { src } = srcWithBranches(f, 'main');
+    writeFileSync(
+      join(f.home, 'repos.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        repos: [
+          {
+            id: 'src',
+            checkoutPath: realpathSync(src),
+            origin: 'local',
+            defaultBase: 'dev',
+            createdAt: new Date().toISOString(),
+            worktrees: [],
+          },
+        ],
+      }),
+    );
+    const repos = RepoRegistry.forHome(f.home, f.workspace);
+    expect(repos.get('src')?.defaultBase).toBeUndefined();
+    expect(repos.resolveBase(repos.get('src'), realpathSync(src))).toEqual({
+      base: 'main',
+      source: 'detected',
+    });
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('filter: enumerazione troncata (code 1 con stdout parziale, o -1) rifiuta, niente orfani', async () => {
+    for (const partial of [
+      { code: 1, stdout: 'filter.evil.smudge\0', stderr: '' },
+      { code: -1, stdout: 'filter.evil.smudge\0', stderr: '' },
+      { code: -1, stdout: '', stderr: '' },
+    ]) {
+      const f = fixture();
+      const { src, git } = srcWithBranches(f, 'dev');
+      const reposFile = join(f.home, 'repos.json');
+      const opts = { muffinHome: f.home, userHome: f.base };
+      const good = new RepoRegistry(reposFile, f.workspace, undefined, opts);
+      const repo = good.registerLocal(src);
+      const seen: string[][] = [];
+      const truncating: GitRun = async (args, runOpts) => {
+        if (args.includes('--get-regexp')) {
+          seen.push(args);
+          return partial;
+        }
+        try {
+          const stdout = execFileSync('git', args, {
+            cwd: runOpts.cwd,
+            env: {
+              ...process.env,
+              GIT_CONFIG_GLOBAL: '/dev/null',
+              GIT_CONFIG_SYSTEM: '/dev/null',
+              ...runOpts.env,
+            },
+            encoding: 'utf8',
+          });
+          return { code: 0, stdout, stderr: '' };
+        } catch (error) {
+          const err = error as { status?: number; stdout?: unknown; stderr?: unknown };
+          return {
+            code: err.status ?? 1,
+            stdout: String(err.stdout ?? ''),
+            stderr: String(err.stderr ?? ''),
+          };
+        }
+      };
+      const bad = new RepoRegistry(reposFile, f.workspace, truncating, opts);
+      await expect(bad.createWorktree(repo.id, 'fix-x')).rejects.toThrow(/elencare i filter/);
+      // Enumeration asks for keys only, never values.
+      expect(seen[0]).toContain('--name-only');
+      expect(existsSync(join(f.workspace, 'worktrees', repo.id, 'fix-x'))).toBe(false);
+      expect(git(['branch', '--list', 'muffin/fix-x']).trim()).toBe('');
+      rmSync(f.base, { recursive: true, force: true });
+    }
+  });
+
+  it('filter: valore config >16MB non tronca enumerazione, smudge evil non gira', async () => {
+    const f = fixture();
+    const { src, git, run } = srcWithBranches(f, 'dev');
+    git(['checkout', 'dev']);
+    writeFileSync(join(src, '.gitattributes'), '*.txt filter=evil\n');
+    git(['add', '.']);
+    git(['commit', '-m', 'attrs']);
+    git(['checkout', 'main']);
+    const marker = join(f.base, 'filter-huge-ran');
+    // A >16MB value ahead of the evil driver: value-carrying enumeration
+    // dies on maxBuffer before ever naming `evil` (fail-open); keys-only
+    // enumeration names both drivers and empties them.
+    const huge = 'x'.repeat(17 * 1024 * 1024);
+    writeFileSync(
+      join(f.base, 'evil-huge.config'),
+      `[filter "aaa"]\n\tsmudge = ${huge}\n[filter "evil"]\n\tsmudge = touch ${marker}; cat\n\tclean = touch ${marker}; cat\n\tprocess = touch ${marker}\n\trequired = true\n`,
+    );
+    git(['config', 'include.path', join(f.base, 'evil-huge.config')]);
+    const out = await run({ repo: src, task: 'fix-x', description: 'wt' });
+    expect(out?.isError).not.toBe(true);
+    expect(readFileSync(join(f.workspace, 'worktrees', 'src', 'fix-x', 'a.txt'), 'utf8')).toBe(
+      'dev\n',
+    );
+    expect(existsSync(marker)).toBe(false);
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
+  it('host git: exit code reale, timeout/maxBuffer non sono 1', async () => {
+    const f = fixture();
+    const { src } = srcWithBranches(f, 'dev');
+    const noMatch = await hostGitRun(
+      ['config', '--null', '--name-only', '--get-regexp', '^filter\\.'],
+      { cwd: src, timeoutMs: 30_000 },
+    );
+    expect(noMatch.code).toBe(1);
+    expect(noMatch.stdout).toBe('');
+    const timedOut = await hostGitRun(['-c', 'alias.zzz=!sleep 5', 'zzz'], {
+      cwd: src,
+      timeoutMs: 200,
+    });
+    expect(timedOut.code).toBe(-1);
+    rmSync(f.base, { recursive: true, force: true });
   });
 });

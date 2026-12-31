@@ -91,8 +91,13 @@ a clone or a worktree outside it. The clone host is resolved and refused
 when it points at a non-public address; git resolves it again when it
 connects, so DNS is not pinned against a rebinding answer — a declared
 residual. `repo_worktree` creates one worktree per task under
-`<workspace>/worktrees/`, on branch `muffin/<task>`, based on `dev` by
-default, and grants exactly that worktree root; for a local repo the
+`<workspace>/worktrees/`, on branch `muffin/<task>`, based on the repo's
+real default branch detected from `origin/HEAD` and saved per repo —
+never a hardcoded guess. The owner can configure a different base per
+project with `muffin progetto base <dir> <branch>` (muffin-agent itself:
+origin/HEAD is `main`, work bases on `dev` by that explicit choice), a
+per-task `base` override wins over both, and a repo whose base cannot be
+determined is refused until one is given. It grants exactly that worktree root; for a local repo the
 checkout's write grant is re-verified every time, by path and by id. The
 common gitdir never becomes writable as a whole, so committing and
 pushing stay outside this lane for now. `repo_list` shows repos,
