@@ -32,7 +32,8 @@ type Candidate = {
   turnId: string;
   at: string;
   entry: UndoEntry | null;
-  store: CheckpointStore | null;
+  /** Every checkpoint store holding this turn — a turn can touch several roots. */
+  stores: CheckpointStore[];
 };
 
 const MAX_CHANGE_LINES = 40;
@@ -44,7 +45,7 @@ function candidates(home: string): Candidate[] {
   for (const turnId of journal.turns()) {
     const entry = journal.read(turnId);
     if (entry === null) continue;
-    byId.set(turnId, { turnId, at: entry.snapshots.at(-1)?.takenAt ?? '', entry, store: null });
+    byId.set(turnId, { turnId, at: entry.snapshots.at(-1)?.takenAt ?? '', entry, stores: [] });
   }
   for (const store of stores) {
     for (const t of store.turns()) {
@@ -53,7 +54,7 @@ function candidates(home: string): Candidate[] {
         turnId: t.turnId,
         at: prev !== undefined && prev.at > t.at ? prev.at : t.at,
         entry: prev?.entry ?? null,
-        store,
+        stores: [...(prev?.stores ?? []), store],
       });
     }
   }
@@ -134,7 +135,7 @@ async function annullaLocked(home: string, req: UndoRequest): Promise<AnnullaRes
   }
   const target = matches[0] as Candidate;
   const { turnId } = target;
-  if (target.store === null) {
+  if (target.stores.length === 0) {
     const blocker = journalUndoBlocker(home, turnId, target.entry);
     if (blocker !== null) {
       err(blocker);
@@ -147,44 +148,68 @@ async function annullaLocked(home: string, req: UndoRequest): Promise<AnnullaRes
   if (!req.yes) {
     out(`disfare ${turnId} rimetterebbe:\n`);
     let remaining = snapshots;
-    if (target.store !== null) {
-      const p = await target.store.preview(turnId, snapshotPaths);
+    // A journal path needs the per-file copy only when NO store covers
+    // it: intersection of every store's journal-only set.
+    let journalOnly: Set<string> | undefined;
+    for (const store of target.stores) {
+      const p = await store.preview(turnId, snapshotPaths);
       if (!p.ok) {
-        err(`    (anteprima del workspace non disponibile: ${p.detail})\n`);
-        return { code: 1, lines };
+        err(`    (anteprima non disponibile per ${store.root}: ${p.detail})\n`);
+        continue;
       }
-      for (const c of cap(p.changes)) out(`    ${c}\n`);
-      remaining = snapshots.filter((s) => p.journalPaths.has(s.path));
+      out(`    radice ${store.root}:\n`);
+      for (const c of cap(p.changes)) out(`      ${c}\n`);
+      for (const partial of p.partial) err(`      ! parziale: ${partial}\n`);
+      journalOnly =
+        journalOnly === undefined
+          ? new Set(p.journalPaths)
+          : new Set([...journalOnly].filter((path) => p.journalPaths.has(path)));
     }
-    for (const s of [...remaining].reverse())
-      out(`    ${s.path} — ${s.copy === null ? 'rimosso (non esisteva)' : 'ripristinato'}\n`);
+    if (journalOnly !== undefined) {
+      remaining = snapshots.filter((snap) => journalOnly.has(snap.path));
+    }
+    for (const snap of [...remaining].reverse())
+      out(`    ${snap.path} — ${snap.copy === null ? 'rimosso (non esisteva)' : 'ripristinato'}\n`);
     out(`\nlo stato attuale viene messo da parte come "${undoOfId(turnId)}".\n`);
     out(`aggiungi --yes per procedere.\n`);
     return { code: 1, lines };
   }
 
   const journal = new UndoJournal(paths(home).undo);
-  if (target.store !== null) {
+  if (target.stores.length > 0) {
     const rete = undoOfId(turnId);
-    const callIds = target.store.callIds(turnId);
-    let journalPaths: ReadonlySet<string> = new Set();
-    const r = await target.store.restore(turnId, rete, {
-      paths: snapshotPaths,
-      saveSafety: (paths) => {
-        journalPaths = paths;
-        return saveJournalSafety(
-          journal,
-          rete,
-          snapshots.filter((s) => paths.has(s.path)),
+    const callIds = target.stores.flatMap((store) => store.callIds(turnId));
+    // Journal-only = covered by no store: intersection across stores,
+    // computed from each store's restore companion callback.
+    let journalPaths: Set<string> | undefined;
+    const partials: string[] = [];
+    for (const store of target.stores) {
+      const r = await store.restore(turnId, rete, {
+        paths: snapshotPaths,
+        saveSafety: (paths) => {
+          journalPaths =
+            journalPaths === undefined
+              ? new Set(paths)
+              : new Set([...journalPaths].filter((path) => paths.has(path)));
+          return saveJournalSafety(
+            journal,
+            rete,
+            snapshots.filter((snap) => paths.has(snap.path)),
+          );
+        },
+      });
+      if (!r.ok) {
+        err(
+          `\n${turnId} disfatto solo in parte: non ho potuto ripristinare ${store.root}: ${r.detail}\n` +
+            "Le radici già ripristinate restano com'erano prima del turno; le copie restano, riprova dopo aver risolto.\n",
         );
-      },
-    });
-    if (!r.ok) {
-      err(`non ho potuto ripristinare il workspace: ${r.detail}\n`);
-      return { code: 1, lines };
+        return { code: 1, lines };
+      }
+      out(`  radice ${store.root}:\n`);
+      for (const c of cap(r.changes)) out(`    ${c}\n`);
+      for (const partial of r.partial) partials.push(`${store.root}: ${partial}`);
     }
-    for (const c of cap(r.changes)) out(`  ${c}\n`);
-    if (journalPaths.size > 0) {
+    if (journalPaths !== undefined && journalPaths.size > 0) {
       const restored = journal.restore(turnId, journalPaths);
       if (restored === null) {
         err(`\n${turnId} disfatto solo in parte: il journal non è disponibile.\n`);
@@ -197,10 +222,17 @@ async function annullaLocked(home: string, req: UndoRequest): Promise<AnnullaRes
         return { code: 1, lines };
       }
     }
+    if (partials.length > 0) {
+      for (const partial of partials) err(`  ! parziale: ${partial}\n`);
+      err(
+        `\n${turnId} disfatto solo in parte — le copie di tutte le radici restano, riprova dopo aver risolto.\n`,
+      );
+      return { code: 1, lines };
+    }
     if (target.entry !== null) journal.forget(turnId);
-    await target.store.drop(turnId);
+    for (const store of target.stores) await store.drop(turnId);
     const avviso = marcaDisfatto(home, turnId, [
-      ...new Set([...callIds, ...snapshots.map((s) => s.callId)]),
+      ...new Set([...callIds, ...snapshots.map((snap) => snap.callId)]),
     ]);
     if (avviso !== null) err(avviso);
     out(`\ndisfatto ${turnId}. per tornare com'era: muffin undo ${rete} --yes\n`);
@@ -233,7 +265,10 @@ export function elencoDisfacibili(home: string): string[] {
         `    ${n} ${n === 1 ? 'modifica' : 'modifiche'}: ${mostrati.join(', ')}${resto > 0 ? ` e altri ${resto}` : ''}`,
       );
     }
-    if (c.store !== null) parts.push(`    workspace con checkpoint`);
+    if (c.stores.length > 0)
+      parts.push(
+        `    workspace con checkpoint in ${c.stores.length} ${c.stores.length === 1 ? 'radice' : 'radici'}: ${c.stores.map((store) => store.root).join(', ')}`,
+      );
     return parts.join('\n');
   });
 }

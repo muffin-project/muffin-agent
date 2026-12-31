@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { describe, expect, it, vi } from 'vitest';
+import { cmdUndoAll } from '../../cli/undo.js';
 import { CheckpointStore } from '../checkpoint/shadow.js';
 import { paths } from '../config/config.js';
 import { annulla } from './annulla.js';
@@ -289,5 +290,78 @@ describe('undo with shadow Git and the per-file journal', () => {
     expect(readFileSync(join(external, 'sample.txt'), 'utf8')).toBe('outside');
     expect(store.has('mixed')).toBe(true);
     expect(store.has('annulla-mixed')).toBe(false);
+  });
+
+  it('multi-radice: preview, restore e drop toccano tutti gli store del turno', async ({
+    onTestFinished,
+  }) => {
+    const { base, home, workspace, store } = setup(onTestFinished);
+    const project = join(base, 'project');
+    mkdirSync(project);
+    const store2 = new CheckpointStore(paths(home).checkpoints, project);
+    writeFileSync(join(workspace, 'a.txt'), 'ws-original');
+    writeFileSync(join(project, 'b.txt'), 'proj-original');
+    for (const s of [store, store2]) {
+      expect(
+        (await s.before({ turnId: 'multi', callId: 'c', cause: 'pre-exec', mayStartTurn: true }))
+          .ok,
+      ).toBe(true);
+    }
+    writeFileSync(join(workspace, 'a.txt'), 'ws-changed');
+    writeFileSync(join(project, 'b.txt'), 'proj-changed');
+    writeFileSync(join(project, 'nuovo.txt'), 'new');
+    const preview = await annulla(home, { turnId: 'multi', yes: false });
+    const previewText = preview.lines.map((l) => l.text).join('');
+    expect(previewText).toContain(workspace);
+    expect(previewText).toContain(project);
+    expect(previewText).toContain('a.txt');
+    expect(previewText).toContain('b.txt');
+    expect(readFileSync(join(workspace, 'a.txt'), 'utf8')).toBe('ws-changed');
+    const undo = await annulla(home, { turnId: 'multi', yes: true });
+    expect(undo.code).toBe(0);
+    expect(readFileSync(join(workspace, 'a.txt'), 'utf8')).toBe('ws-original');
+    expect(readFileSync(join(project, 'b.txt'), 'utf8')).toBe('proj-original');
+    expect(() => readFileSync(join(project, 'nuovo.txt'), 'utf8')).toThrow();
+    // Drop di tutti: il turno sparisce da entrambi, la rete resta in entrambi.
+    expect(store.has('multi')).toBe(false);
+    expect(store2.has('multi')).toBe(false);
+    expect(store.has('annulla-multi')).toBe(true);
+    expect(store2.has('annulla-multi')).toBe(true);
+    // --dimentica butta tutte le radici, non solo la prima.
+    for (const s of [store, store2]) {
+      await s.before({ turnId: 'dropme', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
+    }
+    expect(await cmdUndoAll(['--dimentica', 'dropme'], home)).toBe(1);
+    expect(store.has('dropme')).toBe(true);
+    expect(store2.has('dropme')).toBe(true);
+    expect(await cmdUndoAll(['--dimentica', 'dropme', '--yes'], home)).toBe(0);
+    expect(store.has('dropme')).toBe(false);
+    expect(store2.has('dropme')).toBe(false);
+  });
+
+  it('multi-radice parziale: dichiarato, copie di tutte le radici restano', async ({
+    onTestFinished,
+  }) => {
+    const { base, home, workspace, store } = setup(onTestFinished);
+    const project = join(base, 'project');
+    mkdirSync(project);
+    const store2 = new CheckpointStore(paths(home).checkpoints, project);
+    writeFileSync(join(workspace, 'a.txt'), 'ws-original');
+    writeFileSync(join(project, 'b.txt'), 'proj-original');
+    for (const s of [store, store2]) {
+      await s.before({ turnId: 'multi', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
+    }
+    writeFileSync(join(workspace, 'a.txt'), 'ws-changed');
+    // Cartella nata nel turno che contiene solo esclusi: resta, dichiarato.
+    mkdirSync(join(project, 'x', 'node_modules'), { recursive: true });
+    writeFileSync(join(project, 'x', 'node_modules', 'd.js'), 'dep');
+    const undo = await annulla(home, { turnId: 'multi', yes: true });
+    expect(undo.code).toBe(1);
+    const text = undo.lines.map((l) => l.text).join('');
+    expect(text).toContain('solo in parte');
+    expect(text).toContain('parziale');
+    expect(readFileSync(join(workspace, 'a.txt'), 'utf8')).toBe('ws-original');
+    expect(store.has('multi')).toBe(true);
+    expect(store2.has('multi')).toBe(true);
   });
 });

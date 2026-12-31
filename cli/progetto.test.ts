@@ -1,4 +1,13 @@
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -19,10 +28,12 @@ describe('muffin progetto', () => {
     const dir = join(home(), 'foo');
     mkdirSync(dir, { recursive: true });
     expect(run(h, []).out).toContain('nessun progetto concesso');
-    const r = run(h, ['aggiungi', dir, '--comandi', '--rete', 'registry.npmjs.org']);
+    // Comandi senza scrittura: rifiutati, concessioni separate (#1339).
+    expect(run(h, ['aggiungi', dir, '--comandi']).code).toBe(2);
+    const r = run(h, ['aggiungi', dir, '--scrittura', '--comandi', '--rete', 'registry.npmjs.org']);
     expect(r.code).toBe(0);
-    expect(r.out).toContain('sola lettura');
-    expect(r.out).toContain('comandi: registrati, non ancora applicati');
+    expect(r.out).toContain('lettura+scrittura');
+    expect(r.out).toContain('comandi: coding_run sandboxed');
     expect(r.out).toContain('rete: registrata, non ancora applicata');
     expect(run(h, ['lista']).out).toContain(dir);
   });
@@ -59,6 +70,25 @@ describe('muffin progetto', () => {
     expect(run(h, ['lista']).out).toMatch(/^missing\s+non disponibile\s[^\n]+$/);
     expect(run(h, ['revoca', 'missing']).code).toBe(0);
     expect(run(h, ['lista']).out).toContain('nessun progetto concesso');
+  });
+
+  it('base: scelta esplicita owner salvata per repo, senza concedere nulla', () => {
+    const h = home();
+    const dir = join(home(), 'repo');
+    mkdirSync(dir, { recursive: true });
+    execFileSync('git', ['init', '-b', 'main'], { cwd: dir });
+    const r = run(h, ['base', dir, 'dev']);
+    expect(r.code).toBe(0);
+    expect(r.out).toContain('base configurata');
+    const saved = JSON.parse(readFileSync(join(h, 'repos.json'), 'utf8')) as {
+      repos: { defaultBase?: string; defaultBaseSource?: string }[];
+    };
+    expect(saved.repos[0]).toMatchObject({ defaultBase: 'dev', defaultBaseSource: 'configured' });
+    // Configuring a base grants nothing by itself.
+    expect(run(h, []).out).toContain('nessun progetto concesso');
+    expect(run(h, ['base', dir]).code).toBe(2);
+    expect(run(h, ['base', dir, '..evil']).code).toBe(2);
+    expect(run(h, ['base', join(dir, 'nope'), 'dev']).code).toBe(2);
   });
 
   it('rifiuta opzioni sconosciute, doppi livelli e la casa di Muffin', () => {

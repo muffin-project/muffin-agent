@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -470,5 +471,134 @@ describe('git ombra', () => {
     const found = listCheckpointStores(join(base, 'checkpoints'));
     expect(found).toHaveLength(1);
     expect(found[0]?.has('t')).toBe(true);
+  });
+
+  it('directory vuote e mode: registrati nel checkpoint e ripristinati da /annulla', async () => {
+    const { base, work, store } = setup();
+    mkdirSync(join(work, 'vuota'));
+    mkdirSync(join(work, 'privata'));
+    chmodSync(join(work, 'privata'), 0o700);
+    writeFileSync(join(work, 'privata', 'a.txt'), 'A\n');
+    writeFileSync(join(work, 'segreto.txt'), 'S\n');
+    chmodSync(join(work, 'segreto.txt'), 0o600);
+    const cp = await store.before({
+      turnId: 't',
+      callId: 'c',
+      cause: 'pre-exec',
+      mayStartTurn: true,
+    });
+    expect(cp.ok && cp.omitted).toEqual([]);
+    // "Il comando": cancella la vuota, allarga i mode, crea una cartella nuova.
+    rmSync(join(work, 'vuota'), { recursive: true });
+    chmodSync(join(work, 'privata'), 0o755);
+    chmodSync(join(work, 'segreto.txt'), 0o644);
+    mkdirSync(join(work, 'nata'));
+    const preview = await store.preview('t');
+    expect(preview.ok).toBe(true);
+    if (preview.ok) {
+      const text = preview.changes.join('\n');
+      expect(text).toContain('rimessa cartella: vuota');
+      expect(text).toContain('tolta cartella: nata');
+      expect(text).toContain('mode cartella ripristinato: privata');
+      expect(text).toContain('mode file ripristinato: segreto.txt');
+      expect(preview.partial).toEqual([]);
+    }
+    const r = await store.restore('t', 'annulla-t');
+    expect(r).toMatchObject({ ok: true, partial: [] });
+    expect(existsSync(join(work, 'vuota'))).toBe(true);
+    expect(existsSync(join(work, 'nata'))).toBe(false);
+    expect(statSync(join(work, 'privata')).mode & 0o777).toBe(0o700);
+    expect(statSync(join(work, 'segreto.txt')).mode & 0o777).toBe(0o600);
+    // E l'undo si disfa anche sulle directory.
+    await store.restore('annulla-t', 'annulla-annulla-t');
+    expect(existsSync(join(work, 'vuota'))).toBe(false);
+    expect(existsSync(join(work, 'nata'))).toBe(true);
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('checkpoint senza metadati directory: copertura incompleta, restore dichiarato', async () => {
+    const { base, work, store } = setup();
+    writeFileSync(join(work, 'a.txt'), '1\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-turn', mayStartTurn: true });
+    // Simula un manifest di prima dei metadati directory.
+    const manifestPath = join(store.dir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      turns: Record<string, Record<string, unknown>>;
+    };
+    delete manifest.turns.t?.directories;
+    delete manifest.turns.t?.fileModes;
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const again = await store.before({
+      turnId: 't',
+      callId: 'c2',
+      cause: 'pre-turn',
+      mayStartTurn: false,
+    });
+    expect(again.ok && again.omitted.join(' ')).toContain('directory e mode non registrati');
+    writeFileSync(join(work, 'a.txt'), '2\n');
+    const r = await store.restore('t', 'annulla-t');
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      expect(r.changes.join(' ')).toContain('non registrati');
+      expect(r.partial).toEqual([]);
+    }
+    expect(readFileSync(join(work, 'a.txt'), 'utf8')).toBe('1\n');
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('restore: genitore symlink a -> fuori, rmdir a/b non rimuove fuori e dichiara parziale', async () => {
+    const { base, work, store } = setup();
+    const outside = join(base, 'fuori');
+    mkdirSync(join(outside, 'b'), { recursive: true });
+    symlinkSync(outside, join(work, 'a'), 'dir');
+    writeFileSync(join(work, 'keep.txt'), 'k\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
+    // The turn replaces the symlink with a real tree holding an added
+    // empty a/b. Undo restores the symlink via read-tree; removing the
+    // added a/b must not follow it and delete outside/b.
+    rmSync(join(work, 'a'));
+    mkdirSync(join(work, 'a', 'b'), { recursive: true });
+    writeFileSync(join(work, 'a', 'file.txt'), 'f\n');
+    const r = await store.restore('t', 'annulla-t');
+    expect(r.ok).toBe(true);
+    if (r.ok) expect(r.partial.join(' ')).toContain('a/b');
+    expect(existsSync(join(outside, 'b'))).toBe(true);
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('restore: a symlink con a/b nel manifest, mkdir/chmod/fileModes non escono e dichiarano parziale', async () => {
+    const { base, work, store } = setup();
+    const outside = join(base, 'fuori');
+    mkdirSync(outside);
+    writeFileSync(join(outside, 'segreto.txt'), 'S\n');
+    chmodSync(join(outside, 'segreto.txt'), 0o644);
+    symlinkSync(outside, join(work, 'a'), 'dir');
+    writeFileSync(join(work, 'keep.txt'), 'k\n');
+    await store.before({ turnId: 't', callId: 'c', cause: 'pre-exec', mayStartTurn: true });
+    // Directory/file metadata naming paths under the symlink (a swapped
+    // parent between read-tree and apply, or a hand-edited manifest):
+    // restoring a/b and a/segreto.txt modes must not create or chmod
+    // anything outside, and the shortfall is declared partial.
+    const manifestPath = join(store.dir, 'manifest.json');
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      turns: Record<string, { directories?: unknown; fileModes?: unknown }>;
+    };
+    const turn = manifest.turns.t as { directories?: unknown; fileModes?: unknown };
+    turn.directories = [
+      { path: '', mode: 0o755 },
+      { path: 'a/b', mode: 0o700 },
+    ];
+    turn.fileModes = [{ path: 'a/segreto.txt', mode: 0o600 }];
+    writeFileSync(manifestPath, JSON.stringify(manifest));
+    const r = await store.restore('t', 'annulla-t');
+    expect(r.ok).toBe(true);
+    if (r.ok) {
+      const partial = r.partial.join(' ');
+      expect(partial).toContain('a/b');
+      expect(partial).toContain('a/segreto.txt');
+    }
+    expect(existsSync(join(outside, 'b'))).toBe(false);
+    expect(statSync(join(outside, 'segreto.txt')).mode & 0o777).toBe(0o644);
+    rmSync(base, { recursive: true, force: true });
   });
 });

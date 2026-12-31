@@ -23,6 +23,14 @@ export const DEFAULT_CORE_TOOL_NAMES = [
   'fs_write',
   'fs_list',
   'fs_search',
+  // The minimal coding catalogue is always visible (#1339): read/search/
+  // edit/exec mapped onto the existing tools, never behind discovery.
+  'fs_edit',
+  'apply_patch',
+  'coding_run',
+  'repo_list',
+  'repo_clone',
+  'repo_worktree',
   'memory_search',
   'skill_read',
   // Visible whenever search is actually in the eligible catalogue, including

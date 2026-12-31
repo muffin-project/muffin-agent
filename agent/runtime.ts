@@ -10,8 +10,9 @@ import { BrowserSessions } from '../core/browser/session.js';
 import { BudgetEngine } from '../core/budget/budget.js';
 import { costUsd, isUnmeteredEndpoint } from '../core/budget/pricing.js';
 import { readCalendarAgenda } from '../core/calendar/agenda.js';
-import { makeCheckpointer } from '../core/checkpoint/checkpointer.js';
-import { CheckpointStore } from '../core/checkpoint/shadow.js';
+import { makeRootCheckpointer } from '../core/checkpoint/checkpointer.js';
+import { RepoRegistry } from '../core/coding/repos.js';
+import { SessionExecGrants } from '../core/coding/session-grants.js';
 import { AuxiliaryHealth } from '../core/config/auxiliary.js';
 import {
   type Config,
@@ -109,6 +110,7 @@ import {
   makeCapabilitySearchTool,
 } from './tools/capability-search.js';
 import { type CapabilityGap, formatCapabilityGap } from './tools/capability-status.js';
+import { codingCapabilities, makeCodingTools } from './tools/coding.js';
 import { documentCapability, makeDocumentTool } from './tools/document.js';
 import { effectsCapability, makeEffectsTool } from './tools/effects.js';
 import { type FsScope, fsCapabilities, fsList, makeFsTools } from './tools/fs.js';
@@ -173,6 +175,8 @@ export type Runtime = {
   executor: { run: SandboxExecutor['run'] } | null;
   /** Dove girano gli script dei job: la stessa radice di progetto dei tool. */
   workspace: string;
+  /** Session exec grants for the workspace coding lane (#1339); /coding revoca reads this. */
+  codingSessionGrants: SessionExecGrants;
   /**
    * The light lane. Extraction, the contradiction judge and consolidation all
    * run here: they are classification and rewriting, not frontier work, and
@@ -396,7 +400,10 @@ export function baseToolOrder(input: {
     // `shell_run_write` is the one that can change things. Both ask since
     // ADR-0091; if a profile's cap ever splits the pair, the half that
     // survives must be the half that cannot write.
-    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write'] : []),
+    ...(input.sandboxAvailable ? ['shell_run', 'shell_run_write', 'coding_run'] : []),
+    'repo_list',
+    'repo_clone',
+    'repo_worktree',
     'process_list',
     'process_kill',
     'skill_read',
@@ -1086,6 +1093,20 @@ export function buildRuntime(
       makeShellWriteTool(executor, { root: workspace }),
     );
   }
+  // Minimal coding harness (#1339): repo doors always, the exec lane only
+  // where the sandbox boundary holds — same rule as the shell lanes.
+  const codingSessionGrants = new SessionExecGrants();
+  const codingTools = makeCodingTools({
+    executor,
+    workspace,
+    projects,
+    repos: RepoRegistry.forHome(home, workspace),
+    sessionGrants: codingSessionGrants,
+    muffinHome: home,
+  });
+  tools.push(
+    ...(contained ? codingTools : codingTools.filter((t) => t.spec.name !== 'coding_run')),
+  );
   // The absent case used to produce nothing at all here — no boot line, no
   // structured record, not even the generic degrade note the search failures
   // got. `sys.shell` simply was not in the tool list, and the only way to
@@ -1095,7 +1116,7 @@ export function buildRuntime(
   // behavioral failure and unverified patch posture stay distinguishable.
   if (!contained) {
     capabilityGaps.push({
-      capability: 'shell_run, shell_run_write',
+      capability: 'shell_run, shell_run_write, coding_run',
       kind: 'disabled',
       reason: boundary.reason,
       remedy: boundary.remedy,
@@ -1213,6 +1234,7 @@ export function buildRuntime(
       documentCapability,
       shellCapability,
       shellWriteCapability,
+      ...codingCapabilities,
       httpCapability,
       browserOpenCapability,
       browserActCapability,
@@ -1659,6 +1681,7 @@ export function buildRuntime(
   const runtime: Runtime = {
     executor: contained ? executor : null,
     workspace,
+    codingSessionGrants,
     config,
     budget,
     quietHours: budgets.quietHours,
@@ -1967,11 +1990,9 @@ export async function readMcpStartup(
 function openCheckpointer(
   baseDir: string,
   workspace: string,
-): ReturnType<typeof makeCheckpointer> | undefined {
+): ReturnType<typeof makeRootCheckpointer> | undefined {
   try {
-    const store = new CheckpointStore(baseDir, workspace);
-    void store.prune().catch(() => undefined);
-    return makeCheckpointer(store);
+    return makeRootCheckpointer(baseDir, workspace);
   } catch {
     return undefined;
   }

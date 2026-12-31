@@ -1103,6 +1103,10 @@ export async function runRepl(
             runtime.deps.profile.thinking = t;
           },
           budget: runtime.budget,
+          coding: {
+            list: (sid: string) => runtime.codingSessionGrants.list(sid),
+            revoke: (sid: string) => runtime.codingSessionGrants.revoke(sid),
+          },
           attivita: async (id) => {
             const owner = { kind: 'owner', connector: 'cli', externalId: 'local' } as const;
             const audience = { sessionId: session.id, owner };

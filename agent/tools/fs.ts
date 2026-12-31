@@ -18,6 +18,7 @@ import {
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { z } from 'zod';
+import { relativePathEscapes } from '../../core/config/workspace.js';
 import { isIncarnationFile } from '../../core/lock/incarnation.js';
 import { fence } from '../../core/memory/spotlight.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
@@ -601,6 +602,37 @@ function grantedRootOf(scope: FsScope, target: string): ScopeRoot | undefined {
   return undefined;
 }
 
+/**
+ * The exact tree roots a mutation touches, for the one shadow-git checkpoint
+ * (#1339): the longest containing root among the workspace and the granted
+ * write roots, per path. A write inside a granted project checkpoints that
+ * project, not the workspace that does not contain it.
+ */
+export function checkpointRootsFor(scope: FsScope, targets: readonly string[]): string[] {
+  const candidates: string[] = [];
+  try {
+    candidates.push(realpathSync(resolve(scope.root)));
+  } catch {
+    candidates.push(resolve(scope.root));
+  }
+  for (const root of scope.roots ?? []) {
+    if (root.access !== 'write') continue;
+    try {
+      candidates.push(realpathSync(resolve(root.path)));
+    } catch {
+      // A vanished grant root checkpoints nothing; resolveInScope refuses first.
+    }
+  }
+  const roots = new Set<string>();
+  for (const target of targets) {
+    const containing = candidates
+      .filter((root) => containmentCheck(root, target))
+      .sort((a, b) => b.length - a.length);
+    if (containing[0] !== undefined) roots.add(containing[0]);
+  }
+  return [...roots];
+}
+
 function sensitiveOpts(scope: FsScope): { homeDir?: string; extraDeny?: readonly string[] } {
   return {
     ...(scope.userHome === undefined ? {} : { homeDir: scope.userHome }),
@@ -618,10 +650,10 @@ function grantedHint(scope: FsScope): string {
   return `. Granted projects: ${lista.join(', ')} — use absolute paths there`;
 }
 
-/** Is `target` (already real) inside `base` (already real)? */
+/** Is `target` (already real) inside `base` (already real)? `..foo` is a child name, not an escape. */
 function containmentCheck(base: string, target: string): boolean {
   const rel = relative(base, target);
-  return !(rel.startsWith('..') || (rel !== '' && isAbsolute(rel)));
+  return !(relativePathEscapes(rel) || (rel !== '' && isAbsolute(rel)));
 }
 
 /**
@@ -2683,6 +2715,8 @@ export function makeFsTools(
       // qualcos'altro. Lancia `PathDenied` sugli stessi casi su cui lancerebbe
       // la scrittura, e il loop legge il lancio come «non eseguire».
       resolveEffectPath: (args) => resolveInScope(scope, writeArgs.parse(args).path, true),
+      checkpointRoot: (args) =>
+        checkpointRootsFor(scope, [resolveInScope(scope, writeArgs.parse(args).path, true)]),
       handler: (args, ctx) => {
         const a = writeArgs.parse(args);
         // `ctx.effectPath` c'è solo quando il ramo `draft` del loop ha appena
@@ -2701,6 +2735,8 @@ export function makeFsTools(
       // La stessa cucitura di `fs_write`: la copia di undo e la modifica
       // devono parlare dello stesso file, per costruzione.
       resolveEffectPath: (args) => resolveInScope(scope, editArgs.parse(args).path, true),
+      checkpointRoot: (args) =>
+        checkpointRootsFor(scope, [resolveInScope(scope, editArgs.parse(args).path, true)]),
       handler: (args, ctx) => {
         const a = editArgs.parse(args);
         const r = fsEditBlocks(scope, a.path, a.blocks, ctx.effectPath);
@@ -2716,6 +2752,8 @@ export function makeFsTools(
       // Ogni file che la patch toccherà — creato, cambiato, spostato (da e a),
       // tolto — fotografato dal loop prima di eseguire.
       resolveEffectPaths: (args) => patchEffectPaths(scope, patchArgs.parse(args).patch),
+      checkpointRoot: (args) =>
+        checkpointRootsFor(scope, patchEffectPaths(scope, patchArgs.parse(args).patch)),
       handler: (args, ctx) => {
         const a = patchArgs.parse(args);
         const r = fsPatch(scope, a.patch, ctx.effectPaths);

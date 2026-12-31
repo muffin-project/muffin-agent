@@ -168,6 +168,9 @@ export const MAI_CONCEDIBILI: readonly CapabilityId[] = [
   'sys.effects',
   'sys.shell',
   'sys.shell.*',
+  // Coding exec/clone/worktree (#1339): host authority over granted roots,
+  // never a room grant.
+  'sys.project.*',
   'sys.process.*',
   'fs.*',
   'rot.*',

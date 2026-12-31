@@ -58,12 +58,53 @@ for dispatch. If that check refuses the request, the Work stays continuable
 with its existing checkpoint. Use `muffin resume <turn-id>` to continue
 without adding a note.
 
-## Shell commands still ask
+## Coding: commands in a granted root
 
-Writing and editing files are reversible and do not prompt. Running a command
-with `shell_run` is high-risk and irreversible, so every command asks for
-approval (ADR-0091). `muffin run` has no terminal to ask in and exits with code
-3; use the REPL or Telegram to approve. This is deliberate, not a bug.
+Read, search and edit are the file tools. For tests, builds and lint there is
+`coding_run`: a sandboxed command inside exactly one granted root — the
+workspace, or a project/worktree granted write+commands
+(`muffin progetto aggiungi <dir> --scrittura --comandi`; read, write and
+commands are separate grants, and the whole home is never the default).
+Writes stay inside the root, its `.git` is never writable, the network is
+off, and a shadow-git checkpoint is taken first so `/annulla` can undo it.
+
+In the workspace the first command of a session asks; your yes is a session
+grant for that root (`/coding` shows it, `/coding revoca` removes it). In a
+granted project the owner grant is the authority. The narrowest grant
+covering a folder always binds: revoking or downgrading a worktree grant
+inside the workspace stops commands there instead of letting the session
+grant take over. A workspace that is your whole home refuses the coding
+lane. Either way the command asks again — with every reason on the card —
+when the checkpoint cannot cover the whole tree (for example
+`node_modules` or a nested repo), on macOS (where the sandbox cannot yet
+block local sockets), or in a turn carrying untrusted web content. The
+checkpoint also records empty directories and file/directory modes, and
+`/annulla` restores every root a turn touched, declaring any part it
+could not undo.
+
+Repositories: `repo_clone` clones a remote https repository into
+`<workspace>/repos/` (local paths, `file:`, ssh, localhost in any spelling,
+and URLs with credentials, a query string or a fragment are refused; a
+local folder is granted with `muffin progetto aggiungi`). The card shows
+the real destination, and a symlink inside the workspace cannot redirect
+a clone or a worktree outside it. The clone host is resolved and refused
+when it points at a non-public address; git resolves it again when it
+connects, so DNS is not pinned against a rebinding answer — a declared
+residual. `repo_worktree` creates one worktree per task under
+`<workspace>/worktrees/`, on branch `muffin/<task>`, based on the repo's
+real default branch detected from `origin/HEAD` and saved per repo —
+never a hardcoded guess. The owner can configure a different base per
+project with `muffin progetto base <dir> <branch>` (muffin-agent itself:
+origin/HEAD is `main`, work bases on `dev` by that explicit choice), a
+per-task `base` override wins over both, and a repo whose base cannot be
+determined is refused until one is given. It grants exactly that worktree root; for a local repo the
+checkout's write grant is re-verified every time, by path and by id. The
+common gitdir never becomes writable as a whole, so committing and
+pushing stay outside this lane for now. `repo_list` shows repos,
+worktrees and grants.
+
+The general `shell_run`/`shell_run_write` lanes still ask every time
+(ADR-0091): they are not scoped to a granted coding root.
 
 ## GitHub reads
 

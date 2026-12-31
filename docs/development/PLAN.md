@@ -253,7 +253,7 @@ GitHub; più CLI esterne dietro adattatori sostituibili, subagent nativi dopo.
 | F1 | Progetti e grant, diagnosi delle concessioni indisponibili (#1188) | F0 | su dev | #1065 |
 | F2 | Checkpoint git ombra, `muffin undo` e `/annulla` | F1 | su dev | #1056 |
 | F2 follow-up | [Costo dei checkpoint su workspace sintetici](../evidence/checkpoint-cost-1122.md) | F2 | misurato su Cloud, L3 aperto | [#1122](https://github.com/muffin-project/muffin-agent/issues/1122) |
-| F3 | Corsia `exec` unica e auto-allow nei progetti concessi (#1018) | F1, F2; #1014 | deciso | #1068 |
+| F3 | Harness coding minimale: `coding_run` sandboxed con grant sessione workspace / grant progetto, catalogo coding sempre visibile, checkpoint shadow-git unico per radice esatta, repo registrati, clone solo remoto https, worktree per task dalla base rilevata da origin/HEAD, configurabile per progetto (`muffin progetto base`), override del task vincente, indeterminabile rifiutata. Sostituisce #1068 (chiusa con rimando). Delegate fuori slice | F1, F2; #1014 | deciso | #1339 |
 | F4 | Rete per progetto. Congelata 2026-12-29: PR #1148 chiusa (gamba positiva mai funzionata, rimuoveva un lucchetto globale); riaprire solo dopo spike sul proxy | F3 | proposta | — |
 | F5 | Tool file v2 | F1 | su dev | #1055 |
 | F6 | Contesto isolato e nota esplicita alla ripresa di un Work di progetto dal terminale. Gli appunti condivisi tra Work richiedono una decisione su lettura, identità e concessione. La lettura automatica di `AGENTS.md` richiede un'apertura vincolata alla directory concessa. La modalità piano dipende dal passaggio autorizzato da sola lettura a esecuzione (F3) | F1 | proposta | #1101 |

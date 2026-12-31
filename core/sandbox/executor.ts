@@ -70,6 +70,12 @@ export type ExecRequest = {
   cwd: string;
   /** Absolute directories writable for THIS invocation only. */
   writeScope: readonly string[];
+  /**
+   * Absolute paths never writable in this invocation, on top of the guards.
+   * The coding lane names the exact root's `.git` here: the checkpoint does
+   * not cover git metadata, so the sandbox must not let a command change it.
+   */
+  denyWrite?: readonly string[];
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Recheck a caller's approved directory identity across async setup. */
@@ -1327,6 +1333,7 @@ printf "muffin-apparmor-label: %s\\n" "$apparmor_label"`,
         // its own process, not `req.cwd`) cover a checkout cloned mid-turn.
         denyWrite: [
           ...this.guards.denyWrite,
+          ...(req.denyWrite ?? []),
           ...nestedGitHookDenyGlobs(),
           ...new Set([req.cwd, ...req.writeScope].flatMap((root) => nestedGitHooksDirs(root))),
         ],

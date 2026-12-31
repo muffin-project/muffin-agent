@@ -200,7 +200,9 @@ describe('acceptance · B16 · telegram — ingresso tipizzato', () => {
           const tools = request?.tools ?? [];
           const discovery = tools.indexOf('capability_search');
           expect(discovery).toBeGreaterThanOrEqual(0);
-          expect(tools.slice(0, discovery)).not.toContain('fs_edit');
+          // #1339: the coding catalogue (fs_edit included) is always in
+          // the core menu; provenance gates effects, not menu visibility.
+          expect(tools.slice(0, discovery)).toContain('fs_edit');
           if (discover) expect(inst.provider.main()[1]?.tools).toContain('fs_edit');
         } finally {
           await gw.stop();

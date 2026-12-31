@@ -50,6 +50,7 @@ export {
   type Approver,
   type LoopDeps,
   MAX_RESUMES,
+  type PreparedApprovalScope,
   type RegisteredTool,
   type ResumeStream,
   type SpendEntry,

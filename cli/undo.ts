@@ -182,16 +182,25 @@ async function cmdUndoLocked(
   if (stores.every((s) => s.turns().length === 0)) return cmdUndo(argv, home);
 
   if (argv.includes('--dimentica')) {
-    const store = turno === undefined ? undefined : stores.find((s) => s.has(turno));
-    if (turno === undefined || store === undefined) return cmdUndo(argv, home);
-    if (new UndoJournal(paths(home).undo).read(turno) !== null) return cmdUndo(argv, home);
+    if (turno === undefined) return cmdUndo(argv, home);
+    const holding = stores.filter((s) => s.has(turno));
+    const journal = new UndoJournal(paths(home).undo);
+    const entry = journal.read(turno);
+    if (holding.length === 0 && entry === null) return cmdUndo(argv, home);
     if (!argv.includes('--yes')) {
+      const parts: string[] = [];
+      if (holding.length > 0)
+        parts.push(
+          `il checkpoint di ${holding.length} ${holding.length === 1 ? 'radice' : 'radici'} (${holding.map((s) => s.root).join(', ')})`,
+        );
+      if (entry !== null) parts.push('le copie per-file del journal');
       process.stdout.write(
-        `dimenticare ${turno} butta il checkpoint del workspace: dopo, quel turno non si può più disfare. aggiungi --yes per procedere.\n`,
+        `dimenticare ${turno} butta ${parts.join(' e ')}: dopo, quel turno non si può più disfare. aggiungi --yes per procedere.\n`,
       );
       return 1;
     }
-    await store.drop(turno);
+    for (const store of holding) await store.drop(turno);
+    if (entry !== null) journal.forget(turno);
     process.stdout.write(`dimenticato: ${turno}\n`);
     return 0;
   }

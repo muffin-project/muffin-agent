@@ -1,7 +1,8 @@
 import { realpathSync, statSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, relative, resolve } from 'node:path';
 import { z } from 'zod';
 import { DEFAULT_LIMITS } from '../../core/checkpoint/shadow.js';
+import { relativePathEscapes } from '../../core/config/workspace.js';
 import type { CapabilityDecl, TrustTier } from '../../core/policy/types.js';
 import {
   annotateSandboxFailures,
@@ -257,10 +258,10 @@ const THROW_TIER = 0 satisfies TrustTier;
 
 function withinWorkspace(root: string, path: string): boolean {
   const fromRoot = relative(root, path);
-  return fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`) && !isAbsolute(fromRoot);
+  return !relativePathEscapes(fromRoot) && !isAbsolute(fromRoot);
 }
 
-function shellInvocation(root: string, args: unknown) {
+export function shellInvocation(root: string, args: unknown) {
   const parsed = shellArgs.safeParse(args);
   if (!parsed.success) {
     const issue = parsed.error.issues[0];
@@ -435,7 +436,7 @@ export function makeShellWriteTool(executor: WriteExec, scope: ShellScope): Regi
  * *nessuna* delle due esiste, e suggerire «riprova con shell_run_write» sarebbe
  * la degradazione silenziosa scritta a parole.
  */
-function sandboxAssente(tool: string, error: unknown): string {
+export function sandboxAssente(tool: string, error: unknown): string {
   const detail = error instanceof Error ? error.message : String(error);
   return (
     `Non ho eseguito niente: su questa macchina il sandbox non riesce a garantire il confine, ` +
@@ -478,7 +479,7 @@ function sandboxAssente(tool: string, error: unknown): string {
  * cost, not just a non-regression, in `agent/tools/shell.test.ts` §"the cost,
  * stated as a test".
  */
-function formatExecOutcome(
+export function formatExecOutcome(
   command: string,
   result: ExecResult,
 ): { content: string; isError?: true; tier: TrustTier } {
