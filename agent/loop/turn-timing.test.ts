@@ -267,6 +267,188 @@ describe('renderDiagnostic / renderDebugReport', () => {
     expect(text).toContain('database=ok');
     expect(text).toContain('Plugin: nessun controllo dedicato');
   });
+
+  // Chain snapshots (#1342) as the surface hands them in: main's primary
+  // paused on quota, the fallback serving next; light healthy.
+  const chains = [
+    {
+      lane: 'main' as const,
+      links: [
+        {
+          index: 0,
+          model: 'gpt-test',
+          providerLabel: 'ChatGPT plan',
+          label: 'ChatGPT plan · gpt-test',
+          primary: true,
+          next: false,
+          lastServed: false,
+          connection: 'plan-limited' as const,
+          cooldown: {
+            reason: 'quota' as const,
+            reasonText: 'quota/piano esaurito',
+            until: Date.UTC(2027, 0, 2, 15, 30),
+            at: Date.UTC(2027, 0, 2, 14, 30),
+            declared: true,
+            active: true,
+          },
+        },
+        {
+          index: 1,
+          model: 'free/model',
+          providerLabel: 'OpenRouter',
+          label: 'OpenRouter · free/model',
+          primary: false,
+          next: true,
+          lastServed: true,
+          connection: 'present' as const,
+        },
+      ],
+      next: undefined as never,
+      lastServed: undefined as never,
+      degraded: true,
+      allPaused: false,
+      lastError: {
+        linkIndex: 0,
+        model: 'gpt-test',
+        providerLabel: 'ChatGPT plan',
+        at: Date.UTC(2027, 0, 2, 14, 30),
+        kind: 'ProviderError',
+        status: 402,
+        reason: 'quota' as const,
+        reasonText: 'quota/piano esaurito',
+      },
+      lastFallbackError: {
+        linkIndex: 1,
+        model: 'free/model',
+        providerLabel: 'OpenRouter',
+        at: Date.UTC(2027, 0, 2, 14, 31),
+        kind: 'ProviderError',
+        status: 404,
+      },
+    },
+    {
+      lane: 'light' as const,
+      links: [
+        {
+          index: 0,
+          model: 'light/model',
+          providerLabel: 'OpenRouter',
+          label: 'OpenRouter · light/model',
+          primary: true,
+          next: true,
+          lastServed: false,
+          connection: 'present' as const,
+        },
+      ],
+      next: undefined as never,
+      degraded: false,
+      allPaused: false,
+    },
+  ];
+  chains[0]!.next = chains[0]!.links[1] as never;
+  chains[0]!.lastServed = chains[0]!.links[1] as never;
+  chains[1]!.next = chains[1]!.links[0] as never;
+
+  it('/debug semplice con catena degradata: modello del prossimo anello, una sola riga (#1342)', () => {
+    const text = renderDebugReport({ ...facts, chains }, false);
+    // The model named is the fallback's, not the configured primary's.
+    expect(text).toContain('Modello: free/model, lane principale (OpenRouter).');
+    expect(text).toContain('Lane light (memoria): light/model.');
+    const degraded = text.split('\n').filter((line) => line.startsWith('Catena modelli'));
+    expect(degraded).toHaveLength(1);
+    expect(degraded[0]).toContain('main principale in pausa (quota/piano esaurito');
+    expect(degraded[0]).toContain('prossimo anello OpenRouter · free/model');
+    expect(degraded[0]).not.toContain('light');
+    // No chain detail leaks into the plain report.
+    expect(text).not.toContain('catena modelli —');
+    expect(text).not.toContain('ultimo errore');
+  });
+
+  it('/debug semplice: la pausa non nasconde la credenziale rotta del prossimo anello', () => {
+    // Primary paused, and the fallback that should cover it has no
+    // credential: both facts, still one degraded line.
+    const mainChain = chains[0] as (typeof chains)[number];
+    const lightChain = chains[1] as (typeof chains)[number];
+    const brokenNext = {
+      ...(mainChain.links[1] as (typeof mainChain.links)[number]),
+      connection: 'missing' as const,
+      remedy: 'muffin secret set openrouter_api_key',
+    };
+    const main = {
+      ...mainChain,
+      links: [mainChain.links[0] as (typeof mainChain.links)[number], brokenNext],
+      next: brokenNext as never,
+    };
+    const text = renderDebugReport({ ...facts, chains: [main, lightChain] }, false);
+    const degraded = text.split('\n').filter((line) => line.startsWith('Catena modelli'));
+    expect(degraded).toHaveLength(1);
+    expect(degraded[0]).toContain('principale in pausa');
+    expect(degraded[0]).toContain(
+      'prossimo anello: credenziale mancante → muffin secret set openrouter_api_key',
+    );
+    // The primary's own plan limit is named too, not masked by its pause.
+    expect(degraded[0]).toContain('principale: limite del piano raggiunto');
+  });
+
+  it('/debug semplice: tutti in pausa non nasconde il login da rifare del prossimo anello', () => {
+    const mainChain = chains[0] as (typeof chains)[number];
+    const lightChain = chains[1] as (typeof chains)[number];
+    const primary = {
+      ...(mainChain.links[0] as (typeof mainChain.links)[number]),
+      connection: 'needs-login' as const,
+      remedy: 'muffin chatgpt login',
+      next: true,
+    };
+    const fallback = {
+      ...(mainChain.links[1] as (typeof mainChain.links)[number]),
+      next: false,
+    };
+    const main = {
+      ...mainChain,
+      links: [primary, fallback],
+      next: primary as never,
+      allPaused: true,
+    };
+    const text = renderDebugReport({ ...facts, chains: [main, lightChain] }, false);
+    const degraded = text.split('\n').filter((line) => line.startsWith('Catena modelli'));
+    expect(degraded).toHaveLength(1);
+    expect(degraded[0]).toContain('tutti gli anelli in pausa');
+    expect(degraded[0]).toContain('login da rifare → muffin chatgpt login');
+  });
+
+  it('/debug semplice con catena sana: nessuna riga degradata (#1342)', () => {
+    const healthy = [{ ...chains[1]!, lane: 'main' as const }, chains[1]!];
+    const text = renderDebugReport({ ...facts, chains: healthy }, false);
+    expect(text).not.toContain('Catena modelli degradata');
+  });
+
+  it('/debug dettaglio: sezione catena con anelli, cooldown e ultimo errore (#1342)', () => {
+    const text = renderDebugReport({ ...facts, chains }, true);
+    expect(text).toContain('— catena modelli —');
+    expect(text).toContain(
+      'lane main: prossimo anello 2 (OpenRouter · free/model); ultimo servito: anello 2 (OpenRouter · free/model)',
+    );
+    expect(text).toContain(
+      '1. ChatGPT plan · gpt-test [principale] — connessione: limite del piano raggiunto',
+    );
+    expect(text).toContain('cooldown attivo: quota/piano esaurito');
+    expect(text).toContain('(orario dato dal provider)');
+    expect(text).toContain(
+      '2. OpenRouter · free/model [prossimo, ultimo servito] — connessione: presente; nessun cooldown',
+    );
+    expect(text).toContain(
+      'ultimo errore: anello 1 (ChatGPT plan · gpt-test), ProviderError, HTTP 402, quota/piano esaurito',
+    );
+    expect(text).toContain(
+      'ultimo rifiuto di un ripiego: anello 2 (OpenRouter · free/model), ProviderError, HTTP 404',
+    );
+    expect(text).toContain(
+      'lane light: prossimo anello 1 (OpenRouter · light/model); ultimo servito: nessuno registrato',
+    );
+    expect(text).toContain('ultimo errore: nessuno registrato');
+    // The degraded one-liner belongs to the plain report only.
+    expect(text).not.toContain('Catena modelli degradata:');
+  });
 });
 
 describe('createTurnTimingRegistry', () => {

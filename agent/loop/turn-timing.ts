@@ -305,6 +305,13 @@ export type DebugFacts = DiagnosticFacts & {
   doctor?: DoctorCheckLine[] | undefined;
   /** Safe-mode / degraded state, when active. */
   safeMode?: string | null | undefined;
+  /**
+   * Provider-chain snapshots per lane (#1342), read fresh by the surface
+   * from config + home. When present they own the model the report names
+   * (the next link's, not the configured primary's) and the chain section
+   * of `/debug dettaglio`. Type-only: this module stays runtime-pure.
+   */
+  chains?: readonly import('../../core/config/chain-describe.js').ChainSnapshot[] | undefined;
 };
 
 /**
@@ -351,8 +358,151 @@ export function redactDoctorText(text: string): string {
   );
 }
 
+type ChainSnapshot = NonNullable<DebugFacts['chains']>[number];
+type ChainLink = ChainSnapshot['links'][number];
+type ChainError = NonNullable<ChainSnapshot['lastError']>;
+
+const chainWhen = (epochMs: number): string =>
+  new Date(epochMs).toLocaleString('it-IT', {
+    day: '2-digit',
+    month: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+
+const CONNECTION_TEXT: Readonly<Record<ChainLink['connection'], string>> = {
+  present: 'presente',
+  missing: 'credenziale mancante',
+  'auth-none': 'nessuna (auth: none)',
+  'needs-login': 'login da rifare',
+  'plan-limited': 'limite del piano raggiunto',
+};
+
+/** Why a lane is not simply serving from its primary, or null when it is. */
+function chainDegradedReason(snapshot: ChainSnapshot): string | null {
+  const primary = snapshot.links[0];
+  const parts: string[] = [];
+  if (snapshot.allPaused) parts.push('tutti gli anelli in pausa');
+  else if (primary?.cooldown?.active === true)
+    parts.push(
+      `principale in pausa (${primary.cooldown.reasonText}, riprovo dalle ${chainWhen(primary.cooldown.until)}), prossimo anello ${snapshot.next.label}`,
+    );
+  // A pause (or every link paused) never masks a broken credential: the
+  // next link's — and the primary's, when they differ — is named too, in
+  // the same single line. That is the link the owner is relying on while
+  // the primary is out.
+  const broken = [snapshot.next, primary].filter(
+    (link, i, all): link is ChainLink =>
+      link !== undefined &&
+      all.findIndex((other) => other?.index === link.index) === i &&
+      (link.connection === 'missing' ||
+        link.connection === 'needs-login' ||
+        link.connection === 'plan-limited'),
+  );
+  for (const link of broken) {
+    const who =
+      link.primary && !snapshot.next.primary
+        ? 'principale: '
+        : !link.primary
+          ? 'prossimo anello: '
+          : '';
+    parts.push(
+      `${who}${CONNECTION_TEXT[link.connection]}${link.remedy === undefined ? '' : ` → ${link.remedy}`}`,
+    );
+  }
+  return parts.length === 0 ? null : parts.join('; ');
+}
+
+/**
+ * `/debug` semplice (#1342): the chain speaks only when degraded, and then
+ * in at most one line however many lanes are affected. The full picture is
+ * `/debug dettaglio`'s job.
+ */
+function chainDegradedLine(chains: readonly ChainSnapshot[]): string | null {
+  const degraded = chains
+    .map((snapshot) => ({ lane: snapshot.lane, reason: chainDegradedReason(snapshot) }))
+    .filter((entry) => entry.reason !== null);
+  if (degraded.length === 0) return null;
+  return `Catena modelli degradata: ${degraded.map((entry) => `${entry.lane} ${entry.reason}`).join('; ')}.`;
+}
+
+function chainErrorText(error: ChainError): string {
+  const who =
+    error.linkIndex === undefined
+      ? 'anello non più in configurazione'
+      : `anello ${error.linkIndex + 1} (${error.providerLabel} · ${error.model})`;
+  const parts = [
+    who,
+    error.kind,
+    ...(error.status === undefined ? [] : [`HTTP ${error.status}`]),
+    ...(error.reasonText === undefined ? [] : [error.reasonText]),
+    `il ${chainWhen(error.at)}`,
+  ];
+  return parts.join(', ');
+}
+
+/** `/debug dettaglio` (#1342): every link, cooldown and last error, per lane. */
+function chainDetailLines(chains: readonly ChainSnapshot[]): string[] {
+  const lines = ['— catena modelli —'];
+  for (const snapshot of chains) {
+    lines.push(
+      `lane ${snapshot.lane}: prossimo anello ${snapshot.next.index + 1} (${snapshot.next.label}); ` +
+        `ultimo servito: ${
+          snapshot.lastServed === undefined
+            ? 'nessuno registrato'
+            : `anello ${snapshot.lastServed.index + 1} (${snapshot.lastServed.label})`
+        }`,
+    );
+    for (const link of snapshot.links) {
+      const marks = [
+        ...(link.primary ? ['principale'] : []),
+        ...(link.next ? ['prossimo'] : []),
+        ...(link.lastServed ? ['ultimo servito'] : []),
+      ];
+      const cooldown =
+        link.cooldown === undefined
+          ? 'nessun cooldown'
+          : `cooldown ${link.cooldown.active ? 'attivo' : 'scaduto'}: ${link.cooldown.reasonText}, ` +
+            `dal ${chainWhen(link.cooldown.at)} alle ${chainWhen(link.cooldown.until)}` +
+            (link.cooldown.declared ? ' (orario dato dal provider)' : '');
+      lines.push(
+        `  ${link.index + 1}. ${link.label}${marks.length === 0 ? '' : ` [${marks.join(', ')}]`} — ` +
+          `connessione: ${CONNECTION_TEXT[link.connection]}` +
+          `${link.remedy === undefined ? '' : ` → ${link.remedy}`}; ${cooldown}`,
+      );
+    }
+    lines.push(
+      `  ultimo errore: ${
+        snapshot.lastError === undefined ? 'nessuno registrato' : chainErrorText(snapshot.lastError)
+      }`,
+    );
+    if (snapshot.lastFallbackError !== undefined)
+      lines.push(`  ultimo rifiuto di un ripiego: ${chainErrorText(snapshot.lastFallbackError)}`);
+  }
+  return lines;
+}
+
 export function renderDebugReport(facts: DebugFacts, dettaglio: boolean): string {
-  const lines = [renderDiagnostic(facts)];
+  // With chain snapshots the report names the model the next turn will
+  // actually ask for — the next link's — not the configured primary a
+  // paused chain would skip (#1342).
+  const main = facts.chains?.find((snapshot) => snapshot.lane === 'main');
+  const light = facts.chains?.find((snapshot) => snapshot.lane === 'light');
+  const diagnostic: DiagnosticFacts =
+    main === undefined
+      ? facts
+      : {
+          ...facts,
+          model: main.next.model,
+          providerKind: main.next.providerLabel,
+          providerBaseUrl: undefined,
+          lightModel: light?.next.model ?? facts.lightModel,
+        };
+  const lines = [renderDiagnostic(diagnostic)];
+  if (facts.chains !== undefined && !dettaglio) {
+    const degraded = chainDegradedLine(facts.chains);
+    if (degraded !== null) lines.push(degraded);
+  }
   const problems = (facts.doctor ?? []).filter((c) => c.level !== 'ok');
   if (facts.safeMode)
     lines.push(`Attenzione: sono in modalità degradata (${redactDoctorText(facts.safeMode)}).`);
@@ -403,6 +553,7 @@ export function renderDebugReport(facts: DebugFacts, dettaglio: boolean): string
   }
   if (facts.doctor !== undefined)
     lines.push(`doctor: ${facts.doctor.map((c) => `${c.name}=${c.level}`).join(' ')}`);
+  if (facts.chains !== undefined) lines.push(...chainDetailLines(facts.chains));
   return lines.join('\n');
 }
 

@@ -54,6 +54,7 @@ import {
 import { decidiVoce, type VoiceReader } from '../core/audio/voce.js';
 import type { VoiceOut } from '../core/audio/voce-uscita.js';
 import { recordVoiceOutcome, recordVoiceOutOutcome } from '../core/audio/voice-stats.js';
+import { chainSnapshot } from '../core/config/chain-describe.js';
 import {
   type Config,
   type ConfigError,
@@ -1250,6 +1251,17 @@ export function comandiPerTelegram(
         } catch {
           doctor = undefined;
         }
+        // Chain snapshots from a fresh config read + this home (#1342):
+        // the report names the next link's model and, in dettaglio, every
+        // link/cooldown/last error. A config that will not load degrades
+        // to the dispatch facts alone, never to a dead /debug.
+        let chains: ReturnType<typeof chainSnapshot>[] | undefined;
+        try {
+          const fresh = loadConfig(home);
+          chains = [chainSnapshot(fresh, 'main', home), chainSnapshot(fresh, 'light', home)];
+        } catch {
+          chains = undefined;
+        }
         return renderDebugReport(
           {
             model: runtime.deps.model,
@@ -1260,6 +1272,7 @@ export function comandiPerTelegram(
             totals: runtime.deps.turnTiming?.totals(),
             doctor,
             safeMode: runtime.safeMode?.reason ?? null,
+            chains,
           },
           dettaglio,
         );

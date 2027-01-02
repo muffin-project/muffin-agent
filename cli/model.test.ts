@@ -6,12 +6,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { verifyInferenceRoute } from '../agent/providers/verify.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
+  inferenceChain,
   inferenceProvider,
   loadConfig,
   readSecret,
   saveConfig,
   writeSecret,
 } from '../core/config/config.js';
+import { linkId, writeLaneChainState } from '../core/config/provider-chain.js';
 import { PROVIDERS, providerFor } from '../core/config/providers.js';
 import { makeEmbedder } from '../core/memory/embed.js';
 import { runInit } from './init.js';
@@ -207,7 +209,7 @@ describe('priceNote', () => {
 });
 
 describe('muffin model', () => {
-  it('senza argomenti mostra le tre corsie e il provider, distinguendo un router dal modello servito', async () => {
+  it('senza argomenti è una riga di stato concisa: prossimo anello e provider, niente listino (#1342)', async () => {
     const h = home();
     expect(
       await cmdModel(h, ['openrouter/free'], {
@@ -218,12 +220,147 @@ describe('muffin model', () => {
     const { out, sink } = raccogli();
     expect(await cmdModel(h, [], { out: sink })).toBe(0);
     const testo = out.join('\n');
-    expect(testo).toContain('OpenRouter');
-    expect(testo).toMatch(/^main /m);
-    expect(testo).toMatch(/^light /m);
-    expect(testo).toMatch(/^embed /m);
-    expect(testo).toContain('openrouter/free · OpenRouter — $0/$0 per MTok');
-    expect(testo).toContain('router gratuito (il modello servito può cambiare per richiesta)');
+    expect(testo).toMatch(/^main +openrouter\/free · OpenRouter$/m);
+    expect(testo).toMatch(/^light +\S+ · OpenRouter$/m);
+    // Embeddings on is the normal state: no line. Prices, quota and router
+    // boilerplate live in /spend and --list, not in the status read.
+    expect(testo).not.toMatch(/^embed /m);
+    expect(testo).not.toContain('MTok');
+    expect(testo).not.toContain('$');
+    expect(testo).not.toContain('router gratuito');
+    expect(testo).not.toContain('quota');
+    expect(testo).not.toContain('catalogo');
+    expect(out).toHaveLength(2);
+  });
+
+  it('principale in pausa: mostra il modello del ripiego che servirà, e perché (#1342)', async () => {
+    const h = home();
+    const config = loadConfig(h);
+    saveConfig(
+      {
+        ...config,
+        fallbacks: {
+          main: [
+            {
+              provider: {
+                kind: 'openai-compat',
+                baseUrl: 'https://api.x.ai/v1',
+                apiKeyRef: 'secret://xai_api_key',
+              },
+              model: 'grok-test',
+            },
+          ],
+          light: [
+            {
+              provider: {
+                kind: 'openai-compat',
+                baseUrl: 'http://127.0.0.1:11434/v1',
+                auth: 'none',
+              },
+              model: 'local-light',
+            },
+          ],
+        },
+      },
+      h,
+    );
+    writeSecret('xai_api_key', 'synthetic-xai', h, 'home');
+    const [primary] = inferenceChain(loadConfig(h), 'main');
+    const primaryId = linkId(primary as NonNullable<typeof primary>);
+    writeLaneChainState(h, 'main', {
+      active: primaryId,
+      since: Date.now() - 60_000,
+      cooldowns: {
+        [primaryId]: {
+          until: Date.now() + 3_600_000,
+          reason: 'quota',
+          at: Date.now() - 60_000,
+          declared: true,
+        },
+      },
+    });
+    const { out, sink } = raccogli();
+    expect(await cmdModel(h, [], { out: sink })).toBe(0);
+    const testo = out.join('\n');
+    // The model named is the fallback's — the one the next turn asks for —
+    // not the configured primary the chain would skip.
+    expect(testo).toMatch(
+      /^main +grok-test · xAI API — principale in pausa: quota\/piano esaurito, riprovo dalle /m,
+    );
+    expect(testo).not.toContain(config.models.main);
+    // Fallbacks of both lanes on one line, no `(muffin fallback)` tail.
+    const ripieghi = out.filter((line) => line.startsWith('ripieghi'));
+    expect(ripieghi).toHaveLength(1);
+    expect(ripieghi[0]).toContain('main: xAI API · grok-test');
+    expect(ripieghi[0]).toContain('light: endpoint personalizzato · local-light');
+    expect(testo).not.toContain('(muffin fallback)');
+    expect(testo).not.toContain('127.0.0.1');
+  });
+
+  it('credenziale mancante e limite del piano si annotano; il resto tace (#1342)', async () => {
+    const h = home();
+    const config = loadConfig(h);
+    // Light lane on a connection whose secret was never stored.
+    saveConfig(
+      {
+        ...config,
+        lightProvider: {
+          kind: 'openai-compat',
+          baseUrl: 'https://api.x.ai/v1',
+          apiKeyRef: 'secret://xai_api_key',
+        },
+      },
+      h,
+    );
+    const { out, sink } = raccogli();
+    expect(await cmdModel(h, [], { out: sink })).toBe(0);
+    const testo = out.join('\n');
+    expect(testo).toMatch(/^light +\S+ · xAI API — credenziale mancante → muffin auth login xai/m);
+    expect(testo).toMatch(/^main +\S+ · OpenRouter$/m);
+  });
+
+  it('principale in pausa e prossimo anello senza credenziale: entrambe le note (#1342)', async () => {
+    const h = home();
+    const config = loadConfig(h);
+    saveConfig(
+      {
+        ...config,
+        fallbacks: {
+          main: [
+            {
+              provider: {
+                kind: 'openai-compat',
+                baseUrl: 'https://api.x.ai/v1',
+                apiKeyRef: 'secret://xai_api_key',
+              },
+              model: 'grok-test',
+            },
+          ],
+        },
+      },
+      h,
+    );
+    // No xai secret stored: the covering link is broken too.
+    const [primary] = inferenceChain(loadConfig(h), 'main');
+    const primaryId = linkId(primary as NonNullable<typeof primary>);
+    writeLaneChainState(h, 'main', {
+      active: primaryId,
+      since: Date.now() - 60_000,
+      cooldowns: {
+        [primaryId]: {
+          until: Date.now() + 3_600_000,
+          reason: 'quota',
+          at: Date.now() - 60_000,
+          declared: true,
+        },
+      },
+    });
+    const { out, sink } = raccogli();
+    expect(await cmdModel(h, [], { out: sink })).toBe(0);
+    const main = out.find((line) => line.startsWith('main'));
+    expect(main).toContain('grok-test · xAI API');
+    expect(main).toContain('principale in pausa: quota/piano esaurito');
+    expect(main).toContain('prossimo anello: credenziale mancante → muffin auth login xai');
   });
 
   it('uno slug che esiste viene scritto, col prezzo vero accanto', async () => {

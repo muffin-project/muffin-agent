@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { runInit } from '../cli/init.js';
-import { loadConfig } from '../core/config/config.js';
+import { loadConfig, saveConfig } from '../core/config/config.js';
 import { aiuto, COMANDI, type ContestoComandi, type Controlli, eseguiComando } from './comandi.js';
 
 /**
@@ -172,11 +172,38 @@ describe('/model', () => {
     const dir = mkdtempSync(join(tmpdir(), 'muffin-comandi-model-'));
     runInit({ home: dir, apiKey: 'sk-fixture' });
     const ctx = contestoConHome(dir);
-    ctx.model = async () => 0;
+    // The command really writes the new model, as cmdModel does: the
+    // suffix is measured on the config before/after, not guessed from argv.
+    ctx.model = async () => {
+      const config = loadConfig(dir);
+      saveConfig({ ...config, models: { ...config.models, main: 'example/model' } }, dir);
+      return 0;
+    };
 
     const result = await eseguiComando('/model main example/model', ctx);
 
     expect(result.testo).toContain('dal prossimo turno');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('ri-scegliere lo stesso modello, o toccare solo embed, non è un cambio (#1342)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muffin-comandi-model-same-'));
+    runInit({ home: dir, apiKey: 'sk-fixture' });
+    const ctx = contestoConHome(dir);
+    const current = loadConfig(dir).models.main;
+    ctx.model = async (argv, out) => {
+      const config = loadConfig(dir);
+      if (argv[0] === 'embed')
+        saveConfig({ ...config, embedder: { kind: 'ollama', enabled: false } }, dir);
+      else saveConfig({ ...config, models: { ...config.models, main: current } }, dir);
+      out('ok');
+      return 0;
+    };
+
+    for (const riga of [`/model main ${current}`, '/model embed off']) {
+      const result = await eseguiComando(riga, ctx);
+      expect(result.testo).not.toContain('dal prossimo turno');
+    }
     rmSync(dir, { recursive: true, force: true });
   });
 
@@ -193,6 +220,23 @@ describe('/model', () => {
 
     expect(result.testo).toContain('Configuration preserved');
     expect(result.testo).not.toContain('dal prossimo turno');
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('una lettura non dichiara un cambio che non c è stato (#1342)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'muffin-comandi-model-read-'));
+    runInit({ home: dir, apiKey: 'sk-fixture' });
+    const ctx = contestoConHome(dir);
+    ctx.model = async (_argv, out) => {
+      out('main       example/model · OpenRouter');
+      return 0;
+    };
+
+    for (const riga of ['/model', '/model --list', '/model main --list free', '/model embed off']) {
+      const result = await eseguiComando(riga, ctx);
+      expect(result.testo).toContain('example/model');
+      expect(result.testo).not.toContain('dal prossimo turno');
+    }
     rmSync(dir, { recursive: true, force: true });
   });
 });
