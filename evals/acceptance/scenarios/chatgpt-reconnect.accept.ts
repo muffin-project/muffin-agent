@@ -14,7 +14,7 @@ import { privateMessage, startFakeTelegram } from '../telegram.js';
 const CLI = join(import.meta.dirname, '../../../dist/cli/main.js');
 const OWNER = 424242;
 const REQUEST = 'Tell me what you can do today.';
-const RECONNECT = 'muffin chatgpt login';
+const RECONNECT = '/connetti chatgpt';
 const CANARY = 'secret-provider-error-canary';
 
 function seedChatGPTProfile(inst: Install, thinking: Thinking, expired: boolean): void {
