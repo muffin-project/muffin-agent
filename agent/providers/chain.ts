@@ -462,6 +462,10 @@ class ProviderChain implements Provider {
     this.refresh();
     const order = this.order();
     let firstError: unknown;
+    // A skipped link-scoped refusal is recorded, never the masking error:
+    // when a later link fails for an account/service reason (or refuses
+    // bare), that later error is the actionable one (#1342 judge round).
+    let skippedError: unknown;
     let last: { error: ProviderError; reason: FailoverReason } | undefined;
     for (const [i, link] of order.entries()) {
       try {
@@ -476,11 +480,18 @@ class ProviderChain implements Provider {
         const reason = failoverReason(error);
         if (reason === null) {
           if (i < order.length - 1 && isLinkScopedRefusal(error, link !== this.links[0])) {
-            firstError ??= error;
+            skippedError ??= error;
             this.skippedRefusal(link, error);
             continue;
           }
           if (firstError !== undefined) this.fallbackRefused(link, error, firstError);
+          // Only skipped refusals before this one: the first of them (the
+          // primary's, when it was tried) is the error, not the last link's
+          // copy of the same link-scoped refusal.
+          if (skippedError !== undefined && isLinkScopedRefusal(error, link !== this.links[0])) {
+            this.skippedRefusal(link, error);
+            throw skippedError;
+          }
           throw error;
         }
         firstError ??= error;
@@ -488,14 +499,16 @@ class ProviderChain implements Provider {
         this.failed(link, order[i + 1], last.error, reason);
       }
     }
-    // Every link refused for an account or service reason.
-    throw exhausted(firstError, last);
+    // Every link refused for an account or service reason. Skipped
+    // refusals surface only when nothing else failed over.
+    throw exhausted(firstError ?? skippedError, last);
   }
 
   async *chatStream(call: ChatCall): AsyncIterable<StreamEvent> {
     this.refresh();
     const order = this.order();
     let firstError: unknown;
+    let skippedError: unknown;
     let last: { error: ProviderError; reason: FailoverReason } | undefined;
     for (const [i, link] of order.entries()) {
       let yielded = false;
@@ -528,11 +541,18 @@ class ProviderChain implements Provider {
         const reason = failoverReason(error);
         if (reason === null) {
           if (i < order.length - 1 && isLinkScopedRefusal(error, link !== this.links[0])) {
-            firstError ??= error;
+            skippedError ??= error;
             this.skippedRefusal(link, error);
             continue;
           }
           if (firstError !== undefined) this.fallbackRefused(link, error, firstError);
+          // Only skipped refusals before this one: the first of them (the
+          // primary's, when it was tried) is the error, not the last link's
+          // copy of the same link-scoped refusal.
+          if (skippedError !== undefined && isLinkScopedRefusal(error, link !== this.links[0])) {
+            this.skippedRefusal(link, error);
+            throw skippedError;
+          }
           throw error;
         }
         firstError ??= error;
@@ -540,7 +560,7 @@ class ProviderChain implements Provider {
         this.failed(link, order[i + 1], last.error, reason);
       }
     }
-    throw exhausted(firstError, last);
+    throw exhausted(firstError ?? skippedError, last);
   }
 }
 

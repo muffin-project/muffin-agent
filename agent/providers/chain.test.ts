@@ -969,3 +969,63 @@ describe('provider chain: a dead middle link cannot wall off the last link (#134
     expect(states.at(-1)?.cooldowns.a).toBeUndefined();
   });
 });
+
+describe('provider chain: a skipped refusal never masks the last link error (#1342 judge)', () => {
+  it('main in auth cooldown + middle 404 skipped + last 401 → last error surfaces', async () => {
+    const primary = scripted('openai-chatgpt', [answer('primary-model')]);
+    const middle = scripted('openai-compat', [new ProviderError('404 no model', false, 404)]);
+    const lastError = new ProviderError('bad key', false, 401);
+    const last = scripted('openai-compat', [lastError]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      {
+        lane: 'main',
+        now: () => NOW,
+        initial: {
+          active: 'b',
+          since: NOW,
+          cooldowns: { a: { until: NOW + 60_000, reason: 'auth', at: NOW, declared: false } },
+        },
+      },
+    );
+    await expect(chain.chat(call())).rejects.toBe(lastError);
+    expect(primary.seen).toHaveLength(0);
+  });
+
+  it('middle 404 skipped + last bare 403 → the 403 surfaces, not the 404', async () => {
+    const primary = scripted('openai-chatgpt', [
+      new ProviderError('reauth', false, undefined, 'transport', undefined, false, {
+        reauthentication: 'chatgpt',
+      }),
+    ]);
+    const middle = scripted('openai-compat', [new ProviderError('404 no model', false, 404)]);
+    const lastError = new ProviderError('flagged', false, 403);
+    const last = scripted('openai-compat', [lastError]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      {
+        lane: 'main',
+        now: () => NOW,
+        initial: {
+          active: 'b',
+          since: NOW,
+          cooldowns: { a: { until: NOW + 60_000, reason: 'auth', at: NOW, declared: false } },
+        },
+      },
+    );
+    // Primary is cooling down and not tried: order is middle -> last.
+    await expect(chain.chat(call())).rejects.toBe(lastError);
+  });
+
+  it('every link 404 → the first skipped refusal surfaces', async () => {
+    const first = new ProviderError('404 a', false, 404);
+    const primary = scripted('openai-chatgpt', [first]);
+    const middle = scripted('openai-compat', [new ProviderError('404 b', false, 404)]);
+    const last = scripted('openai-compat', [new ProviderError('404 c', false, 404)]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      { lane: 'main', now: () => NOW },
+    );
+    await expect(chain.chat(call())).rejects.toBe(first);
+  });
+});
