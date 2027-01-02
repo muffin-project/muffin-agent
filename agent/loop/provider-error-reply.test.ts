@@ -19,6 +19,24 @@ describe('safe provider error replies', () => {
     },
   );
 
+  it.each([
+    ['chatgpt', '/connetti chatgpt'],
+    ['xai', '/connetti xai'],
+  ] as const)(
+    'points %s reauthentication to the private-chat reconnect, no terminal',
+    (provider, command) => {
+      const reply = providerErrorReply(
+        new ProviderError('private auth detail', false, 401, 'transport', undefined, false, {
+          reauthentication: provider,
+        }),
+      );
+      expect(reply).toContain(command);
+      expect(reply).toContain('chat privata');
+      expect(reply).not.toMatch(/muffin (chatgpt login|auth login)|terminale/);
+      expect(reply).not.toContain('private auth detail');
+    },
+  );
+
   it('points an exhausted ChatGPT plan to its usage settings', () => {
     const reply = providerErrorReply(
       new ProviderError('private quota detail', false, 429, 'transport', undefined, false, {

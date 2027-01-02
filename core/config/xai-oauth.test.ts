@@ -17,6 +17,7 @@ import {
   XAI_OAUTH_SCOPE,
   XaiOAuthConnection,
   XaiReauthenticationRequired,
+  XaiSignInError,
 } from './xai-oauth.js';
 
 const ACCESS = 'xai-access-canary';
@@ -119,6 +120,16 @@ describe('xAI OAuth protocol (ADR-0113)', () => {
       `${session.redirectUri}?error=access_denied&error_description=secret-x&state=${session.state}`,
     );
     await expect(session.code).rejects.toThrow(/^xAI authorization was not completed$/);
+    await session.close();
+  });
+
+  it('abort signal closes the loopback with a typed cancelled error', async () => {
+    const controller = new AbortController();
+    const session = await beginLocalXaiOAuth({ signal: controller.signal });
+    controller.abort();
+    const error = await session.code.catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(XaiSignInError);
+    expect(error).toMatchObject({ kind: 'cancelled' });
     await session.close();
   });
 

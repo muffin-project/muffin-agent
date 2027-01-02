@@ -39,6 +39,7 @@ import type { ApprovalRow } from '../../core/approvals/store.js';
 import type { VoiceReader } from '../../core/audio/voce.js';
 import { decidiVoceUscita, type VoiceOut } from '../../core/audio/voce-uscita.js';
 import type { PendingPairing } from '../../core/config/pairing.js';
+import type { AuthReconnectProvider } from '../../core/connections/auth-reconnect.js';
 import type { ConnectionProvider } from '../../core/connections/catalog.js';
 import type { ConnectionController } from '../../core/connections/controller.js';
 import { estraiFotogramma } from '../../core/media/fotogramma.js';
@@ -96,6 +97,10 @@ import { CHECK_CALLBACK, ConnectionChecks } from './connection-checks.js';
 import { CONNECT_CALLBACK, ConnectionConnects } from './connection-connect.js';
 import { ConnectionDisconnects, DISCONNECT_CALLBACK } from './connection-disconnect.js';
 import {
+  authReconnectCommandArg,
+  authReconnectProvider,
+  authReconnectProviders,
+  authReconnectView,
   CONNECT_COMMAND,
   CONNECTIONS_CALLBACK,
   CONNECTIONS_COMMAND,
@@ -2408,7 +2413,7 @@ export class TelegramConnector {
 
   private async showConnectionView(
     chatId: number,
-    provider?: ConnectionProvider,
+    provider?: ConnectionProvider | AuthReconnectProvider,
     editMessageId?: number,
   ): Promise<boolean> {
     const status = this.deps.connectionStatus;
@@ -2420,16 +2425,23 @@ export class TelegramConnector {
       this.connectionConnects.forget(chatId, editMessageId);
     }
     const actor = { key: `telegram:${chatId}`, isCurrentOwnerDm: canAttempt };
-    const check = provider && this.deps.serviceConnections?.prepareCheck(actor, provider);
+    const authProvider = provider === 'chatgpt' || provider === 'xai' ? provider : undefined;
+    const catalogProvider: ConnectionProvider | undefined =
+      provider === 'chatgpt' || provider === 'xai' ? undefined : provider;
+    const check =
+      catalogProvider && this.deps.serviceConnections?.prepareCheck(actor, catalogProvider);
     const ticket = check ? this.connectionChecks.prepare(chatId, check, editMessageId) : undefined;
-    const disconnect = provider && this.deps.serviceConnections?.prepareDisconnect(actor, provider);
+    const disconnect =
+      catalogProvider && this.deps.serviceConnections?.prepareDisconnect(actor, catalogProvider);
     const disconnectTicket = disconnect
       ? this.connectionDisconnects.prepare(chatId, disconnect, editMessageId)
       : undefined;
     const connect =
       provider === 'calendar'
         ? this.deps.serviceConnections?.prepareCalendarConnect(actor)
-        : undefined;
+        : authProvider !== undefined
+          ? this.deps.serviceConnections?.prepareAuthReconnect(actor, authProvider)
+          : undefined;
     const connectTicket = connect
       ? this.connectionConnects.prepare(chatId, connect, editMessageId)
       : undefined;
@@ -2437,17 +2449,29 @@ export class TelegramConnector {
       provider === 'calendar' &&
       !connectTicket &&
       this.deps.serviceConnections?.calendarConnectAvailability(actor) === 'blocked-client';
-    const { text, keyboard } = connectionView(
-      status,
-      provider,
-      ticket?.button,
-      disconnectTicket?.button,
-      connectTicket
-        ? { button: connectTicket.button }
-        : connectBlocked
-          ? { blocked: true }
-          : undefined,
-    );
+    const { text, keyboard } =
+      authProvider !== undefined
+        ? authReconnectView(
+            this.deps.serviceConnections?.authReconnectStatus(actor, authProvider) ?? null,
+            authProvider,
+            connectTicket?.button,
+          )
+        : connectionView(
+            status,
+            catalogProvider,
+            ticket?.button,
+            disconnectTicket?.button,
+            connectTicket
+              ? { button: connectTicket.button }
+              : connectBlocked
+                ? { blocked: true }
+                : undefined,
+            provider === undefined
+              ? authReconnectProviders.map(
+                  (id) => this.deps.serviceConnections?.authReconnectStatus(actor, id) ?? null,
+                )
+              : undefined,
+          );
     const confirms = [ticket, disconnectTicket, connectTicket].filter(
       (entry) => entry && keyboard.some((row) => row.includes(entry.button)),
     );
@@ -4759,14 +4783,17 @@ export class TelegramConnector {
               presentationOfHtml(escapeHtml(text)),
             );
           },
-          () => this.deps.serviceConnections?.prepareCalendarConnect(actor) ?? null,
+          (provider) =>
+            provider === 'calendar'
+              ? (this.deps.serviceConnections?.prepareCalendarConnect(actor) ?? null)
+              : (this.deps.serviceConnections?.prepareAuthReconnect(actor, provider) ?? null),
         ),
       );
     }
 
     if (query.data?.startsWith(CONNECTIONS_CALLBACK) && this.deps.connectionStatus !== undefined) {
       const messageId = query.message?.message_id;
-      const provider = connectionProvider(query.data);
+      const provider = connectionProvider(query.data) ?? authReconnectProvider(query.data);
       if (
         chat?.type !== 'private' ||
         chat.id !== query.from.id ||
@@ -4774,7 +4801,10 @@ export class TelegramConnector {
         messageId === undefined ||
         !Number.isSafeInteger(messageId) ||
         messageId <= 0 ||
-        (provider === undefined && query.data !== OPEN_CONNECTIONS_CALLBACK)
+        (provider === undefined && query.data !== OPEN_CONNECTIONS_CALLBACK) ||
+        // A forum thread is not the owner DM: no card, no ticket.
+        (query.message as { message_thread_id?: unknown } | undefined)?.message_thread_id !==
+          undefined
       )
         return rispondi();
       await rispondi();
@@ -4940,7 +4970,11 @@ export class TelegramConnector {
     }
     if (CONNECTIONS_COMMANDS.includes(command) && this.deps.connectionStatus !== undefined) {
       if (!incoming.isPrivate) return false;
-      if (this.isConnectionOwnerDm(incoming)) await this.showConnectionView(incoming.chatId);
+      if (this.isConnectionOwnerDm(incoming)) {
+        // `/connetti chatgpt` / `/connetti xai` open the login card
+        // directly; anything else is the list, as before.
+        await this.showConnectionView(incoming.chatId, authReconnectCommandArg(incoming.text));
+      }
       return true;
     }
     // Interactive browser (#1336): status/control only from the owner's

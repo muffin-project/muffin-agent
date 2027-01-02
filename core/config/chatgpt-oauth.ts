@@ -62,6 +62,19 @@ export class ChatGPTReauthenticationRequired extends Error {
   }
 }
 
+/** Typed sign-in failure: the kind is safe to render, the message never carries a URL or token. */
+export type ChatGPTSignInErrorKind = 'refused' | 'cancelled' | 'browser' | 'changed' | 'provider';
+
+export class ChatGPTSignInError extends Error {
+  constructor(
+    readonly kind: ChatGPTSignInErrorKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'ChatGPTSignInError';
+  }
+}
+
 export class ChatGPTModelCatalogUnavailable extends Error {
   constructor(readonly status?: number) {
     super(SAFE_ERROR);
@@ -135,10 +148,19 @@ export type SignInOptions = {
   signal?: AbortSignal;
   profileId?: string;
   newProfile?: boolean;
+  /**
+   * Rechecked immediately before the code exchange and before every
+   * save (issued registration, pending tokens, validated identity):
+   * a consent tapped from a chat that is no longer the owner DM must
+   * not exchange or persist anything. The authorize URL handed to
+   * `openBrowser` can carry `id_token_hint`/`login_hint`: it goes to
+   * the host browser only, never to chat, logs or outcomes.
+   */
+  stillAuthorized?: () => boolean;
 };
 
 function abortIfNeeded(signal?: AbortSignal): void {
-  if (signal?.aborted) throw new Error('ChatGPT sign-in cancelled');
+  if (signal?.aborted) throw new ChatGPTSignInError('cancelled', 'ChatGPT sign-in cancelled');
 }
 
 function safeString(value: unknown, max = 16_384): value is string {
@@ -219,7 +241,7 @@ async function listenForCallback(input: { state: string; signal?: AbortSignal })
       response
         .writeHead(400)
         .end('ChatGPT authorization was not completed. You can close this tab.');
-      rejectCallback(new Error('ChatGPT authorization was not completed'));
+      rejectCallback(new ChatGPTSignInError('refused', 'ChatGPT authorization was not completed'));
       void closeServer(server);
       return;
     }
@@ -244,7 +266,7 @@ async function listenForCallback(input: { state: string; signal?: AbortSignal })
   const onAbort = () => {
     if (settled) return;
     settled = true;
-    rejectCallback(new Error('ChatGPT sign-in cancelled'));
+    rejectCallback(new ChatGPTSignInError('cancelled', 'ChatGPT sign-in cancelled'));
     void closeServer(server);
   };
   input.signal?.addEventListener('abort', onAbort, { once: true });
@@ -258,7 +280,7 @@ async function listenForCallback(input: { state: string; signal?: AbortSignal })
   if (input.signal?.aborted) {
     input.signal.removeEventListener('abort', onAbort);
     await closeServer(server);
-    throw new Error('ChatGPT sign-in cancelled');
+    throw new ChatGPTSignInError('cancelled', 'ChatGPT sign-in cancelled');
   }
   const address = server.address();
   if (address === null || typeof address === 'string') {
@@ -268,7 +290,7 @@ async function listenForCallback(input: { state: string; signal?: AbortSignal })
   timeout = setTimeout(() => {
     if (settled) return;
     settled = true;
-    rejectCallback(new Error('ChatGPT sign-in timed out'));
+    rejectCallback(new ChatGPTSignInError('cancelled', 'ChatGPT sign-in timed out'));
     void closeServer(server);
   }, SIGN_IN_TIMEOUT_MS);
   timeout.unref?.();
@@ -280,7 +302,7 @@ async function listenForCallback(input: { state: string; signal?: AbortSignal })
       if (timeout) clearTimeout(timeout);
       if (!settled) {
         settled = true;
-        rejectCallback(new Error('ChatGPT sign-in cancelled'));
+        rejectCallback(new ChatGPTSignInError('cancelled', 'ChatGPT sign-in cancelled'));
       }
       await closeServer(server);
     },
@@ -410,10 +432,22 @@ export class ChatGPTConnection {
       authorize.searchParams.set('agent_name_hint', 'Muffin');
     }
 
+    const stillAuthorized = () => {
+      if (options.stillAuthorized && !options.stillAuthorized()) {
+        throw new ChatGPTSignInError('changed', 'ChatGPT sign-in authorization changed');
+      }
+    };
     try {
-      await options.openBrowser(authorize.toString());
+      try {
+        await options.openBrowser(authorize.toString());
+      } catch {
+        abortIfNeeded(options.signal);
+        // No URL in the error: it can carry id_token_hint/login_hint.
+        throw new ChatGPTSignInError('browser', 'ChatGPT sign-in browser could not be opened');
+      }
       const result = await pending.callback;
       abortIfNeeded(options.signal);
+      stillAuthorized();
       const issuedClientId = existing?.clientId ?? result.clientId;
       if (
         !safeString(issuedClientId, 256) ||
@@ -424,9 +458,10 @@ export class ChatGPTConnection {
       }
       if (!existing) {
         await this.withRefreshLock(async () => {
+          stillAuthorized();
           const latest = this.readStore();
           if (latest.profiles.some((item) => item.id === profileId))
-            throw new Error('ChatGPT profile changed during sign-in');
+            throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
           latest.profiles.push({
             id: profileId,
             clientId: issuedClientId,
@@ -436,6 +471,7 @@ export class ChatGPTConnection {
           this.writeStore(latest); // retain the issued registration before one-use code exchange
         }, options.signal);
       }
+      stillAuthorized();
       const token = await this.exchange(
         {
           grant_type: 'authorization_code',
@@ -482,7 +518,9 @@ export class ChatGPTConnection {
           pendingIdentity: true,
         },
       };
+      stillAuthorized();
       await this.withRefreshLock(async () => {
+        stillAuthorized();
         const latest = this.readStore();
         const current = latest.profiles.find((item) => item.id === profileId);
         if (
@@ -493,16 +531,17 @@ export class ChatGPTConnection {
             current.tokens?.refreshToken !== existing.tokens?.refreshToken ||
             current.tokens?.idToken !== existing.tokens?.idToken)
         ) {
-          throw new Error('ChatGPT profile changed during sign-in');
+          throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
         }
         if (
           !existing &&
           (!current || current.clientId !== issuedClientId || current.subject !== '')
         ) {
-          throw new Error('ChatGPT profile changed during sign-in');
+          throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
         }
         if (existing) {
-          if (!current) throw new Error('ChatGPT profile changed during sign-in');
+          if (!current)
+            throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
           current.pendingSignIn = { nonce, tokens: profile.tokens! };
         } else {
           const index = latest.profiles.findIndex((item) => item.id === profileId);
@@ -519,8 +558,10 @@ export class ChatGPTConnection {
         receivedAt,
       );
       if (existing && existing.subject !== validated.sub)
-        throw new Error('ChatGPT account identity changed');
+        throw new ChatGPTSignInError('changed', 'ChatGPT account identity changed');
+      stillAuthorized();
       await this.withRefreshLock(async () => {
+        stillAuthorized();
         const latest = this.readStore();
         const current = latest.profiles.find((item) => item.id === profileId);
         const candidate = existing ? current?.pendingSignIn?.tokens : current?.tokens;
@@ -533,7 +574,7 @@ export class ChatGPTConnection {
           candidate.idToken !== token.id_token ||
           candidateNonce !== nonce
         ) {
-          throw new Error('ChatGPT profile changed during sign-in');
+          throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
         }
         current.subject = validated.sub;
         if (typeof validated.email === 'string') current.email = validated.email;
@@ -548,16 +589,18 @@ export class ChatGPTConnection {
       profile.subject = validated.sub;
       if (typeof validated.email === 'string') profile.email = validated.email;
       delete profile.pendingNonce;
-      if (!profile.tokens) throw new Error('ChatGPT profile changed during sign-in');
+      if (!profile.tokens)
+        throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
       profile.tokens.pendingIdentity = false;
       return safeSession(profile);
     } catch (error) {
+      if (error instanceof ChatGPTSignInError) throw error;
       if (
         error instanceof Error &&
         (error.message === SAFE_ERROR || error.message.startsWith('ChatGPT '))
       )
-        throw error;
-      throw new Error(SAFE_ERROR);
+        throw new ChatGPTSignInError('provider', error.message);
+      throw new ChatGPTSignInError('provider', SAFE_ERROR);
     } finally {
       await pending.close();
     }

@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+import type { AuthReconnectStatus } from '../../core/connections/auth-reconnect.js';
 import type {
   CalendarConnectOutcome,
   PreparedCalendarConnect,
 } from '../../core/connections/calendar-connect.js';
+import type { PreparedConnect } from '../../core/connections/prepared-connect.js';
 import { ConnectionConnects } from './connection-connect.js';
-import { connectionView } from './connection-views.js';
+import {
+  authReconnectCommandArg,
+  authReconnectProvider,
+  authReconnectView,
+  connectionView,
+} from './connection-views.js';
 
 function prepared(outcome: CalendarConnectOutcome): PreparedCalendarConnect & {
   run: ReturnType<typeof vi.fn>;
@@ -177,5 +184,191 @@ describe('Calendar one-tap connect button', () => {
     await f.connects.drain();
     expect(f.sent.at(-1)?.button).toBe('Riprova');
     expect(f.sent.at(-1)?.text).toContain('potrebbero restare consentiti');
+  });
+});
+
+describe('ChatGPT/xAI reconnect button (#1342)', () => {
+  function authPrepared(
+    provider: 'chatgpt' | 'xai',
+    outcome: { state: 'connected'; text: string } | { state: 'failed'; kind: string; text: string },
+  ): PreparedConnect & { run: ReturnType<typeof vi.fn> } {
+    return {
+      provider,
+      current: () => true,
+      run: vi.fn(async (_signal: AbortSignal, browserOpened: () => void) => {
+        browserOpened();
+        return outcome;
+      }),
+    };
+  }
+
+  it('tap runs xai, callback is opaque, receipt sent; retry mints same provider', async () => {
+    const f = setup();
+    const failed = authPrepared('xai', {
+      state: 'failed',
+      kind: 'cancelled',
+      text: 'xAI non ricollegato: schermata scaduta. Tocca Riprova.',
+    });
+    const retry = authPrepared('xai', { state: 'connected', text: 'Ricevuta · xAI ricollegato' });
+    const retryProviders: string[] = [];
+    const card = f.connects.prepare(1, failed);
+    expect(card.button.text).toBe('Ricollega xAI');
+    expect(card.button.callback_data).toMatch(/^conn:[0-9a-f]{32}$/);
+    expect(card.button.callback_data).not.toContain('xai');
+    card.confirm(f.ownerReceipt);
+    const answer = f.connects.tap(
+      card.button.callback_data as string,
+      1,
+      10,
+      new AbortController().signal,
+      () => true,
+      f.send,
+      (provider) => {
+        retryProviders.push(provider);
+        return retry;
+      },
+    );
+    expect(answer).toContain('Apro la schermata xAI');
+    await f.connects.drain();
+    expect(retryProviders).toEqual(['xai']);
+    expect(f.sent.map((entry) => entry.text)).toEqual([
+      'Ho aperto la schermata xAI sul computer di Muffin: dì sì lì.',
+      'xAI non ricollegato: schermata scaduta. Tocca Riprova.',
+    ]);
+    expect(f.sent.at(-1)?.button).toBe('Riprova');
+    const retryData = f.send.mock.calls.at(-1)?.[1]?.callback_data as string;
+    expect(retryData).not.toContain('xai');
+    expect(
+      f.connects.tap(
+        retryData,
+        1,
+        22,
+        new AbortController().signal,
+        () => true,
+        f.send,
+        () => null,
+      ),
+    ).toContain('Apro la schermata xAI');
+    await f.connects.drain();
+    expect(retry.run).toHaveBeenCalledOnce();
+    expect(f.sent.at(-1)?.text).toContain('Ricevuta · xAI');
+  });
+
+  it('canary: group/thread/other-chat receipts and taps run no auth flow', async () => {
+    for (const receipt of [
+      { message_id: 10, chat: { id: -100, type: 'group' } },
+      { message_id: 10, chat: { id: 1, type: 'private' }, message_thread_id: 7 },
+      { message_id: 10, chat: { id: 2, type: 'private' } },
+    ]) {
+      const f = setup();
+      const connect = authPrepared('chatgpt', { state: 'connected', text: 'Ricevuta' });
+      const card = f.connects.prepare(1, connect);
+      expect(card.button.text).toBe('Ricollega ChatGPT');
+      card.confirm(receipt);
+      expect(
+        f.connects.tap(
+          card.button.callback_data as string,
+          1,
+          10,
+          new AbortController().signal,
+          () => true,
+          f.send,
+          () => null,
+        ),
+      ).toContain('scaduta');
+      await f.connects.drain();
+      expect(connect.run).not.toHaveBeenCalled();
+    }
+    const f = setup();
+    const connect = authPrepared('chatgpt', { state: 'connected', text: 'Ricevuta' });
+    const card = f.connects.prepare(1, connect);
+    card.confirm(f.ownerReceipt);
+    expect(
+      f.connects.tap(
+        card.button.callback_data as string,
+        2,
+        10,
+        new AbortController().signal,
+        () => true,
+        f.send,
+        () => null,
+      ),
+    ).toContain('scaduta');
+    await f.connects.drain();
+    expect(connect.run).not.toHaveBeenCalled();
+  });
+
+  it('verify failure goes back to the auth card, not Riprova', async () => {
+    const f = setup();
+    const connect = authPrepared('chatgpt', {
+      state: 'failed',
+      kind: 'verify',
+      text: 'ChatGPT ricollegato e salvato, ma la verifica non è riuscita.',
+    });
+    const card = f.connects.prepare(1, connect);
+    card.confirm(f.ownerReceipt);
+    f.connects.tap(
+      card.button.callback_data as string,
+      1,
+      10,
+      new AbortController().signal,
+      () => true,
+      f.send,
+      () => {
+        throw new Error('retry must not be minted');
+      },
+    );
+    await f.connects.drain();
+    expect(f.sent.at(-1)?.button).toBe('Apri scheda');
+    expect(f.send.mock.calls.at(-1)?.[1]?.callback_data).toBe('view:auth:chatgpt');
+  });
+
+  it('auth card: button only for needs-login, hosts declared, honest states', () => {
+    const status = (state: AuthReconnectStatus['state']): AuthReconnectStatus => ({
+      provider: 'chatgpt',
+      state,
+      hosts: ['auth.openai.com', 'api.openai.com'],
+    });
+    const button = { text: 'Ricollega ChatGPT', callback_data: 'conn:x' };
+    const needs = authReconnectView(status('needs-login'), 'chatgpt', button);
+    expect(JSON.stringify(needs.keyboard)).toContain('Ricollega ChatGPT');
+    expect(needs.text).toContain('auth.openai.com e api.openai.com');
+    expect(needs.text).not.toMatch(/terminale|muffin chatgpt|@/i);
+    for (const state of ['usable', 'renewable', 'plan-limited', 'invalid'] as const) {
+      const view = authReconnectView(status(state), 'chatgpt', button);
+      expect(JSON.stringify(view.keyboard), state).not.toContain('Ricollega ChatGPT');
+      expect(view.text, state).not.toMatch(/terminale|muffin chatgpt/i);
+    }
+    expect(authReconnectView(status('plan-limited'), 'chatgpt').text).toContain('non lo sblocca');
+  });
+
+  it('/connetti argument and card callback parse only chatgpt/xai', () => {
+    expect(authReconnectCommandArg('/connetti chatgpt')).toBe('chatgpt');
+    expect(authReconnectCommandArg('/connetti xai')).toBe('xai');
+    expect(authReconnectCommandArg('/connetti@bot XAI')).toBe('xai');
+    expect(authReconnectCommandArg('/connetti')).toBeUndefined();
+    expect(authReconnectCommandArg('/connetti gmail')).toBeUndefined();
+    expect(authReconnectProvider('view:auth:chatgpt')).toBe('chatgpt');
+    expect(authReconnectProvider('view:auth:gmail')).toBeUndefined();
+    expect(authReconnectProvider('view:calendar')).toBeUndefined();
+  });
+
+  it('list rows carry ChatGPT/xAI beside the catalog, catalog unchanged', () => {
+    const status = () =>
+      ({ provider: 'calendar', state: 'disconnected', reason: 'disconnected' }) as const;
+    const view = connectionView(status, undefined, undefined, undefined, undefined, [
+      { provider: 'chatgpt', state: 'needs-login', hosts: [] },
+      { provider: 'xai', state: 'usable', hosts: [] },
+    ]);
+    const labels = view.keyboard.flat().map((entry) => entry.text);
+    expect(labels).toContain('ChatGPT · Da ricollegare');
+    expect(labels).toContain('xAI · Attivo');
+    expect(
+      view.keyboard.flat().map((entry) => ('callback_data' in entry ? entry.callback_data : '')),
+    ).toContain('view:auth:xai');
+    // Catalog rows still exactly the four services.
+    expect(labels.filter((label) => /GitHub|Gmail|Google Calendar|MCP/.test(label))).toHaveLength(
+      4,
+    );
   });
 });

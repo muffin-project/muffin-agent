@@ -109,7 +109,10 @@ describe('an xAI connection on secret://xai_oauth (ADR-0113)', () => {
     expect(error).toBeInstanceOf(ProviderError);
     expect((error as ProviderError).retryable).toBe(false);
     expect((error as ProviderError).details).toMatchObject({ reauthentication: 'xai' });
-    expect(providerErrorReply(error as ProviderError)).toContain('muffin auth login xai');
+    const reply = providerErrorReply(error as ProviderError);
+    expect(reply).toContain('/connetti xai');
+    expect(reply).toContain('chat privata');
+    expect(reply).not.toContain('muffin auth login');
     expect(seen.some((s) => s.url.startsWith('https://api.x.ai/'))).toBe(false);
   });
 

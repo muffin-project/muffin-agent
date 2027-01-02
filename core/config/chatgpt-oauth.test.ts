@@ -13,7 +13,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChatGPTConnection, ChatGPTReauthenticationRequired } from './chatgpt-oauth.js';
+import {
+  ChatGPTConnection,
+  ChatGPTReauthenticationRequired,
+  ChatGPTSignInError,
+} from './chatgpt-oauth.js';
 
 const ISSUER = 'https://auth.openai.com';
 const JWKS_URL = `${ISSUER}/.well-known/jwks.json`;
@@ -410,6 +414,46 @@ describe('ChatGPT plan OAuth credentials', () => {
     };
     const exchangeConnection = new ChatGPTConnection(exchangePath, { fetch: failing });
     await expect(signIn(exchangeConnection)).rejects.toThrow('ChatGPT connection failed');
+  });
+
+  it('stillAuthorized false after consent: typed changed, no exchange, nothing saved', async () => {
+    const path = home();
+    const service = fakeFetch();
+    const connection = new ChatGPTConnection(path, { fetch: service.fetchImpl });
+    const error = await connection
+      .signIn({
+        stillAuthorized: () => false,
+        openBrowser: async (url) => {
+          const auth = new URL(url);
+          const callback = auth.searchParams.get('redirect_uri');
+          await fetch(
+            `${callback}?state=${encodeURIComponent(auth.searchParams.get('state') ?? '')}&code=auth-code&client_id=${CLIENT_ID}`,
+          );
+        },
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'changed' });
+    expect(String(error)).not.toContain('id_token_hint');
+    // No token exchange was attempted and no profile was checkpointed.
+    expect(service.requests.some((request) => request.url.includes('/oauth/token'))).toBe(false);
+    expect(connection.session()).toBeNull();
+    expect(connection.profiles()).toHaveLength(0);
+  });
+
+  it('browser failure is typed and never echoes the authorize URL', async () => {
+    const path = home();
+    const connection = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const error = await connection
+      .signIn({
+        openBrowser: async () => {
+          throw new Error('spawn failed');
+        },
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'browser' });
+    expect(String(error)).not.toMatch(/auth\.openai\.com|id_token_hint|login_hint/);
   });
 
   it.each([

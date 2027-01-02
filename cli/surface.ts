@@ -66,6 +66,7 @@ import {
 } from '../core/config/config.js';
 import { generatePairingCode, startPairing } from '../core/config/pairing.js';
 import { ensurePrivateDir } from '../core/config/private-fs.js';
+import { authReconnectStatus, prepareAuthReconnect } from '../core/connections/auth-reconnect.js';
 import {
   calendarConnectAvailability,
   prepareCalendarConnect,
@@ -2115,6 +2116,10 @@ function connectTelegram(ctx: PortConnectContext): PortConnection | null {
       (id) => prepareConnectionDisconnect(home, id),
       () => prepareCalendarConnect(home, openConsentBrowser),
       () => calendarConnectAvailability(home),
+      {
+        prepare: (provider) => prepareAuthReconnect(home, provider, openConsentBrowser),
+        status: (provider) => authReconnectStatus(home, provider),
+      },
     ),
     // Live read: `/config set surfaces.telegram.notifications …` applies without a restart.
     notifications: () => runtime.config.surfaces.telegram?.notifications,

@@ -18,10 +18,10 @@ export function providerErrorReply(error: ProviderError | ReasoningConfiguration
   }
   if (error.details?.reasoningCatalogUnavailable) return REASONING_CATALOG_NOTICE;
   if (error.details?.reauthentication === 'chatgpt') {
-    return 'La connessione a ChatGPT va ristabilita. Sul dispositivo che ospita Muffin, esegui `muffin chatgpt login` e autorizza l’accesso. Questo turno si è fermato.';
+    return 'La connessione a ChatGPT va ristabilita. Nella chat privata con Muffin scrivi /connetti chatgpt e tocca «Ricollega ChatGPT»: si apre la schermata ChatGPT sul computer di Muffin. Questo turno si è fermato.';
   }
   if (error.details?.reauthentication === 'xai') {
-    return 'Il login xAI va rifatto. Sul dispositivo che ospita Muffin, esegui `muffin auth login xai` e autorizza l’accesso. Questo turno si è fermato.';
+    return 'Il login xAI va rifatto. Nella chat privata con Muffin scrivi /connetti xai e tocca «Ricollega xAI»: si apre la schermata xAI sul computer di Muffin. Questo turno si è fermato.';
   }
   if (error.details?.quota === 'chatgpt-plan') {
     return 'È stato raggiunto il limite di utilizzo del piano ChatGPT. Controlla la quota di Muffin in https://chatgpt.com/settings/usage.';

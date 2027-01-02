@@ -1,4 +1,9 @@
 import {
+  type AuthReconnectProvider,
+  type AuthReconnectStatus,
+  authReconnectNames,
+} from '../../core/connections/auth-reconnect.js';
+import {
   type ConnectionProvider,
   connectionAuthority,
   connectionAuthorityFor,
@@ -22,6 +27,108 @@ export function connectionProvider(data: string | undefined): ConnectionProvider
   return connectionProviders.find((provider) => data === CONNECTIONS_CALLBACK + provider);
 }
 
+/** Auth reconnect cards live beside the catalog, never inside it. */
+export const authReconnectProviders = ['chatgpt', 'xai'] as const;
+
+export function authReconnectProvider(data: string | undefined): AuthReconnectProvider | undefined {
+  return authReconnectProviders.find(
+    (provider) => data === `${CONNECTIONS_CALLBACK}auth:${provider}`,
+  );
+}
+
+/** `/connetti chatgpt` / `/connetti xai` argument; anything else is the list. */
+export function authReconnectCommandArg(text: string): AuthReconnectProvider | undefined {
+  const arg = text
+    .trim()
+    .replace(/^\S+\s*/, '')
+    .trim()
+    .toLowerCase();
+  return authReconnectProviders.find((id) => id === arg);
+}
+
+export function authReconnectCallback(provider: AuthReconnectProvider): string {
+  return `${CONNECTIONS_CALLBACK}auth:${provider}`;
+}
+
+const authStateLabels: Record<AuthReconnectStatus['state'], string> = {
+  'needs-login': 'Da ricollegare',
+  usable: 'Attivo',
+  renewable: 'Si rinnova da solo',
+  'plan-limited': 'Limite piano',
+  invalid: 'Da correggere',
+};
+
+/**
+ * ChatGPT/xAI login card (#1342). Only `needs-login` carries the
+ * Ricollega button; every other state says honestly why reconnecting
+ * is not offered. Hosts are declared before any consent; no email,
+ * no token, no terminal.
+ */
+export function authReconnectView(
+  status: AuthReconnectStatus | null,
+  provider: AuthReconnectProvider,
+  button?: InlineButton,
+): { text: string; keyboard: InlineButton[][] } {
+  const name = authReconnectNames[provider];
+  const lines: string[] = [];
+  if (status === null) {
+    lines.push(`${name} · Non disponibile`, 'Questa scheda non è disponibile adesso.');
+  } else {
+    lines.push(`${name} · ${authStateLabels[status.state]}`);
+    switch (status.state) {
+      case 'needs-login':
+        lines.push(
+          `Il login ${name} va rifatto: Muffin non può più usarlo finché non lo ricolleghi.`,
+          '',
+          `Tocca «Ricollega ${name}»: si apre la schermata ${name} sul computer di Muffin, ` +
+            'dì sì lì e basta. Nessun codice da incollare in chat.',
+          `Host coinvolti: ${status.hosts.join(' e ')}.`,
+        );
+        break;
+      case 'usable':
+        lines.push(
+          `Il login ${name} è attivo e utilizzabile adesso: non serve ricollegarlo.`,
+          'Nessuna verifica online è stata fatta per mostrarti questa scheda.',
+        );
+        break;
+      case 'renewable':
+        lines.push(
+          `L’accesso ${name} è scaduto ma si rinnova da solo al prossimo uso: ` +
+            'non serve ricollegarlo.',
+          'Se il rinnovo venisse rifiutato, qui comparirà il pulsante per ricollegarlo.',
+        );
+        break;
+      case 'plan-limited':
+        lines.push(
+          `Il piano ${name} ha raggiunto il limite di utilizzo: ricollegare il login ` +
+            'non lo sblocca, quindi non offro un pulsante che non aiuterebbe.',
+          'Quando il limite si azzera, Muffin riprende a rispondere da solo.',
+        );
+        break;
+      case 'invalid':
+        lines.push(
+          `La configurazione del login ${name} salvata su questa Home non si riesce a leggere, ` +
+            'quindi non posso ricollegarla da qui senza rischiare di perdere il login salvato.',
+        );
+        break;
+    }
+  }
+  lines.push(
+    '',
+    'Solo tu, da questa chat privata, puoi ricollegare questo login. ' +
+      'Muffin da solo non può farlo, e in gruppo o in altre chat questa scheda non esiste.',
+  );
+  const showButton = button !== undefined && status?.state === 'needs-login';
+  return {
+    text: lines.join('\n'),
+    keyboard: [
+      ...(showButton ? [[button]] : []),
+      [{ text: 'Aggiorna stato', callback_data: authReconnectCallback(provider) }],
+      [{ text: 'Connettori', callback_data: OPEN_CONNECTIONS_CALLBACK }],
+    ],
+  };
+}
+
 export type CalendarConnectCard = { button: InlineButton } | { blocked: true } | undefined;
 
 export function connectionView(
@@ -30,6 +137,7 @@ export function connectionView(
   checkButton?: InlineButton,
   disconnectButton?: InlineButton,
   calendarConnect?: CalendarConnectCard,
+  authStatuses?: readonly (AuthReconnectStatus | null)[],
 ): { text: string; keyboard: InlineButton[][] } {
   if (provider === undefined) {
     return {
@@ -37,12 +145,26 @@ export function connectionView(
         'Connettori\n' +
         'Scegli un servizio: vedi in parole semplici se è collegato, cosa può leggere e come scollegarlo.\n' +
         connectionAuthority,
-      keyboard: connectionProviders.map((id) => [
-        {
-          text: services[id].name + ' · ' + connectionLabel(status(id)),
-          callback_data: CONNECTIONS_CALLBACK + id,
-        },
-      ]),
+      keyboard: [
+        ...connectionProviders.map((id) => [
+          {
+            text: services[id].name + ' · ' + connectionLabel(status(id)),
+            callback_data: CONNECTIONS_CALLBACK + id,
+          },
+        ]),
+        ...(authStatuses ?? []).flatMap((auth) =>
+          auth === null
+            ? []
+            : [
+                [
+                  {
+                    text: `${authReconnectNames[auth.provider]} · ${authStateLabels[auth.state]}`,
+                    callback_data: authReconnectCallback(auth.provider),
+                  },
+                ],
+              ],
+        ),
+      ],
     };
   }
   const local = status(provider);
