@@ -115,7 +115,7 @@ import { assessShellBoundary } from '../core/sandbox/shell-boundary.js';
 import type { StatoSuperficie } from '../core/surface/salute.js';
 import { describeInterrupted, readTurnHealth, readUndelivered } from '../core/turns/store.js';
 import { Vault, type VaultAudit, type VaultStore } from '../core/vault/vault.js';
-import { credentialRemedy, describeChain } from './fallback.js';
+import { describeChain } from './fallback.js';
 import { displayInHome } from './home-display.js';
 import { secretStoreHint } from './prompt.js';
 import { resolveShippedDefaultSources } from './shipped-defaults-root.js';
@@ -568,14 +568,16 @@ export async function runDoctor(
     if (chain.degraded) {
       warn(
         `provider chain ${lane}`,
-        `${detail} — la connessione principale è in pausa: i messaggi vanno ai ripieghi`,
-        'si riprova da sola allo scadere della pausa; se hai già sistemato l’account: `muffin fallback reset`',
+        `${detail} — la connessione principale non sta servendo: i messaggi vanno ai ripieghi`,
+        // The composed remedy: a paused primary must not hide a broken
+        // fallback's fix, and a plan limit is not fixed by a login/reset.
+        chain.remedy ?? 'controlla la catena con `muffin fallback`',
       );
     } else if (chain.missing.length > 0) {
       warn(
         `provider chain ${lane}`,
         detail,
-        chain.missing.map((link) => credentialRemedy(link)).join(' · '),
+        chain.remedy ?? 'controlla la catena con `muffin fallback`',
       );
     } else {
       ok(`provider chain ${lane}`, detail);

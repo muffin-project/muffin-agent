@@ -613,6 +613,14 @@ L3 **NOT_RUN**: servono merge su `dev`, installazione sul bot di test,
 login ChatGPT e xAI in stato needs-login sull'host di test e tap vero
 dell'owner dalla DM con schermata provider e ricevuta viste in chat,
 più canary gruppo/thread. La riga passa a `su dev` solo col merge.
+| C11 | `/model` conciso e `/debug` che conosce la catena (#1342): uno snapshot strutturato unico (`core/config/chain-describe.ts`: anelli, prossimo, tutti i cooldown con motivo/scadenza/dichiarato, ultimo servito, ultimo errore e ultimo rifiuto di ripiego, stato connessione presente/mancante/auth-none/login da rifare/limite del piano, mai segreti/email/path/URL) letto da config fresca + home, regola del prossimo anello pura e condivisa col runtime (`chainTryOrder`, usata da `order()` senza cambio di semantica); `/model` mostra per lane il modello del prossimo anello col provider e annota solo principale in pausa, credenziale, limite del piano o tutti in pausa, ripieghi in una riga, embed solo se off, niente prezzi/MTok/quota/router/catalogo, suffisso «prossimo turno» solo se la selezione modelli/provider cambia davvero (confronto config prima/dopo, non euristica su argv); stato catena persistito sanitizzato in lettura (cooldown/errori malformati scartati, `kind` solo nomi-classe, remedy solo nomi-segreto validi), prossimo/ultimo-servito per indice anche con anelli identici, ChatGPT né usable né renewable = login da rifare (access scaduto rinnovabile resta presente) e needs-login/plan-limited/missing coerenti in missing/degraded/remedy tra doctor, fallback e `/model`; `/debug` semplice al massimo una riga degradata (pausa/allPaused non nascondono la credenziale rotta del prossimo anello) e nomina il modello del prossimo anello, `/debug dettaglio` sezione lane main/light con anelli/cooldown/ultimo errore | C2; #1325 | `core/config/chain-describe.test.ts` (snapshot, regola condivisa, canary segreti/email/URL, stati connessione ChatGPT/xAI/auth-none, describeChain da snapshot, stato malformato, anelli identici, canary remedy/kind), `cli/model.test.ts` (stato conciso, principale in pausa → modello del ripiego, ripieghi una riga, credenziale mancante), `agent/comandi.test.ts` (suffisso solo cambio config reale, mai in lettura/ri-selezione/embed), `agent/loop/turn-timing.test.ts` (una riga degradata, sezione catena nel dettaglio), regressioni fallback/doctor/chain | proposta | #1342 |
+
+Stato onesto C11: L1 come sopra, fixture locali e stato catena sintetico —
+nessuna inferenza vera, nessun provider chiamato. L3 **NOT_RUN**: servono
+merge su `dev`, installazione sul bot di test e `/model`, `/debug` e
+`/debug dettaglio` veri dalla DM owner, idealmente con un principale in
+pausa vero, osservando che il modello nominato è quello che serve il turno
+dopo. La riga passa a `su dev` solo col merge.
 
 ## Il resto del lavoro
 

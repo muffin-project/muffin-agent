@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -58,6 +58,46 @@ describe('muffin fallback', () => {
     expect(text).toContain(
       '2. xAI API · grok-4.7 — credenziale mancante → muffin auth login xai (oppure muffin secret set xai_api_key)',
     );
+  });
+
+  it('a ChatGPT fallback whose login is dead says login da rifare, not present', () => {
+    const { home, lines, run } = fresh();
+    mkdirSync(join(home, 'secrets'), { recursive: true });
+    writeFileSync(
+      join(home, 'secrets', 'chatgpt'),
+      JSON.stringify({
+        version: 1,
+        hostId: 'urn:uuid:00000000-0000-4000-8000-000000000002',
+        activeProfileId: 'p1',
+        profiles: [
+          {
+            id: 'p1',
+            clientId: 'client',
+            subject: 'subject-1',
+            tokens: {
+              accessToken: 'synthetic-access',
+              refreshToken: null,
+              idToken: 'synthetic-id',
+              tokenType: 'Bearer',
+              scopes: ['chatgpt.tokens.use.direct', 'offline_access', 'resource.invoke'],
+              receivedAt: 1,
+              idTokenReceivedAt: 1,
+              expiresAt: 1,
+              pendingIdentity: false,
+            },
+          },
+        ],
+      }),
+      { mode: 0o600 },
+    );
+    expect(run('add', 'chatgpt', 'gpt-test')).toBe(0);
+    expect(lines.join('\n')).toContain('login da rifare: muffin chatgpt login');
+    lines.length = 0;
+    expect(run()).toBe(0);
+    expect(lines.join('\n')).toContain('login da rifare → muffin chatgpt login');
+    const described = describeChain(loadConfig(home), 'main', home);
+    expect(described.missing).toHaveLength(1);
+    expect(described.remedy).toContain('muffin chatgpt login');
   });
 
   it('removes by provider or by printed position; position 1 belongs to `muffin model`', () => {
@@ -178,7 +218,7 @@ describe('muffin fallback add xai with the xAI login (ADR-0113)', () => {
     lines.length = 0;
     run();
     expect(lines.join('\n')).toContain(
-      '2. xAI API (xai_oauth) · grok-4.7 — credenziale mancante → muffin auth login xai',
+      '2. xAI API (xai_oauth) · grok-4.7 — login da rifare → muffin auth login xai',
     );
   });
 

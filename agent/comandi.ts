@@ -440,11 +440,25 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
 
     case 'model': {
       const righe: string[] = [];
-      const code = await ctx.model(arg === '' ? [] : arg.split(/\s+/), (l) => righe.push(l));
-      ctx.onConfig?.(loadConfig(ctx.home));
+      const argv = arg === '' ? [] : arg.split(/\s+/);
+      // «Vale dal prossimo turno» only when the model selection actually
+      // changed (#1342), measured on the config before/after — not guessed
+      // from argv: a read (`/model`, `--list`), re-selecting the same
+      // model, or toggling embeddings changes no lane's model, and saying
+      // so anyway taught the owner to ignore the line when it matters.
+      let prima: string;
+      try {
+        prima = modelSelectionFingerprint(loadConfig(ctx.home));
+      } catch {
+        prima = modelSelectionFingerprint(ctx.config);
+      }
+      const code = await ctx.model(argv, (l) => righe.push(l));
+      const dopo = loadConfig(ctx.home);
+      ctx.onConfig?.(dopo);
+      const cambiato = code === 0 && modelSelectionFingerprint(dopo) !== prima;
       return {
         testo:
-          `${righe.join('\n')}${code === 0 ? '\n(il modello nuovo vale dal prossimo turno)' : ''}`.trim(),
+          `${righe.join('\n')}${cambiato ? '\n(il modello nuovo vale dal prossimo turno)' : ''}`.trim(),
       };
     }
 
@@ -469,6 +483,33 @@ export async function eseguiComando(riga: string, ctx: ContestoComandi): Promise
     default:
       return { testo: '', sconosciuto: true };
   }
+}
+
+/**
+ * The lane model selection a `/model` command can change — models,
+ * providers and fallback chains — as a stable fingerprint for the
+ * before/after comparison above. Key order is normalized so a config
+ * rewrite that changes nothing semantic does not claim a change.
+ */
+function modelSelectionFingerprint(config: Config): string {
+  const stable = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(stable);
+    if (value !== null && typeof value === 'object')
+      return Object.fromEntries(
+        Object.entries(value)
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([key, entry]) => [key, stable(entry)]),
+      );
+    return value;
+  };
+  return JSON.stringify(
+    stable({
+      models: config.models,
+      provider: config.provider,
+      lightProvider: config.lightProvider,
+      fallbacks: config.fallbacks,
+    }),
+  );
 }
 
 export function debugCommand(arg: string, current: Verbosity): { line: string; set?: Verbosity } {

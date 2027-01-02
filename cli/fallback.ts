@@ -1,7 +1,8 @@
 import { LOCAL_SERVERS } from '../agent/providers/local-servers.js';
 import { AuthProfileError, keySecretName } from '../core/config/auth-profile.js';
 import {
-  credentialPresent,
+  chainConnectionState,
+  connectionRemedy,
   credentialRemedy,
   describeChain,
   xaiLoginUsable,
@@ -216,8 +217,13 @@ export function cmdFallback(home: string, argv: string[], deps: FallbackDeps): n
     if (link.provider.apiKeyRef === XAI_OAUTH_REF) {
       deps.out('credenziale: il tuo login xAI (secret://xai_oauth), rinnovato da solo');
     }
-    if (!credentialPresent(link, home)) {
-      deps.out(`manca la credenziale: ${credentialRemedy(link)}`);
+    const connection = chainConnectionState(link, home);
+    if (connection === 'missing') {
+      deps.out(`manca la credenziale: ${connectionRemedy(link, connection)}`);
+    } else if (connection === 'needs-login') {
+      deps.out(`login da rifare: ${connectionRemedy(link, connection)}`);
+    } else if (connection === 'plan-limited') {
+      deps.out(`limite del piano raggiunto: ${connectionRemedy(link, connection)}`);
     }
     if (link.provider.kind !== 'openai-chatgpt') {
       deps.out('nota: quando serve questo ripiego la spesa conta nei tetti di budget');

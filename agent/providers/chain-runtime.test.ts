@@ -157,15 +157,18 @@ describe('provider chain in the production runtime', () => {
       });
       expect(hits).not.toContain('chatgpt');
 
-      // S4: after a restart, status still reads the persisted pause — and an
-      // expired one stops being reported as degraded.
+      // S4: after a restart, status still reads the persisted pause. An
+      // expired pause stops being a pause, but the lane stays degraded:
+      // the plan limit that caused it is still recorded on the session
+      // until a successful reply clears it (#1342).
       runtime.close();
       runtime = undefined;
       const restarted = describeChain(loadConfig(dir), 'main', dir);
       expect(restarted.degraded).toBe(true);
       const expired = describeChain(loadConfig(dir), 'main', dir, cooldown.until + 1);
-      expect(expired.degraded).toBe(false);
+      expect(expired.degraded).toBe(true);
       expect(expired.lines[0]).not.toContain('in pausa');
+      expect(expired.lines[0]).toContain('limite del piano raggiunto');
     } finally {
       runtime?.close();
       vi.unstubAllGlobals();

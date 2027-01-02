@@ -4,9 +4,14 @@ import {
   type ModelDiscovery,
 } from '../agent/providers/models-discovery.js';
 import { verifyInferenceRoute } from '../agent/providers/verify.js';
-import { isOpenRouterFreeRoute, priceOf } from '../core/budget/pricing.js';
+import { priceOf } from '../core/budget/pricing.js';
 import { ownerCommandAuthorization, plan } from '../core/config/actions.js';
 import { commit } from '../core/config/actions-commit.js';
+import {
+  type ChainLinkSnapshot,
+  chainSnapshot,
+  formatChainWhen,
+} from '../core/config/chain-describe.js';
 import { ChatGPTConnection } from '../core/config/chatgpt-oauth.js';
 import {
   type Config,
@@ -23,7 +28,7 @@ import {
 import { buildEndpointsUrl, parseEndpointTags } from '../core/config/endpoints.js';
 import { keyRefOf } from '../core/config/key-ref.js';
 import { type EndpointEvidence, resolveModelSwitch } from '../core/config/model-resolve.js';
-import { clearChainPauses, linkLabel } from '../core/config/provider-chain.js';
+import { clearChainPauses } from '../core/config/provider-chain.js';
 import { PROVIDERS, type ProviderEntry, providerFor } from '../core/config/providers.js';
 import { XAI_OAUTH_REF, XaiOAuthConnection } from '../core/config/xai-oauth.js';
 import { askGateway } from '../core/gateway/control-socket.js';
@@ -52,12 +57,10 @@ import { promptLine, promptSecret } from './prompt.js';
  * scelta dichiarata. Il catalogo serve a **contraddire** la tabella e a farlo
  * vedere, non a sostituirla.
  *
- * Un router è una terza forma che il vecchio output non nominava: lo slug
- * configurato (`openrouter/free`) può non essere il modello che il provider
- * restituisce (`qwen/...`). Il primo è la richiesta/contratto, il secondo è
- * ciò che ha realmente servito il turno. Il comando mostra quindi esplicitamente
- * quando una corsia è un router gratuito invece di far sembrare che Qwen abbia
- * sostituito di nascosto la configurazione.
+ * Senza argomenti è una riga di stato, non un listino (#1342): il modello
+ * del prossimo anello di catena per lane — quello che il prossimo turno
+ * chiede davvero, pause incluse — e solo le annotazioni fuori posto. I
+ * prezzi restano dove si sceglie (`--list`, il cambio) e in `/spend`.
  */
 
 /** Le tre corsie che un'installazione ha, e che fino a oggi si cambiavano solo a mano. */
@@ -403,45 +406,66 @@ async function probeDimensions(config: Config, slug: string, home: string): Prom
   return embedder.probeDimensions();
 }
 
-function mostra(config: Config, out: (l: string) => void): void {
-  const laneProvider = (lane: InferenceLane) => inferenceProvider(config, lane);
-  const p = (lane: InferenceLane): string => {
-    const price = priceOf(config.models[lane], laneProvider(lane).baseUrl);
-    return price === null
-      ? 'locale, non fatturato'
-      : `${usd(price.inputPerMTok)}/${usd(price.outputPerMTok)} per MTok`;
-  };
-  const route = (lane: InferenceLane): string =>
-    isOpenRouterFreeRoute(config.models[lane], laneProvider(lane).baseUrl)
-      ? ' · router gratuito (il modello servito può cambiare per richiesta)'
-      : '';
-  const label = (lane: InferenceLane): string => providerLabel(laneProvider(lane));
-  const rate = (lane: InferenceLane): string =>
-    laneProvider(lane).kind === 'openai-chatgpt'
-      ? 'quota/crediti del piano, non stimati in USD'
-      : p(lane);
-  out(`main       ${config.models.main} · ${label('main')} — ${rate('main')}${route('main')}`);
-  out(`light      ${config.models.light} · ${label('light')} — ${rate('light')}${route('light')}`);
-  for (const lane of ['main', 'light'] as const) {
-    const extra = config.fallbacks?.[lane] ?? [];
-    if (extra.length === 0) continue;
+/**
+ * Lo stato, conciso (#1342): per lane il modello del prossimo anello — quello
+ * che il prossimo turno chiede davvero, catena e pause incluse — col suo
+ * provider. Si annota solo ciò che è fuori posto: principale in pausa,
+ * credenziale mancante o login da rifare, limite del piano, tutti gli anelli
+ * in pausa. Prezzi, quota e router non stanno qui: sono rumore in una riga
+ * di stato e vivono nei comandi che li misurano (`/spend`, `--list`).
+ */
+function mostra(config: Config, home: string, out: (l: string) => void): void {
+  const snapshots = (['main', 'light'] as const).map((lane) => chainSnapshot(config, lane, home));
+  for (const snapshot of snapshots) {
+    const notes: string[] = [];
+    const primary = snapshot.links[0] as ChainLinkSnapshot;
+    if (snapshot.allPaused) {
+      notes.push('tutti gli anelli in pausa, riprovo comunque dal principale');
+    } else if (primary.cooldown?.active === true) {
+      notes.push(
+        `principale in pausa: ${primary.cooldown.reasonText}, riprovo dalle ${formatChainWhen(primary.cooldown.until)}`,
+      );
+    }
+    // Le connessioni che contano sono quella del prossimo anello e quella
+    // del principale: se entrambe sono rotte si nominano entrambe — una
+    // pausa del principale non deve nascondere la credenziale rotta
+    // dell'anello che dovrebbe coprirlo.
+    const broken = [snapshot.next, primary].filter(
+      (link, i, all) =>
+        all.findIndex((other) => other.index === link.index) === i &&
+        (link.connection === 'missing' ||
+          link.connection === 'needs-login' ||
+          link.connection === 'plan-limited'),
+    );
+    for (const link of broken) {
+      const who =
+        link.primary && !snapshot.next.primary
+          ? 'principale: '
+          : !link.primary
+            ? 'prossimo anello: '
+            : '';
+      if (link.connection === 'plan-limited')
+        notes.push(`${who}limite del piano raggiunto → ${link.remedy}`);
+      else if (link.connection === 'needs-login')
+        notes.push(`${who}login da rifare → ${link.remedy}`);
+      else notes.push(`${who}credenziale mancante → ${link.remedy}`);
+    }
     out(
-      `ripieghi   ${lane}: ${extra.map((link) => linkLabel(link)).join(' → ')} (muffin fallback)`,
+      `${snapshot.lane.padEnd(11)}${snapshot.next.model} · ${snapshot.next.providerLabel}` +
+        (notes.length === 0 ? '' : ` — ${notes.join(' · ')}`),
     );
   }
-  const emb = config.embedder;
-  if (emb?.enabled === false) {
-    out('embed      off · ricerca testuale attiva');
-    return;
-  }
-  out(
-    emb === undefined
-      ? 'embed      ollama:qwen3-embedding:0.6b (default) · 1024 dim'
-      : `embed      ${emb.kind}:${emb.model ?? 'default'} · ${emb.dimensions ?? '?'} dim` +
-          (emb.fallback === undefined
-            ? ''
-            : ` · fallback ${emb.fallback.kind}:${emb.fallback.model ?? 'default'}`),
-  );
+  const ripieghi = snapshots
+    .filter((snapshot) => snapshot.links.length > 1)
+    .map(
+      (snapshot) =>
+        `${snapshot.lane}: ${snapshot.links
+          .slice(1)
+          .map((link) => link.label)
+          .join(' → ')}`,
+    );
+  if (ripieghi.length > 0) out(`ripieghi   ${ripieghi.join('; ')}`);
+  if (config.embedder?.enabled === false) out('embed      off · ricerca testuale attiva');
 }
 
 /**
@@ -699,18 +723,7 @@ export async function cmdModel(home: string, argv: string[], deps: ModelDeps): P
   };
 
   if (argv.length === 0) {
-    mostra(original, out);
-    if (
-      providerFor(inferenceProvider(original, 'main')) === null ||
-      providerFor(inferenceProvider(original, 'light')) === null
-    ) {
-      out('');
-      out(
-        `(endpoint fuori dal catalogo: ${Object.values(PROVIDERS)
-          .map((e) => e.label)
-          .join(', ')} sono i provider conosciuti)`,
-      );
-    }
+    mostra(original, home, out);
     return 0;
   }
 

@@ -1,8 +1,9 @@
 import type { InferenceLane } from '../../core/config/config.js';
-import type {
-  FailoverReason,
-  LaneChainState,
-  LinkCooldown,
+import {
+  chainTryOrder,
+  type FailoverReason,
+  type LaneChainState,
+  type LinkCooldown,
 } from '../../core/config/provider-chain.js';
 import { ActivityAllowanceError } from './activity-allowance.js';
 import { ReasoningConfigurationError, type ReasoningResolution } from './reasoning.js';
@@ -267,13 +268,9 @@ class ProviderChain implements Provider {
     }
   }
 
-  /** Links in the order this call should try them. */
+  /** Links in the order this call should try them — the shared pure rule (#1342). */
   private order(): ChainLink[] {
-    const now = this.now();
-    const ready = this.links.filter((l) => (this.state.cooldowns[l.id]?.until ?? 0) <= now);
-    // Everything cooling down: try them all in priority order anyway. A chain
-    // that refuses to call anyone is worse than one more failed round trip.
-    return ready.length > 0 ? ready : [...this.links];
+    return chainTryOrder(this.links, this.state.cooldowns, this.now());
   }
 
   private provider(link: ChainLink): Provider {

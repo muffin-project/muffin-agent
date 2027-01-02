@@ -1,5 +1,5 @@
 import { resolveAuxiliary, unknownFastModelKeys } from './auxiliary.js';
-import { credentialPresent, credentialRemedy } from './chain-describe.js';
+import { chainConnectionState, connectionRemedy, credentialPresent } from './chain-describe.js';
 import { AUXILIARY_TASKS, type Config } from './config.js';
 import { linkLabel } from './provider-chain.js';
 
@@ -36,7 +36,9 @@ export function diagnoseAuxiliary(config: Config, home: string): AuxiliaryCheck[
     if (usable.length === 0) {
       const remedy =
         missing.length > 0
-          ? missing.map((c) => credentialRemedy(c.link)).join(' · ')
+          ? missing
+              .map((c) => connectionRemedy(c.link, chainConnectionState(c.link, home)))
+              .join(' · ')
           : 'imposta una connessione con `muffin init` o scrivi auxiliary in config.json';
       out.push({
         name,
@@ -60,7 +62,11 @@ export function diagnoseAuxiliary(config: Config, home: string): AuxiliaryCheck[
       level: extra.length > 0 ? 'warn' : 'ok',
       detail: `${from}: ${chain}${extra.length > 0 ? ` — ${extra.join(' · ')}` : ''}`,
       ...(extra.length > 0 && missing.length > 0
-        ? { remedy: missing.map((c) => credentialRemedy(c.link)).join(' · ') }
+        ? {
+            remedy: missing
+              .map((c) => connectionRemedy(c.link, chainConnectionState(c.link, home)))
+              .join(' · '),
+          }
         : {}),
     });
   }
