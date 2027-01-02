@@ -188,7 +188,15 @@ export class OpenAIChatGPTProvider implements Provider {
         await this.notePlanUsage(true);
       // Incomplete SSE must not expose partial text or local tool calls.
       if (error instanceof ProviderStreamError)
-        throw new ProviderError(error.message, true, undefined, 'transport');
+        throw new ProviderError(
+          error.message,
+          true,
+          undefined,
+          'transport',
+          undefined,
+          false,
+          error.partial ? undefined : { connection: true, receivedAnyEvent: false },
+        );
       throw error;
     }
   }
@@ -671,11 +679,24 @@ function responseFailure(error: unknown, requestId: string | undefined): Provide
       ...(retryAt === undefined ? {} : { retryAt }),
     });
   }
-  const retryable =
-    /^(rate_limit_exceeded|server_error|temporarily_unavailable|timeout|internal_error)$/i.test(
+  // In-band codes carry the same account/service meaning as their HTTP
+  // statuses; without a status or details the chain cannot fail over and
+  // the loop retries the same dead link (#1342). Map the known codes to
+  // the vocabulary the chain already speaks; unknown codes stay generic.
+  if (/^rate_limit_exceeded$/i.test(code))
+    return new ProviderError(message, true, 429, 'transport');
+  if (/^(server_error|temporarily_unavailable|internal_error)$/i.test(code))
+    return new ProviderError(message, true, 503, 'transport');
+  if (/^timeout$/i.test(code)) return new ProviderError(message, true, 408, 'transport');
+  if (
+    /^(invalid_api_key|authentication_error|unauthorized|token_expired|session_expired)$/i.test(
       code,
-    );
-  return new ProviderError(message, retryable);
+    )
+  )
+    return new ProviderError(message, false, 401, 'transport', undefined, false, {
+      reauthentication: 'chatgpt',
+    });
+  return new ProviderError(message, false);
 }
 
 /**
@@ -738,6 +759,12 @@ function apiProviderError(error: APIError): ProviderError {
     'transport',
     parseRetryAfterMs(error.headers),
     false,
-    error instanceof APIConnectionError ? { connection: true } : undefined,
+    error instanceof APIConnectionError
+      ? { connection: true }
+      : status === 401
+        ? // The plan session is dead: name it, so the owner message is the
+          // reconnect remedy instead of a bare HTTP number.
+          { reauthentication: 'chatgpt' as const }
+        : undefined,
   );
 }

@@ -319,6 +319,7 @@ describe('OpenAI ChatGPT plan Responses provider', () => {
       status,
       retryable: false,
       source: 'transport',
+      ...(status === 401 ? { details: { reauthentication: 'chatgpt' } } : {}),
     });
   });
 
@@ -820,6 +821,26 @@ describe('OpenAI ChatGPT plan Responses provider', () => {
       ['Bearer token-two', 'gpt-6.1-sol'],
     ]);
   });
+
+  it.each([
+    ['rate_limit_exceeded', 429, true, undefined],
+    ['server_error', 503, true, undefined],
+    ['timeout', 408, true, undefined],
+    ['token_expired', 401, false, { reauthentication: 'chatgpt' }],
+  ] as const)(
+    'maps in-band failure code %s to status %s so the chain can fail over (#1342)',
+    async (code, status, retryable, details) => {
+      const failed = harness([
+        event('response.failed', {
+          response: { id: 'resp_fail', error: { code, message: 'private detail' } },
+        }),
+      ]);
+      const failure = await failed.provider.chat(CALL).catch((error: unknown) => error);
+      expect(failure).toMatchObject({ status, retryable, source: 'transport' });
+      if (details !== undefined) expect(failure).toMatchObject({ details });
+      expect((failure as Error).message).not.toContain('private detail');
+    },
+  );
 
   it('rejects failed, incomplete, missing-terminal, malformed-tool, audio, and aborted responses', async () => {
     const failed = harness([

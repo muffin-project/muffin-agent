@@ -139,6 +139,7 @@ consegna sul bot installato richiedono ancora una prova separata.
 | A8 | Strumento `react` per il messaggio d'origine nel DM dell'owner associato. Restano gli eventi tipizzati in ingresso, le altre stanze e la chiusura con la sola reazione | — | emoji scelta dal modello nel DM d'origine, una chiamata anche con un update duplicato | proposta | #1080 |
 | A9 | Consegne tardive ancorate, contratto dei job, input segmentato | A5 | E3, E8, E10 | proposta | — |
 | A10 | xAI su Responses con reasoning cifrato | — | tracce prima e dopo | su dev | #1063 |
+| A15 | Catena ripieghi senza muri (#1342, bug L3 2027-01-02): rifiuto link-scoped di un anello di mezzo (404 modello, reasoning non onorabile su ripiego) registrato e saltato verso l'anello dopo, 400/403 nudi restano stop; 403 xAI classificato credenziale non disponibile nel suo adapter (403 router/moderazione mai classificato); codici in-band ChatGPT rate/server/timeout/auth mappati a status/details, 401 = reauth; stream rotto pre-evento = outage failover; preflight reasoning su ripiego non preempta la catena; `lastError` persistito per `/debug`. Restano reconnect in chat e `/model` conciso/`/debug` catena, slice sorelle #1342 | A10 | `agent/providers/chain.test.ts` caso esatto 3 anelli chat+stream, 400/403 stop, preflight, lastError; `xai-responses.test.ts` 403; `openai-chatgpt.test.ts` in-band | proposta | #1342 |
 
 Il piano parte da A10, poi la traccia A13 e le modifiche A11 e A12 (A14 in
 parallelo). Seguono A0 e A1, A2 e A4 in parallelo, quindi A3, A5 e A6. A7 e

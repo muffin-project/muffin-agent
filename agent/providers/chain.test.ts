@@ -839,3 +839,193 @@ describe('provider chain: a passing failure on the last link stays retryable (N5
     await expect(chain.chat(call())).rejects.toBe(down);
   });
 });
+
+describe('provider chain: a dead middle link cannot wall off the last link (#1342)', () => {
+  const reauth = () =>
+    new ProviderError('reauth', false, undefined, 'transport', undefined, false, {
+      reauthentication: 'chatgpt',
+    });
+
+  it('chat: ChatGPT auth dead + xAI 404 → openrouter/free serves, cooldowns and lastError recorded', async () => {
+    const primary = scripted('openai-chatgpt', [reauth()]);
+    const middle = scripted('openai-compat', [new ProviderError('404 no model', false, 404)]);
+    const last = scripted('openai-compat', [answer('openrouter/free', 'yo')]);
+    const states: LaneChainState[] = [];
+    const chain = providerChain(
+      [
+        link('a', primary.provider),
+        link('b', middle.provider, 'grok-4.7'),
+        link('c', last.provider, 'openrouter/free'),
+      ],
+      { lane: 'main', now: () => NOW, onState: (s) => states.push(s) },
+    );
+    const result = await chain.chat(call());
+    expect(result.text).toBe('yo');
+    expect(result.route?.index).toBe(2);
+    expect(last.seen[0]?.model).toBe('openrouter/free');
+    const state = states.at(-1);
+    expect(state?.cooldowns.a?.reason).toBe('auth');
+    expect(state?.cooldowns.b).toBeUndefined();
+    expect(state?.lastFallbackError).toMatchObject({ link: 'b', status: 404 });
+    expect(state?.lastError).toMatchObject({ link: 'b', status: 404, kind: 'ProviderError' });
+    expect(state?.active).toBe('c');
+  });
+
+  it('chat: middle reasoning refusal is skipped; a bare 403/400 still stops (request, not link)', async () => {
+    const refused = new ReasoningConfigurationError({
+      status: 'unsupported',
+      capabilitySource: 'account-catalog',
+      reason: 'no reasoning on this model',
+    });
+    const primary = scripted('openai-chatgpt', [reauth()]);
+    const middle = scripted('openai-compat', [refused]);
+    const last = scripted('openai-compat', [answer('openrouter/free')]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      { lane: 'main', now: () => NOW },
+    );
+    expect((await chain.chat(call())).route?.index).toBe(2);
+
+    for (const status of [400, 403]) {
+      const p2 = scripted('openai-chatgpt', [reauth()]);
+      const m2 = scripted('openai-compat', [new ProviderError('no', false, status)]);
+      const l2 = scripted('openai-compat', [answer('openrouter/free')]);
+      const chain2 = providerChain(
+        [link('a', p2.provider), link('b', m2.provider, 'm'), link('c', l2.provider, 'n')],
+        { lane: 'main', now: () => NOW },
+      );
+      await expect(chain2.chat(call())).rejects.toMatchObject({
+        details: { reauthentication: 'chatgpt' },
+      });
+      expect(l2.seen).toHaveLength(0);
+    }
+  });
+
+  it('stream: middle 404 before any event → last link streams', async () => {
+    const throwing = (kind: Provider['kind'], error: Error): Provider => ({
+      kind,
+      chat: fail,
+      // biome-ignore lint/correctness/useYield: throws before the first event
+      async *chatStream() {
+        throw error;
+      },
+    });
+    const last = scripted('openai-compat', [answer('openrouter/free', 'yo')]);
+    const chain = providerChain(
+      [
+        link('a', throwing('openai-chatgpt', reauth())),
+        link('b', throwing('openai-compat', new ProviderError('404', false, 404)), 'grok-4.7'),
+        link('c', last.provider, 'openrouter/free'),
+      ],
+      { lane: 'main', now: () => NOW },
+    );
+    const events: StreamEvent[] = [];
+    for await (const event of (chain.chatStream?.bind(chain) ?? fail)(call({ stream: true })))
+      events.push(event);
+    expect(events).toMatchObject([{ type: 'done', result: { text: 'yo', route: { index: 2 } } }]);
+  });
+
+  it('preflight: unsupported reasoning on the next fallback does not preempt the chain', async () => {
+    const primary = scripted('openai-chatgpt', [reauth()]);
+    const middleProvider: Provider = {
+      kind: 'openai-compat',
+      chat: async () => answer('grok-4.7'),
+      resolveReasoning: async () => ({
+        status: 'unsupported' as const,
+        capabilitySource: 'account-catalog' as const,
+        reason: 'no reasoning on this model',
+      }),
+    };
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middleProvider, 'grok-4.7')],
+      {
+        lane: 'main',
+        now: () => NOW,
+        initial: {
+          active: 'b',
+          since: NOW,
+          cooldowns: { a: { until: NOW + 60_000, reason: 'auth', at: NOW, declared: false } },
+        },
+      },
+    );
+    await expect(chain.resolveReasoning?.(call())).resolves.toBeUndefined();
+  });
+
+  it('lastError is recorded for a paused primary and cleared when it serves again', async () => {
+    const primary = scripted('openai-chatgpt', [reauth(), answer('primary-model', 'back')]);
+    const second = scripted('openai-compat', [answer('openrouter/free')]);
+    const states: LaneChainState[] = [];
+    let now = NOW;
+    const chain = providerChain(
+      [link('a', primary.provider), link('c', second.provider, 'openrouter/free')],
+      { lane: 'main', now: () => now, onState: (s) => states.push(s) },
+    );
+    await chain.chat(call());
+    expect(states.at(-1)?.lastError).toMatchObject({ link: 'a', reason: 'auth' });
+    now = NOW + DEFAULT_COOLDOWN_MS.auth + 1;
+    const result = await chain.chat(call());
+    expect(result.text).toBe('back');
+    expect(states.at(-1)?.lastError).toBeUndefined();
+    expect(states.at(-1)?.cooldowns.a).toBeUndefined();
+  });
+});
+
+describe('provider chain: a skipped refusal never masks the last link error (#1342 judge)', () => {
+  it('main in auth cooldown + middle 404 skipped + last 401 → last error surfaces', async () => {
+    const primary = scripted('openai-chatgpt', [answer('primary-model')]);
+    const middle = scripted('openai-compat', [new ProviderError('404 no model', false, 404)]);
+    const lastError = new ProviderError('bad key', false, 401);
+    const last = scripted('openai-compat', [lastError]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      {
+        lane: 'main',
+        now: () => NOW,
+        initial: {
+          active: 'b',
+          since: NOW,
+          cooldowns: { a: { until: NOW + 60_000, reason: 'auth', at: NOW, declared: false } },
+        },
+      },
+    );
+    await expect(chain.chat(call())).rejects.toBe(lastError);
+    expect(primary.seen).toHaveLength(0);
+  });
+
+  it('middle 404 skipped + last bare 403 → the 403 surfaces, not the 404', async () => {
+    const primary = scripted('openai-chatgpt', [
+      new ProviderError('reauth', false, undefined, 'transport', undefined, false, {
+        reauthentication: 'chatgpt',
+      }),
+    ]);
+    const middle = scripted('openai-compat', [new ProviderError('404 no model', false, 404)]);
+    const lastError = new ProviderError('flagged', false, 403);
+    const last = scripted('openai-compat', [lastError]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      {
+        lane: 'main',
+        now: () => NOW,
+        initial: {
+          active: 'b',
+          since: NOW,
+          cooldowns: { a: { until: NOW + 60_000, reason: 'auth', at: NOW, declared: false } },
+        },
+      },
+    );
+    // Primary is cooling down and not tried: order is middle -> last.
+    await expect(chain.chat(call())).rejects.toBe(lastError);
+  });
+
+  it('every link 404 → the first skipped refusal surfaces', async () => {
+    const first = new ProviderError('404 a', false, 404);
+    const primary = scripted('openai-chatgpt', [first]);
+    const middle = scripted('openai-compat', [new ProviderError('404 b', false, 404)]);
+    const last = scripted('openai-compat', [new ProviderError('404 c', false, 404)]);
+    const chain = providerChain(
+      [link('a', primary.provider), link('b', middle.provider, 'm'), link('c', last.provider, 'n')],
+      { lane: 'main', now: () => NOW },
+    );
+    await expect(chain.chat(call())).rejects.toBe(first);
+  });
+});
