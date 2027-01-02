@@ -178,6 +178,22 @@ function isRefusal(error: unknown): boolean {
 }
 
 /**
+ * A refusal that belongs to this link alone, not to the request: the model
+ * slug does not exist on this account/endpoint (404), or this fallback
+ * cannot honour the reasoning request. With links still untried, stopping
+ * here would let one dead middle link wall off a healthy last link behind
+ * the primary's error (#1342: ChatGPT auth dead, xAI 404, openrouter/free
+ * never called). A bare 400/403 is NOT link-scoped: it can be the request
+ * itself (malformed schema, moderation flag), and re-sending that elsewhere
+ * is exactly what this chain must never do — adapters that know a 403 is an
+ * account problem classify it in `details` instead.
+ */
+function isLinkScopedRefusal(error: unknown, isFallback: boolean): boolean {
+  if (error instanceof ReasoningConfigurationError) return isFallback;
+  return error instanceof ProviderError && error.status === 404 && error.source !== 'output';
+}
+
+/**
  * What the caller sees once every link failed over. Normally the first error:
  * it is the one the owner configured as primary, and the one existing messages
  * (plan exhausted, sign in again) already know how to explain. But when the
@@ -234,6 +250,9 @@ class ProviderChain implements Provider {
       ),
       ...(saved?.lastFallbackError !== undefined && this.known.has(saved.lastFallbackError.link)
         ? { lastFallbackError: saved.lastFallbackError }
+        : {}),
+      ...(saved?.lastError !== undefined && this.known.has(saved.lastError.link)
+        ? { lastError: saved.lastError }
         : {}),
     };
   }
@@ -315,11 +334,26 @@ class ProviderChain implements Provider {
     if (hadCooldown) delete this.state.cooldowns[link.id];
     const hadError = this.state.lastFallbackError?.link === link.id;
     if (hadError) delete this.state.lastFallbackError;
+    const hadLastError = this.state.lastError?.link === link.id;
+    if (hadLastError) delete this.state.lastError;
     if (this.state.active !== link.id) {
       this.state.active = link.id;
       this.state.since = this.now();
-    } else if (!hadCooldown && !hadError) return;
+    } else if (!hadCooldown && !hadError && !hadLastError) return;
     this.publish();
+  }
+
+  /** Secret-free record of the last link failure, for `/debug` detail. */
+  private recordError(link: ChainLink, error: unknown, reason?: FailoverReason): void {
+    this.state.lastError = {
+      link: link.id,
+      at: this.now(),
+      ...(reason === undefined ? {} : { reason }),
+      ...(error instanceof ProviderError && error.status !== undefined
+        ? { status: error.status }
+        : {}),
+      kind: error instanceof Error ? error.name : 'Error',
+    };
   }
 
   private failed(
@@ -330,6 +364,7 @@ class ProviderChain implements Provider {
   ): void {
     const cooldown = cooldownFor(error, reason, this.now());
     this.state.cooldowns[link.id] = cooldown;
+    this.recordError(link, error, reason);
     this.publish();
     try {
       this.options.onFailover?.({
@@ -366,8 +401,28 @@ class ProviderChain implements Provider {
         : {}),
       kind: error instanceof Error ? error.name : 'Error',
     };
+    this.recordError(link, error);
     this.publish();
     throw firstError;
+  }
+
+  /**
+   * A link-scoped refusal with links still untried: record it (doctor and
+   * `/debug` can name the dead link) and move on. No cooldown: the refusal
+   * is not an account pause, and the next call re-probes the link — it may
+   * exist by then — while this call reaches the healthy link behind it.
+   */
+  private skippedRefusal(link: ChainLink, error: unknown): void {
+    this.state.lastFallbackError = {
+      link: link.id,
+      at: this.now(),
+      ...(error instanceof ProviderError && error.status !== undefined
+        ? { status: error.status }
+        : {}),
+      kind: error instanceof Error ? error.name : 'Error',
+    };
+    this.recordError(link, error);
+    this.publish();
   }
 
   nextLink(): ChainLink {
@@ -384,7 +439,16 @@ class ProviderChain implements Provider {
       return undefined;
     }
     try {
-      return await provider.resolveReasoning?.(await this.callFor(call, link, provider));
+      const resolution = await provider.resolveReasoning?.(
+        await this.callFor(call, link, provider),
+      );
+      // The preflight must not preempt the chain: when the next link is a
+      // fallback that cannot honour the reasoning request, `callFor`
+      // degrades it on the real call (or a later link serves). Only the
+      // primary keeps the strict behaviour — there it is the owner's
+      // configuration to fix.
+      if (resolution?.status === 'unsupported' && link !== this.links[0]) return undefined;
+      return resolution;
     } catch (error) {
       // Preflight is diagnostic. The actual invocation lets the adapter
       // recheck the request and the existing chain handle an account/outage
@@ -411,6 +475,11 @@ class ProviderChain implements Provider {
         if (call.signal?.aborted) throw error;
         const reason = failoverReason(error);
         if (reason === null) {
+          if (i < order.length - 1 && isLinkScopedRefusal(error, link !== this.links[0])) {
+            firstError ??= error;
+            this.skippedRefusal(link, error);
+            continue;
+          }
           if (firstError !== undefined) this.fallbackRefused(link, error, firstError);
           throw error;
         }
@@ -458,6 +527,11 @@ class ProviderChain implements Provider {
         if (yielded || call.signal?.aborted) throw error;
         const reason = failoverReason(error);
         if (reason === null) {
+          if (i < order.length - 1 && isLinkScopedRefusal(error, link !== this.links[0])) {
+            firstError ??= error;
+            this.skippedRefusal(link, error);
+            continue;
+          }
           if (firstError !== undefined) this.fallbackRefused(link, error, firstError);
           throw error;
         }

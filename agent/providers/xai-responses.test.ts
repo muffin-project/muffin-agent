@@ -387,6 +387,21 @@ describe('endings and failures', () => {
     expect(error.retryable).toBe(true);
   });
 
+  it('classifies an xAI 403 as credentials unavailable, so the chain can fail over (#1342)', async () => {
+    const { provider } = harness([
+      () =>
+        new Response(JSON.stringify({ error: { message: 'not entitled' } }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        }),
+    ]);
+    const error = (await provider.chat(CALL).catch((caught: unknown) => caught)) as ProviderError;
+    expect(error).toBeInstanceOf(ProviderError);
+    expect(error.status).toBe(403);
+    expect(error.retryable).toBe(false);
+    expect(error.details).toMatchObject({ credentials: 'unavailable' });
+  });
+
   it('turns an in-band response.failed into a provider error, not an empty answer', async () => {
     const { provider } = harness([
       () =>

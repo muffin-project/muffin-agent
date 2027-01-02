@@ -41,6 +41,19 @@ export type LaneChainState = {
    * the provider's text.
    */
   lastFallbackError?: { link: string; at: number; status?: number; kind: string };
+  /**
+   * The last link failure of any class (auth/quota/rate-limit/outage pause,
+   * or a link-scoped refusal that was skipped or masked), for `/debug`
+   * detail. Class, status and failover reason only, never provider text.
+   * Additive: older state files simply lack it.
+   */
+  lastError?: {
+    link: string;
+    at: number;
+    reason?: FailoverReason;
+    status?: number;
+    kind: string;
+  };
 };
 
 export type ChainState = {
@@ -190,13 +203,18 @@ export function clearChainPauses(
       record.lastFallbackError !== undefined &&
       (options.apiKeyRef === undefined ||
         record.lastFallbackError.link.split('|')[2] === options.apiKeyRef);
-    if (removed === 0 && !dropError) continue;
+    const dropLastError =
+      record.lastError !== undefined &&
+      (options.apiKeyRef === undefined ||
+        record.lastError.link.split('|')[2] === options.apiKeyRef);
+    if (removed === 0 && !dropError && !dropLastError) continue;
     cleared += removed;
-    const { lastFallbackError, ...rest } = record;
+    const { lastFallbackError, lastError, ...rest } = record;
     writeLaneChainState(home, lane, {
       ...rest,
       cooldowns,
       ...(dropError || lastFallbackError === undefined ? {} : { lastFallbackError }),
+      ...(dropLastError || lastError === undefined ? {} : { lastError }),
     });
   }
   return cleared;

@@ -104,7 +104,18 @@ export class XaiResponsesProvider implements Provider {
       // A broken stream must not reach the loop as a stream error: `chat()`
       // is the non-streaming path, and its failures are provider errors.
       if (error instanceof ProviderStreamError)
-        throw new ProviderError(error.message, true, undefined, 'transport');
+        throw new ProviderError(
+          error.message,
+          true,
+          undefined,
+          'transport',
+          undefined,
+          false,
+          // Broken before any event: an outage the chain may fail over.
+          // Broken mid-stream stays unclassified here; bytes already
+          // reached the caller on the streaming path.
+          error.partial ? undefined : { connection: true, receivedAnyEvent: false },
+        );
       throw error;
     }
     throw new ProviderError('xAI Responses ended without a result', true, undefined, 'transport');
@@ -127,7 +138,7 @@ export class XaiResponsesProvider implements Provider {
         ...(key === undefined ? {} : { headers: { 'x-grok-conv-id': key } }),
       });
     } catch (error) {
-      throw wrap(error);
+      throw classifyXaiError(wrap(error));
     }
 
     let terminal: ResponseObject | undefined;
@@ -173,9 +184,11 @@ export class XaiResponsesProvider implements Provider {
           case 'response.failed':
             throw failedResponse(event.response);
           case 'error':
-            throw providerErrorFromWire(
-              { code: numericCode(event.code), message: event.message },
-              call.model,
+            throw classifyXaiError(
+              providerErrorFromWire(
+                { code: numericCode(event.code), message: event.message },
+                call.model,
+              ),
             );
           default:
             break;
@@ -185,17 +198,19 @@ export class XaiResponsesProvider implements Provider {
       // In-band failure: the SDK raises it as an APIError with no HTTP status.
       if (error instanceof OpenAI.APIError && error.status === undefined) {
         const payload = (error as unknown as { error?: unknown }).error;
-        throw providerErrorFromWire(
-          payload !== undefined && payload !== null
-            ? payload
-            : { code: numericCode(error.code), message: error.message },
-          call.model,
-          error.headers,
+        throw classifyXaiError(
+          providerErrorFromWire(
+            payload !== undefined && payload !== null
+              ? payload
+              : { code: numericCode(error.code), message: error.message },
+            call.model,
+            error.headers,
+          ),
         );
       }
       if (error instanceof ProviderError || error instanceof ReasoningConfigurationError)
         throw error;
-      if (error instanceof OpenAI.APIError) throw wrap(error);
+      if (error instanceof OpenAI.APIError) throw classifyXaiError(wrap(error));
       throw new ProviderStreamError(
         error instanceof Error ? error.message : String(error),
         receivedAnyEvent,
@@ -299,10 +314,30 @@ function numericCode(code: unknown): number | undefined {
 
 function failedResponse(response: ResponseObject): ProviderError {
   const error = response.error;
-  return providerErrorFromWire(
-    { code: numericCode(error?.code), message: error?.message ?? 'response failed' },
-    response.model,
+  return classifyXaiError(
+    providerErrorFromWire(
+      { code: numericCode(error?.code), message: error?.message ?? 'response failed' },
+      response.model,
+    ),
   );
+}
+
+/**
+ * A 403 from xAI's own API is an account problem — the login/key is not
+ * entitled to the developer API — not a verdict on the request content.
+ * Classifying it here (ADR-0113's known limit, #1342) lets the chain cool
+ * this link down as `auth` and reach the link behind it, instead of
+ * stopping the turn behind the primary's error. A bare 403 from a router
+ * (OpenRouter guardrails/moderation) keeps the opposite meaning and is
+ * never classified: that distinction belongs to the adapter that knows
+ * whose 403 it is.
+ */
+function classifyXaiError(error: ProviderError): ProviderError {
+  if (error.status !== 403 || error.details?.credentials !== undefined) return error;
+  return new ProviderError(error.message, false, 403, 'transport', error.retryAfterMs, false, {
+    ...(error.details ?? {}),
+    credentials: 'unavailable',
+  });
 }
 
 function resultFromResponse(
