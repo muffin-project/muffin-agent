@@ -439,19 +439,6 @@ export class ChatGPTConnection {
         throw new ChatGPTSignInError('changed', 'ChatGPT sign-in authorization changed');
       }
     };
-    // Set just before the pending checkpoint is saved: a failure
-    // from there on where the consent binding fell, the flow was
-    // aborted/timed out, or identity is definitively wrong must take
-    // this flow's pending tokens back out under the lock, or
-    // `accessToken()` would later promote a login whose consent
-    // binding already fell. A transient provider failure (identity
-    // validation unavailable) keeps the checkpoint instead: that is
-    // the designed recovery, and its outcome text claims nothing
-    // about saving. Set before the save so a save that lands
-    // and then errors is still cleaned; the nonce+refresh match in
-    // the cleanup makes a save that never landed a no-op and never
-    // touches another flow's pending checkpoint.
-    let pendingCheckpoint: { nonce: string; refreshToken: string } | undefined;
     try {
       try {
         await options.openBrowser(authorize.toString());
@@ -515,6 +502,10 @@ export class ChatGPTConnection {
       ) {
         throw new Error(SAFE_ERROR);
       }
+      // Narrowed by the checks above; named so the lock-section
+      // closure below keeps the string types.
+      const loginIdToken = token.id_token;
+      const loginRefreshToken = token.refresh_token;
       const profile: Profile = {
         id: profileId,
         clientId: issuedClientId,
@@ -534,73 +525,140 @@ export class ChatGPTConnection {
         },
       };
       stillAuthorized();
-      pendingCheckpoint = { nonce, refreshToken: token.refresh_token };
-      await this.withRefreshLock(async () => {
-        stillAuthorized();
-        const latest = this.readStore();
-        const current = latest.profiles.find((item) => item.id === profileId);
-        if (
-          existing &&
-          (!current ||
-            current.clientId !== existing.clientId ||
-            current.subject !== existing.subject ||
-            current.tokens?.refreshToken !== existing.tokens?.refreshToken ||
-            current.tokens?.idToken !== existing.tokens?.idToken)
-        ) {
-          throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
-        }
-        if (
-          !existing &&
-          (!current || current.clientId !== issuedClientId || current.subject !== '')
-        ) {
-          throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
-        }
-        if (existing) {
-          if (!current)
+      // One lock section from the pending checkpoint through identity
+      // validation to activation or discard. Releasing the lock
+      // between checkpoint and validation let a concurrent
+      // `accessToken()` promote `pendingSignIn` with no consent
+      // binding while that binding fell or the flow aborted, and the
+      // later discard was then a no-op under a receipt claiming no
+      // new login was activated. Validation under the lock is what
+      // `accessToken()` already does, and neither it nor
+      // `validateIdentity` retakes the lock, so this cannot deadlock.
+      // The code exchange stays outside: the checkpoint is after it.
+      // A transient provider failure (identity validation
+      // unavailable) with the binding intact keeps the checkpoint:
+      // that is the designed recovery, and its outcome text claims
+      // nothing about saving. Changed/abort/definitively-wrong
+      // identity discards inside this same section, before the lock
+      // is released, so no promotion can slip in between; a discard
+      // failure propagates instead of being swallowed under that
+      // receipt.
+      const validated = await this.withRefreshLock(async () => {
+        // Set before the checkpoint write: a write that lands and
+        // then errors is still cleaned, and the nonce+refresh match
+        // in the discard makes a write that never landed a no-op
+        // that never touches another flow's pending checkpoint.
+        let checkpointMaybeSaved = false;
+        try {
+          stillAuthorized();
+          const latest = this.readStore();
+          const current = latest.profiles.find((item) => item.id === profileId);
+          if (
+            existing &&
+            (!current ||
+              current.clientId !== existing.clientId ||
+              current.subject !== existing.subject ||
+              current.tokens?.refreshToken !== existing.tokens?.refreshToken ||
+              current.tokens?.idToken !== existing.tokens?.idToken)
+          ) {
             throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
-          current.pendingSignIn = { nonce, tokens: profile.tokens! };
-        } else {
-          const index = latest.profiles.findIndex((item) => item.id === profileId);
-          if (index >= 0) latest.profiles[index] = profile;
-          else latest.profiles.push(profile);
+          }
+          if (
+            !existing &&
+            (!current || current.clientId !== issuedClientId || current.subject !== '')
+          ) {
+            throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
+          }
+          if (existing) {
+            if (!current)
+              throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
+            current.pendingSignIn = { nonce, tokens: profile.tokens! };
+          } else {
+            const index = latest.profiles.findIndex((item) => item.id === profileId);
+            if (index >= 0) latest.profiles[index] = profile;
+            else latest.profiles.push(profile);
+          }
+          checkpointMaybeSaved = true;
+          this.writeStore(latest);
+          const identity = await this.validateIdentity(
+            loginIdToken,
+            issuedClientId,
+            nonce,
+            options.signal,
+            receivedAt,
+          );
+          if (existing && existing.subject !== identity.sub)
+            throw new ChatGPTSignInError('changed', 'ChatGPT account identity changed');
+          stillAuthorized();
+          abortIfNeeded(options.signal);
+          const activationStore = this.readStore();
+          const activationProfile = activationStore.profiles.find((item) => item.id === profileId);
+          const candidate = existing
+            ? activationProfile?.pendingSignIn?.tokens
+            : activationProfile?.tokens;
+          const candidateNonce = existing
+            ? activationProfile?.pendingSignIn?.nonce
+            : activationProfile?.pendingNonce;
+          if (
+            !activationProfile ||
+            !candidate ||
+            activationProfile.clientId !== issuedClientId ||
+            candidate.refreshToken !== loginRefreshToken ||
+            candidate.idToken !== loginIdToken ||
+            candidateNonce !== nonce
+          ) {
+            throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
+          }
+          activationProfile.subject = identity.sub;
+          if (typeof identity.email === 'string') activationProfile.email = identity.email;
+          delete activationProfile.pendingNonce;
+          activationProfile.tokens = candidate;
+          activationProfile.tokens.pendingIdentity = false;
+          delete activationProfile.pendingSignIn;
+          delete activationProfile.lastRefresh;
+          if (activationStore.activeProfileId === activeAtStart)
+            activationStore.activeProfileId = activationProfile.id;
+          this.writeStore(activationStore);
+          return identity;
+        } catch (error) {
+          const definitive =
+            error instanceof ChatGPTSignInError
+              ? error.kind === 'changed' || error.kind === 'cancelled' || error.kind === 'refused'
+              : error instanceof Error && error.message === 'ChatGPT identity validation failed';
+          // A transient failure must not keep a promotable checkpoint
+          // when the binding fell underneath it, and its outcome is
+          // then the binding's, not the provider's.
+          let bindingError: ChatGPTSignInError | undefined;
+          if (!definitive) {
+            if (options.signal?.aborted) {
+              bindingError = new ChatGPTSignInError('cancelled', 'ChatGPT sign-in cancelled');
+            } else if (options.stillAuthorized) {
+              try {
+                if (!options.stillAuthorized()) {
+                  bindingError = new ChatGPTSignInError(
+                    'changed',
+                    'ChatGPT sign-in authorization changed',
+                  );
+                }
+              } catch {
+                bindingError = new ChatGPTSignInError(
+                  'changed',
+                  'ChatGPT sign-in authorization changed',
+                );
+              }
+            }
+          }
+          if (checkpointMaybeSaved && (definitive || bindingError)) {
+            this.discardPendingSignInLocked({
+              profileId,
+              existing: existing !== undefined,
+              activeAtStart,
+              nonce,
+              refreshToken: loginRefreshToken,
+            });
+          }
+          throw bindingError ?? error;
         }
-        this.writeStore(latest);
-      }, options.signal);
-      const validated = await this.validateIdentity(
-        token.id_token,
-        issuedClientId,
-        nonce,
-        options.signal,
-        receivedAt,
-      );
-      if (existing && existing.subject !== validated.sub)
-        throw new ChatGPTSignInError('changed', 'ChatGPT account identity changed');
-      stillAuthorized();
-      await this.withRefreshLock(async () => {
-        stillAuthorized();
-        const latest = this.readStore();
-        const current = latest.profiles.find((item) => item.id === profileId);
-        const candidate = existing ? current?.pendingSignIn?.tokens : current?.tokens;
-        const candidateNonce = existing ? current?.pendingSignIn?.nonce : current?.pendingNonce;
-        if (
-          !current ||
-          !candidate ||
-          current.clientId !== issuedClientId ||
-          candidate.refreshToken !== token.refresh_token ||
-          candidate.idToken !== token.id_token ||
-          candidateNonce !== nonce
-        ) {
-          throw new ChatGPTSignInError('changed', 'ChatGPT profile changed during sign-in');
-        }
-        current.subject = validated.sub;
-        if (typeof validated.email === 'string') current.email = validated.email;
-        delete current.pendingNonce;
-        current.tokens = candidate;
-        current.tokens.pendingIdentity = false;
-        delete current.pendingSignIn;
-        delete current.lastRefresh;
-        if (latest.activeProfileId === activeAtStart) latest.activeProfileId = current.id;
-        this.writeStore(latest);
       }, options.signal);
       profile.subject = validated.sub;
       if (typeof validated.email === 'string') profile.email = validated.email;
@@ -610,33 +668,10 @@ export class ChatGPTConnection {
       profile.tokens.pendingIdentity = false;
       return safeSession(profile);
     } catch (error) {
-      // Binding rechecked here too: a transient error must not keep
-      // a promotable checkpoint when the binding fell underneath it.
-      let bindingFell = options.signal?.aborted === true;
-      if (!bindingFell && options.stillAuthorized) {
-        try {
-          bindingFell = !options.stillAuthorized();
-        } catch {
-          bindingFell = true;
-        }
-      }
-      const definitive =
-        error instanceof ChatGPTSignInError
-          ? error.kind === 'changed' || error.kind === 'cancelled' || error.kind === 'refused'
-          : error instanceof Error && error.message === 'ChatGPT identity validation failed';
-      if (pendingCheckpoint && (bindingFell || definitive)) {
-        // No caller signal: an abort is exactly when this must run.
-        // A cleanup failure (store/lock unavailable) must not mask
-        // the sign-in error; the pending checkpoint is then left for
-        // the identity check in `accessToken()` to refuse or promote
-        // on its own terms, never silently activated here.
-        await this.discardPendingSignIn({
-          profileId,
-          existing: existing !== undefined,
-          activeAtStart,
-          ...pendingCheckpoint,
-        }).catch(() => undefined);
-      }
+      // No discard here: the pending checkpoint only ever exists
+      // inside the lock section above, which activates or discards
+      // it before releasing the lock. A second, swallowed discard
+      // attempt from here is exactly the window that lied.
       if (error instanceof ChatGPTSignInError) throw error;
       if (
         error instanceof Error &&
@@ -650,52 +685,52 @@ export class ChatGPTConnection {
   }
 
   /**
-   * Take back this flow's pending checkpoint after a failed sign-in,
-   * under the refresh lock, only when nonce and refresh token still
-   * match this flow exactly: another flow's pending checkpoint, an
+   * Take back this flow's pending checkpoint after a failed sign-in.
+   * The caller must already hold the refresh lock (the checkpoint,
+   * validation and this discard are one section); only when nonce
+   * and refresh token still match this flow exactly: another flow's
+   * pending checkpoint, an
    * already-activated profile and the previous active tokens are
    * never touched. A new profile keeps its issued-registration shell
    * (id + clientId, no tokens, no subject, no email): the dynamic
    * registration was retained before the one-use code exchange on
    * purpose, and the shell alone grants nothing and promotes nothing.
    */
-  private async discardPendingSignIn(input: {
+  private discardPendingSignInLocked(input: {
     profileId: string;
     existing: boolean;
     activeAtStart: string | null;
     nonce: string;
     refreshToken: string;
-  }): Promise<void> {
-    await this.withRefreshLock(async () => {
-      const latest = this.readStore();
-      const current = latest.profiles.find((item) => item.id === input.profileId);
-      if (!current) return;
-      if (input.existing) {
-        const pending = current.pendingSignIn;
-        if (pending?.nonce !== input.nonce || pending.tokens.refreshToken !== input.refreshToken)
-          return;
-        delete current.pendingSignIn;
-      } else {
-        if (
-          current.subject !== '' ||
-          current.pendingNonce !== input.nonce ||
-          current.tokens?.refreshToken !== input.refreshToken ||
-          !current.tokens.pendingIdentity
-        )
-          return;
-        current.tokens = null;
-        delete current.pendingNonce;
-        delete current.email;
-        // Selected while pending, then never activated: do not strand
-        // the active pointer on an empty registration shell.
-        if (latest.activeProfileId === current.id && input.activeAtStart !== current.id) {
-          latest.activeProfileId = latest.profiles.some((item) => item.id === input.activeAtStart)
-            ? input.activeAtStart
-            : null;
-        }
+  }): void {
+    const latest = this.readStore();
+    const current = latest.profiles.find((item) => item.id === input.profileId);
+    if (!current) return;
+    if (input.existing) {
+      const pending = current.pendingSignIn;
+      if (pending?.nonce !== input.nonce || pending.tokens.refreshToken !== input.refreshToken)
+        return;
+      delete current.pendingSignIn;
+    } else {
+      if (
+        current.subject !== '' ||
+        current.pendingNonce !== input.nonce ||
+        current.tokens?.refreshToken !== input.refreshToken ||
+        !current.tokens.pendingIdentity
+      )
+        return;
+      current.tokens = null;
+      delete current.pendingNonce;
+      delete current.email;
+      // Selected while pending, then never activated: do not strand
+      // the active pointer on an empty registration shell.
+      if (latest.activeProfileId === current.id && input.activeAtStart !== current.id) {
+        latest.activeProfileId = latest.profiles.some((item) => item.id === input.activeAtStart)
+          ? input.activeAtStart
+          : null;
       }
-      this.writeStore(latest);
-    });
+    }
+    this.writeStore(latest);
   }
 
   /**
