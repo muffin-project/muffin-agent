@@ -1,3 +1,8 @@
+import type {
+  AuthReconnectProvider,
+  AuthReconnectStatus,
+  PreparedAuthReconnect,
+} from './auth-reconnect.js';
 import type { CalendarConnectAvailability, PreparedCalendarConnect } from './calendar-connect.js';
 import type { ConnectionProvider as Service } from './catalog.js';
 import type { PreparedCheck } from './check.js';
@@ -42,6 +47,10 @@ export function createConnectionController(
   prepareDisconnect?: (id: Service) => PreparedDisconnect | null,
   prepareConnect?: () => PreparedCalendarConnect | null,
   connectAvailability?: () => CalendarConnectAvailability,
+  authReconnect?: {
+    prepare(provider: AuthReconnectProvider): PreparedAuthReconnect | null;
+    status(provider: AuthReconnectProvider): AuthReconnectStatus;
+  },
 ) {
   const byId = new Map(providers.map((provider) => [provider.id, provider]));
   return {
@@ -100,6 +109,37 @@ export function createConnectionController(
     calendarConnectAvailability(actor: ConnectionActor): CalendarConnectAvailability | null {
       if (!actor.isCurrentOwnerDm()) return null;
       return connectAvailability?.() ?? null;
+    },
+    /** ChatGPT/xAI reconnect, owner DM only, like the Calendar tap. */
+    prepareAuthReconnect(
+      actor: ConnectionActor,
+      provider: AuthReconnectProvider,
+    ): PreparedAuthReconnect | null {
+      if (!actor.isCurrentOwnerDm()) return null;
+      const reconnect = authReconnect?.prepare(provider);
+      if (!reconnect) return null;
+      const current = () => actor.isCurrentOwnerDm() && reconnect.current();
+      return {
+        provider,
+        current,
+        run: (signal, browserOpened) =>
+          current()
+            ? // The actor is rechecked inside the flow, immediately
+              // before the code exchange and before anything is saved.
+              reconnect.run(signal, browserOpened, () => actor.isCurrentOwnerDm())
+            : Promise.resolve({
+                state: 'failed' as const,
+                kind: 'changed' as const,
+                text: 'Scheda scaduta. Riapri /connetti.',
+              }),
+      };
+    },
+    authReconnectStatus(
+      actor: ConnectionActor,
+      provider: AuthReconnectProvider,
+    ): AuthReconnectStatus | null {
+      if (!actor.isCurrentOwnerDm()) return null;
+      return authReconnect?.status(provider) ?? null;
     },
     async handle(
       actor: ConnectionActor,

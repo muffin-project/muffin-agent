@@ -103,12 +103,26 @@ describe('compiled Telegram · connection views', () => {
             );
         await until(() => hub() !== undefined, 10_000);
         expect(hub()?.payload.reply_markup).toMatchObject({
-          inline_keyboard: ['github', 'gmail', 'calendar', 'mcp'].map((provider) => [
-            expect.objectContaining({
-              callback_data: 'view:' + provider,
-              text: expect.stringContaining('Non collegato'),
-            }),
-          ]),
+          inline_keyboard: [
+            ...['github', 'gmail', 'calendar', 'mcp'].map((provider) => [
+              expect.objectContaining({
+                callback_data: 'view:' + provider,
+                text: expect.stringContaining('Non collegato'),
+              }),
+            ]),
+            [
+              expect.objectContaining({
+                callback_data: 'view:auth:chatgpt',
+                text: expect.stringContaining('ChatGPT'),
+              }),
+            ],
+            [
+              expect.objectContaining({
+                callback_data: 'view:auth:xai',
+                text: expect.stringContaining('xAI'),
+              }),
+            ],
+          ],
         });
         const hubId = hub()?.messageId;
         if (!hubId) throw new Error('hub message has no confirmed message id');

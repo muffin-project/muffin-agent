@@ -13,7 +13,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChatGPTConnection, ChatGPTReauthenticationRequired } from './chatgpt-oauth.js';
+import {
+  ChatGPTConnection,
+  ChatGPTReauthenticationRequired,
+  ChatGPTSignInError,
+} from './chatgpt-oauth.js';
 
 const ISSUER = 'https://auth.openai.com';
 const JWKS_URL = `${ISSUER}/.well-known/jwks.json`;
@@ -34,6 +38,28 @@ function home(): string {
   const path = mkdtempSync(join(tmpdir(), 'muffin-chatgpt-oauth-'));
   homes.push(path);
   return path;
+}
+
+type StoredProfile = {
+  id: string;
+  clientId: string;
+  subject: string;
+  email?: string;
+  pendingNonce?: string;
+  pendingSignIn?: { nonce: string; tokens: { refreshToken: string } };
+  tokens: {
+    accessToken: string;
+    refreshToken: string;
+    idToken: string;
+    pendingIdentity: boolean;
+  } | null;
+};
+
+function storeAt(path: string): { activeProfileId: string | null; profiles: StoredProfile[] } {
+  return JSON.parse(readFileSync(join(path, 'secrets', 'chatgpt'), 'utf8')) as {
+    activeProfileId: string | null;
+    profiles: StoredProfile[];
+  };
 }
 
 function seedExpiredGrant(path: string): string {
@@ -106,6 +132,8 @@ function fakeFetch(
     loginIdToken?: (nonce: string) => Promise<string>;
     loginExpiresIn?: number;
     loginTokenType?: string;
+    loginAccessToken?: string;
+    loginRefreshToken?: string;
   } = {},
 ) {
   let refreshCount = 0;
@@ -130,8 +158,8 @@ function fakeFetch(
         // The test injects nonce out-of-band after the authorize URL is observed.
         const nonce = loginNonce;
         return Response.json({
-          access_token: 'access-login-secret',
-          refresh_token: 'refresh-login-secret',
+          access_token: options.loginAccessToken ?? 'access-login-secret',
+          refresh_token: options.loginRefreshToken ?? 'refresh-login-secret',
           id_token: await (options.loginIdToken?.(nonce) ?? idToken({ nonce })),
           token_type: options.loginTokenType ?? 'Bearer',
           scope: options.loginScopes ?? SCOPES,
@@ -207,6 +235,57 @@ async function signIn(
   });
   if (!authorize) throw new Error('browser was not opened');
   return { session, authorize };
+}
+
+async function attemptSignIn(
+  connection: ChatGPTConnection,
+  options: {
+    profileId?: string;
+    newProfile?: boolean;
+    stillAuthorized?: () => boolean;
+    signal?: AbortSignal;
+  } = {},
+): Promise<unknown> {
+  return connection
+    .signIn({
+      ...options,
+      openBrowser: async (url) => {
+        const auth = new URL(url);
+        loginNonce = auth.searchParams.get('nonce') ?? '';
+        const callback = auth.searchParams.get('redirect_uri') ?? '';
+        await fetch(
+          `${callback}?state=${encodeURIComponent(auth.searchParams.get('state') ?? '')}&code=auth-code&client_id=${CLIENT_ID}`,
+        );
+      },
+    })
+    .catch((caught: unknown) => caught);
+}
+
+/**
+ * Holds the first JWKS fetch open: sign-in is then parked inside
+ * identity validation with its pending checkpoint already saved,
+ * which is exactly where a concurrent `accessToken()` used to slip
+ * in and promote the pending login without the consent binding.
+ */
+function gatedJwks(service: ReturnType<typeof fakeFetch>) {
+  let releaseGate!: () => void;
+  let markEntered!: () => void;
+  const gate = new Promise<void>((resolveGate) => {
+    releaseGate = resolveGate;
+  });
+  const validationEntered = new Promise<void>((resolveEntered) => {
+    markEntered = resolveEntered;
+  });
+  let armed = true;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    if (armed && String(input) === JWKS_URL) {
+      armed = false;
+      markEntered();
+      await gate;
+    }
+    return service.fetchImpl(input, init);
+  };
+  return { fetchImpl, validationEntered, release: () => releaseGate() };
 }
 
 async function signInWithCallbackFixture(connection: ChatGPTConnection): Promise<void> {
@@ -359,14 +438,14 @@ describe('ChatGPT plan OAuth credentials', () => {
     });
     const connection = new ChatGPTConnection(path, { fetch: service.fetchImpl });
     const { session } = await signIn(connection);
-    const before = JSON.parse(readFileSync(join(path, 'secrets', 'chatgpt'), 'utf8')) as {
-      profiles: Array<{ tokens: { refreshToken: string } }>;
-    };
+    const before = storeAt(path);
     let reauthUrl: URL | undefined;
+    let reauthRawUrl = '';
     await expect(
       connection.signIn({
         profileId: session.profileId,
         openBrowser: async (url) => {
+          reauthRawUrl = url;
           reauthUrl = new URL(url);
           loginNonce = reauthUrl.searchParams.get('nonce') ?? '';
           const callback = reauthUrl.searchParams.get('redirect_uri')!;
@@ -376,14 +455,20 @@ describe('ChatGPT plan OAuth credentials', () => {
         },
       }),
     ).rejects.toThrow('ChatGPT account identity changed');
-    const after = JSON.parse(readFileSync(join(path, 'secrets', 'chatgpt'), 'utf8')) as {
-      profiles: Array<{ tokens: { refreshToken: string }; pendingSignIn?: unknown }>;
-    };
+    const after = storeAt(path);
     expect(reauthUrl?.searchParams.get('client_id')).toBe(CLIENT_ID);
     expect(reauthUrl?.searchParams.has('agent_name_hint')).toBe(false);
-    expect(reauthUrl?.searchParams.has('id_token_hint')).toBe(true);
-    expect(after.profiles[0]?.tokens.refreshToken).toBe(before.profiles[0]?.tokens.refreshToken);
-    expect(after.profiles[0]?.pendingSignIn).toBeDefined();
+    // The opener spawns this URL as argv (readable in `ps`): no hint,
+    // no email, no token of the saved login may ride in it.
+    expect(reauthUrl?.searchParams.has('id_token_hint')).toBe(false);
+    expect(reauthUrl?.searchParams.has('login_hint')).toBe(false);
+    expect(reauthRawUrl).not.toContain('account@example.test');
+    expect(reauthRawUrl).not.toContain(encodeURIComponent('account@example.test'));
+    expect(reauthRawUrl).not.toContain(before.profiles[0]?.tokens?.idToken ?? 'missing');
+    expect(after.profiles[0]?.tokens?.refreshToken).toBe(before.profiles[0]?.tokens?.refreshToken);
+    // Identity mismatch after the pending checkpoint: this flow's
+    // pending tokens are taken back, never left promotable.
+    expect(after.profiles[0]?.pendingSignIn).toBeUndefined();
     expect(connection.profiles()[0]?.connected).toBe(true);
   });
 
@@ -410,6 +495,267 @@ describe('ChatGPT plan OAuth credentials', () => {
     };
     const exchangeConnection = new ChatGPTConnection(exchangePath, { fetch: failing });
     await expect(signIn(exchangeConnection)).rejects.toThrow('ChatGPT connection failed');
+  });
+
+  it('stillAuthorized false after consent: typed changed, no exchange, nothing saved', async () => {
+    const path = home();
+    const service = fakeFetch();
+    const connection = new ChatGPTConnection(path, { fetch: service.fetchImpl });
+    const error = await connection
+      .signIn({
+        stillAuthorized: () => false,
+        openBrowser: async (url) => {
+          const auth = new URL(url);
+          const callback = auth.searchParams.get('redirect_uri');
+          await fetch(
+            `${callback}?state=${encodeURIComponent(auth.searchParams.get('state') ?? '')}&code=auth-code&client_id=${CLIENT_ID}`,
+          );
+        },
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'changed' });
+    expect(String(error)).not.toContain('id_token_hint');
+    // No token exchange was attempted and no profile was checkpointed.
+    expect(service.requests.some((request) => request.url.includes('/oauth/token'))).toBe(false);
+    expect(connection.session()).toBeNull();
+    expect(connection.profiles()).toHaveLength(0);
+  });
+
+  it('browser failure is typed and never echoes the authorize URL', async () => {
+    const path = home();
+    const connection = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const error = await connection
+      .signIn({
+        openBrowser: async () => {
+          throw new Error('spawn failed');
+        },
+      })
+      .catch((caught: unknown) => caught);
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'browser' });
+    expect(String(error)).not.toMatch(/auth\.openai\.com|id_token_hint|login_hint/);
+  });
+
+  it('stillAuthorized falls after the pending checkpoint: pending taken back, old login stays', async () => {
+    const path = home();
+    const first = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const { session } = await signIn(first);
+    const service = fakeFetch({
+      loginAccessToken: 'access-new-secret',
+      loginRefreshToken: 'refresh-new-secret',
+    });
+    const connection = new ChatGPTConnection(path, { fetch: service.fetchImpl });
+    let calls = 0;
+    let pendingAtDrop = false;
+    const error = await attemptSignIn(connection, {
+      profileId: session.profileId,
+      stillAuthorized: () => {
+        calls += 1;
+        // Calls: callback, exchange, pending save (out+in), then the
+        // post-validation recheck — the checkpoint is already saved.
+        if (calls === 5) {
+          pendingAtDrop = storeAt(path).profiles[0]?.pendingSignIn !== undefined;
+          return false;
+        }
+        return true;
+      },
+    });
+    expect(pendingAtDrop).toBe(true);
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'changed' });
+    const after = storeAt(path);
+    expect(after.profiles[0]?.pendingSignIn).toBeUndefined();
+    expect(after.profiles[0]?.tokens?.refreshToken).toBe('refresh-login-secret');
+    // accessToken must not promote the dropped flow's tokens.
+    await expect(connection.accessToken()).resolves.toBe('access-login-secret');
+    expect(connection.session()).toMatchObject({ connected: true, usable: true });
+  });
+
+  it('abort after the pending checkpoint: pending taken back despite the aborted signal', async () => {
+    const path = home();
+    const first = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const { session } = await signIn(first);
+    const service = fakeFetch({
+      loginAccessToken: 'access-new-secret',
+      loginRefreshToken: 'refresh-new-secret',
+    });
+    const controller = new AbortController();
+    let armed = true;
+    const connection = new ChatGPTConnection(path, {
+      fetch: async (input, init) => {
+        // Abort while identity validation is in flight, after the
+        // pending checkpoint has been saved.
+        if (armed && String(input) === JWKS_URL) {
+          armed = false;
+          expect(storeAt(path).profiles[0]?.pendingSignIn).toBeDefined();
+          controller.abort();
+        }
+        return service.fetchImpl(input, init);
+      },
+    });
+    const error = await attemptSignIn(connection, {
+      profileId: session.profileId,
+      signal: controller.signal,
+    });
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'cancelled' });
+    expect(storeAt(path).profiles[0]?.pendingSignIn).toBeUndefined();
+    await expect(connection.accessToken()).resolves.toBe('access-login-secret');
+  });
+
+  it('concurrent accessToken during validation, binding falls: no promotion, old login stays, changed is true', async () => {
+    const path = home();
+    const first = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const { session } = await signIn(first);
+    const gated = gatedJwks(
+      fakeFetch({
+        loginAccessToken: 'access-new-secret',
+        loginRefreshToken: 'refresh-new-secret',
+      }),
+    );
+    const connection = new ChatGPTConnection(path, { fetch: gated.fetchImpl });
+    let authorized = true;
+    const attempt = attemptSignIn(connection, {
+      profileId: session.profileId,
+      stillAuthorized: () => authorized,
+    });
+    await gated.validationEntered;
+    // Checkpoint saved, validation in flight, lock held by sign-in.
+    expect(storeAt(path).profiles[0]?.pendingSignIn).toBeDefined();
+    // A separate instance: only the cross-instance lock can stop it
+    // promoting the pending login while the binding is about to fall.
+    const concurrent = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    let concurrentSettled = false;
+    const concurrentToken = concurrent.accessToken().then((token) => {
+      concurrentSettled = true;
+      return token;
+    });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    expect(concurrentSettled).toBe(false);
+    authorized = false;
+    gated.release();
+    const error = await attempt;
+    expect(error).toBeInstanceOf(ChatGPTSignInError);
+    expect(error).toMatchObject({ kind: 'changed' });
+    // It waited out the section, then used the old login: the
+    // discarded pending tokens were never promoted.
+    await expect(concurrentToken).resolves.toBe('access-login-secret');
+    const after = storeAt(path);
+    expect(after.profiles[0]?.pendingSignIn).toBeUndefined();
+    expect(after.profiles[0]?.tokens?.refreshToken).toBe('refresh-login-secret');
+    expect(connection.session()).toMatchObject({ connected: true, usable: true });
+  });
+
+  it('concurrent accessToken during validation, binding holds: sign-in activates, waiter uses the new login', async () => {
+    const path = home();
+    const first = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const { session } = await signIn(first);
+    const gated = gatedJwks(
+      fakeFetch({
+        loginAccessToken: 'access-new-secret',
+        loginRefreshToken: 'refresh-new-secret',
+      }),
+    );
+    const connection = new ChatGPTConnection(path, { fetch: gated.fetchImpl });
+    const attempt = attemptSignIn(connection, { profileId: session.profileId });
+    await gated.validationEntered;
+    expect(storeAt(path).profiles[0]?.pendingSignIn).toBeDefined();
+    const concurrent = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    let concurrentSettled = false;
+    const concurrentToken = concurrent.accessToken().then((token) => {
+      concurrentSettled = true;
+      return token;
+    });
+    await new Promise((resolveWait) => setTimeout(resolveWait, 50));
+    expect(concurrentSettled).toBe(false);
+    gated.release();
+    // The receipt basis is intact: sign-in itself activated.
+    await expect(attempt).resolves.toMatchObject({ connected: true, usable: true });
+    await expect(concurrentToken).resolves.toBe('access-new-secret');
+    const after = storeAt(path);
+    expect(after.profiles[0]?.pendingSignIn).toBeUndefined();
+    expect(after.profiles[0]?.tokens?.refreshToken).toBe('refresh-new-secret');
+  });
+
+  it('cleanup never touches another flow pending checkpoint', async () => {
+    const path = home();
+    const first = new ChatGPTConnection(path, { fetch: fakeFetch().fetchImpl });
+    const { session } = await signIn(first);
+    const connection = new ChatGPTConnection(path, {
+      fetch: fakeFetch({
+        loginAccessToken: 'access-new-secret',
+        loginRefreshToken: 'refresh-new-secret',
+      }).fetchImpl,
+    });
+    let calls = 0;
+    const error = await attemptSignIn(connection, {
+      profileId: session.profileId,
+      stillAuthorized: () => {
+        calls += 1;
+        if (calls === 5) {
+          // Another flow overwrote the pending checkpoint meanwhile.
+          const store = storeAt(path) as {
+            profiles: Array<Record<string, unknown>>;
+          };
+          const profile = store.profiles[0] as {
+            pendingSignIn: { nonce: string; tokens: { refreshToken: string } };
+          };
+          profile.pendingSignIn.nonce = 'other-flow-nonce';
+          profile.pendingSignIn.tokens.refreshToken = 'refresh-other-secret';
+          writeFileSync(join(path, 'secrets', 'chatgpt'), JSON.stringify(store), { mode: 0o600 });
+          return false;
+        }
+        return true;
+      },
+    });
+    expect(error).toMatchObject({ kind: 'changed' });
+    const after = storeAt(path);
+    expect(after.profiles[0]?.pendingSignIn?.nonce).toBe('other-flow-nonce');
+    expect(after.profiles[0]?.pendingSignIn?.tokens.refreshToken).toBe('refresh-other-secret');
+    expect(after.profiles[0]?.tokens?.refreshToken).toBe('refresh-login-secret');
+  });
+
+  it('new profile: binding falls after pending save, tokens removed, registration shell kept', async () => {
+    const path = home();
+    const connection = new ChatGPTConnection(path, {
+      fetch: fakeFetch({
+        loginAccessToken: 'access-new-secret',
+        loginRefreshToken: 'refresh-new-secret',
+      }).fetchImpl,
+    });
+    let calls = 0;
+    let pendingAtDrop = false;
+    const error = await attemptSignIn(connection, {
+      stillAuthorized: () => {
+        calls += 1;
+        // Calls: callback, registration save, exchange, pending save
+        // (out+in), then the post-validation recheck.
+        if (calls === 6) {
+          const profile = storeAt(path).profiles[0];
+          pendingAtDrop =
+            profile?.tokens?.pendingIdentity === true &&
+            profile.tokens.refreshToken === 'refresh-new-secret';
+          return false;
+        }
+        return true;
+      },
+    });
+    expect(pendingAtDrop).toBe(true);
+    expect(error).toMatchObject({ kind: 'changed' });
+    const after = storeAt(path);
+    // Declared retention: the issued registration shell stays (it
+    // grants nothing); the pending tokens and nonce are gone.
+    expect(after.profiles).toHaveLength(1);
+    expect(after.profiles[0]).toMatchObject({
+      clientId: CLIENT_ID,
+      subject: '',
+      tokens: null,
+    });
+    expect(after.profiles[0]?.pendingNonce).toBeUndefined();
+    expect(after.activeProfileId).toBeNull();
+    expect(connection.session()).toBeNull();
+    await expect(connection.accessToken()).rejects.toBeInstanceOf(ChatGPTReauthenticationRequired);
   });
 
   it.each([

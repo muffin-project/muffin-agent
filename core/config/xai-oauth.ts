@@ -83,6 +83,19 @@ export class XaiReauthenticationRequired extends Error {
   }
 }
 
+/** Typed sign-in failure: the kind is safe to render, messages never carry codes or tokens. */
+export type XaiSignInErrorKind = 'refused' | 'cancelled' | 'provider';
+
+export class XaiSignInError extends Error {
+  constructor(
+    readonly kind: XaiSignInErrorKind,
+    message: string,
+  ) {
+    super(message);
+    this.name = 'XaiSignInError';
+  }
+}
+
 export type XaiTokenResponse = {
   accessToken: string;
   refreshToken?: string;
@@ -249,7 +262,7 @@ function closeServer(server: Server): Promise<void> {
  * unrelated localhost request cannot finish the flow.
  */
 export async function beginLocalXaiOAuth(
-  input: { timeoutMs?: number } = {},
+  input: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<LocalXaiOAuthSession> {
   const pkce = createPkcePair();
   const state = randomToken();
@@ -297,7 +310,9 @@ export async function beginLocalXaiOAuth(
         .writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' })
         .end('xAI authorization was not completed. You can close this tab.');
       // The provider's error text is browser input: keep it out of errors and logs.
-      finish({ error: new Error('xAI authorization was not completed') });
+      finish({
+        error: new XaiSignInError('refused', 'xAI authorization was not completed'),
+      });
       return;
     }
     const value = url.searchParams.get('code') ?? '';
@@ -322,10 +337,15 @@ export async function beginLocalXaiOAuth(
   }
   const redirectUri = `http://127.0.0.1:${address.port}${XAI_CALLBACK_PATH}`;
   const timer = setTimeout(
-    () => finish({ error: new Error('xAI login timed out') }),
+    () => finish({ error: new XaiSignInError('cancelled', 'xAI login timed out') }),
     input.timeoutMs ?? SIGN_IN_TIMEOUT_MS,
   );
   timer.unref?.();
+  // The caller's abort (consent timeout, gateway stop) closes the
+  // loopback at once instead of leaving it listening for ten minutes.
+  const onAbort = () => finish({ error: new XaiSignInError('cancelled', 'xAI login cancelled') });
+  if (input.signal?.aborted) onAbort();
+  else input.signal?.addEventListener('abort', onAbort, { once: true });
 
   return {
     authorizeUrl: buildXaiAuthorizeUrl({
@@ -343,7 +363,8 @@ export async function beginLocalXaiOAuth(
       finish({ code: parsePastedCallback(pasted, state) });
     },
     close: async () => {
-      finish({ error: new Error('xAI login cancelled') });
+      input.signal?.removeEventListener('abort', onAbort);
+      finish({ error: new XaiSignInError('cancelled', 'xAI login cancelled') });
       await closeServer(server);
     },
   };
@@ -371,10 +392,14 @@ export async function exchangeXaiAuthorizationCode(input: {
       input.signal,
     );
   } catch {
-    throw new Error(`${SAFE_ERROR}: token endpoint unreachable`);
+    throw new XaiSignInError('provider', `${SAFE_ERROR}: token endpoint unreachable`);
   }
   // Status only: an OAuth error body can echo request data on a credential path.
-  if (!response.ok) throw new Error(`${SAFE_ERROR}: code exchange refused (${response.status})`);
+  if (!response.ok)
+    throw new XaiSignInError(
+      'provider',
+      `${SAFE_ERROR}: code exchange refused (${response.status})`,
+    );
   return parseTokenResponse(await jsonBody(response));
 }
 

@@ -10,6 +10,7 @@ import {
 import type { CalendarSelection } from '../calendar/selection.js';
 import { removeEgressHosts, widenEgressForOwnerTap } from '../rot/egress-writer.js';
 import { connectionEgressHosts, services } from './catalog.js';
+import { claimConsentFlow, type PreparedConnect } from './prepared-connect.js';
 import { localConnectionStatus } from './status.js';
 
 /**
@@ -43,22 +44,9 @@ export type CalendarConnectOutcome =
       text: string;
     };
 
-export type PreparedCalendarConnect = {
+/** Calendar's prepared connect, on the shared one-tap contract. */
+export type PreparedCalendarConnect = PreparedConnect<CalendarConnectOutcome> & {
   provider: 'calendar';
-  /** True while the card state this connect was prepared from still holds. */
-  current(): boolean;
-  /**
-   * Run the one flow. `browserOpened` fires when Google's screen is on
-   * the host browser. `stillAuthorized` rechecks the owner-DM actor
-   * immediately before egress widens and before anything is saved. A
-   * second run, from any prepared ticket for the same Home, never
-   * starts a second consent flow.
-   */
-  run(
-    signal: AbortSignal,
-    browserOpened: () => void,
-    stillAuthorized?: () => boolean,
-  ): Promise<CalendarConnectOutcome>;
 };
 
 export type CalendarConnectDeps = {
@@ -98,9 +86,6 @@ const productionDeps: CalendarConnectDeps = {
   verify: verifyCalendarAccess,
   now: () => new Date(),
 };
-
-/** One consent flow per Home, across every prepared ticket and card. */
-const runningHomes = new Set<string>();
 
 export function calendarConnectAvailability(
   home: string,
@@ -215,14 +200,15 @@ export function prepareCalendarConnect(
     provider: 'calendar',
     current,
     async run(signal, browserOpened, stillAuthorized) {
-      if (runningHomes.has(home)) {
+      const release = claimConsentFlow(home);
+      if (release === null) {
         return {
           state: 'failed',
           kind: 'busy',
-          text: 'Collegamento Google Calendar già in corso: dì sì sulla schermata Google.',
+          // Cross-provider busy: the open screen may not be Google's.
+          text: 'Collegamento già in corso: dì sì sulla schermata aperta sul computer di Muffin.',
         };
       }
-      runningHomes.add(home);
       let added: readonly string[] = [];
       // Take back exactly what this tap added, and check the outcome:
       // a rollback that fails is its own declared outcome, never folded
@@ -315,7 +301,7 @@ export function prepareCalendarConnect(
         }
         return { state: 'failed', kind: 'provider', text: failureText.provider };
       } finally {
-        runningHomes.delete(home);
+        release();
       }
     },
   };
