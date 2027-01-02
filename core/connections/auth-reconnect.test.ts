@@ -45,7 +45,7 @@ function deps(overrides: Partial<AuthReconnectDeps> = {}): AuthReconnectDeps {
     chatgptSession: () => chatgptSession(),
     xaiStatus: () => xaiStatus(),
     chatgptSignIn: vi.fn(async (_home, openBrowser) => {
-      await openBrowser('https://auth.openai.com/authorize?id_token_hint=SECRET&login_hint=a@b.c');
+      await openBrowser('https://auth.openai.com/authorize?state=opaque');
     }),
     chatgptListModels: vi.fn(async () => 7),
     xaiBegin: vi.fn(async () => ({
@@ -201,6 +201,12 @@ describe('auth reconnect run', () => {
       );
       expect(outcome).toMatchObject({ state: 'failed', kind });
       expect(outcome?.text).not.toMatch(/terminale|muffin chatgpt|https?:/i);
+      // Changed/cancelled can land after a pending checkpoint: the
+      // text must not claim nothing was saved / stopped before saving.
+      if (kind === 'changed' || kind === 'cancelled') {
+        expect(outcome?.text).not.toMatch(/Non ho salvato|prima di salvare/);
+        expect(outcome?.text).toMatch(/[Nn]on ho attivato/);
+      }
       expect(d.clearPauses).not.toHaveBeenCalled();
     },
   );
@@ -280,6 +286,9 @@ describe('auth reconnect run', () => {
       () => {},
     );
     expect(second).toMatchObject({ state: 'failed', kind: 'busy' });
+    // Cross-provider busy names no provider screen: ChatGPT's is open.
+    expect(second?.text).toContain('schermata aperta sul computer di Muffin');
+    expect(second?.text).not.toContain('schermata xAI');
     expect(d.xaiBegin).not.toHaveBeenCalled();
     release();
     expect((await first)?.state).toBe('connected');

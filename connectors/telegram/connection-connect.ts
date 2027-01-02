@@ -28,13 +28,12 @@ export type ConnectSend = (
 /** Per-provider chat words. The provider itself lives only in the ticket. */
 const words: Record<
   ConnectProvider,
-  { label: string; opening: string; browser: string; busy: string; failed: string; card: string }
+  { label: string; opening: string; browser: string; failed: string; card: string }
 > = {
   calendar: {
     label: 'Collega Google Calendar',
     opening: 'Apro la schermata Google…',
     browser: 'Ho aperto la schermata Google sul computer di Muffin: dì sì lì.',
-    busy: 'Collegamento già in corso: dì sì sulla schermata Google.',
     failed: 'Google Calendar non collegato: qualcosa è andato storto. Tocca Riprova.',
     card: `${CONNECTIONS_CALLBACK}calendar`,
   },
@@ -42,7 +41,6 @@ const words: Record<
     label: 'Ricollega ChatGPT',
     opening: 'Apro la schermata ChatGPT…',
     browser: 'Ho aperto la schermata ChatGPT sul computer di Muffin: dì sì lì.',
-    busy: 'Collegamento già in corso: dì sì sulla schermata ChatGPT.',
     failed: 'ChatGPT non ricollegato: qualcosa è andato storto. Tocca Riprova.',
     card: `${CONNECTIONS_CALLBACK}auth:chatgpt`,
   },
@@ -50,7 +48,6 @@ const words: Record<
     label: 'Ricollega xAI',
     opening: 'Apro la schermata xAI…',
     browser: 'Ho aperto la schermata xAI sul computer di Muffin: dì sì lì.',
-    busy: 'Collegamento già in corso: dì sì sulla schermata xAI.',
     failed: 'xAI non ricollegato: qualcosa è andato storto. Tocca Riprova.',
     card: `${CONNECTIONS_CALLBACK}auth:xai`,
   },
@@ -68,10 +65,22 @@ const retryableKinds = new Set([
   'provider',
   'scope',
   'policy',
+  // Calendar kinds that carried Riprova before the shared contract:
+  // their texts say «Tocca Riprova», so the button must match. A
+  // selection retry that can no longer be prepared falls back to
+  // the card below, exactly as before.
+  'debug',
+  'selection',
   'selection-rollback',
   'egress-rollback',
   'egress-selection-rollback',
 ]);
+
+/**
+ * One consent per Home across providers: the screen already open may
+ * belong to another provider, so the busy answer names none.
+ */
+const BUSY_TEXT = 'Collegamento già in corso: dì sì sulla schermata aperta sul computer di Muffin.';
 
 /**
  * Volatile one-time tickets for the one-tap connects (Calendar C9,
@@ -140,11 +149,17 @@ export class ConnectionConnects {
     const ticket = this.tickets.get(data);
     const expired = 'Scheda scaduta. Riapri /connetti.';
     if (!ticket || ticket.chatId !== chatId || ticket.messageId !== messageId) return expired;
-    this.tickets.delete(data);
     const { connect } = ticket;
     const providerWords = words[connect.provider];
-    if (this.now() >= ticket.expires || !canAttempt() || !connect.current()) return expired;
-    if (this.running) return providerWords.busy;
+    if (this.now() >= ticket.expires || !canAttempt() || !connect.current()) {
+      this.tickets.delete(data);
+      return expired;
+    }
+    // Busy does not consume the ticket: once the running consent
+    // ends, the same button can be tapped again within its lifetime
+    // (expiry, owner binding and current() are rechecked then).
+    if (this.running) return BUSY_TEXT;
+    this.tickets.delete(data);
     const signal = AbortSignal.any([stopped, AbortSignal.timeout(CONSENT_TIMEOUT_MS)]);
     const task = (async () => {
       let outcome: ConnectOutcome;

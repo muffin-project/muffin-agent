@@ -185,6 +185,88 @@ describe('Calendar one-tap connect button', () => {
     expect(f.sent.at(-1)?.button).toBe('Riprova');
     expect(f.sent.at(-1)?.text).toContain('potrebbero restare consentiti');
   });
+  it.each(['debug', 'selection'] as const)(
+    'Calendar %s failure keeps its Riprova button, as before the shared contract',
+    async (kind) => {
+      const f = setup();
+      const failed = prepared({
+        state: 'failed',
+        kind,
+        text: `Google Calendar non collegato (${kind}). Tocca Riprova.`,
+      });
+      const retry = prepared(connected);
+      const data = f.issue(failed, f.ownerReceipt);
+      f.tap(data, 1, 10, retry);
+      await f.connects.drain();
+      expect(f.sent.at(-1)?.button).toBe('Riprova');
+    },
+  );
+
+  it('busy answer is provider-generic and does not consume the ticket', async () => {
+    const f = setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const first: PreparedConnect & { run: ReturnType<typeof vi.fn> } = {
+      provider: 'chatgpt',
+      current: () => true,
+      run: vi.fn(async () => {
+        await gate;
+        return { state: 'connected' as const, text: 'Ricevuta · ChatGPT ricollegato' };
+      }),
+    };
+    const second: PreparedConnect & { run: ReturnType<typeof vi.fn> } = {
+      provider: 'xai',
+      current: () => true,
+      run: vi.fn(async () => ({ state: 'connected' as const, text: 'Ricevuta · xAI' })),
+    };
+    const firstCard = f.connects.prepare(1, first);
+    firstCard.confirm(f.ownerReceipt);
+    expect(
+      f.connects.tap(
+        firstCard.button.callback_data as string,
+        1,
+        10,
+        new AbortController().signal,
+        () => true,
+        f.send,
+        () => null,
+      ),
+    ).toContain('Apro la schermata ChatGPT');
+    const secondCard = f.connects.prepare(1, second);
+    secondCard.confirm({ message_id: 11, chat: { id: 1, type: 'private' } });
+    const busy = f.connects.tap(
+      secondCard.button.callback_data as string,
+      1,
+      11,
+      new AbortController().signal,
+      () => true,
+      f.send,
+      () => null,
+    );
+    expect(busy).toContain('schermata aperta sul computer di Muffin');
+    expect(busy).not.toContain('schermata xAI');
+    expect(second.run).not.toHaveBeenCalled();
+    release();
+    await vi.waitFor(() =>
+      expect(f.sent.map((entry) => entry.text)).toContain('Ricevuta · ChatGPT ricollegato'),
+    );
+    // Same ticket, tapped again after the running consent ended.
+    expect(
+      f.connects.tap(
+        secondCard.button.callback_data as string,
+        1,
+        11,
+        new AbortController().signal,
+        () => true,
+        f.send,
+        () => null,
+      ),
+    ).toContain('Apro la schermata xAI');
+    await f.connects.drain();
+    expect(second.run).toHaveBeenCalledOnce();
+  });
 });
 
 describe('ChatGPT/xAI reconnect button (#1342)', () => {

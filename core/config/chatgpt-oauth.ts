@@ -17,7 +17,9 @@ import { createLocalJWKSet, type JSONWebKeySet, type JWTPayload, jwtVerify } fro
 import { ensurePrivateDir, tightenPrivateDb, tightenPrivateFile } from './private-fs.js';
 import { THINKING_EFFORTS, type ThinkingEffort } from './thinking.js';
 
-const AUTH_ORIGIN = 'https://auth.openai.com';
+/** OAuth issuer; the reconnect card declares this host from here, never a copy. */
+export const CHATGPT_OAUTH_ISSUER = 'https://auth.openai.com';
+const AUTH_ORIGIN = CHATGPT_OAUTH_ISSUER;
 const API_ORIGIN = 'https://api.openai.com';
 const AUTHORIZE_URL = `${AUTH_ORIGIN}/api/accounts/authorize`;
 const TOKEN_URL = `${AUTH_ORIGIN}/api/accounts/oauth/token`;
@@ -153,8 +155,10 @@ export type SignInOptions = {
    * save (issued registration, pending tokens, validated identity):
    * a consent tapped from a chat that is no longer the owner DM must
    * not exchange or persist anything. The authorize URL handed to
-   * `openBrowser` can carry `id_token_hint`/`login_hint`: it goes to
-   * the host browser only, never to chat, logs or outcomes.
+   * `openBrowser` carries no `id_token_hint`, `login_hint`, email or
+   * token in any sign-in: the opener passes it as argv, readable in
+   * `ps`. Identity is still enforced by validating the returned
+   * id_token's subject against the saved profile.
    */
   stillAuthorized?: () => boolean;
 };
@@ -424,25 +428,36 @@ export class ChatGPTConnection {
     authorize.searchParams.set('code_challenge_method', 'S256');
     authorize.searchParams.set('code_challenge', challenge);
     authorize.searchParams.set('ext_agent_host_id', store.hostId);
-    if (existing) {
-      if (existing.tokens?.idToken)
-        authorize.searchParams.set('id_token_hint', existing.tokens.idToken);
-      if (existing.email) authorize.searchParams.set('login_hint', existing.email);
-    } else {
-      authorize.searchParams.set('agent_name_hint', 'Muffin');
-    }
+    // No id_token_hint/login_hint, ever: the opener spawns with this
+    // URL as argv (readable in `ps`), so it must carry no token and
+    // no email. A reconnect proves identity afterwards instead: the
+    // validated subject must equal the saved profile's subject.
+    if (!existing) authorize.searchParams.set('agent_name_hint', 'Muffin');
 
     const stillAuthorized = () => {
       if (options.stillAuthorized && !options.stillAuthorized()) {
         throw new ChatGPTSignInError('changed', 'ChatGPT sign-in authorization changed');
       }
     };
+    // Set just before the pending checkpoint is saved: a failure
+    // from there on where the consent binding fell, the flow was
+    // aborted/timed out, or identity is definitively wrong must take
+    // this flow's pending tokens back out under the lock, or
+    // `accessToken()` would later promote a login whose consent
+    // binding already fell. A transient provider failure (identity
+    // validation unavailable) keeps the checkpoint instead: that is
+    // the designed recovery, and its outcome text claims nothing
+    // about saving. Set before the save so a save that lands
+    // and then errors is still cleaned; the nonce+refresh match in
+    // the cleanup makes a save that never landed a no-op and never
+    // touches another flow's pending checkpoint.
+    let pendingCheckpoint: { nonce: string; refreshToken: string } | undefined;
     try {
       try {
         await options.openBrowser(authorize.toString());
       } catch {
         abortIfNeeded(options.signal);
-        // No URL in the error: it can carry id_token_hint/login_hint.
+        // No URL in the error: errors reach chat and logs, URLs do not.
         throw new ChatGPTSignInError('browser', 'ChatGPT sign-in browser could not be opened');
       }
       const result = await pending.callback;
@@ -519,6 +534,7 @@ export class ChatGPTConnection {
         },
       };
       stillAuthorized();
+      pendingCheckpoint = { nonce, refreshToken: token.refresh_token };
       await this.withRefreshLock(async () => {
         stillAuthorized();
         const latest = this.readStore();
@@ -594,6 +610,33 @@ export class ChatGPTConnection {
       profile.tokens.pendingIdentity = false;
       return safeSession(profile);
     } catch (error) {
+      // Binding rechecked here too: a transient error must not keep
+      // a promotable checkpoint when the binding fell underneath it.
+      let bindingFell = options.signal?.aborted === true;
+      if (!bindingFell && options.stillAuthorized) {
+        try {
+          bindingFell = !options.stillAuthorized();
+        } catch {
+          bindingFell = true;
+        }
+      }
+      const definitive =
+        error instanceof ChatGPTSignInError
+          ? error.kind === 'changed' || error.kind === 'cancelled' || error.kind === 'refused'
+          : error instanceof Error && error.message === 'ChatGPT identity validation failed';
+      if (pendingCheckpoint && (bindingFell || definitive)) {
+        // No caller signal: an abort is exactly when this must run.
+        // A cleanup failure (store/lock unavailable) must not mask
+        // the sign-in error; the pending checkpoint is then left for
+        // the identity check in `accessToken()` to refuse or promote
+        // on its own terms, never silently activated here.
+        await this.discardPendingSignIn({
+          profileId,
+          existing: existing !== undefined,
+          activeAtStart,
+          ...pendingCheckpoint,
+        }).catch(() => undefined);
+      }
       if (error instanceof ChatGPTSignInError) throw error;
       if (
         error instanceof Error &&
@@ -604,6 +647,55 @@ export class ChatGPTConnection {
     } finally {
       await pending.close();
     }
+  }
+
+  /**
+   * Take back this flow's pending checkpoint after a failed sign-in,
+   * under the refresh lock, only when nonce and refresh token still
+   * match this flow exactly: another flow's pending checkpoint, an
+   * already-activated profile and the previous active tokens are
+   * never touched. A new profile keeps its issued-registration shell
+   * (id + clientId, no tokens, no subject, no email): the dynamic
+   * registration was retained before the one-use code exchange on
+   * purpose, and the shell alone grants nothing and promotes nothing.
+   */
+  private async discardPendingSignIn(input: {
+    profileId: string;
+    existing: boolean;
+    activeAtStart: string | null;
+    nonce: string;
+    refreshToken: string;
+  }): Promise<void> {
+    await this.withRefreshLock(async () => {
+      const latest = this.readStore();
+      const current = latest.profiles.find((item) => item.id === input.profileId);
+      if (!current) return;
+      if (input.existing) {
+        const pending = current.pendingSignIn;
+        if (pending?.nonce !== input.nonce || pending.tokens.refreshToken !== input.refreshToken)
+          return;
+        delete current.pendingSignIn;
+      } else {
+        if (
+          current.subject !== '' ||
+          current.pendingNonce !== input.nonce ||
+          current.tokens?.refreshToken !== input.refreshToken ||
+          !current.tokens.pendingIdentity
+        )
+          return;
+        current.tokens = null;
+        delete current.pendingNonce;
+        delete current.email;
+        // Selected while pending, then never activated: do not strand
+        // the active pointer on an empty registration shell.
+        if (latest.activeProfileId === current.id && input.activeAtStart !== current.id) {
+          latest.activeProfileId = latest.profiles.some((item) => item.id === input.activeAtStart)
+            ? input.activeAtStart
+            : null;
+        }
+      }
+      this.writeStore(latest);
+    });
   }
 
   /**

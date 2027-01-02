@@ -205,7 +205,8 @@ export function prepareCalendarConnect(
         return {
           state: 'failed',
           kind: 'busy',
-          text: 'Collegamento Google Calendar già in corso: dì sì sulla schermata Google.',
+          // Cross-provider busy: the open screen may not be Google's.
+          text: 'Collegamento già in corso: dì sì sulla schermata aperta sul computer di Muffin.',
         };
       }
       let added: readonly string[] = [];

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  CHATGPT_OAUTH_ISSUER,
   ChatGPTConnection,
   type ChatGPTSession,
   ChatGPTSignInError,
@@ -10,6 +11,7 @@ import {
   beginLocalXaiOAuth,
   exchangeXaiAuthorizationCode,
   type LocalXaiOAuthSession,
+  XAI_OAUTH_ISSUER,
   XAI_OAUTH_REF,
   XaiOAuthConnection,
   type XaiOAuthStatus,
@@ -30,9 +32,10 @@ import { claimConsentFlow, type PreparedConnect } from './prepared-connect.js';
  * does not lift it) and an unreadable local store get no button that
  * would pretend otherwise.
  *
- * The ChatGPT authorize URL can carry `id_token_hint`/`login_hint`: it
- * goes to the host browser only — never into chat text, logs or
- * outcomes. Receipts name hosts, time, verification and cleared chain
+ * The ChatGPT authorize URL carries no `id_token_hint`/`login_hint`,
+ * email or token (the opener spawns it as argv, readable in `ps`),
+ * and no authorize URL ever reaches chat text, logs or outcomes.
+ * Receipts name hosts, time, verification and cleared chain
  * pauses; never an email, token or URL. Verification reads the model
  * catalog only: no inference, no spend.
  */
@@ -65,9 +68,14 @@ export type PreparedAuthReconnect = PreparedConnect<AuthReconnectOutcome> & {
   provider: AuthReconnectProvider;
 };
 
+/**
+ * Declared hosts, derived from the sources that actually talk to
+ * them — the OAuth issuers and the provider API bases — never a
+ * second hardcoded copy that can drift from the flow.
+ */
 export const authReconnectHosts: Record<AuthReconnectProvider, readonly string[]> = {
-  chatgpt: ['auth.openai.com', 'api.openai.com'],
-  xai: ['auth.x.ai', 'api.x.ai'],
+  chatgpt: [new URL(CHATGPT_OAUTH_ISSUER).host, new URL(PROVIDERS.chatgpt.baseUrl).host],
+  xai: [new URL(XAI_OAUTH_ISSUER).host, new URL(PROVIDERS.xai.baseUrl).host],
 };
 
 export const authReconnectNames: Record<AuthReconnectProvider, string> = {
@@ -77,7 +85,7 @@ export const authReconnectNames: Record<AuthReconnectProvider, string> = {
 
 /** Exact chain-pause reference per provider: only its links are unpaused. */
 const pauseRefs: Record<AuthReconnectProvider, string> = {
-  chatgpt: 'secret://chatgpt',
+  chatgpt: `secret://${PROVIDERS.chatgpt.secretName}`,
   xai: XAI_OAUTH_REF,
 };
 
@@ -243,17 +251,22 @@ const failureText = (
       'Non ho salvato niente. Tocca Riprova quando vuoi.',
     cancelled:
       `${name} non ricollegato: la schermata ${name} è scaduta o è stata annullata. ` +
-      'Non ho salvato niente. Tocca Riprova per riaprirla.',
+      'Non ho attivato nessun nuovo login. Tocca Riprova per riaprirla.',
     browser:
       `${name} non ricollegato: non sono riuscito ad aprire il browser sul computer di Muffin. ` +
       'Non ho salvato niente. Controlla che quel computer abbia un browser, poi tocca Riprova.',
     provider:
       `${name} non ricollegato: non sono riuscito a completare il collegamento. ` +
       'Tocca Riprova tra poco.',
+    // Changed can land after the pending checkpoint was saved; the
+    // checkpoint is taken back, so the true claim is only that no
+    // new login was activated — never "prima di salvare".
     changed:
       `${name} non ricollegato: qualcosa è cambiato mentre collegavo, ` +
-      'quindi mi sono fermato prima di salvare. Apri la scheda e riprova da lì.',
-    busy: `Collegamento ${name} già in corso: dì sì sulla schermata ${name}.`,
+      'quindi non ho attivato il nuovo login. Apri la scheda e riprova da lì.',
+    // Busy is cross-provider (one consent per Home): the screen
+    // already open may be another provider's, so name none.
+    busy: 'Collegamento già in corso: dì sì sulla schermata aperta sul computer di Muffin.',
   };
 };
 
@@ -318,8 +331,7 @@ export function prepareAuthReconnect(
       await deps.chatgptSignIn(
         home,
         async (url) => {
-          // The URL can carry id_token_hint/login_hint: host browser
-          // only, never chat, logs or outcomes.
+          // Host browser only: no authorize URL in chat, logs or outcomes.
           await openBrowser(url, signal);
           browserOpened();
         },
@@ -404,7 +416,7 @@ export function prepareAuthReconnect(
           kind: 'verify',
           text:
             probe.status === 401 || probe.status === 403
-              ? 'xAI ricollegato e salvato, ma api.x.ai ha rifiutato questo login: ' +
+              ? `xAI ricollegato e salvato, ma ${authReconnectHosts.xai[1]} ha rifiutato questo login: ` +
                 'xAI decide per piano chi ha accesso API. ' +
                 (pausesCleared > 0 ? `Pause tolte: ${pausesCleared}. ` : '') +
                 'Apri /connetti xai e controlla la scheda.'
